@@ -40,7 +40,7 @@ value stops the server at startup with a message that names the variable.
 | `OXIDOCKET_LOGIN_WINDOW_MINUTES` | `15` | The sliding window for all sign-on limits. Chart: `config.loginWindowMinutes`. |
 | `OXIDOCKET_REDIS_URL` | unset | Optional Redis URL. It is accepted and validated, but the current release coordinates entirely through PostgreSQL, so Redis is not needed. **Secret.** |
 | `OXIDOCKET_CONVERTER_URL` | unset (no previews) | The address of a Gotenberg service that turns office documents into PDF, for example `http://converter:3000`. `http://` or `https://`, without credentials, query or fragment. See [Office previews](#office-previews). Chart: `converter.enabled` or `converter.url`. |
-| `OXIDOCKET_CONVERTER_PARALLEL` | `1` | How many documents the converter gets at once from all pods together, 1 to 16. Not more than it has instances. Chart: `converter.replicas`. |
+| `OXIDOCKET_CONVERTER_PARALLEL` | `1` | How many documents the converter gets at once from all pods together, 1 to 16. Not more than it has instances. Each server sends 2 at most. Chart: `converter.replicas`. |
 | `OXIDOCKET_METRICS_LISTEN` | unset (off) | `host:port` for the separate Prometheus listener, or `off`. The container image sets `0.0.0.0:9090`. |
 | `OXIDOCKET_METRICS_TOKEN` | unset | If set, a scrape must send `Authorization: Bearer <token>`. **Secret.** |
 | `OXIDOCKET_DOCS_URL` | unset (no doc links) | Base URL of the documentation for the release you run, for example your own docs site or a release-tagged copy. Published in `GET /api/v1/meta` as `docs_url` (normalized to end in `/`); the UI joins relative doc paths such as the health checks' `operations.md#upgrading` onto it. Must be `http(s)://`. |
@@ -247,7 +247,7 @@ listener, set `OXIDOCKET_METRICS_LISTEN=off` (chart: `metrics.enabled=false`).
 | `oxidocket_db_up` | gauge | | 0 if the scrape could not query PostgreSQL. |
 | `oxidocket_jobs` | gauge | `status` = `queued`/`running` | Covers the whole cluster, so every pod reports the same value. Aggregate with `max`, not `sum`. |
 | `oxidocket_jobs_oldest_queued_age_seconds` | gauge | | Age of the oldest runnable job across the cluster. Aggregate with `max`. |
-| `oxidocket_document_conversions_total` | counter | `outcome` | Office documents that this pod sent to the converter: `ready`, `unreadable`, `timeout`, `out_of_memory`, `result_too_large`, `unavailable` (no answer), `broken` (tried again), `interrupted` (the pod stopped) or `not_allowed`. |
+| `oxidocket_document_conversions_total` | counter | `outcome` | Office documents that this pod sent to the converter: `ready`, `unreadable`, `timeout`, `out_of_memory`, `result_too_large`, `unavailable` (no answer), `broken` (tried again), `interrupted` (the pod stopped) or `not_allowed` (switched off meanwhile). |
 | `oxidocket_document_conversion_duration_seconds` | histogram | | Time of one conversion. |
 | `oxidocket_build_info` | info | `version` | |
 
@@ -864,12 +864,15 @@ for hostile:
 - Give it no way out. The Compose file and the chart do that. In the chart it
   needs `networkPolicy.enabled` and a network plugin that enforces policies.
   Test that: from the converter's pod, no address may answer.
-- Keep spreadsheets off unless you trust everyone who can attach files.
-  [GHSA-84jm-m229-j23p](https://github.com/gotenberg/gotenberg/security/advisories/GHSA-84jm-m229-j23p)
+- Keep `unsafe_previews_enabled` off unless you trust everyone who can attach
+  files. [GHSA-84jm-m229-j23p](https://github.com/gotenberg/gotenberg/security/advisories/GHSA-84jm-m229-j23p)
   lets a crafted Excel file run code in the converter. On 2026-12-25 every
-  release had this hole, and no fixed image existed. The switch covers all
-  spreadsheets, and the content decides, not the name. A workbook *inside* a
-  text document or a presentation is not looked for.
+  release had this hole, and no fixed image existed.
+- What remains with the switch off: LibreOffice still reads text documents and
+  presentations from everyone who can attach files. OxiDocket takes them apart
+  first and sends a new file (see below), so none of them can
+  bring a spreadsheet, an embedded file or a macro along. That does not help
+  against a hole in how LibreOffice reads texts, slides or pictures.
 - What an attacker could get there: the documents converted after theirs, and a
   way to send false PDFs. There are no credentials, no names of files or people
   and no database access in the converter. In Compose it can reach the ports of
@@ -880,8 +883,8 @@ for hostile:
 | Where | How |
 |-------|-----|
 | Compose | `OXIDOCKET_CONVERTER_URL=http://converter:3000 podman compose -f deploy/compose.yaml --profile converter up -d` |
-| Chart | `converter.enabled=true`. `converter.replicas` pods convert up to as many documents at once; two may get to the same pod, and then one waits. |
-| Your own Gotenberg | `OXIDOCKET_CONVERTER_URL` (chart: `converter.url`). Take the environment of `converter` in `deploy/compose.yaml`, and isolate it. |
+| Chart | `converter.enabled=true`. `converter.replicas` pods convert up to as many documents at once. |
+| Your own Gotenberg | `OXIDOCKET_CONVERTER_URL` (chart: `converter.url`). Take the environment of `converter` in `deploy/compose.yaml`, and isolate it. `LIBREOFFICE_MAX_QUEUE_SIZE` must be `1`: a document that waits in the converter uses up its 60 s there and then fails for good, although another one was slow. |
 
 The address comes only from the environment, so an administrator of the
 application cannot point it at something else in your network. OxiDocket follows
@@ -892,11 +895,30 @@ Two instance settings switch it at runtime:
 | Setting | Default | Meaning |
 |---------|---------|---------|
 | `office_previews_enabled` | `true` | Previews at all, if there is a converter |
-| `spreadsheet_previews_enabled` | `false` | Spreadsheets too |
+| `unsafe_previews_enabled` | `false` | Also what OxiDocket cannot make safe first: spreadsheets (`.xlsx`, `.ods`, `.xls`) and the other old formats (`.doc`, `.ppt`, `.rtf`). They are sent as they are. |
 
 While a switch is off, previews that exist are not shown either. The health
 check `converter` says whether the converter answers, and warns while
-spreadsheets are on.
+`unsafe_previews_enabled` is on.
+
+**What the converter gets.** LibreOffice decides by the content how to read a file, whatever its name. So
+OxiDocket does not search for dangerous files. It makes a new Word, PowerPoint
+or OpenDocument file from the parts that it knows, with the switch on or off:
+
+- **Kept:** text, styles, tables, headers, notes, slides with their masters,
+  drawings, charts with the numbers stored in them, SmartArt, formulas in Office
+  files, and pictures (PNG, JPEG, GIF, WebP, TIFF, BMP, EMF, WMF).
+- **Shown as the picture that the document has of them:** embedded files, and
+  charts and formulas in OpenDocument files.
+- **Left out:** the embedded files themselves, workbooks behind charts, macros,
+  controls and OpenDocument form fields, embedded fonts (another font takes
+  their place), sound and video, SVG pictures (documents have a PNG next to
+  them), the targets of links (the text stays), fields that load another file,
+  comments and speaker notes of slides, and everything that OxiDocket does not
+  know.
+
+A document whose main part is not what it should be, that has a DTD or another
+encoding than UTF-8, or that unpacks to more than 256 MiB is not sent.
 
 **What happens.** The first person who looks at a file starts its conversion;
 an upload does not. Files wait in a queue, and people take turns, so many files
@@ -910,7 +932,8 @@ deleted, and made again when somebody asks.
 |-------|-------|
 | File | 25 MiB |
 | Result | 32 MiB, and the first 200 pages. The page says if there are more. |
-| Time | 60 s in the converter; OxiDocket waits 90 s |
+| Time | 20 s to make the new file, and 60 s in the converter |
+| At once | `OXIDOCKET_CONVERTER_PARALLEL` for all servers together, and 2 for each server, because it holds each document in memory. With more than 2, run more servers. |
 | Memory | 1280 MiB for the container: 700 MB for LibreOffice and 512 MiB for its files |
 
 A document that is damaged, protected by a password, too slow or too large fails
