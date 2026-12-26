@@ -328,6 +328,12 @@ async fn a_space_starts_private_and_named_after_its_owner(pool: PgPool) {
 fn operations(s: &Value) -> Vec<(Method, String, Value, &'static str)> {
     let at = |rest: &str| format!("/admin/spaces/{}/{rest}", id(s));
     vec![
+        (
+            Method::GET,
+            "/me/space/name?name=ada-2".into(),
+            Value::Null,
+            "all",
+        ),
         (Method::GET, "/me/space".into(), Value::Null, "me"),
         (Method::PATCH, "/me/space".into(), json!({}), "me"),
         (Method::POST, "/me/space".into(), json!({}), "me"),
@@ -634,6 +640,77 @@ async fn usernames_and_spaces_share_their_names(pool: PgPool) {
     assert_invalid(&account("bobs-place").await, "username");
     later(90).await;
     create(&ada, "bobs-place").await.assert_status(201);
+}
+
+/// A form can ask about a name before it sends it, and learns only yes or no.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_name_can_be_checked_first(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let w = world(&app).await;
+    let check = async |by: &TestUser, name: &str| {
+        let res = get(&app, by, &format!("/me/space/name?name={name}")).await;
+        res.assert_status(200);
+        res.json
+    };
+    let [yes, no] = [true, false].map(|a| json!({ "available": a }));
+    // Someone's username, someone's space, a reserved name.
+    patch(&app, &w.ada, "/me/space", json!({ "name": "den" }))
+        .await
+        .assert_status(200);
+    for name in ["mem", "DEN", "admin"] {
+        assert_eq!(check(&w.out, name).await, no, "{name}");
+    }
+    // On hold for someone else, and for oneself.
+    patch(&app, &w.ada, "/me/space", json!({ "name": "attic" }))
+        .await
+        .assert_status(200);
+    assert_eq!(check(&w.out, "den").await, no);
+    for (by, name) in [(&w.ada, "den"), (&w.ada, "attic"), (&w.ada, "ada")] {
+        assert_eq!(check(by, name).await, yes, "{name}");
+    }
+    assert_eq!(check(&w.out, "out").await, yes);
+    assert_eq!(check(&w.out, "free").await, yes);
+    let wrong = get(&app, &w.out, "/me/space/name?name=a%20b").await;
+    assert_invalid(&wrong, "name");
+}
+
+/// A page that leaves a project for a space is in the log of the project only.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn the_log_of_a_project_does_not_name_the_space(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let w = world(&app).await;
+    let project = post(
+        &app,
+        &w.ada,
+        "/projects",
+        json!({ "key": "DOC", "name": "Doc" }),
+    )
+    .await;
+    project.assert_status(201);
+    let page = post(
+        &app,
+        &w.ada,
+        "/projects/DOC/pages",
+        json!({ "title": "Plan" }),
+    )
+    .await;
+    let to = |target: &str| json!({ "project": target, "parent_id": null });
+    let one = format!("/pages/{}/move", id(&page.json));
+    for target in [id(&w.space), "DOC"] {
+        post(&app, &w.ada, &one, to(target))
+            .await
+            .assert_status(200);
+    }
+    let logged: Vec<(String, Option<String>, Value)> = sqlx::query_as(
+        "SELECT action, project_id::text, data FROM audit_log WHERE action LIKE 'page.%' ORDER BY id",
+    )
+    .fetch_all(app.db())
+    .await
+    .unwrap();
+    let doc = Some(id(&project.json).to_owned());
+    let pages = json!({ "pages": 1 });
+    let moved = |way: &str| (format!("page.{way}"), doc.clone(), pages.clone());
+    assert_eq!(logged, [moved("move_out"), moved("move_in")]);
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
@@ -1485,7 +1562,7 @@ async fn hidden_and_missing_spaces_look_the_same(pool: PgPool) {
             let (a, work) = counted(by, &hidden).await;
             let (b, same_work) = counted(by, &none).await;
             assert_eq!(b.0, 404);
-            assert!(work > 0);
+            assert!(work > 0, "{hidden}");
             assert_eq!(work, same_work, "{hidden}: statements");
             assert_eq!(a, b, "{hidden}");
         }

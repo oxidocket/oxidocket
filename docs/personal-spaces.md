@@ -51,6 +51,8 @@ up is held for 90 days: only the person who had it can take it back. One person 
 have five names on hold. Some names (`admin`, `support`, `system` and others) are not
 allowed for spaces. Accounts can use them, but then need another name for their space.
 
+`GET /me/space/name?name=...` says whether you could have a name, and nothing else.
+
 **What others can find out.** Someone who tries a name learns whether it is taken, but
 not by what. For a private space the answers are the same as for one that does not exist,
 after the same number of database queries. A tiny difference in time remains (about 0.2 ms
