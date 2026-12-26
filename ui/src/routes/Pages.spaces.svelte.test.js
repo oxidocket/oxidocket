@@ -8,7 +8,8 @@ import { flushSync, mount, unmount } from 'svelte';
 
 vi.mock('../lib/api.js', async (original) => ({ ...(await original()), api: { get: vi.fn(), list: vi.fn(), post: vi.fn(), patch: vi.fn(), delete: vi.fn() } }));
 const listeners = new Set();
-vi.mock('../state/live.svelte.js', () => ({ live: { subscribe: (topics, fn) => (listeners.add(fn), () => listeners.delete(fn)) }, liveState: { status: 'live' } }));
+const subscribed = [];
+vi.mock('../state/live.svelte.js', () => ({ live: { subscribe: (topics, fn) => (subscribed.push(topics), listeners.add(fn), () => listeners.delete(fn)) }, liveState: { status: 'live' } }));
 
 const { fakeLayout } = await import('../editor/testing.js');
 const { api, ApiError } = await import('../lib/api.js');
@@ -60,13 +61,15 @@ it('is the outline of a project, with whose space it is above', async () => {
   await shows('My space');
   await shows('Only you can read this');
   await shows('Write your first page');
-  // Asks once, and once more for each change.
+  // Asks once, and once more for each change, on the same subscription.
+  const before = subscribed.length;
   for (const times of [1, 2, 3]) {
     for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 10));
     flushSync();
     expect(api.get.mock.calls.filter(([p]) => p === '/spaces/ada')).toHaveLength(times);
     for (const tell of [...listeners]) tell({ kind: 'space.updated', data: { space_id: 's1' } });
   }
+  expect(subscribed.length).toBe(before);
   expect(crumbsFor(nav, shellPage).map((c) => c.label)).toEqual(['Spaces', 'My space']);
 });
 

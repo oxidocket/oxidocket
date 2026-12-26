@@ -42,7 +42,8 @@ const files = readdirSync(SRC, { recursive: true })
   .map((f) => relative(SRC, join(SRC, f)))
   .filter((f) => /\.(js|svelte)$/.test(f) && !/\.test\.js$|^mock\/|__fixtures__|testing\.js$/.test(f));
 /** State at the top of a module; a set or list that is written out is a constant. */
-const STATE = /^(?:export )?(?:let \w+|const \w+ = (?:\$state\b|new (?:Weak)?(?:Map|Set)\(\)|makeShared\(|\[\]|\{\}))/m;
+// What a `create…()` makes keeps something, too.
+const STATE = /^(?:export )?(?:let \w+|const \w+ = (?:\$state\b|new (?:Weak)?(?:Map|Set)\(\)|makeShared\(|create[A-Z]\w*\(|\[\]|\{\}))/m;
 function moduleOf(file) {
   const text = readFileSync(join(SRC, file), 'utf8');
   if (file.endsWith('.js')) return text;

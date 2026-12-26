@@ -31,6 +31,10 @@ export function createIssueStore({ api, now = () => Date.now() }) {
   /** key -> the latest fetch: when it started and its promise */
   const fetches = new Map();
   let seq = 0;
+  /** Counts how often everything was forgotten. */
+  let era = 0;
+  /** Store an answer, unless all was forgotten since it was asked for. */
+  const putFor = (asked) => (issue) => (asked === era ? put(issue) : clean(issue));
 
   const idOf = (ref) => (entries.has(ref) ? ref : keys.get(String(ref).toUpperCase()));
 
@@ -96,7 +100,7 @@ export function createIssueStore({ api, now = () => Date.now() }) {
     const f = { started: now(), inflight: true, promise: null };
     f.promise = api
       .get(`/issues/${encodeURIComponent(ref)}`)
-      .then(put)
+      .then(putFor(era))
       .finally(() => (f.inflight = false));
     fetches.set(k, f);
     return f.promise;
@@ -113,10 +117,11 @@ export function createIssueStore({ api, now = () => Date.now() }) {
   async function update(ref, changes, optimistic = {}) {
     const key = entries.get(idOf(ref))?.server.key ?? ref;
     const release = stage(ref, optimistic);
+    const adopt = putFor(era);
     try {
       const fresh = await api.patch(`/issues/${encodeURIComponent(key)}`, changes);
       release({ silent: true });
-      return put(fresh);
+      return adopt(fresh);
     } catch (err) {
       release();
       throw err;
@@ -165,9 +170,12 @@ export function createIssueStore({ api, now = () => Date.now() }) {
       for (const { server } of entries.values()) for (const l of server.labels ?? []) counts.set(l, (counts.get(l) ?? 0) + 1);
       return [...counts].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([l]) => l);
     },
+    /** Forget all, also what is still on its way. */
     clear() {
+      era++;
       entries.clear();
       keys.clear();
+      fetches.clear();
     },
   };
 }

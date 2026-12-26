@@ -30,6 +30,7 @@
   import { projects, loadProjects } from '../state/projects.svelte.js';
   import { session } from '../state/session.svelte.js';
   import { assigneeItems, ensureAssignable, loadPeople } from '../state/people.svelte.js';
+  import { samePerson } from '../lib/forget.js';
   import { issueStore, priorityOf, errorText, failToast } from '../state/issues.svelte.js';
   import { navigate } from '../state/nav.svelte.js';
   import { toast } from '../state/toasts.svelte.js';
@@ -139,7 +140,10 @@
         labels,
         parent: parent || undefined,
       };
-      const issue = issueStore.put(await api.post(`/projects/${encodeURIComponent(projectKey)}/issues`, body));
+      const still = samePerson();
+      const made = await api.post(`/projects/${encodeURIComponent(projectKey)}/issues`, body);
+      if (!still()) return;
+      const issue = issueStore.put(made);
       rememberProject(projectKey);
       count += 1;
       // What was written since it was sent waits at the new issue.

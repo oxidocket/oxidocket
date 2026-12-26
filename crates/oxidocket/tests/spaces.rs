@@ -1632,6 +1632,11 @@ async fn everyone_it_is_shared_with_hears_of_a_change(pool: PgPool) {
             told(reader, &change.to_string()).await;
         }
     }
+    let member = |who: &TestUser| format!("/projects/{}/members/{}", id(s), who.id);
+    patch(&app, &w.ada, &member(&w.vic), json!({ "role": "member" }))
+        .await
+        .assert_status(200);
+    told(&mut vic, "another role").await;
     // While its owner is away nobody can change it.
     for on in [false, true] {
         set_active(&app, &w.root, &w.ada, on).await;
@@ -1639,7 +1644,6 @@ async fn everyone_it_is_shared_with_hears_of_a_change(pool: PgPool) {
             told(reader, "the account of its owner").await;
         }
     }
-    let member = |who: &TestUser| format!("/projects/{}/members/{}", id(s), who.id);
     send(&app, &w.mem, Method::DELETE, &member(&w.mem), Value::Null)
         .await
         .assert_status(204);
