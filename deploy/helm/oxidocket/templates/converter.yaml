@@ -1,0 +1,106 @@
+{{/* SPDX-License-Identifier: MPL-2.0 */ -}}
+{{- if .Values.converter.enabled }}
+{{- if not .Values.networkPolicy.enabled }}
+{{- fail "converter.enabled needs networkPolicy.enabled: the converter opens untrusted files and must not reach anything. If you isolate it in another way, run it yourself and set converter.url." }}
+{{- end }}
+{{- $name := include "oxidocket.converterName" . -}}
+# Gotenberg with LibreOffice, for previews of office documents. It opens files
+# that anyone may have written: take it for hostile. It has no credentials,
+# keeps nothing, and its NetworkPolicy lets it reach nothing.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "oxidocket.labels" . | nindent 4 }}
+    app.kubernetes.io/component: converter
+spec:
+  selector:
+    {{- include "oxidocket.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: converter
+  ports:
+    - name: http
+      port: 3000
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "oxidocket.labels" . | nindent 4 }}
+    app.kubernetes.io/component: converter
+spec:
+  replicas: {{ .Values.converter.replicas }}
+  selector:
+    matchLabels:
+      {{- include "oxidocket.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: converter
+  template:
+    metadata:
+      labels:
+        {{- include "oxidocket.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: converter
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1001
+        runAsGroup: 1001
+        seccompProfile:
+          type: RuntimeDefault
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: converter
+          image: {{ .Values.converter.image | quote }}
+          imagePullPolicy: IfNotPresent
+          env:
+            # One document at a time, each with a new LibreOffice: a known
+            # attack needs two in the same process.
+            - {name: LIBREOFFICE_RESTART_AFTER, value: "1"}
+            # The Service may send two documents to the same pod: then one waits
+            # there instead of being refused.
+            - {name: LIBREOFFICE_MAX_QUEUE_SIZE, value: {{ .Values.converter.replicas | quote }}}
+            - {name: LIBREOFFICE_MAX_MEMORY, value: 700MB}
+            # Shorter than OxiDocket waits (90 s).
+            - {name: API_TIMEOUT, value: 60s}
+            # A little more than OxiDocket sends (25 MiB).
+            - {name: API_BODY_LIMIT, value: 30MB}
+            # Only the conversion. Nothing is fetched or sent anywhere.
+            - {name: API_DISABLE_DOWNLOAD_FROM, value: "true"}
+            - {name: WEBHOOK_DISABLE, value: "true"}
+            - {name: PDF_DISABLE_ROUTES, value: "true"}
+            - {name: PDF_DISABLE_STAGES, value: "true"}
+            - {name: LIBREOFFICE_DENY_PRIVATE_IPS, value: "true"}
+            - {name: LIBREOFFICE_DENY_PUBLIC_IPS, value: "true"}
+          ports:
+            - name: http
+              containerPort: 3000
+          readinessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 5
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 6
+          resources:
+            {{- toYaml .Values.converter.resources | nindent 12 }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        # Counts as memory of the container. A document that unpacks to more is
+        # given up.
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 512Mi
+{{- end }}

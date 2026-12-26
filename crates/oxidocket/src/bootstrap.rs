@@ -176,6 +176,9 @@ pub fn spawn_housekeeping_every(state: AppState, period: Duration) -> tokio::tas
                     if let Err(e) = crate::attachments::store::remove_abandoned(&state.db).await {
                         tracing::warn!(error = %e, "removing unfinished uploads failed");
                     }
+                    if let Err(e) = crate::attachments::previews::housekeeping(&state).await {
+                        tracing::warn!(error = %e, "the queue of previews could not be checked");
+                    }
                 }
                 Ok(None) => {}
                 Err(e) => tracing::warn!(error = %e, "housekeeping lock failed"),

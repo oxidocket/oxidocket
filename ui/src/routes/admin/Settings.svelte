@@ -654,6 +654,24 @@
         <Input label="Largest file (MiB)" type="number" inputmode="numeric" min={1} max={1024} bind:value={form.max_attachment_mib} error={err('max_attachment_mib')} hint="1 to 1024 MiB (1 GiB), and not more than the space per project." class="narrow-field" />
         <Input label="Space per project (MiB)" type="number" inputmode="numeric" min={1} max={1048576} bind:value={form.max_project_attachments_mib} error={err('max_project_attachments_mib')} hint="1 to 1048576 MiB (1 TiB). 1024 MiB is 1 GiB." class="narrow-field" />
       </div>
+      <div class="previews">
+        <label class="switch">
+          <input type="checkbox" role="switch" bind:checked={form.office_previews_enabled} />
+          <span class="track" aria-hidden="true"></span>
+          Show documents and presentations as PDF
+        </label>
+        <p class="legend-hint">Works only with a converter, which whoever runs the server sets up.</p>
+        {@render fieldError('office_previews_enabled')}
+      </div>
+      <div class="previews">
+        <label class="switch">
+          <input type="checkbox" role="switch" bind:checked={form.spreadsheet_previews_enabled} disabled={!form.office_previews_enabled} aria-describedby="spreadsheets-note" />
+          <span class="track" aria-hidden="true"></span>
+          Show spreadsheets too
+        </label>
+        <p class="legend-hint" id="spreadsheets-note">The program that reads them has a known security hole without a fix. Turn this on only if you trust everyone who can attach files.</p>
+        {@render fieldError('spreadsheet_previews_enabled')}
+      </div>
     </section>
 
     <!-- Maintenance -->
@@ -921,6 +939,17 @@
   }
 
   /* Switch */
+  .previews {
+    display: grid;
+    gap: var(--space-1);
+  }
+  .previews .legend-hint {
+    margin: 0;
+  }
+  .switch:has(:disabled) {
+    cursor: default;
+    opacity: 0.6;
+  }
   .switch {
     display: inline-flex;
     align-items: center;

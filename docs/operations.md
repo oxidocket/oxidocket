@@ -39,6 +39,8 @@ value stops the server at startup with a message that names the variable.
 | `OXIDOCKET_LOGIN_MAX_PER_ACCOUNT` | `100` | Failed sign-ons per account from all addresses together. At this ceiling the account is **locked** until the window passes; see [Locked-out accounts](#locked-out-accounts). Add it through `extraEnv` in the chart. |
 | `OXIDOCKET_LOGIN_WINDOW_MINUTES` | `15` | The sliding window for all sign-on limits. Chart: `config.loginWindowMinutes`. |
 | `OXIDOCKET_REDIS_URL` | unset | Optional Redis URL. It is accepted and validated, but the current release coordinates entirely through PostgreSQL, so Redis is not needed. **Secret.** |
+| `OXIDOCKET_CONVERTER_URL` | unset (no previews) | The address of a Gotenberg service that turns office documents into PDF, for example `http://converter:3000`. `http://` or `https://`, without credentials, query or fragment. See [Office previews](#office-previews). Chart: `converter.enabled` or `converter.url`. |
+| `OXIDOCKET_CONVERTER_PARALLEL` | `1` | How many documents the converter gets at once from all pods together, 1 to 16. Not more than it has instances. Chart: `converter.replicas`. |
 | `OXIDOCKET_METRICS_LISTEN` | unset (off) | `host:port` for the separate Prometheus listener, or `off`. The container image sets `0.0.0.0:9090`. |
 | `OXIDOCKET_METRICS_TOKEN` | unset | If set, a scrape must send `Authorization: Bearer <token>`. **Secret.** |
 | `OXIDOCKET_DOCS_URL` | unset (no doc links) | Base URL of the documentation for the release you run, for example your own docs site or a release-tagged copy. Published in `GET /api/v1/meta` as `docs_url` (normalized to end in `/`); the UI joins relative doc paths such as the health checks' `operations.md#upgrading` onto it. Must be `http(s)://`. |
@@ -245,6 +247,8 @@ listener, set `OXIDOCKET_METRICS_LISTEN=off` (chart: `metrics.enabled=false`).
 | `oxidocket_db_up` | gauge | | 0 if the scrape could not query PostgreSQL. |
 | `oxidocket_jobs` | gauge | `status` = `queued`/`running` | Covers the whole cluster, so every pod reports the same value. Aggregate with `max`, not `sum`. |
 | `oxidocket_jobs_oldest_queued_age_seconds` | gauge | | Age of the oldest runnable job across the cluster. Aggregate with `max`. |
+| `oxidocket_document_conversions_total` | counter | `outcome` | Office documents that this pod sent to the converter: `ready`, `unreadable`, `timeout`, `out_of_memory`, `result_too_large`, `unavailable` (no answer), `broken` (tried again), `interrupted` (the pod stopped) or `not_allowed`. |
+| `oxidocket_document_conversion_duration_seconds` | histogram | | Time of one conversion. |
 | `oxidocket_build_info` | info | `version` | |
 
 Example queries and alerts:
@@ -256,6 +260,8 @@ histogram_quantile(0.95, sum by (le, route) (rate(oxidocket_http_request_duratio
 sum(rate(oxidocket_http_requests_total{status=~"5.."}[5m])) / sum(rate(oxidocket_http_requests_total[5m]))
 # job backlog is stuck (alert at > 600 for 10m)
 max(oxidocket_jobs_oldest_queued_age_seconds)
+# the converter does not answer
+sum(rate(oxidocket_document_conversions_total{outcome="unavailable"}[10m])) > 0
 # pool saturation per pod (alert at > 0.9)
 oxidocket_db_pool_connections{state="active"} / oxidocket_db_pool_max_connections
 ```
@@ -394,6 +400,8 @@ invitations (`invitations.email_ct`), the personal values in audit payloads and
 import results, and the staged export and import archives. Email addresses that
 people write into free text (descriptions, comments, history, filter queries,
 token names) are sealed too, see [Free text and erasure](#free-text-and-erasure).
+[Attached files](#attachments), their names and their [previews](#office-previews)
+are sealed whole.
 `src/pii.rs` classifies every text,
 jsonb, bytea and text-array column, and a test fails when a column is added
 without a class.
@@ -719,7 +727,8 @@ name and logo, the default theme, an announcement banner (Markdown,
 severity, optional expiry), the signup policy (`off`, `open`, or
 `domains` with an allow-list), the default project visibility, a session
 lifetime, a [maximum API token lifetime](#maximum-api-token-lifetime), the
-[attachment limits](#attachments) and maintenance mode. `GET /instance` is public and gives the sign-on
+[attachment limits](#attachments), [office previews](#office-previews) and
+maintenance mode. `GET /instance` is public and gives the sign-on
 page the name, logo, banner, signup availability and maintenance state. Every
 settings change is written to the audit log with a before/after diff. Two
 settings override environment variables when set, and fall back to them when
@@ -771,7 +780,7 @@ with retry, cancel and `/admin/jobs/stats`; `/admin/sessions` and
 **Health checks**: `GET /admin/system/health-checks` runs named checks (HTTPS
 public URL, secret key, proxy hops, number of administrators, bootstrap
 password, master admin API key, stuck or failed jobs, migrations, maintenance
-mode, signup policy, email)
+mode, signup policy, email, office previews)
 and returns `ok`, `warn` or `fail` with a hint for each. `GET /admin/system`
 shows the version, uptime, database, migrations, counts and job queue.
 
@@ -839,6 +848,96 @@ deletes nothing.
 - **Scanning.** OxiDocket does not scan files for malware. It finds the type of
   a file from its content and lets browsers show only images; anything else is
   a download.
+
+### Office previews
+
+OxiDocket can show text documents, presentations and spreadsheets as PDF
+(Word, PowerPoint, Excel and OpenDocument files). It does not read them itself:
+a separate service, [Gotenberg](https://gotenberg.dev) with LibreOffice,
+converts them. **It is off by default.** Without it everything else works, and
+people download such files. PDF files need no converter.
+
+**Read this first.** The converter opens files that anyone with an account may
+have written, in a large program with a long history of security holes. Take it
+for hostile:
+
+- Give it no way out. The Compose file and the chart do that. In the chart it
+  needs `networkPolicy.enabled` and a network plugin that enforces policies.
+  Test that: from the converter's pod, no address may answer.
+- Keep spreadsheets off unless you trust everyone who can attach files.
+  [GHSA-84jm-m229-j23p](https://github.com/gotenberg/gotenberg/security/advisories/GHSA-84jm-m229-j23p)
+  lets a crafted Excel file run code in the converter. On 2026-12-25 every
+  release had this hole, and no fixed image existed. The switch covers all
+  spreadsheets, and the content decides, not the name. A workbook *inside* a
+  text document or a presentation is not looked for.
+- What an attacker could get there: the documents converted after theirs, and a
+  way to send false PDFs. There are no credentials, no names of files or people
+  and no database access in the converter. In Compose it can reach the ports of
+  OxiDocket itself, because they share a network; in the chart it cannot.
+
+**Set it up.**
+
+| Where | How |
+|-------|-----|
+| Compose | `OXIDOCKET_CONVERTER_URL=http://converter:3000 podman compose -f deploy/compose.yaml --profile converter up -d` |
+| Chart | `converter.enabled=true`. `converter.replicas` pods convert up to as many documents at once; two may get to the same pod, and then one waits. |
+| Your own Gotenberg | `OXIDOCKET_CONVERTER_URL` (chart: `converter.url`). Take the environment of `converter` in `deploy/compose.yaml`, and isolate it. |
+
+The address comes only from the environment, so an administrator of the
+application cannot point it at something else in your network. OxiDocket follows
+no redirects and uses no proxy to reach it.
+
+Two instance settings switch it at runtime:
+
+| Setting | Default | Meaning |
+|---------|---------|---------|
+| `office_previews_enabled` | `true` | Previews at all, if there is a converter |
+| `spreadsheet_previews_enabled` | `false` | Spreadsheets too |
+
+While a switch is off, previews that exist are not shown either. The health
+check `converter` says whether the converter answers, and warns while
+spreadsheets are on.
+
+**What happens.** The first person who looks at a file starts its conversion;
+an upload does not. Files wait in a queue, and people take turns, so many files
+of one person do not hold up the others. The PDF is encrypted and stored like
+the file, can be read by exactly those who can read the file, and is deleted
+with it. Copies of a file share it. It takes space in the database but does not
+count in the quota of the project. A preview that nobody opened for 30 days is
+deleted, and made again when somebody asks.
+
+| Limit | Value |
+|-------|-------|
+| File | 25 MiB |
+| Result | 32 MiB, and the first 200 pages. The page says if there are more. |
+| Time | 60 s in the converter; OxiDocket waits 90 s |
+| Memory | 1280 MiB for the container: 700 MB for LibreOffice and 512 MiB for its files |
+
+A document that is damaged, protected by a password, too slow or too large fails
+once and for all. If the converter breaks, OxiDocket tries 3 times. If it does
+not answer, the next person who looks a minute later starts it again.
+
+**What it takes.** Measured with the image and limits of the Compose file on 2
+CPUs of an ARM laptop, from the request to the finished preview. Memory is the
+peak of the container without its files.
+
+| Files | Time | Memory |
+|-------|------|--------|
+| Word and OpenDocument text, 0.1 to 2.9 MB, 2 to 54 pages | 0.5 to 1.4 s | 105 to 196 MiB |
+| PowerPoint and OpenDocument presentations, 0.2 to 2.2 MB, 1 to 28 pages | 0.5 to 3.0 s | 109 to 387 MiB |
+| Excel and OpenDocument spreadsheets, 0.2 to 2.6 MB, 3 to 66 pages | 0.4 to 3.3 s | 107 to 198 MiB |
+| A spreadsheet with 300,000 rows (first 200 pages) | 5.6 s | 193 MiB |
+| A text of 3,000 pages | given up after 60 s | 207 MiB |
+| A file of 0.7 MB that unpacks to 700 MB | refused after 2.6 s | 512 MiB of files |
+
+**The version.** The image is `gotenberg:9.16.0-libreoffice`, the variant
+without Chromium, pinned by digest. It was the newest release on 2026-12-25 and
+has the fixes for all other published advisories. Older ones have more known
+holes, among them
+[GHSA-3v3v-7mvv-p8cw](https://github.com/gotenberg/gotenberg/security/advisories/GHSA-3v3v-7mvv-p8cw)
+(before 9.11.1), with which a document could reach internal services. Follow the
+[advisories](https://github.com/gotenberg/gotenberg/security/advisories) and
+update when a release brings LibreOffice 26.8.4.1 or later.
 
 ### Maximum API token lifetime
 

@@ -3,7 +3,7 @@
 # frozen_string_literal: true
 
 # Re-pin the third-party base/bundled images to the current multi-arch index
-# digest of their tag. Images are written as `docker.io/library/<name>:<tag>@sha256:<digest>`
+# digest of their tag. Images are written as `docker.io/<owner>/<name>:<tag>@sha256:<digest>`
 # in the files listed in scripts/pinned_images.rb; this rewrites only the digest.
 #
 #   ruby deploy/scripts/pin_images.rb           # rewrite digests in place

@@ -12,7 +12,7 @@ mod portability_support;
 mod scan_support;
 mod work_support;
 
-use common::{TestApp, TestUser};
+use common::{TestApp, TestUser, rows_read};
 use oxidocket::{
     coord::{jobs, shutdown::Shutdown},
     pi,
@@ -1286,6 +1286,40 @@ async fn deleting_an_owner_deletes_its_values(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(everything, 0, "nothing outlives its owners");
+}
+
+/// A deletion finds the values of its rows by an index, however many values
+/// other rows have.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn deleting_an_owner_reads_only_its_values(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "FEW").await;
+    let new = json!({ "summary": "s", "description": "a@zz-pi-test.example" });
+    let issue = create_issue(&app, &t.member, "FEW", new).await;
+    sqlx::query(
+        "INSERT INTO pi_values (id, kind, owner_table, owner_id, owner_column, value_ct, value_bidx)
+         SELECT gen_random_uuid(), 'email', t, gen_random_uuid()::text, 'body', '', ''
+           FROM generate_series(1, 10000), unnest('{issues,comments}'::text[]) t",
+    )
+    .execute(app.db())
+    .await
+    .unwrap();
+    sqlx::query("ANALYZE").execute(app.db()).await.unwrap();
+    let mut tx = app.db().begin().await.unwrap();
+    let start = rows_read(&mut tx, &["pi_values"]).await;
+    let gone = sqlx::query("DELETE FROM issues WHERE id = $1::uuid")
+        .bind(issue["id"].as_str().unwrap())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(gone.rows_affected(), 1);
+    let read = rows_read(&mut tx, &["pi_values"]).await - start;
+    assert!(read < 100, "{read}");
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM pi_values")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(left, 20_000);
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]

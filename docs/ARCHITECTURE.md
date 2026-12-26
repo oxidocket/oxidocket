@@ -67,7 +67,8 @@ crates/oxidocket/
     email/               outgoing email: email::send, SendGrid and SES clients, SigV4
     invitations.rs       invitations by email: token, send job (admin side: api/admin, accepting: api/auth)
     token_warnings.rs    email before API tokens expire (their maximum lifetime: auth/token_policy.rs)
-    attachments/         files in a project: upload, references, access, cleanup (see Attachments)
+    attachments/         files in a project: upload, references, access, previews, cleanup (see Attachments)
+    converter/           office documents to PDF through Gotenberg: the only place that talks to it
     chunks.rs            sealed 1 MiB chunks of large content (archives, attachments)
     coord/               events (LISTEN/NOTIFY fan-out), jobs (SKIP LOCKED queue), locks
     api/                 one module per feature; api/mod.rs merges their routers
@@ -146,7 +147,8 @@ docs/                    this file, API and admin guides
   in the order of the token ids. Attachments come last: after
   the project row, the row whose text refers to the files and its `pi` values
   come the `attachments` rows by id, their `attachment_refs`, the
-  `attachment_contents` by id, and the `attachment_usage` rows by project.
+  `attachment_contents` by id, their `attachment_previews`, and the
+  `attachment_usage` rows by project.
   A move of pages to another project locks the files before the pages: it holds
   both projects, and who writes to a page waits for its project first.
 - **Counters of a project** (`attachment_usage`) are locked last. A transaction
@@ -284,7 +286,8 @@ raw text decides, in code too: a reference that is missed loses the file.
   a connection while the client sends or receives. An upload reserves its space
   in the project first, so the quota holds for parallel uploads.
 - The type comes from the first bytes, never from the name or a header. The
-  server never decodes or unpacks a file. Only PNG, JPEG, GIF, WebP and AVIF
+  server never decodes a file, and unpacks nothing but the list of parts of an
+  office document (at most 1 MiB), to see what it is. Only PNG, JPEG, GIF, WebP and AVIF
   are sent `inline`, and everything has `nosniff` and a `sandbox` policy.
 - File names are personal data: sealed, and never logged or audited. Finding
   and erasing an address does not cover them (see "Known gaps").
@@ -295,10 +298,32 @@ raw text decides, in code too: a reference that is missed loses the file.
   administrators everyone's, without names. Administrators can delete them, but
   not read them.
 
+**Previews** (`attachments::previews`) are always PDF. A PDF is its own preview;
+office documents are converted if there is a converter
+([operations.md](operations.md#office-previews)).
+- `crate::converter` is the seam. Nothing else knows Gotenberg. It takes bytes
+  and gives a PDF or one of six failures. It sends the document under a fixed
+  name, and no name, address or credential. What comes back is untrusted: its
+  size is counted while it arrives, and it must begin like a PDF. The
+  viewer treats it like any other untrusted PDF.
+- `converter::Document::new` decides from the content what a file is. If two
+  readings are possible, or if anything in it says that it is a spreadsheet, the
+  stricter one counts. The switch for spreadsheets depends on it, because
+  LibreOffice ignores the name too.
+- The rows of `attachment_previews` are the queue, by content: a file and its
+  copies are converted once. `claim` gives out as many as the converter can do,
+  for all pods, and takes the person whose last conversion is longest ago first.
+  A claim has a token and a lease, so a late worker cannot overwrite anything.
+- A document that cannot be converted is a state of its row, not a failed job.
+- The state is asked for with GET, which starts nothing, and conversions with
+  POST. Times are compared by the database, never with the clock of a pod.
+- Previews are derived data: not audited, not in the quota, not in exports.
+
 **Realtime**
 - Server: publish an `Event { topic, kind, data }` with
   `state.events.publish(&mut *tx, &event)`. Topics are `project:<id>`,
-  `issue:<id>`, `page:<id>` and `user:<id>`. Keep `data` small (ids and changed fields);
+  `issue:<id>`, `page:<id>`, `attachment:<id>` (the state of its preview) and
+  `user:<id>`. Keep `data` small (ids and changed fields);
   the UI fetches again what it needs. Issue, comment and page events carry
   `actor_id` (who made the change). Never put the title of a page in one.
 - To announce one change on several topics, publish copies made with

@@ -50,6 +50,9 @@ MUST_FAIL = {
   "grace period <= preStop sleep" => ["terminationGracePeriodSeconds=5", "preStopSleepSeconds=10",
                                       "secrets.databaseUrl=postgres://x"],
   "ingress without hosts" => ["ingress.enabled=true", "ingress.hosts=null", "secrets.databaseUrl=postgres://x"],
+  "converter without a network policy" => ["converter.enabled=true", "networkPolicy.enabled=false",
+                                            "secrets.databaseUrl=postgres://x"],
+  "converter URL with a password" => ["converter.url=http://me:secret@gotenberg:3000", "secrets.databaseUrl=postgres://x"],
   "no database configured" => [],
 }.freeze
 
