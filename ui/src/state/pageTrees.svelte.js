@@ -11,6 +11,7 @@ import { applyEvent, applyMove, asMove, buildTree, expandTo, placeOf, samePlace,
 import { errorText, failToast } from './issues.svelte.js';
 import { live, liveState } from './live.svelte.js';
 import { projects } from './projects.svelte.js';
+import { spaces, spaceInText } from './spaces.svelte.js';
 import { saved } from './toasts.svelte.js';
 
 const OPEN_KEY = 'oxidocket.pages.open.';
@@ -30,6 +31,14 @@ function readOpen(ref) {
   } catch {
     return new Set();
   }
+}
+
+/** What pages can move between, by `ref`: its name, and whether pages may leave it again. */
+function homeCalled(ref) {
+  const project = projects.items.find((p) => p.key === ref);
+  if (project) return { name: project.name, admin: project.my_role === 'admin', space: false };
+  const space = spaces.items.find((s) => s.id === ref);
+  return space ? { name: spaceInText(space), admin: space.my_role === 'admin', space: true } : { name: ref, admin: false, space: false };
 }
 
 const clean = ({ id, short_id, parent_id, title, slug, rank, updated_at }) => ({ id, short_id, parent_id, title: stripBidi(title), slug, rank, updated_at });
@@ -224,16 +233,16 @@ class PageTree {
     return true;
   }
 
-  /** Move a page, with all below it, to another project. That takes an admin of
-   * this one and a member of the other; so does the way back. */
+  /** Move a page, with all below it, to another project or space (its `ref`). That takes
+   * an admin of this one and a member of the other; so does the way back. */
   async moveAway(id, project, parentId, tell) {
     const node = this.tree.byId.get(id);
-    const other = projects.items.find((p) => p.key === project);
+    const [from, to] = [homeCalled(this.ref), homeCalled(project)];
     const back = { project: this.ref, ...asMove(this.tree, id, placeOf(this.tree, id)) };
     try {
       await this.#write(() => api.post(`/pages/${id}/move`, { project, parent_id: parentId }));
     } catch (e) {
-      tell(e?.status === 403 ? `This takes an admin of ${this.ref} who is also a member of ${other?.name ?? project}.` : errorText(e));
+      tell(e?.status === 403 ? `This takes ${from.space ? 'the owner' : 'an admin'} of ${from.space ? from.name : this.ref} who ${to.space || from.space ? 'can also write in' : 'is also a member of'} ${to.name}.` : errorText(e));
       return false;
     }
     const gone = subtreeOf(this.tree, id);
@@ -242,7 +251,7 @@ class PageTree {
       await api.post(`/pages/${id}/move`, back);
       await this.load({ force: true });
     };
-    saved(node.title, { verb: `moved to ${other?.name ?? project}`, undo: other?.my_role === 'admin' ? undo : undefined });
+    saved(node.title, { verb: `moved to ${to.name}`, undo: to.admin ? undo : undefined });
     return true;
   }
 

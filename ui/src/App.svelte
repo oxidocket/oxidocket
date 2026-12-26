@@ -15,6 +15,8 @@
   import { rememberTitle } from './lib/tabTitle.js';
   import { initTheme } from './state/theme.svelte.js';
   import { loadProjects, resetProjects } from './state/projects.svelte.js';
+  import { resetSpaces } from './state/spaces.svelte.js';
+  import { resetPageTrees } from './state/pageTrees.svelte.js';
   import { answerConfirm } from './state/confirm.svelte.js';
   import { boundCommands } from './state/commands.js';
   import { createKeymap, isMacPlatform } from './lib/keymap.js';
@@ -55,6 +57,8 @@
     if (session.status === 'authed' && !session.user?.must_change_password) loadProjects();
     else if (session.status === 'anon') {
       resetProjects();
+      resetSpaces();
+      resetPageTrees();
       // A question about the screen that is gone.
       answerConfirm(false);
     }

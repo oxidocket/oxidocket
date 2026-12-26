@@ -15,6 +15,9 @@ const { pageTree } = await import('../state/pageTrees.svelte.js');
 const { projectMeta } = await import('../state/projectMeta.svelte.js');
 const { nav } = await import('../state/nav.svelte.js');
 const { projects } = await import('../state/projects.svelte.js');
+const { instance } = await import('../state/instance.svelte.js');
+const { session } = await import('../state/session.svelte.js');
+const { resetSpaces } = await import('../state/spaces.svelte.js');
 const { default: Sidebar } = await import('./Sidebar.svelte');
 
 const project = (key, more = {}) => ({ id: key, key, name: `Project ${key}`, color: '#888888', is_archived: false, my_role: 'member', tickets_enabled: false, pages_enabled: true, ...more });
@@ -78,5 +81,36 @@ describe('the project in view', () => {
   it('says when it is archived', async () => {
     await reading('OLD');
     expect([...document.querySelectorAll('.nav-item.project')].at(-1).textContent).toContain('Archived');
+  });
+});
+
+describe('personal spaces', () => {
+  const ada = { id: 'a', username: 'ada', display_name: 'Ada' };
+  const bob = { id: 'b', username: 'bob', display_name: 'Bob' };
+  const space = (more = {}) => ({ id: 's1', name: 'ada', owner: ada, visibility: 'private', my_role: 'admin', shared_with_me: false, read_only: null, access_expires_at: null, ...more });
+  const links = () => (flushSync(), [...document.querySelectorAll('a[href^="/u"]:not(.all)')].map((a) => `${a.textContent.trim()} ${a.getAttribute('href')}`));
+  async function start(...items) {
+    resetSpaces();
+    session.user = ada;
+    api.list.mockImplementation(async (path) => (path.startsWith('/spaces') ? items : projects.items));
+    Object.assign(nav, { route: { name: 'home' }, path: '/', params: {}, query: {} });
+    component = mount(Sidebar, { target: document.body });
+    await vi.waitFor(() => expect(links().length).toBeGreaterThan(0));
+  }
+  afterEach(() => {
+    instance.personal_spaces_enabled = true;
+    session.user = null;
+    resetSpaces();
+  });
+  it('lists yours first, then those shared with you', async () => {
+    await start(space({ id: 's2', name: 'bob', owner: bob, my_role: 'viewer', shared_with_me: true }), space());
+    expect(links().map((l) => l.split(' ').at(-1))).toEqual(['/u/ada', '/u/bob']);
+    expect(links()[0]).toContain('My space');
+  });
+  it('offers to create one, unless they are switched off', async () => {
+    await start();
+    expect(links()).toEqual(['Create my space /u']);
+    instance.personal_spaces_enabled = false;
+    expect(links()).toEqual([]);
   });
 });

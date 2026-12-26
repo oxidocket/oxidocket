@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 // @vitest-environment jsdom
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 
 vi.mock('../lib/api.js', async (original) => ({ ...(await original()), api: { get: vi.fn(), post: vi.fn(), list: vi.fn(async () => []) } }));
@@ -11,6 +11,8 @@ const { api, ApiError } = await import('../lib/api.js');
 const { toasts } = await import('../state/toasts.svelte.js');
 const { projects } = await import('../state/projects.svelte.js');
 const { pageTree } = await import('../state/pageTrees.svelte.js');
+const { session } = await import('../state/session.svelte.js');
+const { adoptSpace, resetSpaces } = await import('../state/spaces.svelte.js');
 const { pageUi } = await import('./actions.svelte.js');
 const { default: MoveDialog } = await import('./MoveDialog.svelte');
 
@@ -83,4 +85,25 @@ it('moves the page to the place you choose', async () => {
   [...document.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Move here').click();
   await vi.waitFor(() => expect(api.post).toHaveBeenCalledWith('/pages/a/move', expect.objectContaining({ parent_id: 'c' })));
   await vi.waitFor(() => (flushSync(), expect(pageUi.moving).toBeNull()));
+});
+
+describe('personal spaces', () => {
+  const ada = { id: 'a', username: 'ada', display_name: 'Ada' };
+  const space = (more = {}) => ({ id: 's1', name: 'ada', owner: ada, visibility: 'private', my_role: 'admin', shared_with_me: false, read_only: null, access_expires_at: null, ...more });
+  afterEach(() => resetSpaces());
+
+  it('are places to move to, by their id', async () => {
+    session.user = ada;
+    adoptSpace(space());
+    await open({ isAdmin: true });
+    const select = document.querySelector('dialog select');
+    expect([...select.options].map((o) => o.textContent.trim())).toContain('My space');
+    select.value = [...select.options].find((o) => o.textContent.trim() === 'My space').value;
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+    await vi.waitFor(() => (flushSync(), expect(places().length).toBeGreaterThan(0)));
+    api.post.mockRejectedValueOnce(new ApiError(403, { status: 403, detail: 'no' }));
+    [...document.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Move here').click();
+    await vi.waitFor(() => (flushSync(), expect(document.querySelector('dialog [role=alert]')?.textContent).toMatch(/This takes an admin of M\d+ who can also write in your space/)));
+    expect(api.post.mock.calls.at(-1)[1]).toMatchObject({ project: 's1' });
+  });
 });

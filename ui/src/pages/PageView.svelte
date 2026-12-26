@@ -39,7 +39,7 @@
   const children = $derived(page.deleted_at ? [] : childrenOf(home.store.tree, page.id));
   const name = $derived(page.updated_by ? page.updated_by.display_name || page.updated_by.username : 'Someone');
   /** Why what someone wrote here can't be saved now. */
-  const why = $derived(page.deleted_at ? 'The page is in the trash.' : home.archived ? 'The project is archived.' : !home.mayWrite ? 'You can only read this page now.' : 'Changes are paused for maintenance.');
+  const why = $derived(page.deleted_at ? 'The page is in the trash.' : home.archived ? 'The project is archived.' : !home.mayWrite ? home.readOnly || 'You can only read this page now.' : 'Changes are paused for maintenance.');
 
   function edit() {
     pageUi.place = placeIn(text?.blocks());
@@ -138,9 +138,9 @@
       <div class="top">
         <nav class="trail" aria-label="Pages above this one">
           <!-- On a phone, one name you can read rather than four you cannot. -->
-          <a class="up" href={trail.at(-1)?.href ?? pagesHref(home.base)}><Icon name="chevron-left" size={14} /><span dir="auto">{trail.at(-1)?.title ?? 'Pages'}</span></a>
+          <a class="up" href={trail.at(-1)?.href ?? pagesHref(home.base)}><Icon name="chevron-left" size={14} /><span dir="auto">{trail.at(-1)?.title ?? home.title ?? 'Pages'}</span></a>
           <span class="all">
-          <a href={pagesHref(home.base)}>Pages</a>
+          <a href={pagesHref(home.base)}>{home.title ?? 'Pages'}</a>
           {#each trail.length > 2 ? [trail[0], null, trail.at(-1)] : trail as t (t?.id ?? '')}
             <Icon name="chevron-right" size={13} />
             {#if t}

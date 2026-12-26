@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: MPL-2.0 -->
 
 <script>
-  // All pages of a project: the tree at full width, with a filter.
+  // All pages of a project or a personal space: the tree at full width, with a filter.
   import Button from '../components/Button.svelte';
   import EmptyState from '../components/EmptyState.svelte';
   import Icon from '../components/Icon.svelte';
@@ -10,6 +10,7 @@
   import PausedNote from '../components/PausedNote.svelte';
   import ProjectSwatch from '../components/ProjectSwatch.svelte';
   import Skeleton from '../components/Skeleton.svelte';
+  import SpaceHead from '../spaces/SpaceHead.svelte';
   import { formatCount } from '../lib/format.js';
   import { tooltip } from '../lib/tooltip.js';
   import { buildPath, pagesHref } from '../lib/pages/paths.js';
@@ -20,8 +21,9 @@
   import { newPage } from './actions.svelte.js';
   import PageTree from './PageTree.svelte';
 
-  /** @type {{ home: import('./home.svelte.js').Home, project?: any }} */
-  let { home, project = null } = $props();
+  /** @type {{ home: import('./home.svelte.js').Home, project?: any, meta?: any }} */
+  let { home, project = null, meta = null } = $props();
+  const mine = $derived(!!home.space && home.isAdmin);
   const store = $derived(home.store);
 
   const MOST = 200;
@@ -65,16 +67,19 @@
 <header class="head">
   {#if project}<ProjectSwatch {project} size={44} />{/if}
   <div class="grow">
-    <h1 tabindex="-1">Pages</h1>
-    <p class="sub">{home.name}</p>
+    {#if home.space}<SpaceHead {home} members={meta?.members ?? []} />{:else}
+      <h1 tabindex="-1">Pages</h1>
+      <p class="sub">{home.name}</p>
+    {/if}
     {#if writesPaused()}
       <PausedNote />
-    {:else if !home.canEdit}
-      <p class="sub note"><Icon name="eye" size={14} />{project?.is_archived ? 'Archived: everything here is read-only.' : 'You can read these pages but not change them.'}</p>
+    {:else if !home.canEdit && !home.space?.access_expires_at}
+      <p class="sub note"><Icon name="eye" size={14} />{project?.is_archived ? 'Archived: everything here is read-only.' : home.readOnly || 'You can read these pages but not change them.'}</p>
     {/if}
   </div>
   <div class="actions">
     {#if project && home.isAdmin}<IconButton icon="settings" label="Project settings" variant="secondary" onclick={() => navigate(`/projects/${encodeURIComponent(project.key)}/settings`)} />{/if}
+    {#if mine}<IconButton icon="settings" label="Sharing and settings" variant="secondary" onclick={() => navigate(pagesHref(home.base, { view: 'settings' }))} />{/if}
     {#if home.mayWrite}<IconButton icon="trash" label="Trash" variant="secondary" onclick={() => navigate(pagesHref(home.base, { view: 'trash' }))} />{/if}
     {#if home.canEdit && count}<Button variant="primary" icon="plus" onclick={() => newPage(home)} {@attach tooltip('Create page', { shortcut: '⇧C' })}>New page</Button>{/if}
   </div>
@@ -94,7 +99,7 @@
 {:else if !count}
   <div class="panel">
     <EmptyState level={2} icon="page" title={home.canEdit ? 'Write your first page' : 'No pages yet'}>
-      {home.canEdit ? 'Plans, decisions, how things work: pages keep what a ticket is too small for. Put pages inside pages to give them a place.' : 'Members of this project can write pages here.'}
+      {mine && home.canEdit ? 'Notes, drafts, a plan that is not ready for a project: this is your place for them. When a page is ready, share your space or move the page to a project.' : home.canEdit ? 'Plans, decisions, how things work: pages keep what a ticket is too small for. Put pages inside pages to give them a place.' : home.space ? 'Pages show up here as soon as one is written.' : 'Members of this project can write pages here.'}
       {#snippet actions()}{#if home.canEdit}<Button variant="primary" icon="plus" onclick={() => newPage(home)}>New page</Button>{/if}{/snippet}
     </EmptyState>
   </div>

@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: MPL-2.0 -->
 
 <script>
-  // Put a page somewhere else, in this project or another one: what dragging
+  // Put a page somewhere else, in this project or space or another one: what dragging
   // does, for far places, phones and keyboards.
   import Button from '../components/Button.svelte';
   import Dialog from '../components/Dialog.svelte';
@@ -13,6 +13,7 @@
   import { childrenOf, findPages, indentOf, lineOf, subtreeOf, tooDeep, treeRows } from '../lib/pages/tree.js';
   import { pageTree } from '../state/pageTrees.svelte.js';
   import { projects } from '../state/projects.svelte.js';
+  import { isMine, spaces, spaceTitle } from '../state/spaces.svelte.js';
   import { pageUi } from './actions.svelte.js';
 
   /** @type {{ home: import('./home.svelte.js').Home }} */
@@ -42,7 +43,11 @@
   });
 
   // Out of a project is for its admins, into one for its members.
-  const choices = $derived(projects.items.filter((p) => p.key === home.ref || (home.isAdmin && canWritePages(p))).map((p) => ({ value: p.key, label: p.name })));
+  const writable = $derived([home.space, ...spaces.items].filter((s, i, all) => s && all.findIndex((o) => o?.id === s.id) === i && !s.read_only && (s.id === home.ref || ['member', 'admin'].includes(s.my_role))));
+  const choices = $derived([
+    ...writable.toSorted((a, b) => Number(isMine(b)) - Number(isMine(a))).map((s) => ({ value: s.id, label: spaceTitle(s) })),
+    ...projects.items.filter((p) => p.key === home.ref || canWritePages(p)).map((p) => ({ value: p.key, label: p.name })),
+  ].filter((c) => c.value === home.ref || home.isAdmin));
   const same = $derived(target === home.ref);
   const store = $derived(same ? home.store : pageTree(target));
   $effect(() => {
@@ -88,8 +93,8 @@
 
 <Dialog bind:open title="Move {page?.title ?? 'page'}" description="The pages below it move along. Links to it keep working.">
   <div class="form">
-    {#if choices.length > 1}<Select label="Project" options={choices} bind:value={target} onchange={() => ((active = 0), (query = ''), (error = ''))} />{/if}
-    {#if !home.isAdmin}<p class="note">Only project admins can move pages to another project.</p>{/if}
+    {#if choices.length > 1}<Select label={writable.length ? 'Project or space' : 'Project'} options={choices} bind:value={target} onchange={() => ((active = 0), (query = ''), (error = ''))} />{/if}
+    {#if !home.isAdmin}<p class="note">{home.space ? `Only its owner can move pages out of ${home.name}.` : 'Only project admins can move pages to another project.'}</p>{/if}
     <label class="find">
       <span class="name">Put it inside</span>
       <span class="box">
@@ -113,7 +118,7 @@
       {#if store.status === 'loading'}
         <div class="wait"><Skeleton lines={4} /></div>
       {:else if store.status !== 'ready'}
-        <p class="none">The pages of this project didn’t load. {store.error}</p>
+        <p class="none">The pages there didn’t load. {store.error}</p>
       {:else}
         {#each shown as p, i (p.node?.id ?? '')}
           <!-- svelte-ignore a11y_click_events_have_key_events (the field above has the keys) -->

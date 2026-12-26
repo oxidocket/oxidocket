@@ -13,8 +13,10 @@ import { nextTheme } from '../lib/theme.js';
 import { hasPages, hasTickets } from '../lib/projects.js';
 import { contextCommands } from './registry.svelte.js';
 import { issueUi, openCreateIssue, createIssueRefusal } from './issueUi.svelte.js';
-import { createPageHere, newPageRefusal } from '../pages/actions.svelte.js';
-import { pagesHref } from '../lib/pages/paths.js';
+import { createPageHere, newPageRefusal, pageUi } from '../pages/actions.svelte.js';
+import { basePath, pagesHref } from '../lib/pages/paths.js';
+import { instance } from './instance.svelte.js';
+import { mySpace, sharedSpaces } from './spaces.svelte.js';
 import { boardHref, lastBoard, lastBoardAnywhere } from '../boards/links.js';
 import { ISSUE_KEYS } from '../lib/issueKeys.js';
 import { markAllRead, notifications } from './notifications.svelte.js';
@@ -38,8 +40,9 @@ function goToBoard() {
   else navigate('/projects');
 }
 
-/** The pages of the project in view, or of the last one. */
+/** The pages of the project or space in view, or of the last project. */
 function goToPages() {
+  if (pageUi.space) return navigate(basePath({ space: pageUi.space }));
   const key = issueUi.contextProject || issueUi.lastProject;
   navigate(key ? pagesHref({ project: key }) : '/projects');
 }
@@ -62,9 +65,15 @@ export function baseCommands() {
       return { id: 'go-board', title: 'Go to board', group: 'Navigation', icon: 'board', keys: 'g b', keywords: 'kanban scrum sprint', palette: offered, help: offered, run: goToBoard };
     })(),
     (() => {
-      const offered = hasPages(listed(issueUi.contextProject));
+      const offered = !!pageUi.space || hasPages(listed(issueUi.contextProject));
       return { id: 'go-pages', title: 'Go to pages', group: 'Navigation', icon: 'page', keys: 'g d', keywords: 'documents docs wiki outline', palette: offered, help: offered, run: goToPages };
     })(),
+    (() => {
+      const mine = mySpace();
+      const offered = !!mine || instance.personal_spaces_enabled !== false;
+      return { id: 'go-space', title: mine ? 'Go to my space' : 'Create my space', group: 'Navigation', icon: 'page', keys: 'g m', keywords: 'personal space private pages notes own', palette: offered, help: offered, run: go(mine ? basePath({ space: mine.name }) : '/u') };
+    })(),
+    { id: 'go-spaces', title: 'Go to spaces', group: 'Navigation', icon: 'users', keywords: 'personal spaces shared with me people pages', run: go('/u') },
     { id: 'go-explorer', title: 'Go to API explorer', group: 'Navigation', icon: 'api', keys: 'g a', keywords: 'openapi docs endpoints rest', run: go('/explorer') },
     { id: 'go-notifications', title: 'Notifications', group: 'Navigation', icon: 'bell', keys: 'g n', keywords: 'inbox mentions bell alerts unread', hint: notifications.unread ? `${notifications.unread} unread` : undefined, run: go('/notifications') },
     { id: 'notifications-read', title: 'Mark all notifications read', group: 'Actions', icon: 'check', keywords: 'mark all read clear inbox notifications', run: () => markAllRead() },
@@ -135,6 +144,17 @@ export const projectCommand = (p) => ({
   run: go(`/projects/${encodeURIComponent(p.key)}`),
 });
 
+/** A palette entry that opens a space someone shared with you. */
+const spaceCommand = (s) => ({
+  id: `space-${s.id}`,
+  title: s.name,
+  group: 'Spaces',
+  icon: 'page',
+  hint: s.owner ? s.owner.display_name || s.owner.username : undefined,
+  keywords: `space ${s.owner?.username ?? ''} ${s.owner?.display_name ?? ''}`,
+  run: go(basePath({ space: s.name })),
+});
+
 /**
  * Settings pages of the project in view (or the last one used), for those who
  * can change them: project admins and instance admins. Others would dead-end.
@@ -162,5 +182,5 @@ export function paletteCommands(extra = []) {
   // One entry per id: the palette keys its list by id. The first wins, and
   // screens' own commands (in allCommands) come before the generic ones.
   const seen = new Set();
-  return [...allCommands().filter((c) => c.palette !== false), ...currentProjectCommands(), ...projects.items.map(projectCommand), ...extra].filter((c) => !seen.has(c.id) && seen.add(c.id));
+  return [...allCommands().filter((c) => c.palette !== false), ...currentProjectCommands(), ...projects.items.map(projectCommand), ...sharedSpaces().map(spaceCommand), ...extra].filter((c) => !seen.has(c.id) && seen.add(c.id));
 }
