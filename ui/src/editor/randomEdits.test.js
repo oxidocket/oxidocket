@@ -33,7 +33,7 @@ import { fakeLayout } from './testing.js';
 //     quote, with what else is in it.
 //   - Bullets for tasks, and numbers for tasks that have numbers, take the tick
 //     off each item that is selected. One undo brings them back. (Numbers for tasks with bullets keep them.)
-//   - `<b>` typed inside a mail link: the reading view ends the link there.
+//   - `<b>` typed inside a mail link: the rest of its text is no longer in the link.
 //   - A list pasted into a list can get the marks of the list it lands in.
 //   - After an empty item at the end of a list in a list, the reading view puts
 //     the next paragraph one level further in.

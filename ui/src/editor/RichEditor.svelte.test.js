@@ -330,6 +330,33 @@ describe('RichEditor', () => {
       flushSync();
       isNew('A text', 6);
     });
+    it('begins again for a text too long to be typed, with the caret after it', async () => {
+      const { at } = open('ab');
+      area.focus();
+      area.setSelectionRange(1, 1);
+      const long = 'x\n'.repeat(600);
+      at.app.insertText(long);
+      await tick();
+      isNew(`a${long}b`, long.length + 1);
+      expect(at.value).toBe(`a${long}b`);
+    });
+    it('takes the focus into the new field, not into the one that goes', async () => {
+      const { at } = open('A draft of mine');
+      at.app.startFrom('A text');
+      at.app.focus();
+      await tick();
+      await tick();
+      isNew('A text', 6);
+    });
+    it('keeps the suggestions no higher than what can be seen', async () => {
+      vi.stubGlobal('visualViewport', { offsetTop: 0, height: 200 });
+      open('', { project: 'OXI' });
+      area.focus();
+      typed('@gr');
+      const list = (await option()).closest('.suggest');
+      await vi.waitFor(() => (flushSync(), expect(parseFloat(/max-height: ([\d.]+)px/.exec(list.getAttribute('style'))[1])).toBeLessThan(200)));
+      vi.unstubAllGlobals();
+    });
     it('waits for no word that was being composed in the old field', async () => {
       const { at } = open('One');
       area.focus();

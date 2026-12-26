@@ -449,8 +449,11 @@ describe('when someone else saves meanwhile', () => {
     await shows('Grace Hopper');
     button('View theirs').click();
     await shows('Theirs again');
+    const mine = field();
     button('Use theirs and discard mine').click();
     flushSync();
+    // Undo in the same field would mix them.
+    expect(field() === mine).toBe(false);
     expect(field().value).toBe('Theirs again');
   });
   it('shows a clash that only the server knew about, and saves nothing', async () => {
