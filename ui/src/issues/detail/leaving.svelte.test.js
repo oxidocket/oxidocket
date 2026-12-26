@@ -28,6 +28,7 @@ let n = 0;
 let project;
 let issue;
 let gone;
+let comments;
 let app;
 const props = $state({ issueKey: '', mode: 'page', onclose: undefined });
 const notFound = () => new ApiError(404, { type: 'not_found', status: 404, detail: 'not found' });
@@ -50,10 +51,11 @@ beforeEach(() => {
   const make = (i) => ({ id: `${key}-${i}`, key: `${key}-${i}`, project_key: key, summary: `Summary ${i}`, description: 'Text', type, status, priority: 'medium', labels: [], assignee: null, reporter: ada, parent: null, due_date: null, estimate: null, created_at: '2026-01-01T00:00:00Z', updated_at: '2026-01-02T00:00:00Z' });
   const issues = [make(1), make(2)];
   issue = issues[0];
+  comments = [{ kind: 'comment', id: 'c1', at: '2026-01-01T00:00:00Z', actor: ada, body: 'Mine' }, { kind: 'comment', id: 'c2', at: '2026-01-01T00:01:00Z', actor: ada, body: 'Another' }];
   api.get.mockImplementation(async (path) => {
     const of = /^\/issues\/([A-Z0-9]+-\d+)/.exec(path)?.[1];
     if (of && gone) throw notFound();
-    if (/\/activity/.test(path)) return { items: of === issue.key ? [{ kind: 'comment', id: 'c1', at: '2026-01-01T00:00:00Z', actor: ada, body: 'Mine' }] : [], next_cursor: null };
+    if (/\/activity/.test(path)) return { items: of === issue.key ? comments : [], next_cursor: null };
     if (/\/(links|watchers|members|issue-types|boards)$/.test(path)) return [];
     if (/\/workflow$/.test(path)) return { statuses: [status], transitions: [], restricted: false, version: 1 };
     if (/\/issues\?/.test(path)) return { items: [], next_cursor: null };
@@ -110,6 +112,15 @@ async function bothSeen() {
   await shows('Summary 1');
 }
 const press = (label, name) => button(name, editor(label)).click();
+/** Open a comment for editing and add to it. */
+async function edit(words, id = 'c1') {
+  const pencil = () => button('Edit comment', document.getElementById(`comment-${id}`) ?? document.createElement('i'));
+  await vi.waitFor(() => (flushSync(), expect(pencil()).toBeTruthy()), { timeout: 4000 });
+  pencil().click();
+  flushSync();
+  return write('Edit comment', words);
+}
+const second = () => issue.key.replace(/1$/, '2');
 /** A server that answers when told to. */
 function slow(call) {
   const answer = Promise.withResolvers();
@@ -324,4 +335,147 @@ it('deleting it yourself takes along what you wrote, and says so', async () => {
   await leave();
   expect(loadDraft(issue.key, 'comment')).toBeNull();
   expect(loadBasedDraft(issue.key, 'description')).toBeNull();
+});
+
+describe('an edited comment', () => {
+  const field = 'comment-c1';
+  it('stays open, with its draft, until the server has it', async () => {
+    await edit(' my correction');
+    const answer = slow(api.patch);
+    press('Edit comment', 'Save');
+    flushSync();
+    expect(api.patch.mock.lastCall).toEqual([`/issues/${issue.key}/comments/c1`, { body: 'Mine my correction' }]);
+    expect(editor('Edit comment')).not.toBeNull();
+    expect(loadDraft(issue.key, field)).toBe('Mine my correction');
+    // Once is enough.
+    press('Edit comment', 'Save');
+    expect(api.patch).toHaveBeenCalledTimes(1);
+    navigate('/projects');
+    expect(confirmState.request?.title).toBe('Leave without saving?');
+    answerConfirm(false);
+    answer.resolve({ id: 'c1' });
+    await vi.waitFor(() => (flushSync(), expect(editor('Edit comment')).toBeNull()));
+    expect(document.getElementById(field).textContent).toContain('Mine my correction');
+    expect(document.getElementById(field).textContent).toContain('edited');
+    expect(loadDraft(issue.key, field)).toBeNull();
+  });
+  it('that is refused stays as it is', async () => {
+    await edit(' my correction');
+    const answer = slow(api.patch);
+    press('Edit comment', 'Save');
+    await write('Edit comment', ' and more');
+    answer.reject(new Error('offline'));
+    await vi.waitFor(() => expect(toasts.items.at(-1)?.message).toContain("Your edit wasn't saved"));
+    flushSync();
+    expect(editor('Edit comment').textContent).toContain('my correction and more');
+    await leave();
+    expect(loadDraft(issue.key, field)).toBe('Mine my correction and more');
+  });
+  it('keeps what is written while it is saved', async () => {
+    const surface = await edit(' my correction');
+    const answer = slow(api.patch);
+    press('Edit comment', 'Save');
+    await write('Edit comment', ' and more');
+    answer.resolve({ id: 'c1' });
+    await vi.waitFor(() => expect(toasts.items.at(-1)?.message).toContain('What you wrote since then is not saved yet.'));
+    flushSync();
+    // The same editor, and the caret in it: no letter is a shortcut.
+    expect(document.activeElement).toBe(surface);
+    expect(loadDraft(issue.key, field)).toBe('Mine my correction and more');
+    navigate('/projects');
+    expect(confirmState.request?.title).toBe('Leave without saving?');
+  });
+  it.each([['saved', true], ['refused', false]])('that is %s after you went to another issue changes nothing there', async (_, ok) => {
+    await bothSeen();
+    await edit(' my correction');
+    const answer = slow(api.patch);
+    press('Edit comment', 'Save');
+    props.issueKey = second();
+    await shows('Summary 2');
+    await vi.waitFor(() => expect(text()).toContain('Nothing here yet.'));
+    if (ok) answer.resolve({ id: 'c1' });
+    else answer.reject(new Error('offline'));
+    await (ok ? vi.waitFor(() => expect(loadDraft(issue.key, field)).toBeNull()) : vi.waitFor(() => expect(toasts.items.at(-1)?.message).toContain(`Your edit on ${issue.key} wasn't saved`)));
+    expect(text()).not.toContain('Mine');
+    expect(editor('Edit comment')).toBeNull();
+    if (!ok) expect(loadDraft(issue.key, field)).toBe('Mine my correction');
+  });
+  it('that is refused after you left is kept, and you hear of it', async () => {
+    await edit(' my correction');
+    const answer = slow(api.patch);
+    press('Edit comment', 'Save');
+    await leave();
+    answer.reject(new Error('offline'));
+    await vi.waitFor(() => expect(toasts.items.at(-1)?.message).toContain(`Your edit on ${issue.key} wasn't saved`));
+    expect(loadDraft(issue.key, field)).toBe('Mine my correction');
+  });
+  it('that is saved after you left does not take newer words with it', async () => {
+    await edit(' my correction');
+    const answer = slow(api.patch);
+    press('Edit comment', 'Save');
+    await write('Edit comment', ' and more');
+    await leave();
+    answer.resolve({ id: 'c1' });
+    await new Promise((done) => setTimeout(done, 20));
+    expect(loadDraft(issue.key, field)).toBe('Mine my correction and more');
+  });
+  it('is offered again when you are back', async () => {
+    await edit(' my correction');
+    await leave();
+    app = mount(IssueDetail, { target: document.body, props });
+    await shows('You have unsaved changes to this comment.');
+    button('Continue editing').click();
+    await vi.waitFor(() => (flushSync(), expect(editor('Edit comment')?.textContent).toContain('my correction')));
+    expect(text()).not.toContain('You have unsaved changes');
+  });
+  it('that was only opened is nothing unsaved', async () => {
+    await edit('');
+    await leave();
+    expect(loadDraft(issue.key, field)).toBeNull();
+  });
+  it.each([['someone deletes it', () => emit('comment.deleted')], ['saving finds it deleted', () => (api.patch.mockRejectedValueOnce(notFound()), press('Edit comment', 'Save'))]])('is shown to its writer when %s', async (_, happens) => {
+    await edit(' my correction');
+    comments = comments.slice(1);
+    happens();
+    await shows('The comment was deleted. Your change to a comment is kept in this tab');
+    expect(text()).toContain('Mine my correction');
+    expect(editor('Edit comment')).toBeNull();
+    // The rest of the issue goes on.
+    expect(editor('Add a comment')).not.toBeNull();
+    navigate('/projects');
+    expect(confirmState.request).toBeNull();
+  });
+  it('is not taken for deleted when the comments do not load', async () => {
+    await edit(' my correction');
+    api.get.mockRejectedValue(new Error('offline'));
+    emit('comment.created');
+    await new Promise((done) => setTimeout(done, 20));
+    flushSync();
+    expect(editor('Edit comment').textContent).toContain('my correction');
+  });
+});
+
+describe('Cancel', () => {
+  const open = { Description: async () => (await vi.waitFor(() => (flushSync(), expect(button('Edit description')).toBeTruthy()), { timeout: 4000 }), button('Edit description').click(), write('Description', '')), 'Edit comment': () => edit('') };
+  it.each(['Description', 'Edit comment'])('asks before it throws changes away (%s)', async (label) => {
+    await open[label]();
+    press(label, 'Cancel');
+    flushSync();
+    expect(confirmState.request).toBeNull();
+    expect(editor(label)).toBeNull();
+
+    const surface = await open[label]();
+    // Down to the last word, which the editor still has to itself.
+    await write(label, ' my last words');
+    press(label, 'Cancel');
+    expect(confirmState.request).toMatchObject({ title: 'Discard your changes?', danger: true });
+    answerConfirm(false);
+    await vi.waitFor(() => expect(document.activeElement).toBe(surface));
+    expect(editor(label).textContent).toContain('my last words');
+    press(label, 'Cancel');
+    answerConfirm(true);
+    await vi.waitFor(() => (flushSync(), expect(editor(label)).toBeNull()));
+    await leave();
+    expect(loadDraft(issue.key, label === 'Description' ? 'description' : 'comment-c1')).toBeNull();
+  });
 });

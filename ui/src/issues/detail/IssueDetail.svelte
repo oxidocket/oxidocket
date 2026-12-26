@@ -44,7 +44,7 @@
   import { recordView } from '../../search/recent.js';
   import { takeStrayKeys } from '../../lib/strayKeys.js';
   import { typedText } from '../../lib/typeahead.js';
-  import { guardUnsaved } from '../../state/leaveGuard.js';
+  import { askDiscard, guardUnsaved } from '../../state/leaveGuard.js';
 
   /** @type {{ issueKey: string, mode?: 'page'|'panel', onclose?: () => void, onready?: () => void, headingId?: string }} */
   let { issueKey, mode = 'page', onclose, onready, headingId = 'issue-title' } = $props();
@@ -82,6 +82,11 @@
   let deleting = $state(false);
   /** @type {any} */ let fields = $state();
   /** @type {any} */ let timeline = $state();
+  /** Answers may come when nobody looks at this any more. */
+  let left = false;
+  $effect(() => () => (left = true));
+  /** Counts what makes us ask for the issue once more. */
+  let again = $state(0);
 
   const projectKey = $derived(issueKey.split('-')[0].toUpperCase());
   const meta = $derived(projectMeta(projectKey));
@@ -95,6 +100,7 @@
 
   // Load (and reload when the key changes, e.g. j/k in the panel).
   $effect(() => {
+    void again;
     const key = issueKey;
     // The last words belong to the issue before.
     untrack(() => descEditor?.flush());
@@ -123,6 +129,15 @@
   });
 
   $effect(() => meta.follow());
+  // Tickets were switched off, or on again; or your access came back.
+  $effect(() => {
+    if (meta.status !== 'ready') return;
+    const off = !meta.ticketsOn;
+    untrack(() => {
+      if (off && status !== 'off') gone('off');
+      else if (!off && ['off', 'noaccess'].includes(status)) again++;
+    });
+  });
   $effect(() => () => announcer.dispose());
 
   // Edits made anywhere (list, other tabs via SSE) show here.
@@ -262,6 +277,8 @@
   });
 
   async function saveSummary() {
+    // Closing the field takes the focus from it, too.
+    if (!editingSummary) return;
     const s = summaryDraft.trim();
     editingSummary = false;
     if (!s || s === issue.summary) return;
@@ -349,8 +366,13 @@ function keepDesc(text) {
 $effect(() => keepDesc(descDraft));
 
 // Who may not write here any more finds their text below what they can read.
-$effect(() => {
-  if (!meta.project || meta.canContribute) return;
+// Before the screen changes: then it is still known who was typing.
+let could = false;
+$effect.pre(() => {
+  const can = meta.canContribute;
+  const lost = could && !can;
+  could = can;
+  if (!lost) return;
   untrack(() => {
     if (typing()) takeStrayKeys();
     descEditor?.flush();
@@ -375,6 +397,13 @@ function stopDesc() {
   conflict = null;
 }
 
+async function cancelDesc() {
+  const at = descFor;
+  descEditor?.flush();
+  if (descDraft !== descBaseText && !(await askDiscard())) return descEditor?.focus();
+  if (descFor === at) stopDesc();
+}
+
 /** Send a description. Changes to other fields meanwhile are nothing to resolve. */
 async function sendDesc(at, text, base) {
   const send = (updatedAt) => issueStore.update(at, { description: text, expected_updated_at: updatedAt }, { description: text });
@@ -389,7 +418,7 @@ async function sendDesc(at, text, base) {
 
 async function saveDesc(text) {
   const at = descFor;
-  const here = () => descFor === at && editingDesc;
+  const here = () => !left && descFor === at && editingDesc;
   savingDesc = true;
   try {
     const now = await sendDesc(at, text, { updatedAt: descBase, text: descBaseText });
@@ -441,6 +470,8 @@ function keepMine() {
   }
 
   // Is there a location to show above the title (side panel, or a parent)?
+  /** The headings of its parts follow that of the issue. */
+  const level = $derived(mode === 'page' ? 2 : 3);
   const hasTrail = $derived(mode === 'panel' || !!issue?.parent);
 
   function copyLink() {
@@ -502,7 +533,7 @@ function keepMine() {
         {gone.body}
         {#snippet actions()}
           {#if mode === 'panel'}<Button variant="primary" onclick={() => onclose?.()}>Close</Button>{/if}
-          {#if status !== 'noaccess'}<Button href="/projects/{encodeURIComponent(projectKey)}">Go to {projectKey}</Button>{:else}<Button href="/projects">See your projects</Button>{/if}
+          {#if status !== 'noaccess'}<Button href="/projects/{encodeURIComponent(projectKey)}">Go to {projectKey}</Button>{:else}{#if mode === 'page'}<Button icon="refresh" onclick={() => meta.recheck()}>Check again</Button>{/if}<Button href="/projects">See your projects</Button>{/if}
         {/snippet}
       </EmptyState>
       {#if status !== 'error'}<KeptTexts {issueKey} why="It can’t be saved here any more." />{/if}
@@ -566,7 +597,7 @@ function keepMine() {
             {:else if descRestored}
               <p class="restored"><Icon name="refresh" size={14} />Restored your unsaved draft.</p>
             {/if}
-            <RichEditor bind:this={descEditor} project={issue.project_key} bind:value={descDraft} ondraft={keepDesc} label="Description" autofocus saving={savingDesc} onsave={saveDesc} oncancel={stopDesc} />
+            <RichEditor bind:this={descEditor} project={issue.project_key} bind:value={descDraft} ondraft={keepDesc} label="Description" autofocus saving={savingDesc} onsave={saveDesc} oncancel={cancelDesc} />
           {:else if issue.description === undefined}
             <Skeleton lines={3} />
           {:else}
@@ -585,9 +616,9 @@ function keepMine() {
           {/if}
         </section>
 
-        <SubIssues {issue} {meta} rev={subsRev} />
-        <Links {issue} {meta} rev={linksRev} />
-        <Timeline bind:this={timeline} {issue} {meta} {why} rev={activityRev} />
+        <SubIssues {issue} {meta} {level} rev={subsRev} />
+        <Links {issue} {meta} {level} rev={linksRev} />
+        <Timeline bind:this={timeline} {issue} {meta} {level} {why} rev={activityRev} />
       </div>
 
       <aside class="side" aria-label="Fields">

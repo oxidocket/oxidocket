@@ -13,9 +13,9 @@
   let fields = $state.raw([]);
   // The editors that this replaces hand over their last words as they go.
   $effect(() => {
-    const key = issueKey;
+    const [key, wanted] = [issueKey, only];
     let here = true;
-    tick().then(() => here && (fields = draftFields(key).filter(only)));
+    tick().then(() => here && (fields = draftFields(key).filter(wanted)));
     return () => (here = false);
   });
   const what = (field) => ({ description: 'Your description', comment: 'Your comment' })[field] ?? 'Your change to a comment';

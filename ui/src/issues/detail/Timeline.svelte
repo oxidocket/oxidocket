@@ -14,23 +14,27 @@
   import { tick, untrack } from 'svelte';
   import { nav } from '../../state/nav.svelte.js';
   import { api } from '../../lib/api.js';
+  import KeptDraft from '../../components/KeptDraft.svelte';
   import KeptTexts from './KeptTexts.svelte';
+  import { takeStrayKeys } from '../../lib/strayKeys.js';
   import { showsIssue } from '../../lib/issueKeys.js';
-  import { guardUnsaved } from '../../state/leaveGuard.js';
-  import { clearDraft, loadDraft, restAfter, saveDraft } from '../../lib/drafts.js';
+  import { askDiscard, guardUnsaved } from '../../state/leaveGuard.js';
+  import { STILL_UNSAVED, clearDraft, keptText, loadDraft, restAfter, saveDraft } from '../../lib/drafts.js';
   import { writesPaused } from '../../state/instance.svelte.js';
   import { describeChange } from '../../lib/activityText.js';
   import { formatDateTime, relativeTime } from '../../lib/format.js';
   import { issuePaths } from '../../lib/prefetch.js';
   import { errorText, fetchSection, failToast } from '../../state/issues.svelte.js';
   import { session } from '../../state/session.svelte.js';
-  import { toast } from '../../state/toasts.svelte.js';
+  import { saved, toast } from '../../state/toasts.svelte.js';
 
-  /** `why`: what keeps you from writing here, if you may not.
-   * @type {{ issue: any, meta: any, rev?: number, why?: string }} */
-  let { issue, meta, rev = 0, why = '' } = $props();
+  /** `why`: what keeps you from writing here, if you may not; `level`: of the heading.
+   * @type {{ issue: any, meta: any, level?: number, rev?: number, why?: string }} */
+  let { issue, meta, level = 3, rev = 0, why = '' } = $props();
 
   let items = $state.raw(null);
+  /** Whether `items` are what the server has, not just what we could get. */
+  let known = $state(false);
   let show = $state('all');
   const key = $derived(issue.key);
   // Unsaved comments survive reloads and lost sessions (lib/drafts.js).
@@ -46,7 +50,8 @@
       // The last words belong to the issue before.
       composer?.flush();
       commentEditor?.flush();
-      editing = null;
+      editing = items = null;
+      known = false;
       draft = found = loadDraft(k, 'comment') ?? '';
       draftFor = k;
     });
@@ -56,7 +61,15 @@
   /** The issue of the comment being edited, for its draft. */
   let editFor = '';
   let editText = $state('');
-  let saving = $state(false);
+  /** The text its comment has. */
+  let editBase = '';
+  /** What is on its way to a comment, by its ID. */
+  let sent = $state.raw({});
+  // Answers may come when nobody looks at this any more, or at another issue.
+  let left = false;
+  $effect(() => () => (left = true));
+  const showing = (issueKey) => !left && key === issueKey;
+  const on = (issueKey) => (showing(issueKey) ? '' : ` on ${issueKey}`);
   /** @type {RichEditor} */ let composer = $state();
   /** @type {RichEditor} */ let commentEditor = $state();
 
@@ -110,9 +123,17 @@ $effect(() => {
         page = await api.get(`${first}&cursor=${encodeURIComponent(page.next_cursor)}`);
         list.push(...page.items);
       }
-      if (mine === loadSeq) items = list;
+      if (mine !== loadSeq) return;
+      // Someone deleted the comment that is being edited.
+      if (editing && !list.some((a) => a.id === editing)) {
+        if (document.activeElement?.closest('.comment .editor')) takeStrayKeys();
+        commentEditor?.flush();
+        editing = null;
+      }
+      items = list;
+      known = true;
     } catch {
-      items ??= [];
+      if (mine === loadSeq) items ??= [];
     }
   }
   // Once per change: `rev` bumps on live events; `key` changes with j/k.
@@ -123,7 +144,9 @@ $effect(() => {
   });
 
   const keepDraft = (text) => draftFor && saveDraft(draftFor, 'comment', text);
-  const keepEdit = (text) => editing && saveDraft(editFor, `comment-${editing}`, text);
+  const editField = (id) => `comment-${id}`;
+  // A text that is only opened is not a draft.
+  const keepEdit = (text) => editing && saveDraft(editFor, editField(editing), text === editBase ? '' : text);
   $effect(() => keepDraft(draft));
   $effect(() => keepEdit(editText));
 
@@ -133,7 +156,7 @@ $effect(() => {
       if (href && showsIssue(href, key)) return false;
       composer?.flush();
       commentEditor?.flush();
-      return (!!composer && !!draft.trim() && draft !== found && !(href && draft === sending)) || (!!editing && editText !== items?.find((a) => a.id === editing)?.body);
+      return (!!composer && !!draft.trim() && draft !== found && !(href && draft === sending)) || (!!editing && editText !== editBase);
     }),
   );
   // Who may not write here any more finds an edit below, too.
@@ -141,7 +164,14 @@ $effect(() => {
     if (meta.project && !meta.canContribute) editing = null;
   });
 
+  // A comment that is gone, and an edit of it is still here for its writer.
+  const orphan = $derived.by(() => {
+    const ids = new Set(items?.map((a) => editField(a.id)));
+    return (field) => field.startsWith(editField('')) && !ids.has(field);
+  });
+
   export function focusComposer() {
+
     composer?.focus();
   }
 
@@ -161,7 +191,7 @@ $effect(() => {
       saveDraft(at, 'comment', draft);
       items = [...(items ?? []), { kind: 'comment', id: c.id, at: c.created_at, actor: c.author, body: c.body }];
     } catch (e) {
-      failToast(`Your comment wasn't posted`, e);
+      failToast(`Your comment${on(at)} wasn't posted`, e);
     } finally {
       posting = false;
       sending = null;
@@ -171,37 +201,50 @@ $effect(() => {
   function startEdit(a) {
     // The last words of another edit belong to that one.
     commentEditor?.flush();
-    editText = loadDraft(key, `comment-${a.id}`) ?? a.body;
+    editBase = a.body;
+    editText = loadDraft(key, editField(a.id)) ?? a.body;
     editFor = key;
     editing = a.id;
   }
 
-  function stopEdit(id) {
-    clearDraft(key, `comment-${id}`);
+  function stopEdit() {
+    clearDraft(editFor, editField(editing));
     editing = null;
   }
 
+  async function cancelEdit() {
+    const id = editing;
+    commentEditor?.flush();
+    if (editText !== editBase && !(await askDiscard())) return commentEditor?.focus();
+    if (editing === id) stopEdit();
+  }
+
   async function saveEdit(a, text) {
-    if (!text.trim()) return;
-    saving = true;
-    const before = items;
+    const { id } = a;
+    if (!text.trim() || id in sent) return;
     const at = key;
-    items = items.map((x) => (x.id === a.id ? { ...x, body: text, edited_at: new Date().toISOString() } : x));
-    stopEdit(a.id);
+    const open = () => showing(at) && editing === id;
+    sent = { ...sent, [id]: text };
     try {
-      await api.patch(`${base}/comments/${a.id}`, { body: text });
-    } catch (e) {
-      failToast(`Your edit wasn't saved`, e);
-      // On another issue by now: it waits as a draft.
-      if (key !== at) return saveDraft(at, `comment-${a.id}`, text);
-      items = before;
-      // What is being written in another comment belongs to that one.
+      await api.patch(`${base}/comments/${id}`, { body: text });
+      if (showing(at)) items = items?.map((x) => (x.id === id ? { ...x, body: text, edited_at: new Date().toISOString() } : x));
+      if (!open()) {
+        // What is kept may be newer.
+        if (loadDraft(at, editField(id)) === text) clearDraft(at, editField(id));
+        return;
+      }
       commentEditor?.flush();
-      editFor = at;
-      editing = a.id;
-      editText = text;
+      if (editText === text) return stopEdit();
+      editBase = text;
+      keepEdit(editText);
+      saved('Your edit', { detail: STILL_UNSAVED });
+    } catch (e) {
+      // The text stays where it is: in the editor, or as a draft.
+      failToast(`Your edit${on(at)} wasn't saved`, e);
+      if (e?.status === 404 && showing(at)) load();
     } finally {
-      saving = false;
+      const { [id]: _, ...rest } = sent;
+      sent = rest;
     }
   }
 
@@ -224,7 +267,7 @@ $effect(() => {
 
 <section class="timeline" aria-labelledby="tl-h">
   <header>
-    <h3 id="tl-h">Activity</h3>
+    <svelte:element this={`h${level}`} id="tl-h" class="heading">Activity</svelte:element>
     <div class="filter" role="group" aria-label="Show">
       <button type="button" aria-pressed={show === 'all'} onclick={() => (show = 'all')}>All</button>
       <button type="button" aria-pressed={show === 'comments'} onclick={() => (show = 'comments')}>Comments{#if commentCount}<span class="n">{commentCount}</span>{/if}</button>
@@ -258,9 +301,12 @@ $effect(() => {
                 {/if}
               </div>
               {#if editing === a.id}
-                <RichEditor bind:this={commentEditor} project={issue.project_key} bind:value={editText} ondraft={keepEdit} label="Edit comment" autofocus saving={saving} saveLabel="Save" onsave={(t) => saveEdit(a, t)} oncancel={() => stopEdit(a.id)} minRows={3} />
+                <RichEditor bind:this={commentEditor} project={issue.project_key} bind:value={editText} ondraft={keepEdit} label="Edit comment" autofocus saving={a.id in sent} saveLabel="Save" onsave={(t) => saveEdit(a, t)} oncancel={cancelEdit} minRows={3} />
               {:else}
                 <Markdown project={issue.project_key} source={a.body} compact />
+                {#if canModerate(a) && meta.canContribute && !(a.id in sent)}
+                  <KeptDraft draft={key} load={(key) => keptText(key, editField(a.id))} clear={(key) => clearDraft(key, editField(a.id))} what="Your change to a comment" of="this comment" oncontinue={() => startEdit(a)} />
+                {/if}
               {/if}
             </div>
           </li>
@@ -283,6 +329,8 @@ $effect(() => {
     </ol>
   {/if}
 
+  {#if known && meta.canContribute}<KeptTexts issueKey={key} why="The comment was deleted." only={orphan} />{/if}
+
   <!-- Kept during maintenance (Save is disabled there), so drafts stay in view. -->
   {#if meta.canContribute}
     <div class="composer">
@@ -304,7 +352,7 @@ $effect(() => {
     gap: var(--space-3);
     margin-bottom: var(--space-3);
   }
-  h3 {
+  .heading {
     font-size: var(--text-md);
   }
   .filter {

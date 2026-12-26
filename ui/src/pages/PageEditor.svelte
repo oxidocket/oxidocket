@@ -20,7 +20,7 @@
   import { confirmAction } from '../state/confirm.svelte.js';
   import { writesPaused } from '../state/instance.svelte.js';
   import { errorText, failToast } from '../state/issues.svelte.js';
-  import { guardUnsaved } from '../state/leaveGuard.js';
+  import { askDiscard, guardUnsaved } from '../state/leaveGuard.js';
   import { liveState } from '../state/live.svelte.js';
   import { navigate } from '../state/nav.svelte.js';
   import { registerCommands } from '../state/registry.svelte.js';
@@ -238,16 +238,7 @@
   }
 
   async function cancel() {
-    if (changed(base, settle())) {
-      const yes = await confirmAction({
-        title: page ? 'Discard your changes?' : 'Discard this page?',
-        body: 'What you wrote will be gone.',
-        confirmLabel: 'Discard',
-        cancelLabel: 'Keep editing',
-        danger: true,
-      });
-      if (!yes) return void editor?.focus();
-    }
+    if (changed(base, settle()) && !(await askDiscard(page ? undefined : 'Discard this page?'))) return void editor?.focus();
     discarded = true;
     clearPageDraft(key);
     leave(page ? page.path : place ? backTo(place) : pagesHref(home.base));

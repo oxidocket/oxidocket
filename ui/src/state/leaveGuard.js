@@ -20,6 +20,10 @@ export function watchUnsaved(dirty) {
 /** Is anything in this tab not saved, on this screen or kept from another? */
 export const anythingUnsaved = () => [...watched].filter((dirty) => dirty()).length > 0 || hasDrafts();
 
+/** Cancel, where something was written. @returns {Promise<boolean>} whether it may go */
+export const askDiscard = (title = 'Discard your changes?') =>
+  confirmAction({ title, body: 'What you wrote will be gone.', confirmLabel: 'Discard', cancelLabel: 'Keep editing', danger: true });
+
 /**
  * Guard against leaving while there are unsaved edits. Call it while the
  * screen is dirty (e.g. inside an `$effect`); it returns the cleanup.

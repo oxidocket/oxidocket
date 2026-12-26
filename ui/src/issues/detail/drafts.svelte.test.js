@@ -7,6 +7,7 @@ import { flushSync, mount, unmount } from 'svelte';
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 import { modelModals } from '../../components/__fixtures__/modal.js';
 import { fakeLayout } from '../../editor/testing.js';
+import { answerConfirm } from '../../state/confirm.svelte.js';
 import { clearAllDrafts, loadBasedDraft, loadDraft, setDraftOwner } from '../../lib/drafts.js';
 import { session } from '../../state/session.svelte.js';
 import IssueDetail from './IssueDetail.svelte';
@@ -133,7 +134,7 @@ it('keeps an edited comment, and forgets it when cancelled', async () => {
   app = mount(IssueDetail, { target: document.body, props });
   (await edit())(' more');
   button('Cancel').click();
-  flushSync();
+  answerConfirm(true);
   await new Promise((done) => setTimeout(done, 250));
   expect(document.querySelector('.editor[aria-label="Edit comment"]')).toBeNull();
   expect(loadDraft(keys[0], field)).toBeNull();
@@ -173,9 +174,9 @@ it('keeps both edits when a comment cannot be saved while the next one is edited
   press(other.id, 'Edit');
   (await writer('Edit comment'))(' SECOND');
   refusal.reject(new Error('offline'));
-  await vi.waitFor(() => expect(document.querySelector(`#comment-${comment.id} .editor`)).not.toBeNull());
-  await writer('Edit comment');
-  expect(editor('Edit comment').querySelector('.ProseMirror').textContent).toBe('Mine FIRST');
+  // It waits at its comment; nothing moves under the one who is writing.
+  await vi.waitFor(() => expect(document.getElementById(`comment-${comment.id}`).textContent).toContain('You have unsaved changes to this comment.'));
+  expect(document.querySelector(`#comment-${other.id} .ProseMirror`).textContent).toBe('Another SECOND');
   await new Promise((done) => setTimeout(done, 250));
   expect(loadDraft(keys[0], `comment-${comment.id}`)).toBe('Mine FIRST');
   expect(loadDraft(keys[0], `comment-${other.id}`)).toBe('Another SECOND');

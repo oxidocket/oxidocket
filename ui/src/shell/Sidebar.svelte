@@ -43,9 +43,7 @@
     return (nav.params?.key ? String(nav.params.key).toUpperCase() : issueUi.contextProject) || null;
   });
   // It is always listed: after the first few, and also when it is archived.
-  // Not once your access ended, though its screen may still say so.
-  const known = (key) => (projectMeta(key).status === 'missing' ? null : projectMeta(key).project);
-  const inView = $derived(activeKey ? (projects.items.find((p) => p.key === activeKey) ?? known(activeKey)) : null);
+  const inView = $derived(activeKey ? (projects.items.find((p) => p.key === activeKey) ?? projectMeta(activeKey).project) : null);
   const first = $derived(active.slice(0, MAX_PROJECTS));
   const visible = $derived(!inView || first.some((p) => p.key === inView.key) ? first : [...first, inView]);
   const reading = $derived(nav.route?.name === 'page' && pageUi.openId ? pageUi.openId : null);

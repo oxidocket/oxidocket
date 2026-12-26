@@ -1,7 +1,6 @@
 <!-- SPDX-License-Identifier: MPL-2.0 -->
 
 <script>
-  import { MISSING_PROJECT } from '../lib/projects.js';
   // A project's home: its issues, filterable and sortable through the URL,
   // editable in place, live over SSE. Opening an issue shows it in a side
   // panel (`?issue=KEY-1`) so you keep your place in the list.
@@ -34,6 +33,7 @@
   import { projectMeta } from '../state/projectMeta.svelte.js';
   import { registerCommands } from '../state/registry.svelte.js';
   import { session } from '../state/session.svelte.js';
+  import NoProject from './projects/NoProject.svelte';
   import TicketsOff from './projects/TicketsOff.svelte';
   import { pagesHref } from '../lib/pages/paths.js';
   import { tooltip } from '../lib/tooltip.js';
@@ -47,6 +47,8 @@
   const filters = $derived(parseFilters(nav.query));
   // Only real filter changes rebuild the list (opening an issue changes the URL too).
   const filterKey = $derived(JSON.stringify(filters));
+  /** Whether the side panel is there. */
+  let panelOpen = $state(false);
   const openKey = $derived(nav.query.issue ? String(nav.query.issue).toUpperCase() : null);
 
   // Primitives: the list is rebuilt only when these change, never because the
@@ -80,9 +82,10 @@
     meta.load();
   });
   $effect(() => meta.follow());
-  // Without tickets, a project opens on its pages.
+  // Without tickets, a project opens on its pages. An open issue stays until
+  // it is closed: there may be unsaved text in it.
   $effect(() => {
-    if (meta.status === 'ready' && !ticketsOn && meta.pagesOn) navigate(pagesHref({ project: projectKey }), { replace: true });
+    if (meta.status === 'ready' && !ticketsOn && meta.pagesOn && !panelOpen) navigate(pagesHref({ project: projectKey }), { replace: true });
   });
   // The project's boards: the Boards button and "Go to board …" in the palette.
   $effect(() => {
@@ -215,8 +218,8 @@
   const liveLabel = $derived({ live: 'Live: changes appear as they happen', connecting: 'Connecting for live updates…', reconnecting: 'Reconnecting… changes will catch up', revoked: 'Live updates stopped', idle: 'Live updates off' }[liveState.status]);
 </script>
 
-<div class="project-root" class:with-panel={!!openKey}>
-<div class="page page--wide project-page" class:with-panel={!!openKey}>
+<div class="project-root" class:with-panel={panelOpen}>
+<div class="page page--wide project-page" class:with-panel={panelOpen}>
   <div class="visually-hidden" aria-live="polite" aria-atomic="true">{announce}</div>
 
   {#if meta.status === 'loading' || meta.status === 'idle'}
@@ -226,19 +229,7 @@
     </div>
     <Skeleton lines={8} />
   {:else if meta.status === 'missing'}
-    <div class="panel">
-      {#if hadAccess}
-        <EmptyState level={1} icon="lock" title="You no longer have access to this project">
-          You were removed from {params.key}, or it became private. Ask a project admin if you still need it.
-          {#snippet actions()}<Button href="/projects">See your projects</Button>{/snippet}
-        </EmptyState>
-      {:else}
-      <EmptyState level={1} icon="search" title="No project called {params.key}">
-        {MISSING_PROJECT}
-        {#snippet actions()}<Button href="/projects">See all projects</Button>{/snippet}
-      </EmptyState>
-      {/if}
-    </div>
+    <div class="panel"><NoProject projectKey={params.key} had={hadAccess} onretry={meta.recheck} /></div>
   {:else if meta.status === 'error'}
     <div class="panel">
       <EmptyState level={1} icon="alert" title="This project didn’t load">
@@ -347,9 +338,7 @@
 </div>
 
 <!-- The panel loads its issue alongside the project details, not after them. -->
-{#if openKey && ticketsOn && meta.status !== 'missing' && meta.status !== 'error'}
-  <IssuePanel issueKey={openKey} onclose={closePanel} />
-{/if}
+<IssuePanel issueKey={openKey} onclose={closePanel} available={ticketsOn && meta.status !== 'missing' && meta.status !== 'error'} bind:open={panelOpen} />
 
 {#if selectedKeys.length && ticketsOn && meta.canEdit}
   <BulkBar bind:this={bulkBar} keys={selectedKeys} {meta} onclear={() => (selected = new Set())} />
