@@ -266,7 +266,7 @@ impl Text {
                 marks.push(run.at.start..run.at.start + both);
                 opener.end -= both;
                 run.at.start += both;
-                if opener.is_empty() {
+                if opener.start == opener.end {
                     open.pop();
                 }
             }
