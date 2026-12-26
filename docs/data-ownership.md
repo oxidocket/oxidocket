@@ -411,6 +411,11 @@ Guidance:
     40,000 took 5 s, 100,000 took 8 s and 200,000 took 15 s, at about
     100 MB peak.
   - An import holds one transaction for its whole run.
+  - Files take the most time. On a busy macOS machine, an instance with 100 files of
+    20 MiB in a project, 25 in a personal space, and 700 and 175 pages gave an archive of
+    2.7 GB. The export took 88 s, the upload with its check 65 s, and the import 64 s.
+    The memory of the process peaked at 441, 119 and 215 MB. The database grew by the size
+    of the archive while it was kept.
 - **Ingress.** Reverse proxies have their own limits, and ingress-nginx
   allows only 1 MB bodies by default. For uploads, set for example
   `nginx.ingress.kubernetes.io/proxy-body-size: "256m"`,
