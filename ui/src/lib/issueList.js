@@ -266,6 +266,7 @@ export function createIssueList(opts) {
     snapshot,
     destroy() {
       destroyed = true;
+      token++; // what is on its way is for nobody
       timers.clearTimeout(flushTimer);
       unsubscribe();
     },

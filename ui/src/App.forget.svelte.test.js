@@ -36,6 +36,7 @@ const project = { id: 'p1', key: 'ONE', name: `${SECRET} project`, visibility: '
 const space = (id, name, owner, more) => ({ id, name, owner, visibility: 'private', my_role: 'admin', shared_with_me: false, read_only: null, access_expires_at: null, ...more });
 const grace = { id: 'u3', username: 'grace', display_name: `Grace ${SECRET}` };
 const spaces = [space('s1', 'zebra-ada', ada), space('s2', 'zebra-grace', grace, { my_role: 'member', shared_with_me: true })];
+const issue = { id: 'i1', key: 'ONE-1', project: { id: 'p1', key: 'ONE' }, summary: `${SECRET} issue`, description: '', type: { id: 't1', name: 'Task', icon: 'check', color: '#888888', level: 0 }, status: { id: 's1', name: 'Open', category: 'todo' }, priority: 'low', labels: [], assignee: null, reporter: null, parent: null, created_at: '2026-01-01T00:00:00Z', updated_at: '2026-01-01T00:00:00Z' };
 const pageOf = (title) => ({ id: `x-${title}`, short_id: 'x2345678', parent_id: null, rank: '1', title: `${SECRET} ${title}`, slug: 'x', updated_at: '2026-01-01T00:00:00Z' });
 
 /** The server, as Ada finds it. */
@@ -45,6 +46,8 @@ function answer(path) {
   if (path === '/me') return ada;
   if (path.startsWith('/spaces?')) return spaces;
   if (path.startsWith('/spaces/')) return spaces.find((s) => path.endsWith(`/${s.name}`));
+  if (path.startsWith('/issues/ONE-1/')) return [];
+  if (path === '/issues/ONE-1') return issue;
   if (/^\/projects\/s\d\/pages$/.test(path)) return [pageOf('diary')];
   if (/\/pages$/.test(path)) return [pageOf('plan')];
   if (path.startsWith('/projects?')) return [project];
@@ -94,6 +97,7 @@ const SCREENS = {
   '/u/zebra-ada': 'Zebra diary',
   '/projects': 'Zebra project',
   '/projects/ONE': 'Zebra project',
+  '/issues/ONE-1': 'Zebra issue',
   '/projects/ONE/pages': 'Zebra plan',
 };
 
