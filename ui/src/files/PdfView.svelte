@@ -338,8 +338,8 @@
       {/each}
     </div>
     {#if cut || count < doc.pageCount}
-      <p class="cut">The preview ends after {count} pages. <!-- Not on the way through the page: the focus would jump to the end. The bar has the same link. -->
-        <a {href} download target="_blank" rel="noopener" tabindex={current === count - 1 ? 0 : -1}>Download the file</a> to read the rest.</p>
+      <div class="cut">The preview ends after {count} pages. <!-- Not on the way through the page: the focus would jump to the end. The bar has the same link. -->
+        <a {href} download target="_blank" rel="noopener" tabindex={current === count - 1 ? 0 : -1}>Download the file</a> to read the rest.</div>
     {/if}
   </div>
   <p class="visually-hidden" role="status">{said}</p>

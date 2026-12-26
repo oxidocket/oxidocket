@@ -115,9 +115,10 @@
 <svelte:window onpointerup={() => (selecting = false)} onpointercancel={() => (selecting = false)} />
 
 <div class="leaf" class:drawn role="group" aria-label="Page {index + 1} of {count}" bind:this={paper} style:width="{size.width}px" style:height="{size.height}px">
-  <p class="busy" aria-live={distance() === 0 ? 'polite' : 'off'}>{#if slow}Drawing page {index + 1}…{/if}</p>
-  {#if failed && !drawn}<p class="failed">{failed} Download the file to see it.</p>{/if}
-  {#if note}<p class="partly">{note}</p>{/if}
+  <!-- No paragraphs: those get the margins of the text around it. -->
+  <div class="busy" aria-live={distance() === 0 ? 'polite' : 'off'}>{#if slow}Drawing page {index + 1}…{/if}</div>
+  {#if failed && !drawn}<div class="failed">{failed} Download the file to see it.</div>{/if}
+  {#if note}<div class="partly">{note}</div>{/if}
   <!-- svelte-ignore a11y_no_static_element_interactions (only for selecting text with a pointer) -->
   <div class="text" class:selecting onpointerdown={() => (selecting = true)} style:--total-scale-factor={page ? (size.width / page.size.width) * page.unit : 1}>
     <div bind:this={layer}></div>
