@@ -173,6 +173,17 @@ describe('files in a text', () => {
     expect(names()).toEqual(['Pages of report.pdf']);
   });
 
+  it('keeps what the viewer shows as it is, also when the text looks for references again', async () => {
+    await write(block());
+    const view = box.querySelector('.md-file-view');
+    view.insertAdjacentHTML('beforeend', `<a href="${CONTENT}">Download</a><a href="/p/abcdefgh">Page</a><span>See PDF-12</span><img src="${CONTENT}">`);
+    const found = chipsIn(box);
+    expect([[...found.issues], [...found.pages], [...found.files]]).toEqual([[], [], [ID]]);
+    const { innerHTML } = view;
+    found.show({ issue: () => null, page: () => null, place: () => '', gone: () => true })?.();
+    expect(view.innerHTML).toBe(innerHTML);
+    expect(box.querySelectorAll('.gone')).toHaveLength(1);
+  });
   describe('that is not there', () => {
     /** As links/showReferences.svelte.js does it: the card says so. */
     const chips = () => chipsIn(box).show({ issue: () => null, page: () => null, place: () => '', gone: isGone })?.();
