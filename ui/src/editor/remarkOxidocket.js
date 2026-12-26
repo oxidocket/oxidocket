@@ -57,7 +57,8 @@ function closeAddress(out, node, state, before, hidden) {
   const { start } = [...bareLinks(node.value)].at(-1);
   const address = node.value.slice(start);
   if (isAfterLetter(node.value, start, before)) return out;
-  if (address.includes('@') || address.includes('>')) return out;
+  // A mail address ends by itself.
+  if (!/^(?:https?:|www\.)/i.test(address)) return out;
   const written = writeAddress(address, state);
   // A `\` before it would be that of the `<`.
   const until = out.slice(0, out.length - written.length).replace(/(?<!\\)(?:\\\\)*\\$/, '$&\\');
@@ -600,7 +601,7 @@ function toMarkdownExtension(reader) {
         if (isAfterLetter(value, start, info.before)) continue;
         piece(at, start);
         const address = value.slice(start, end);
-        hidden = (node.joinedTo && end === value.length && /[[\]`\\]/.test(address)) || (address.includes('*') && EMPHASIS.some((type) => state.stack.includes(type)));
+        hidden = (node.joinedTo && end === value.length && /[[\]`\\>]/.test(address)) || (address.includes('*') && EMPHASIS.some((type) => state.stack.includes(type)));
         out += hidden ? hideAddresses(write({ ...node, value: address }, parent, state, between(start, end))) : writeAddress(address, state);
         at = end;
       }

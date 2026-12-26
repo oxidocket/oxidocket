@@ -29,8 +29,10 @@ import { fakeLayout } from './testing.js';
 //   - Two links to the same address side by side become one.
 //   - `+@example.com` is a mail address to the reading view only, and so is
 //     `ada+@example.com`.
-//   - Bullets or numbers for a selection that ends in a quote take in the whole quote,
-//     with what else is in it.
+//   - Bullets or numbers for a selection that ends in a quote take in the whole
+//     quote, with what else is in it.
+//   - After an empty item at the end of a list in a list, the reading view puts
+//     the next paragraph one level further in.
 
 // EDITS=20000 EDITS_FROM=100000 EDITS_OUT=/tmp/failed.json looks further.
 const COUNT = Number(process.env.EDITS ?? 300);
