@@ -41,7 +41,7 @@
   ]);
 </script>
 
-<header class="topbar">
+<header class="topbar stays">
   <div class="left">
     <IconButton icon="menu" label="Open navigation" class="mobile-only" onclick={toggleSidebar} />
     <nav aria-label="Breadcrumb">

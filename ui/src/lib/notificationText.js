@@ -7,7 +7,7 @@ import { basePath } from './pages/paths.js';
 import { stripBidi } from './text.js';
 
 // Those about a personal space first: they are the ones nobody can switch off.
-const ORDER = ['space_opened', 'space_reassigned', 'mentioned', 'assigned', 'resolved', 'commented', 'updated'];
+const ORDER = ['space_opened', 'space_reassigned', 'space_imported', 'mentioned', 'assigned', 'resolved', 'commented', 'updated'];
 
 const FIELD_NAMES = {
   due_date: 'due date',
@@ -22,10 +22,18 @@ export function fieldList(fields = []) {
   return `${names.slice(0, -1).join(', ')} and ${names.at(-1)}`;
 }
 
+// The server counts so far and no further.
+const COUNTED = 1000;
+const upTo = (most, count) => `${formatCount(count)}${count >= most ? ' or more' : ''}`;
+/** "12 unread", "1,000 or more unread" */
+export const unreadText = (count) => `${upTo(COUNTED, count)} unread`;
+/** "1 other page", "999 or more other pages": besides the one that is named. */
+export const otherPages = (count) => `${upTo(COUNTED - 1, count)} other ${count === 1 ? 'page' : 'pages'}`;
+
 function phrase(reason, n) {
   switch (reason) {
     case 'mentioned':
-      if (n.more_pages_count) return `mentioned you here and in ${formatCount(n.more_pages_count)} other ${n.more_pages_count === 1 ? 'page' : 'pages'}`;
+      if (n.more_pages_count) return `mentioned you here and in ${otherPages(n.more_pages_count)}`;
       return n.comment_id ? 'mentioned you in a comment' : 'mentioned you';
     case 'assigned':
       return 'assigned it to you';
@@ -39,6 +47,8 @@ function phrase(reason, n) {
       return 'opened your personal space to read it';
     case 'space_reassigned':
       return 'gave your personal space to someone else while your account was not active';
+    case 'space_imported':
+      return 'imported your personal space from an archive';
     default:
       return reason;
   }
@@ -67,7 +77,7 @@ export function describeNotification(n) {
   const said = (r) => (r === 'updated' && resolved && !fields.length) || (r === 'commented' && first === 'mentioned' && n.comment_id);
   const others = rest.filter((r) => !said(r));
   if (others.length) parts.push(`also ${others.map((r) => phrase(r, { ...n, fields })).join(', ')}`);
-  // For a page these are more mentions, which the text counts by page.
+  // For a page these are pages, which the text counts.
   if (n.events > 1 && !n.page) parts.push(eventCount(n));
   return { who, text, more: parts.join(' · ') };
 }
@@ -89,8 +99,8 @@ export function eventCount({ events, comments = 0 }) {
 /**
  * What a notification is about: an issue, a page or a personal space.
  * `mine`: your personal space, as you may have lost the one it is about (null), or undefined while we do not know.
- * @returns {{ id: string, title: string, key?: string, page?: any, home: string|null, href: string }}
- *   `home` where the thing itself is, `href` where this notification leads
+ * @returns {{ id: string, title: string, key?: string, page?: any, home: string|null, href: string } | null}
+ *   `home` where the thing itself is, `href` where this notification leads; null when the thing was deleted just now
  */
 export function subjectOf(n, mine) {
   if (n.space) {
@@ -98,6 +108,7 @@ export function subjectOf(n, mine) {
     return { id: n.space.id, title: mine === undefined || home ? 'Your personal space' : 'Your former personal space', home, href: home ?? '/u' };
   }
   if (n.page) return { id: n.page.id, title: stripBidi(n.page.title), page: n.page, home: n.page.path, href: n.page.path };
+  if (!n.issue) return null;
   const home = `/issues/${encodeURIComponent(n.issue.key)}`;
   return { id: n.issue.id, key: n.issue.key, title: n.issue.summary, home, href: home + (n.comment_id ? `#comment-${n.comment_id}` : '') };
 }
@@ -107,6 +118,7 @@ export function groupBySubject(items = [], mine) {
   const groups = new Map();
   for (const n of items) {
     const subject = subjectOf(n, mine);
+    if (!subject) continue;
     const g = groups.get(subject.id) ?? { subject, items: [] };
     g.items.push({ ...n, href: subject.href });
     groups.set(subject.id, g);

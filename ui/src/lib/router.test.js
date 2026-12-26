@@ -123,6 +123,26 @@ describe('shouldIntercept', () => {
   });
 });
 
+describe('a link in a text that is being written', () => {
+  const inside = (selector) => Object.assign(anchor('/p/x'), { closest: (s) => (s === 'a[href]' ? inside(selector) : s.includes(selector) ? {} : null) });
+  it.each(['[contenteditable="true"]', '[role="textbox"]'])('takes nobody away (%s)', (selector) => {
+    const a = inside(selector);
+    expect(shouldIntercept(clickEvent(), a, 'http://app.test')).toBe(false);
+    const win = fakeWindow('/');
+    createRouter(routes, { win, onChange: vi.fn() }).start();
+    const click = (more) => {
+      const e = clickEvent({ target: a, preventDefault: vi.fn(), ...more });
+      win.fire('click', e);
+      return e.preventDefault.mock.calls.length > 0;
+    };
+    // Nor does the browser.
+    expect(click()).toBe(true);
+    expect(click({ metaKey: true })).toBe(false);
+    expect(click({ ctrlKey: true })).toBe(false);
+    expect(win.history.pushState).not.toHaveBeenCalled();
+  });
+});
+
 function fakeWindow(path = '/') {
   const listeners = {};
   const url = new URL(path, 'http://app.test');

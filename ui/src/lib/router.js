@@ -76,11 +76,17 @@ export function safeRedirect(next) {
   return next;
 }
 
+/**
+ * Whether a link stands in a text that is being written, or in what is shown
+ * until its editor is there: a click there puts the caret, and leaves nothing.
+ */
+const isBeingWritten = (a) => !!a?.closest?.('[contenteditable="true"], [role="textbox"]');
+
 /** Should a click on this anchor become a client-side navigation? */
 export function shouldIntercept(event, a, origin) {
   if (event.defaultPrevented || event.button !== 0) return false;
   if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return false;
-  if (!a || a.origin !== origin) return false;
+  if (!a || a.origin !== origin || isBeingWritten(a)) return false;
   if ((a.target && a.target !== '_self') || a.hasAttribute('download') || a.hasAttribute('data-native')) return false;
   return !a.pathname.startsWith('/api/');
 }
@@ -173,6 +179,7 @@ export function createRouter(routes, { win = globalThis.window, onChange, guard 
   };
   const onClick = (event) => {
     const a = event.target?.closest?.('a[href]');
+    if (isBeingWritten(a) && !event.metaKey && !event.ctrlKey) return event.preventDefault();
     if (!shouldIntercept(event, a, win.location.origin)) return;
     event.preventDefault();
     go(a.href);

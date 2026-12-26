@@ -11,7 +11,10 @@ use sqlx::PgConnection;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use super::{Writer, ensure_on, names};
+use super::{
+    Writer, ensure_on,
+    names::{self, Wait},
+};
 use crate::{
     audit::Actor,
     auth::{Reach, Viewer, authz::ProjectRole},
@@ -180,7 +183,9 @@ fn visible(row: Option<Row>, key: &SecretKey) -> ApiResult<Space> {
         .ok_or_else(not_found)
 }
 
-async fn own_id(conn: &mut PgConnection, viewer: Viewer) -> ApiResult<Uuid> {
+/// The viewer's own space, also while spaces are switched off. Not for a token that does
+/// not include them.
+pub async fn own_id(conn: &mut PgConnection, viewer: Viewer) -> ApiResult<Uuid> {
     sqlx::query_scalar(
         "SELECT id FROM projects WHERE owner_id = $1 AND project_role_of($1, id, $2) IS NOT NULL",
     )
@@ -359,6 +364,35 @@ fn name_taken() -> ApiError {
     ApiError::invalid("name", "is already taken")
 }
 
+/// Add the row of a space, which has no name yet. False if its owner has one.
+/// `times`: when it was created and changed, if that was not now.
+pub(super) async fn insert(
+    conn: &mut PgConnection,
+    id: Uuid,
+    owner: Option<Uuid>,
+    visibility: Visibility,
+    times: Option<(DateTime<Utc>, DateTime<Utc>)>,
+) -> sqlx::Result<bool> {
+    let inserted = sqlx::query(
+        "INSERT INTO projects (id, kind, key, name, owner_id, created_by, visibility,
+                               tickets_enabled, pages_enabled, created_at, updated_at)
+         VALUES ($1, 'personal', $2, $3, $4, $4, $5, false, true,
+                 COALESCE($6, now()), COALESCE($7, now()))
+         ON CONFLICT (owner_id) WHERE owner_id IS NOT NULL DO NOTHING",
+    )
+    .bind(id)
+    .bind(format!("~{}", Uuid::new_v4().simple()))
+    .bind(PROJECT_NAME)
+    .bind(owner)
+    .bind(visibility)
+    .bind(times.map(|t| t.0))
+    .bind(times.map(|t| t.1))
+    .execute(conn)
+    .await?
+    .rows_affected();
+    Ok(inserted == 1)
+}
+
 /// 403 for a token that does not include personal spaces: the same whether or
 /// not there are any.
 pub fn ensure_reach(viewer: Viewer) -> ApiResult<()> {
@@ -380,29 +414,20 @@ pub async fn create(w: &mut Writer<'_>, viewer: Viewer, new: NewSpace) -> ApiRes
         None => users::get(&mut *w.conn, w.secret, user).await?.username,
     };
     check_name(&name)?;
+    // Whoever gives them a space at the same time locks them first, too.
+    sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(user)
+        .execute(&mut *w.conn)
+        .await?;
     let id = Uuid::now_v7();
     let visibility = new.visibility.unwrap_or(Visibility::Private);
-    let inserted = sqlx::query(
-        "INSERT INTO projects (id, kind, key, name, owner_id, created_by, visibility,
-                               tickets_enabled, pages_enabled)
-         VALUES ($1, 'personal', $2, $3, $4, $4, $5, false, true)
-         ON CONFLICT (owner_id) DO NOTHING",
-    )
-    .bind(id)
-    .bind(format!("~{}", Uuid::new_v4().simple()))
-    .bind(PROJECT_NAME)
-    .bind(user)
-    .bind(visibility)
-    .execute(&mut *w.conn)
-    .await?
-    .rows_affected();
-    if inserted == 0 {
+    if !insert(w.conn, id, Some(user), visibility, None).await? {
         return Err(ApiError::ConflictOf(
             "space_exists",
             "you already have a personal space".into(),
         ));
     }
-    if !names::set(w.conn, w.secret, id, user, &name).await? {
+    if !names::set(w.conn, w.secret, id, Some(user), &name, Wait::Briefly).await? {
         return Err(name_taken());
     }
     let data = json!({ "visibility": visibility });
@@ -430,14 +455,9 @@ pub async fn update(w: &mut Writer<'_>, viewer: Viewer, patch: SpacePatch) -> Ap
     // Still theirs, now that nobody else changes it?
     let before = own(w.conn, w.secret, viewer).await?;
     let mut changes = Map::new();
-    if let Some(name) = patch.name.as_deref().map(str::trim)
-        && name != before.name
-    {
+    let name = (patch.name.as_deref().map(str::trim)).filter(|name| *name != before.name);
+    if let Some(name) = name {
         check_name(name)?;
-        if !names::set(w.conn, w.secret, id, user, name).await? {
-            return Err(name_taken());
-        }
-        names::check_held(w.conn, user).await?;
         // The log says that it changed, not from what to what.
         changes.insert("name".into(), json!("changed"));
     }
@@ -449,6 +469,12 @@ pub async fn update(w: &mut Writer<'_>, viewer: Viewer, patch: SpacePatch) -> Ap
     }
     if changes.is_empty() {
         return Ok(before);
+    }
+    if let Some(name) = name {
+        if !names::set(w.conn, w.secret, id, Some(user), name, Wait::Briefly).await? {
+            return Err(name_taken());
+        }
+        names::check_held(w.conn, user).await?;
     }
     sqlx::query(
         "UPDATE projects SET visibility = COALESCE($2, visibility), updated_at = now() WHERE id = $1",

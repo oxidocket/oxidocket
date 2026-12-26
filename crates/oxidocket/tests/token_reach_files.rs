@@ -1,0 +1,279 @@
+// SPDX-License-Identifier: MPL-2.0
+
+//! Files, and archives, of personal spaces: a token reaches them only if
+//! `spaces.include` was switched on for it (see `token_reach.rs`).
+#![allow(clippy::unwrap_used)]
+
+mod attachment_support;
+mod common;
+mod portability_support;
+mod work_support;
+
+use attachment_support::{comment, count, done, edit, id, link, page, send, upload_bytes};
+use axum::http::Method;
+use common::{TestApp, TestUser};
+use portability_support::{export, run_jobs, upload};
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use uuid::Uuid;
+use work_support::{add_member, create_issue, create_project};
+
+const SCOPES: [&str; 3] = ["read", "write", "admin"];
+
+/// Someone as they are signed on, and with a token without and with spaces.
+struct Ways {
+    person: TestUser,
+    plain: TestUser,
+    full: TestUser,
+}
+
+async fn ways(app: &TestApp, user: &TestUser) -> Ways {
+    Ways {
+        person: app.in_person(user).await,
+        plain: app.key_with(user, &SCOPES, &[]).await,
+        full: app.key_with(user, &SCOPES, &["spaces.include"]).await,
+    }
+}
+
+impl Ways {
+    /// The status that each of them gets, the plain token first.
+    async fn get(&self, app: &TestApp, path: &str) -> [u16; 3] {
+        let mut got = [0; 3];
+        for (by, status) in [&self.plain, &self.full, &self.person].iter().zip(&mut got) {
+            let res = send(app, by, Method::GET, path, Value::Null).await;
+            *status = res.status.as_u16();
+        }
+        got
+    }
+}
+
+async fn json_of(app: &TestApp, by: &TestUser, path: &str) -> Value {
+    done(app, by, Method::GET, path, Value::Null).await.json
+}
+
+async fn space_of(app: &TestApp, by: &TestUser) -> String {
+    let name = json!({ "name": format!("den-{}", by.username) });
+    let new = done(app, by, Method::POST, "/me/space", name).await;
+    id(&new.json).to_string()
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn files_of_a_space_need_the_grant(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let (ada, bob) = (app.user("ada").await, app.user("bob").await);
+    create_project(&app, &ada, "DOC").await;
+    add_member(&app, "DOC", &ada, &bob, "member").await;
+    let space = space_of(&app, &ada).await;
+    let by = ways(&app, &ada).await;
+    let mut n = 0_u8;
+    let mut file = async |whose: &TestUser, home: &str| {
+        n += 1;
+        upload_bytes(&app, whose, home, vec![n]).await
+    };
+    // One for each kind of text, and one that nothing refers to.
+    let mut there = Vec::new();
+    for home in ["DOC", space.as_str()] {
+        let old = file(&ada, home).await;
+        let first = page(&app, &ada, home, &Value::Null, &link(old)).await;
+        let now = file(&ada, home).await;
+        edit(&app, &ada, &first, &link(now)).await;
+        there.extend([(home, old), (home, now), (home, file(&ada, home).await)]);
+    }
+    let (described, said) = (file(&bob, "DOC").await, file(&bob, "DOC").await);
+    let what = json!({ "summary": "s", "description": link(described) });
+    let issue = create_issue(&app, &bob, "DOC", what).await;
+    comment(&app, &bob, &issue, &link(said)).await;
+    there.extend([("DOC", described), ("DOC", said)]);
+    for (home, file) in &there {
+        let expected = if *home == "DOC" { 200 } else { 404 };
+        for path in [
+            format!("/attachments/{file}"),
+            format!("/attachments/{file}/content"),
+        ] {
+            let got = by.get(&app, &path).await;
+            assert_eq!(got, [expected, 200, 200], "{home}");
+        }
+    }
+    for list in ["usage", "unused"] {
+        let path = format!("/projects/{space}/attachments/{list}");
+        assert_eq!(by.get(&app, &path).await, [404, 200, 200], "{list}");
+    }
+
+    // To delete one, they must know of it.
+    let delete = async |by: &TestUser, file: Uuid| {
+        let path = format!("/attachments/{file}");
+        let res = send(&app, by, Method::DELETE, &path, Value::Null).await;
+        res.status.as_u16()
+    };
+    let unused = there[5].1;
+    for (_, file) in &there[3..6] {
+        assert_eq!(delete(&by.plain, *file).await, 404);
+    }
+    let left = format!("attachments WHERE id = '{unused}'");
+    assert_eq!(count(app.db(), &left).await, 1);
+    assert_eq!(delete(&by.full, unused).await, 204);
+    // An administrator of a project also deletes what others left there.
+    let theirs = file(&bob, "DOC").await;
+    let path = format!("/attachments/{theirs}");
+    assert_eq!(by.get(&app, &path).await, [404; 3]);
+    assert_eq!(delete(&by.plain, theirs).await, 204);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn how_many_files_there_are_leaves_out_spaces(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    create_project(&app, &root, "DOC").await;
+    let space = space_of(&app, &root).await;
+    for (n, home) in [(1, "DOC"), (2, space.as_str()), (3, space.as_str())] {
+        upload_bytes(&app, &root, home, vec![n]).await;
+    }
+    let by = ways(&app, &root).await;
+    for path in ["/admin/pi/find", "/admin/pi/erase"] {
+        for (by, files) in [(&by.plain, 1), (&by.full, 3), (&by.person, 3)] {
+            let body = json!({ "email": "ada@example.com" });
+            let res = done(&app, by, Method::POST, path, body).await;
+            assert_eq!(res.json["attachments_not_searched"], files, "{path}");
+        }
+    }
+}
+
+/// Whoever made the export knows which space it is of, and nobody else, not even
+/// an administrator who is signed on. A token without spaces is not told of it.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn the_export_of_a_space_needs_the_grant(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let (ada, root) = (app.user("ada").await, app.admin("root").await);
+    let space = space_of(&app, &ada).await;
+    let (by, admin) = (ways(&app, &ada).await, ways(&app, &root).await);
+    let own = "/me/space/export";
+    let refused = send(&app, &by.plain, Method::POST, own, Value::Null).await;
+    refused.assert_status(403);
+    let started = done(&app, &by.full, Method::POST, own, Value::Null).await;
+    let job = started.json["job_id"].as_str().unwrap().to_owned();
+
+    let (path, console) = (format!("/jobs/{job}"), format!("/admin/jobs/{job}"));
+    let archive = format!("/exports/{job}/download");
+    let seen = async || {
+        assert_eq!(by.get(&app, &path).await, [404, 200, 200]);
+        for path in [&path, &console] {
+            assert_eq!(admin.get(&app, path).await, [404, 200, 200]);
+            for by in [&admin.full, &admin.person] {
+                let job = json_of(&app, by, path).await;
+                assert_eq!(job["payload"]["scope"], "space");
+                assert!(!job.to_string().contains(&space), "{job}");
+            }
+        }
+        let own = json_of(&app, &by.full, &path).await;
+        assert_eq!(own["payload"]["space_id"], space);
+        for (by, jobs) in [(&admin.plain, 0), (&admin.full, 1), (&admin.person, 1)] {
+            let list = json_of(&app, by, "/admin/jobs?kind=portability.export").await;
+            assert_eq!(list["items"].as_array().unwrap().len(), jobs);
+            assert_eq!(list["total"], jobs);
+            assert!(!list.to_string().contains(&space), "{list}");
+        }
+        assert_eq!(admin.get(&app, &archive).await, [404; 3]);
+    };
+    seen().await;
+    assert_eq!(by.get(&app, &archive).await, [404, 409, 409]);
+    for (by, path) in [
+        (&by.plain, format!("{path}/cancel")),
+        (&admin.plain, format!("{path}/cancel")),
+        (&admin.plain, format!("{console}/cancel")),
+        (&admin.plain, format!("{console}/retry")),
+    ] {
+        let res = send(&app, by, Method::POST, &path, Value::Null).await;
+        res.assert_status(404);
+    }
+    let status = json_of(&app, &by.full, &path).await["status"].clone();
+    assert_eq!(status, "queued");
+    run_jobs(&app).await;
+    seen().await;
+    assert_eq!(by.get(&app, &archive).await, [404, 200, 200]);
+
+    // The log says so to those who may know.
+    let log = async |by: &TestUser| {
+        let list = json_of(&app, by, "/admin/audit?action=export.").await;
+        list["items"].as_array().unwrap().len()
+    };
+    // Asked for once, and downloaded twice.
+    assert_eq!((log(&admin.plain).await, log(&admin.full).await), (0, 3));
+    let settings = json!({ "personal_spaces_enabled": false });
+    let path = "/admin/settings";
+    done(&app, &admin.person, Method::PATCH, path, settings).await;
+    // Whoever has a space keeps the way to what is in it.
+    for by in [&by.full, &by.person] {
+        done(&app, by, Method::POST, own, Value::Null).await;
+    }
+    let refused = send(&app, &by.plain, Method::POST, own, Value::Null).await;
+    refused.assert_status(403);
+    assert_eq!((log(&admin.plain).await, log(&admin.full).await), (0, 5));
+}
+
+/// A backup is imported with its spaces, whoever does it, but only those who may
+/// know of them read whose they are.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn the_plan_of_an_import_says_that_it_leaves_out_spaces(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    let ada = app.user("ada").await;
+    space_of(&app, &ada).await;
+    create_project(&app, &root, "DOC").await;
+    let by = ways(&app, &root).await;
+    let backup = export(&app, &by.person, "/api/v1/admin/export").await;
+    for (by, included) in [(&by.plain, false), (&by.full, true)] {
+        let list = json_of(&app, by, "/admin/jobs?kind=portability.export").await;
+        let counts = &list["items"][0]["result"]["counts"];
+        assert_eq!(counts["projects"], 1, "{list}");
+        assert_eq!(counts["sealed_spaces"].is_number(), included, "{list}");
+    }
+    // The space is here already, which is a warning.
+    let import = "/api/v1/admin/import";
+    let plan = upload(&app, &by.plain, import, backup).await;
+    plan.assert_status(201);
+    let about = |text: &str| text.contains("space_") || text.contains("the personal space");
+    let path = format!("/imports/{}", id(&plan.json));
+    let again = json_of(&app, &by.plain, &path).await;
+    for plan in [&plan.json, &again] {
+        assert_eq!(plan["personal_spaces_included"], false);
+        assert_eq!(plan["spaces"], json!([]));
+        assert!(!about(&plan.to_string()), "{plan}");
+        assert!(plan["counts"].get("sealed_spaces").is_none(), "{plan}");
+    }
+    let all = json_of(&app, &by.full, &path).await;
+    assert_eq!(all["personal_spaces_included"], true);
+    assert_eq!(all["spaces"][0]["owner"], "ada");
+    assert!(about(&all["warnings"].to_string()), "{all}");
+
+    let options = json!({ "project_key": "NEW" });
+    let path = format!("{path}/apply");
+    let started = send(&app, &by.plain, Method::POST, &path, options).await;
+    started.assert_status(202);
+    run_jobs(&app).await;
+    let path = format!("/jobs/{}", started.json["job_id"].as_str().unwrap());
+    let result = json_of(&app, &by.plain, &path).await["result"].clone();
+    assert_eq!(result["personal_spaces_included"], false);
+    assert!(result.get("spaces").is_none() && !about(&result.to_string()));
+    let result = json_of(&app, &by.full, &path).await["result"].clone();
+    assert_eq!(result["spaces"], 0);
+    assert!(about(&result.to_string()), "{result}");
+    let log = "/admin/audit?action=import.apply";
+    let seen = json_of(&app, &by.plain, log).await["items"][0]["data"].clone();
+    assert!(!seen.to_string().contains("space"), "{seen}");
+    let seen = json_of(&app, &by.full, log).await["items"][0]["data"].clone();
+    assert_eq!(seen["in_personal_spaces"], json!({ "imported": 0 }));
+
+    // The archive of one space is not for such a token at all.
+    let own = export(&app, &ada, "/api/v1/me/space/export").await;
+    let import = "/api/v1/projects/import";
+    let refused = upload(&app, &by.plain, import, own.clone()).await;
+    refused.assert_status(403);
+    let taken = upload(&app, &by.full, import, own).await;
+    taken.assert_status(201);
+    let path = format!("/imports/{}", id(&taken.json));
+    assert_eq!(by.get(&app, &path).await, [403, 200, 200]);
+    for (by, uploads) in [(&by.plain, 1), (&by.full, 2)] {
+        let log = json_of(&app, by, "/admin/audit?action=import.upload").await;
+        assert_eq!(log["items"].as_array().unwrap().len(), uploads);
+    }
+}

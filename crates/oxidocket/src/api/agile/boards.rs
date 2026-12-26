@@ -24,6 +24,7 @@ use crate::{
     },
     api::{
         body::{JsonBody, QueryParams},
+        conditional::not_modified,
         pagination::PageParams,
     },
     auth::{AuthUser, authz::ProjectRole},
@@ -275,19 +276,6 @@ struct ViewQuery {
     sprint: Option<Uuid>,
     /// Most cards per column, 1-1000 (default 200). Counts are always totals.
     limit: Option<i64>,
-}
-
-/// `If-None-Match` matches `etag`.
-fn not_modified(headers: &HeaderMap, etag: &str) -> bool {
-    headers
-        .get(header::IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| {
-            v.split(',').any(|t| {
-                t.trim() == "*"
-                    || t.trim().trim_start_matches("W/") == etag.trim_start_matches("W/")
-            })
-        })
 }
 
 /// The board in one round trip: columns → lanes → cards, true counts and

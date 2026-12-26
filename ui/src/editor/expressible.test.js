@@ -362,6 +362,8 @@ it.each([
   ['a list in an item that starts at 2', () => [node('bullet_list', item(p('a'), rich.view.state.schema.nodes.ordered_list.create({ order: 2 }, item(p('b')))))]],
   ['a table after a list in an item', () => [node('bullet_list', item(p('a'), node('bullet_list', item(p('b'))), node('table', node('table_header_row', node('table_header', p('1'))), node('table_row', node('table_cell', p('2'))))))]],
   ['a table after a list in a tight item', () => [node('bullet_list', tight(p('a'), node('bullet_list', tight(p('b'))), node('table', node('table_header_row', node('table_header', p('1'))), node('table_row', node('table_cell', p('2'))))))]],
+  ['a table after a quote in a tight item', () => [node('bullet_list', tight(p('a'), node('blockquote', p('b')), node('table', node('table_header_row', node('table_header', p('1'))), node('table_row', node('table_cell', p('2'))))))]],
+  ['a paragraph after a quote in a tight item', () => [node('bullet_list', tight(p('a'), node('blockquote', p('b')), p('c')))]],
   ['a heading after HTML in an item', () => [node('bullet_list', item(p(['<b>', 'raw_html']), node('heading', 'h')))]],
   ['nested bullets with nothing in them', () => [node('bullet_list', item(p(), node('bullet_list', item(p(), node('bullet_list', item(p())))))), p('x')]],
   ['nested bullets with nothing in the first', () => [node('bullet_list', item(p(), node('bullet_list', item(p(), node('bullet_list', item(p()))), item(p('b')))))]],

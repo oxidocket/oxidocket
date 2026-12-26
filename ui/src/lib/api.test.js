@@ -377,6 +377,20 @@ describe('upload', () => {
     expect(progress).toEqual([0.25]);
   });
 
+  it('sends a file with headers of its own, and nothing once it is canceled', async () => {
+    const { FakeXhr, sent } = fakeXhr();
+    vi.stubGlobal('XMLHttpRequest', FakeXhr);
+    const file = new Blob(['x']);
+    const done = api.upload('/projects/OXI/attachments', file, { headers: { 'Content-Disposition': 'attachment' } });
+    await settle();
+    expect(sent[0].body).toBe(file);
+    expect(sent[0].headers).toMatchObject({ 'Content-Disposition': 'attachment', 'X-Requested-With': 'oxidocket' });
+    sent[0].respond(201, {});
+    await done;
+    await expect(api.upload('/x', file, { signal: AbortSignal.abort() })).rejects.toThrow('canceled');
+    expect(sent).toHaveLength(1);
+  });
+
   it('maps refusals to ApiError like other requests (field errors, 401)', async () => {
     const { FakeXhr, sent } = fakeXhr();
     vi.stubGlobal('XMLHttpRequest', FakeXhr);

@@ -105,6 +105,10 @@ class SpaceMeta {
   get isAdmin() {
     return this.space?.my_role === 'admin';
   }
+  /** Its owner has settings, and still an export while spaces are switched off. */
+  get hasSettings() {
+    return this.isAdmin || (isMine(this.space) && this.space.read_only === 'switched_off');
+  }
   get canContribute() {
     return !!this.space && !this.space.read_only && ['member', 'admin'].includes(this.space.my_role);
   }

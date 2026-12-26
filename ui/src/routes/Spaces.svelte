@@ -9,6 +9,7 @@
   import Icon from '../components/Icon.svelte';
   import Skeleton from '../components/Skeleton.svelte';
   import { api } from '../lib/api.js';
+  import { withMore } from '../lib/lists.js';
   import { basePath, pagesHref } from '../lib/pages/paths.js';
   import { confirmAction } from '../state/confirm.svelte.js';
   import { instance } from '../state/instance.svelte.js';
@@ -36,7 +37,7 @@
       const page = await api.get(`/spaces?limit=50${q ? `&q=${encodeURIComponent(q)}` : ''}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`);
       if (turn !== asked) return;
       const items = (page.items ?? page).filter((s) => !s.shared_with_me && !s.access_expires_at);
-      found = { q, items: cursor ? [...found.items, ...items] : items, next: page.next_cursor ?? null, status: 'ready' };
+      found = { q, items: cursor ? withMore(found.items, items) : items, next: page.next_cursor ?? null, status: 'ready' };
     } catch (e) {
       if (turn !== asked) return;
       if (cursor) failToast('The other spaces didn’t load', e);
@@ -95,7 +96,7 @@
           <h2 id="mine-h"><a href={basePath({ space: mine.name })}>My space</a></h2>
           <p><Icon name={mine.visibility === 'internal' ? 'users' : 'lock'} size={14} />{!on ? 'Personal spaces are switched off here: you can only read it.' : mine.visibility === 'internal' ? 'Everyone signed on can read it' : 'Only you and people you choose can read it'}</p>
         </div>
-        {#if on}<Button href={pagesHref({ space: mine.name }, { view: 'settings' })}>Share</Button>{/if}
+        <Button href={pagesHref({ space: mine.name }, { view: 'settings' })}>{on ? 'Share' : 'Export'}</Button>
         <Button variant="primary" href={basePath({ space: mine.name })}>Open</Button>
       </section>
     {:else if on}

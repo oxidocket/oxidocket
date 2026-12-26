@@ -291,7 +291,8 @@ async fn notifications_about_spaces_need_the_grant(pool: PgPool) {
         for stream in &mut streams {
             let (kind, event) = stream.next().await;
             let about = ["space_id", "page_id"].map(|k| event["data"][k].is_string());
-            let got = format!("{kind} {about:?} {}", event["data"]["unread"]);
+            assert!(event["data"].get("unread").is_none(), "{event}");
+            let got = format!("{kind} {about:?}");
             assert_eq!(got, expected);
         }
     };
@@ -299,27 +300,24 @@ async fn notifications_about_spaces_need_the_grant(pool: PgPool) {
     let space = text(&w.spaces[0], "id");
     let path = format!("/admin/spaces/{space}/access");
     made(&app, &root, &path, json!({ "reason": "ticket 7" })).await;
-    heard("notification.created [true, false] 3").await;
+    heard("notification.created [true, false]").await;
     let den = json!({ "name": "den" });
     send(&app, &ada, Method::PATCH, "/me/space", den)
         .await
         .assert_status(200);
-    heard("space.updated [true, false] null").await;
+    heard("space.updated [true, false]").await;
     let path = format!("/projects/{}/pages", text(&w.spaces[1], "id"));
     let body = json!({ "title": "More", "body": "@ada" });
     made(&app, &w.bob, &path, body).await;
     run_jobs(&app).await;
-    heard("notification.created [false, true] 4").await;
+    heard("notification.created [false, true]").await;
     // Then in the project: all that the limited token hears of.
     let body = json!({ "title": "News", "body": "@ada" });
     made(&app, &w.bob, "/projects/DOC/pages", body).await;
     run_jobs(&app).await;
-    heard("notification.created [false, true] 5").await;
+    heard("notification.created [false, true]").await;
     let (kind, event) = limited.next().await;
-    assert_eq!(
-        (kind.as_str(), &event["data"]["unread"]),
-        ("notification.created", &json!(1))
-    );
+    assert_eq!(kind, "notification.created", "{event}");
     assert_eq!((unread(&full).await, unread(&plain).await), (5, 1));
 
     // One of each kind, read by the owner: the token hears of what it knows.
@@ -345,7 +343,7 @@ async fn notifications_about_spaces_need_the_grant(pool: PgPool) {
     assert_eq!(res.json, json!({ "marked": 1, "unread": 3 }));
     let (kind, event) = limited.next().await;
     assert_eq!(kind, "notifications.read");
-    assert_eq!(event["data"], json!({ "ids": news, "unread": 0 }));
+    assert_eq!(event["data"], json!({ "ids": news }));
 
     // All of them, as far as it knows.
     let res = post(&app, &plain, "/notifications/read", json!({ "all": true })).await;
@@ -754,6 +752,7 @@ async fn an_address_in_a_personal_space_is_not_shown_but_erased(pool: PgPool) {
     };
     let answer = |exact: i64, aliases: i64, kept: i64, counted: bool| {
         json!({ "kind": "email", "erased": exact + aliases, "exact": exact, "aliases": aliases,
+            "attachments_not_searched": 0,
             "aliases_kept": kept, "invitations": 0, "personal_spaces_erased": true,
             "personal_spaces_counted": counted })
     };
@@ -825,10 +824,13 @@ const WITHOUT_SPACES: &str = "
     uploadJiraImport uploadProjectImport";
 
 /// Those that can reach a space by something else than its address: each has a
-/// test above (`createMySpace` and `updateMySpace` for the owner's own).
-const ABOUT_SPACES: [&str; 6] = [
+/// test above (`createMySpace` and `updateMySpace` for the owner's own), or in
+/// `token_reach_files.rs`.
+const ABOUT_SPACES: [&str; 8] = [
     "createMySpace",
+    "deleteAttachment",
     "erasePersonalInformation",
+    "exportMySpace",
     "findPersonalInformation",
     "markNotificationsRead",
     "recordRecentIssue",
@@ -1012,10 +1014,10 @@ async fn no_operation_forgets_the_reach(pool: PgPool) {
     }
 }
 
-/// One entry stands for many mentions by one person, also of several projects:
-/// for a token it neither lists nor counts those in spaces.
+/// Many mentions by one person share an entry, one for each project: for a token
+/// there is none about a space, and those of projects are as they were.
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
-async fn an_entry_for_many_mentions_leaves_out_spaces(pool: PgPool) {
+async fn shared_entries_about_spaces_need_the_grant(pool: PgPool) {
     use oxidocket::notifications::MAX_UNREAD;
     let app = TestApp::new(pool);
     let w = world(&app).await;
@@ -1031,32 +1033,27 @@ async fn an_entry_for_many_mentions_leaves_out_spaces(pool: PgPool) {
         mention("DOC").await;
     }
     let space = text(&w.spaces[1], "id");
-    for project in [space, "DOC", space, "DOC"] {
+    for project in [space, "DOC", space, "DOC", space] {
         mention(project).await;
     }
-    let first = async |by: &TestUser| {
-        let inbox = get(&app, by, "/notifications").await.json;
-        inbox["items"][0].clone()
+    let inbox = async |by: &TestUser| -> Vec<Value> {
+        let res = get(&app, by, "/notifications?limit=100").await;
+        res.json["items"].as_array().unwrap().clone()
     };
-    let more = |entry: &Value| {
-        let pages = entry["more_pages"].as_array().unwrap();
-        let in_space = pages.iter().filter(|p| p["project"]["id"] == space).count();
-        (
-            entry["more_pages_count"].as_i64().unwrap(),
-            pages.len(),
-            in_space,
-        )
+    let is_shared = |entry: &Value| entry["more_pages_count"].as_i64().unwrap() > 0;
+    let all = inbox(&full).await;
+    let shared: Vec<Value> = all.iter().filter(|e| is_shared(e)).cloned().collect();
+    assert_eq!(shared.len(), 2, "one for each project: {shared:?}");
+    let spaced = |e: &Value| {
+        let e = e.to_string();
+        w.spaces.iter().any(|s| e.contains(text(s, "id")))
     };
-    let all = first(&full).await;
-    let (count, listed, in_space) = more(&all);
-    assert!(in_space >= 2, "{all}");
-    let limited = first(&plain).await;
-    assert_eq!(
-        limited["page"]["id"], all["page"]["id"],
-        "the newest is in DOC"
-    );
-    let in_space = i64::try_from(in_space).unwrap();
-    let left = usize::try_from(count - in_space).unwrap();
-    assert_eq!(more(&limited), (count - in_space, left, 0));
-    assert_eq!(listed, usize::try_from(count).unwrap());
+    assert_eq!(shared.iter().filter(|e| spaced(e)).count(), 1);
+    let limited = inbox(&plain).await;
+    assert!(!limited.iter().any(spaced));
+    let expected: Vec<Value> = all.into_iter().filter(|e| !spaced(e)).collect();
+    let ids = |list: &[Value]| list.iter().map(|e| e["id"].clone()).collect::<Vec<_>>();
+    assert_eq!(ids(&limited), ids(&expected));
+    let one = |list: &[Value]| list.iter().find(|e| is_shared(e)).cloned();
+    assert_eq!(one(&limited), one(&expected));
 }

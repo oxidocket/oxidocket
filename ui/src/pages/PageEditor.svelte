@@ -11,12 +11,16 @@
   import Kbd from '../components/Kbd.svelte';
   import PausedNote from '../components/PausedNote.svelte';
   import RichEditor from '../editor/RichEditor.svelte';
+  import HeldSave from '../uploads/HeldSave.svelte';
   import { api } from '../lib/api.js';
+  import { movedFiles, replaceIds } from '../lib/attachments.js';
   import { STILL_UNSAVED } from '../lib/drafts.js';
   import { clearPageDraft, loadPageDraft, newPageKey, savePageDraft } from '../lib/pages/drafts.js';
   import { baseFrom, changedFields, clashes, rebase, savePage } from '../lib/pages/edit.js';
   import { pagesHref, shortIdIn } from '../lib/pages/paths.js';
   import { goToPlace } from '../lib/pages/place.js';
+  import { cover } from '../lib/reveal.js';
+  import { succeed, typeInto } from '../lib/typeInto.js';
   import { confirmAction } from '../state/confirm.svelte.js';
   import { writesPaused } from '../state/instance.svelte.js';
   import { errorText, failToast } from '../state/issues.svelte.js';
@@ -69,6 +73,16 @@
   $effect(() => {
     if (theirs && !updating && !changed(baseFrom(theirs), draft)) base = baseFrom(theirs);
   });
+  // Moved to another project: its files have other ids there, and nothing else is new in the text.
+  $effect(() => {
+    const ids = theirs && movedFiles(base.body, theirs.body);
+    if (!ids) return;
+    untrack(() => {
+      editor?.moveFiles(ids);
+      base = { ...base, body: theirs.body };
+      body = replaceIds(body, ids);
+    });
+  });
   const place = $derived(atTop ? null : (parent ?? (after?.parent_id ? home.store.tree.byId.get(after.parent_id) : null)));
 
   const changed = (from, to) => Object.keys(changedFields(from, to)).length > 0;
@@ -92,7 +106,7 @@
   let gone = false;
   onDestroy(() => (gone = true));
   // Only known on the way out: a word may still be on its way from the editor.
-  const unsaved = () => !discarded && changed(base, settle());
+  const unsaved = () => !discarded && (changed(base, settle()) || !!editor?.isWaiting());
   $effect(() => guardUnsaved(page ? 'Your changes to this page are not saved yet.' : 'This page is not saved yet.', unsaved));
 
   onMount(() => {
@@ -118,7 +132,10 @@
       const block = goToPlace(surface ?? writing?.querySelector('.markdown'), at);
       if (surface && block) {
         surface.focus({ preventScroll: true });
-        getSelection()?.collapse(block, 0);
+        // The bars may cover where that paragraph starts: then the next one.
+        const covered = writing.querySelector('.editor > .bar').getBoundingClientRect().bottom;
+        const seen = [...surface.children].slice([...surface.children].indexOf(block)).find((b) => b.getBoundingClientRect().top >= covered);
+        getSelection()?.collapse(seen ?? block, 0);
         goToPlace(surface, at);
         return stop();
       }
@@ -137,6 +154,10 @@
     return stop;
   }
 
+  // Our bar and the toolbar stay over the text, with a little air below them.
+  let barHeight = $state(0);
+  $effect(() => cover(barHeight + (editor?.barHeight() ?? 0) + 8));
+
   // The title grows with its text.
   $effect(() => {
     void title;
@@ -152,10 +173,20 @@
     navigate(href, { replace: true, force: true, backIf: same });
   };
 
+  // A title that was thrown away, or that someone else wrote: undo must not
+  // mix it with the one before, and only a new field forgets that.
+  let titles = $state(0);
+  /** @type {((field: HTMLTextAreaElement) => void) | null} */
+  let takeOver = null;
+  function retitle(next) {
+    takeOver = succeed(titleField, next);
+    title = next;
+    titles++;
+  }
   /** Go on from another version; a title is not trimmed under the caret. */
   function goOn(next, typed) {
     base = next.base;
-    title = next.draft.title === typed.title.trim() ? typed.title : next.draft.title;
+    if (next.draft.title !== typed.title.trim()) retitle(next.draft.title);
     ({ body } = next.draft);
     keep();
   }
@@ -170,7 +201,7 @@
     }
     const typed = settle();
     const from = { ...sent, title: sent.title.trim(), version: now.version };
-    const more = changed(from, typed);
+    const more = changed(from, typed) || !!editor?.isWaiting();
     goOn(rebase(from, typed, now), typed);
     restored = false;
     if (!more) {
@@ -184,11 +215,14 @@
 
   async function save() {
     if (saving || writesPaused()) return;
-    const now = settle();
-    if (!now.title.trim()) {
+    if (!settle().title.trim()) {
       titleError = 'Give the page a title.';
       return void titleField?.focus();
     }
+    // Files on their way: the editor says so, and lets people decide.
+    if (editor && !(await editor.ready())) return;
+    if (saving || gone) return;
+    const now = settle();
     updating = true;
     const name = page?.title;
     try {
@@ -255,7 +289,6 @@
   $effect(() => {
     if (untrack(() => page)) return;
     return takeAnswers(outgoing, (next, sent) => {
-      settle();
       clearPageDraft(key);
       key = next.short_id;
       created = next;
@@ -264,7 +297,8 @@
   });
 
   async function cancel() {
-    if (changed(base, settle()) && !(await askDiscard({ title: page ? undefined : 'Discard this page?', sent: saving }))) return void editor?.focus();
+    const files = editor?.missing() ?? [];
+    if ((changed(base, settle()) || files.length) && !(await askDiscard({ title: page ? undefined : 'Discard this page?', sent: saving, files }))) return void editor?.focus();
     discarded = true;
     clearPageDraft(key);
     leave(page ? page.path : place ? backTo(place) : pagesHref(home.base));
@@ -272,11 +306,14 @@
   const backTo = (node) => `/p/${node.short_id}`;
 
   async function startOver() {
-    const yes = await confirmAction({ title: 'Discard your draft?', body: 'What you wrote will be gone.', confirmLabel: 'Discard', cancelLabel: 'Keep it', danger: true });
+    // The button is gone when the dialog closes, unless the draft is kept.
+    const returnFocus = () => (restored ? null : writing?.querySelector('.rich:not([hidden]) .ProseMirror, textarea'));
+    const yes = await confirmAction({ title: 'Discard your draft?', body: 'What you wrote will be gone.', confirmLabel: 'Discard', cancelLabel: 'Keep it', danger: true, returnFocus });
     if (!yes) return;
-    settle();
     base = page ? baseFrom(page) : EMPTY;
-    ({ title, body } = base);
+    retitle(base.title);
+    ({ body } = base);
+    editor?.startFrom(body);
     restored = false;
     editor?.focus();
   }
@@ -296,8 +333,16 @@
       save();
     } else if (e.key === 'Escape' && !e.target.closest?.('[role="menu"], [popover]')) {
       e.preventDefault();
-      cancel();
+      if (editor?.held()) editor.held().stay();
+      else cancel();
     }
+  }
+  /** A title is one line, and what is pasted can be undone. */
+  function onTitlePaste(e) {
+    const text = e.clipboardData.getData('text/plain');
+    if (!/[\r\n]/.test(text)) return;
+    e.preventDefault();
+    typeInto(titleField, text.trim().replace(/[\r\n]+/g, ' '));
   }
   function onTitleKey(e) {
     // A title is one line; Enter goes on to the text.
@@ -315,8 +360,8 @@
 </script>
 
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions (Cmd+Enter and Esc work in the whole form) -->
-<form class="editing" aria-label={page ? 'Edit page' : 'New page'} onsubmit={(e) => (e.preventDefault(), save())} onkeydown={onKey}>
-  <div class="bar">
+<form class="editing" aria-label={page ? 'Edit page' : 'New page'} onsubmit={(e) => (e.preventDefault(), save())} onkeydown={onKey} style:--bar="{barHeight - 1}px">
+  <div class="bar stays" bind:offsetHeight={barHeight}>
     <h1 class="what" tabindex="-1">{page ? 'Editing' : 'New page'}</h1>
     {#if !page && (parent || after)}
       <p class="place">
@@ -328,6 +373,7 @@
     {#if writesPaused()}<PausedNote />{:else}<span class="keys"><Kbd keys="mod+enter" subtle /> to {page ? 'save' : 'create'}</span>{/if}
     <Button variant="ghost" onclick={cancel}>Cancel</Button>
     <Button type="submit" variant="primary" loading={saving} disabled={writesPaused()}>{page ? 'Save' : 'Create'}</Button>
+    <HeldSave held={editor?.held() ?? null} />
   </div>
 
   {#if both.length}
@@ -339,6 +385,7 @@
     <p class="restored" role="status"><Icon name="refresh" size={14} />Restored your unsaved draft. <Button size="sm" variant="ghost" onclick={startOver}>Discard it</Button></p>
   {/if}
 
+  {#key titles}
   <textarea
     class="title"
     rows="1"
@@ -349,13 +396,16 @@
     aria-invalid={titleError ? 'true' : undefined}
     aria-describedby={titleError ? 'page-title-error' : undefined}
     bind:this={titleField}
+    {@attach (node) => (takeOver?.(node), void (takeOver = null))}
     bind:value={() => title, (v) => ((title = v.replace(/[\r\n]+/g, ' ')), (titleError = ''), keep())}
     onkeydown={onTitleKey}
+    onpaste={onTitlePaste}
   ></textarea>
+  {/key}
   {#if titleError}<p class="error" id="page-title-error" role="alert">{titleError}</p>{/if}
 
   <div class="page-text writing" bind:this={writing}>
-    <RichEditor bind:this={editor} bind:value={body} ondraft={keep} label="Text of the page" placeholder="Write something…" project={home.project} minRows={14} hideActions {saving} onsave={save} oncancel={cancel} />
+    <RichEditor bind:this={editor} bind:value={body} ondraft={keep} label="Text of the page" placeholder="Write something…" project={home.project} minRows={14} saveLabel={page ? 'Save' : 'Create'} hideActions {saving} onsave={save} oncancel={cancel} />
   </div>
 </form>
 
@@ -373,6 +423,13 @@
     margin: calc(-1 * var(--space-3)) 0 var(--space-1);
     padding: var(--space-3) 0;
     background: var(--bg);
+  }
+  /* A save that waits says why in a line of its own. */
+  .bar:has(> :global(.hold)) {
+    flex-wrap: wrap;
+  }
+  .bar :global(.hold) {
+    scroll-margin-top: calc(-1 * var(--covered, 0px));
   }
   .what {
     font-family: var(--font-sans);
@@ -460,8 +517,11 @@
   }
   .writing :global(.editor > .bar) {
     position: sticky;
-    top: calc(var(--topbar-height) + 58px);
+    top: calc(var(--topbar-height) + var(--bar));
     z-index: 2;
+  }
+  .writing :global(:is(h1, h2, h3, h4, h5, h6)) {
+    scroll-margin-top: 0;
   }
   /* Each paragraph runs in its own direction, as when it is read. */
   .writing :global(.ProseMirror > *) {
@@ -491,6 +551,10 @@
       display: none;
     }
     /* From edge to edge: the text keeps its place here, too. */
+    .bar {
+      margin-inline: calc(-1 * var(--space-4));
+      padding-inline: var(--space-4);
+    }
     .writing {
       margin-inline: calc(-1 * var(--space-4));
     }

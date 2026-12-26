@@ -869,7 +869,8 @@ async fn every_result_is_marked_and_hides_nothing(pool: PgPool) {
     }
     let r = call(&app, &k, "get_page", json!({ "page": id(&p) })).await;
     let page = &r.ok()["page"];
-    assert_eq!(page["title"], "Zqx[U+202E]plan");
+    // (A title loses them when it is saved.)
+    assert_eq!(page["title"], "Zqxplan");
     assert_eq!(
         page["body"],
         "zqxtext[U+E0041 and 1 more hidden character] 👩\u{200D}💻"

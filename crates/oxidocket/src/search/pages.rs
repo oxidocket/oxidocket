@@ -182,7 +182,7 @@ fn visible(sql: &mut Sql, scope: &Scope) -> String {
 
 /// Long enough to search for.
 fn is_text(q: &str) -> bool {
-    q.chars().count() >= MIN_TEXT_LEN || words::has_dense(q)
+    q.chars().count() >= MIN_TEXT_LEN || words::short_word(q)
 }
 
 /// The query as it is searched for, or a 422 on `q` that says what is wrong.

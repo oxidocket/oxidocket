@@ -1,12 +1,13 @@
 // @vitest-environment jsdom
 // SPDX-License-Identifier: MPL-2.0
 
-import { flushSync, mount, unmount } from 'svelte';
+import { flushSync, mount, tick, unmount } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import vectors from '../../../crates/oxidocket/tests/fixtures/markdown_blocks.json';
 import RichEditor from './RichEditor.svelte';
 import { rememberMode } from './mode.js';
 import { fakeLayout } from './testing.js';
+import { api } from '../lib/api.js';
 
 vi.mock(import('../lib/api.js'), async (original) => {
   const actual = await original();
@@ -104,6 +105,84 @@ describe('RichEditor', () => {
     expect(oncancel).toHaveBeenCalledOnce();
   });
 
+  it('a link in it opens with ⌘/Ctrl, or from its menu, in another tab', async () => {
+    const open = vi.fn();
+    vi.stubGlobal('open', open);
+    show('[the guide](/p/k7m2qx9a)');
+    await ready();
+    mounted.app.focus();
+    flushSync();
+    document.querySelector('.editor [aria-label^="Link"]').click();
+    flushSync();
+    document.querySelector('[role=dialog] [aria-label="Open in a new tab"]').click();
+    expect(open.mock.calls).toEqual([[`${location.origin}/p/k7m2qx9a`, '_blank', 'noopener,noreferrer']]);
+  });
+
+  describe('what stands at a place in the text follows it', () => {
+    /** Everything in the text is now `top` pixels down. */
+    const moveTo = (top) => {
+      const rect = () => new DOMRect(0, top, 100, 20);
+      for (const el of document.querySelectorAll('.md-file, .ProseMirror p')) el.getBoundingClientRect = rect;
+      vi.spyOn(Range.prototype, 'getClientRects').mockImplementation(() => [rect()]);
+    };
+    const topOf = (selector) => parseFloat(document.querySelector(selector).style.top);
+    beforeEach(() => vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(() => new DOMRect(0, 0, 800, 600)));
+    afterEach(() => vi.restoreAllMocks());
+
+    it.each(['scroll', 'load'])('the controls of a file, on %s', async (type) => {
+      show('::file[r.pdf]{ref=0197f0a2-0000-4abc-8def-000000000001}');
+      const text = await ready();
+      // The bar of the editor ends where the text starts.
+      document.querySelector('.editor [role=toolbar]').parentElement.getBoundingClientRect = () => new DOMRect(0, 0, 800, 0);
+      moveTo(300);
+      mounted.app.focus();
+      await vi.waitFor(() => expect(document.querySelector('.block-bar')).not.toBeNull());
+      const before = topOf('.block-bar');
+      moveTo(200);
+      (type === 'load' ? text.querySelector('.md-file') : document.querySelector('.rich')).dispatchEvent(new Event(type));
+      flushSync();
+      expect(topOf('.block-bar')).toBe(before - 100);
+    });
+
+    it('the suggestions, also while a word is composed: a phone composes every word', async () => {
+      show('Hi', { project: 'OXI' });
+      const text = await ready();
+      mounted.app.focus();
+      text.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+      mounted.app.insertText(' @gr');
+      await vi.waitFor(() => expect(document.querySelector('.suggest')).not.toBeNull());
+      text.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
+      await pause(50);
+    });
+
+    it('the page scrolls until the suggestions show', async () => {
+      vi.stubGlobal('scrollBy', vi.fn());
+      vi.stubGlobal('innerHeight', 604);
+      show('Hi', { project: 'OXI' });
+      await ready();
+      moveTo(300);
+      mounted.app.focus();
+      mounted.app.insertText(' @gr');
+      // The list ends at 600, and has a little air below it.
+      await vi.waitFor(() => expect(scrollBy).toHaveBeenLastCalledWith({ top: 4, behavior: 'instant' }));
+    });
+
+    it('the suggestions, on scroll', async () => {
+      show('Hi', { project: 'OXI' });
+      await ready();
+      moveTo(300);
+      mounted.app.focus();
+      mounted.app.insertText(' @gr');
+      await vi.waitFor(() => expect(document.querySelector('.suggest')).not.toBeNull());
+      const place = () => /top: ([\d.]+)px/.exec(document.querySelector('.suggest').getAttribute('style'))[1];
+      const before = Number(place());
+      moveTo(200);
+      document.querySelector('.rich').dispatchEvent(new Event('scroll'));
+      flushSync();
+      expect(Number(place())).toBe(before - 100);
+    });
+  });
+
   it('takes a new value from outside, and does not write it back', async () => {
     const at = show('One');
     await ready();
@@ -147,6 +226,226 @@ describe('RichEditor', () => {
     expect(at.value).toBe('a\r\nbc');
   });
 
+  it('keeps the caret in what stays of the text', async () => {
+    const at = show('secret more');
+    const text = await ready();
+    text.focus();
+    const range = document.createRange();
+    range.setStart(text.querySelector('p').firstChild, 9);
+    getSelection().removeAllRanges();
+    getSelection().addRange(range);
+    document.dispatchEvent(new Event('selectionchange'));
+    at.set('more');
+    at.app.insertText?.('');
+    expect([getSelection().anchorNode.textContent, getSelection().anchorOffset]).toEqual(['more', 2]);
+  });
+  it('keeps the focus for another text from outside, as after a comment was sent', async () => {
+    const at = show('A comment');
+    const text = await ready();
+    text.focus();
+    expect(document.activeElement).toBe(text);
+    at.set('');
+    expect(document.activeElement).toBe(text);
+    expect(at.value).toBe('');
+  });
+  describe('the Markdown field', () => {
+    /** As a browser: what `insertText` does can be undone, and a value from outside forgets that. */
+    let undoable;
+    let area;
+    beforeEach(() => {
+      rememberMode('source');
+      undoable = [];
+      document.execCommand = vi.fn((_, __, text) => {
+        undoable.push([area.value.slice(area.selectionStart, area.selectionEnd), text]);
+        area.setRangeText(text, area.selectionStart, area.selectionEnd, 'end');
+        area.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText' }));
+        return true;
+      });
+    });
+    afterEach(() => void delete document.execCommand);
+    const open = (value, more) => {
+      const at = show(value, more);
+      area = document.querySelector('textarea');
+      const set = vi.fn();
+      const { get, set: real } = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value');
+      Object.defineProperty(area, 'value', { get, set: (v) => (set(v), real.call(area, v)), configurable: true });
+      return { at, set };
+    };
+    const typed = (text) => {
+      area.setRangeText(text, area.selectionStart, area.selectionEnd, 'end');
+      area.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText' }));
+      flushSync();
+    };
+    const option = () => vi.waitFor(() => (flushSync(), document.querySelector('[role=option]') ?? Promise.reject(new Error('no list'))));
+
+    it('puts in who was picked so that it can be undone', async () => {
+      const { at, set } = open('', { project: 'OXI' });
+      area.focus();
+      typed('hi  now');
+      area.setSelectionRange(3, 3);
+      typed('@gr');
+      await option();
+      press(area, 'Enter');
+      flushSync();
+      await pause(200);
+      expect(at.value).toBe('hi @grace now');
+      expect(undoable).toEqual([['@gr', '@grace']]);
+      expect(set).not.toHaveBeenCalled();
+      // The pick is no reason to suggest it again.
+      expect(document.querySelector('[role=option]')).toBeNull();
+    });
+    /** Another field: the browser knows nothing of the old text. The caret stays in what is still there. */
+    const isNew = (value, caret) => {
+      const now = document.querySelector('textarea');
+      expect(undoable).toEqual([]);
+      expect(now).not.toBe(area);
+      expect([now.value, now.selectionStart]).toEqual([value, caret]);
+      expect(document.activeElement).toBe(now);
+    };
+    it('begins again for a text from outside, with the caret where it was', async () => {
+      const { at } = open('secret more');
+      area.focus();
+      area.setSelectionRange(9, 9);
+      at.set('more');
+      await tick();
+      isNew('more', 2);
+    });
+    it('begins again when a comment was sent and its text is gone already', async () => {
+      const { at } = open('secret');
+      area.focus();
+      area.select();
+      typed('');
+      at.app.goOn('');
+      await tick();
+      flushSync();
+      isNew('', 0);
+    });
+    it('begins again when someone starts over', async () => {
+      const { at } = open('A draft of mine');
+      area.focus();
+      at.app.startFrom('A text');
+      at.app.focus();
+      await tick();
+      await tick();
+      flushSync();
+      isNew('A text', 6);
+    });
+    it('begins again for a text too long to be typed, with the caret after it', async () => {
+      const { at } = open('ab');
+      area.focus();
+      area.setSelectionRange(1, 1);
+      const long = 'x\n'.repeat(600);
+      at.app.insertText(long);
+      await tick();
+      isNew(`a${long}b`, long.length + 1);
+      expect(at.value).toBe(`a${long}b`);
+    });
+    it('takes the focus into the new field, not into the one that goes', async () => {
+      const { at } = open('A draft of mine');
+      at.app.startFrom('A text');
+      at.app.focus();
+      await tick();
+      await tick();
+      isNew('A text', 6);
+    });
+    it('keeps the suggestions no higher than what can be seen', async () => {
+      vi.stubGlobal('visualViewport', { offsetTop: 0, height: 200 });
+      open('', { project: 'OXI' });
+      area.focus();
+      typed('@gr');
+      const list = (await option()).closest('.suggest');
+      await vi.waitFor(() => (flushSync(), expect(parseFloat(/max-height: ([\d.]+)px/.exec(list.getAttribute('style'))[1])).toBeLessThan(200)));
+      vi.unstubAllGlobals();
+    });
+    it('waits for no word that was being composed in the old field', async () => {
+      const { at } = open('One');
+      area.focus();
+      area.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+      at.set('Two');
+      await tick();
+      document.querySelector('button[aria-label="Edit as Markdown"]').click();
+      expect((await ready()).textContent).toBe('Two');
+    });
+    it('begins again when what was written is sent: undo does not bring that back', async () => {
+      const { at } = open('A comment');
+      area.focus();
+      at.set('');
+      expect(undoable).toEqual([]);
+      expect(document.querySelector('textarea')).not.toBe(area);
+      await vi.waitFor(() => expect(document.activeElement).toBe(document.querySelector('textarea')));
+    });
+    it('shows the suggestions where the caret is, and follows it', async () => {
+      open('', { project: 'OXI' });
+      area.focus();
+      let top = 300;
+      area.getBoundingClientRect = () => new DOMRect(20, top, 500, 100);
+      typed('@gr');
+      const list = (await option()).closest('.suggest');
+      const spot = () => (flushSync(), /top: ([\d.]+)px/.exec(list.getAttribute('style'))?.[1]);
+      const first = Number(spot());
+      expect(first).toBeGreaterThanOrEqual(300);
+      top = 340;
+      area.dispatchEvent(new Event('scroll'));
+      expect(Number(spot())).toBe(first + 40);
+    });
+    it('is a new field for a text from outside otherwise, with nothing to undo', () => {
+      const { at } = open('One two');
+      at.set('Another');
+      expect(document.querySelector('textarea')).not.toBe(area);
+      expect(document.querySelector('textarea').value).toBe('Another');
+      expect(undoable).toEqual([]);
+    });
+    it('keeps the suggestions for someone who was away for a moment', async () => {
+      open('', { project: 'OXI' });
+      area.focus();
+      area.blur();
+      area.focus();
+      typed('@gr');
+      await pause(200);
+      expect(await option()).not.toBeNull();
+      area.blur();
+      await pause(200);
+      flushSync();
+      expect(document.querySelector('[role=option]')).toBeNull();
+    });
+    it('suggests nothing when the caret comes to a name, or for undo', async () => {
+      open('Ask @gr now @gr', { project: 'OXI' });
+      area.focus();
+      area.setSelectionRange(7, 7);
+      area.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await pause(200);
+      expect(document.querySelector('.suggest')).toBeNull();
+      area.setSelectionRange(6, 6);
+      area.dispatchEvent(new KeyboardEvent('keyup', { key: 'ArrowLeft', bubbles: true }));
+      await pause(200);
+      expect(document.querySelector('.suggest')).toBeNull();
+      area.setSelectionRange(15, 15);
+      area.dispatchEvent(new KeyboardEvent('keyup', { key: 'End', bubbles: true }));
+      await pause(200);
+      expect(document.querySelector('.suggest')).toBeNull();
+      area.setRangeText('', 7, 11, 'end');
+      area.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'historyUndo' }));
+      await pause(250);
+      expect(document.querySelector('.suggest')).toBeNull();
+    });
+  });
+
+  it('suggests nothing in the rich text when the caret comes to a name, or for undo', async () => {
+    show('Ask @gr', { project: 'OXI' });
+    const text = await ready();
+    mounted.app.focus();
+    await pause(200);
+    expect(document.querySelector('.suggest')).toBeNull();
+    mounted.app.insertText('x');
+    await vi.waitFor(() => expect(document.querySelector('.suggest')).not.toBeNull());
+    press(text, 'Escape');
+    mounted.app.insertText(' now');
+    await pause(20);
+    press(text, 'z', { ctrlKey: true });
+    await pause(200);
+    expect(document.querySelector('.suggest')).toBeNull();
+  });
+
   it('suggests people and puts in who was picked', async () => {
     const at = show('', { project: 'ABC', autofocus: true });
     const text = await ready();
@@ -159,6 +458,61 @@ describe('RichEditor', () => {
     press(text, 'Enter');
     at.app.flush();
     expect(at.value).toMatch(/^hi @grace/);
+  });
+
+  describe('links to pages', () => {
+    const page = { id: 'p', short_id: 'k7m2qx9a', title: 'Install guide', project: { name: 'Ops' }, space: null, ancestors: [] };
+    const found = { pages: [{ page, matched: 'title', snippet: null, score: 1 }], issues: [] };
+    const viewed = { items: [], pages: [page], order: ['p'] };
+    const option = () => vi.waitFor(() => (flushSync(), document.querySelector('[role=option]') ?? Promise.reject(new Error('no list'))));
+    beforeEach(() => api.get.mockImplementation(async (path) => (path.startsWith('/references') ? { issues: [], pages: [] } : path.startsWith('/search/recent') ? viewed : path.startsWith('/search') ? found : [])));
+    afterEach(() => api.get.mockImplementation(async () => [{ id: '1', username: 'grace', display_name: 'Grace' }]));
+
+    const fromMenu = () => {
+      [...document.querySelectorAll('.toolbar button')].at(-1).click();
+      flushSync();
+      [...document.querySelectorAll('[role=menuitem]')].find((b) => b.textContent.includes('Link to a page')).click();
+    };
+
+    it('are found after [[, in the editor', async () => {
+      const at = show('', { autofocus: true });
+      const text = await ready();
+      at.app.insertText('See [[inst');
+      expect((await option()).textContent).toContain('Ops');
+      press(text, 'Enter');
+      at.app.flush();
+      expect(at.value.trimEnd()).toBe('See [Install guide](/p/k7m2qx9a)');
+    });
+    it('and in the source, but not in code', async () => {
+      rememberMode('source');
+      const at = show('');
+      const area = document.querySelector('textarea');
+      const type = (text) => ((area.value = text), area.setSelectionRange(text.length, text.length), area.dispatchEvent(new Event('input', { bubbles: true })));
+      type('```sh\nif [[a');
+      await pause(200);
+      expect(document.querySelector('[role=option]')).toBeNull();
+      type('```sh\nx\n```\nSee [[inst');
+      await option();
+      press(area, 'Tab');
+      expect(at.value).toBe('```sh\nx\n```\nSee [Install guide](/p/k7m2qx9a) ');
+    });
+    it('begin in the Insert menu', async () => {
+      const at = show('', { autofocus: true });
+      await ready();
+      fromMenu();
+      (await option()).click();
+      at.app.flush();
+      expect(at.value.trimEnd()).toBe('[Install guide](/p/k7m2qx9a)');
+    });
+    it('begun in the menu and closed again, leave nothing behind', async () => {
+      const at = show('', { autofocus: true });
+      const text = await ready();
+      fromMenu();
+      await option();
+      press(text, 'Escape');
+      at.app.flush();
+      expect(at.value.trim()).toBe('');
+    });
   });
 
   it('saves nothing while writes are paused, and keeps the text', async () => {

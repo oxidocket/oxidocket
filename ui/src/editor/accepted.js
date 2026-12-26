@@ -12,21 +12,27 @@
 //      spaces, a link that says its own address, which is a link anyway, and
 //      whether `<b>` was typed or read: it is the same text.
 //   4. A task without text is saved as an empty item: `- [ ]` is no task.
+//   5. Code with `\|` in a table cell is saved as plain text: in a cell,
+//      Markdown reads `\|` as `|`, in code as well. So is code with a
+//      backtick in a link, where the reading view would not find its end.
 
 const HOLDS_ONE = new Set(['table_cell', 'table_header']);
 
-function inline(nodes, space) {
+function inline(nodes, space, inCell) {
   // A run for each stretch of the same formatting.
   let runs = [];
   const isOwn = (m, text) => m.type === 'link' && !m.attrs.title && [text, `mailto:${text}`, `http://${text}`].includes(m.attrs.href);
+  const isPlain = (m, { text, marks }) =>
+    m.type === 'raw_html' || (m.type === 'inlineCode' && ((inCell && text.includes('\\|')) || (text.includes('`') && marks.some((o) => o.type === 'link'))));
   for (const node of nodes) {
     if (node.type === 'hardbreak') {
       runs.push({ break: true });
       continue;
     }
-    const marks = (node.marks ?? []).filter((m) => m.type !== 'raw_html' && !isOwn(m, node.text)).map((m) => JSON.stringify([m.type, m.attrs?.href, m.attrs?.title || null])).sort();
+    const marksOf = (text) => (node.marks ?? []).filter((m) => !isPlain(m, node) && !isOwn(m, node.text) && !isOwn(m, text)).map((m) => JSON.stringify([m.type, m.attrs?.href, m.attrs?.title || null])).sort();
+    const marks = marksOf(node.text);
     if (node.type !== 'text') runs.push({ node: JSON.stringify([node.type, node.attrs]), marks });
-    else for (const text of node.text.split(space)) if (text) runs.push(!text.replace(space, '') && !marks.some((m) => m.startsWith('["inlineCode')) ? { space: true } : { text, marks });
+    else for (const text of node.text.split(space)) if (text) runs.push(!text.replace(space, '') && !marks.some((m) => m.startsWith('["inlineCode')) ? { space: true } : { text, marks: marksOf(text) });
   }
   // Two spaces show as one.
   runs = runs.filter((r, i) => !(r.space && runs[i - 1]?.space));
@@ -46,13 +52,14 @@ function inline(nodes, space) {
 export function accepted(node) {
   return simplify(node.toJSON());
 }
-function simplify({ type, attrs = {}, content = [] }) {
-  if (['paragraph', 'heading', 'layout_figure'].includes(type)) return [type, attrs.level, attrs.src, attrs.alt, attrs.title, attrs.align, attrs.width, inline(content, type === 'layout_figure' ? /([ \t\n\u00a0]+)/ : /([ \t\n]+)/)];
+function simplify({ type, attrs = {}, content = [] }, inCell = false) {
+  if (['paragraph', 'heading', 'layout_figure'].includes(type)) return [type, attrs.level, attrs.src, attrs.alt, attrs.title, attrs.align, attrs.width, inline(content, type === 'layout_figure' ? /([ \t\n\u00a0]+)/ : /([ \t\n]+)/, inCell)];
   if (type === 'code_block') return [type, attrs.language, content.map((n) => n.text).join('')];
-  let children = content.map(simplify);
+  let children = content.map((node) => simplify(node, HOLDS_ONE.has(type)));
   if (!HOLDS_ONE.has(type)) children = children.filter((c) => c[0] !== 'paragraph' || c.at(-1).length);
   const kept = { ...attrs };
   if (type === 'list_item' && !(content[0].content?.length && simplify(content[0]).at(-1).length)) kept.checked = null;
-  for (const name of ['delimiter', 'label', 'spread', 'marker', 'listType', 'colwidth', 'id']) delete kept[name];
+  if (type === 'list_item') delete kept.label;
+  for (const name of ['delimiter', 'spread', 'marker', 'listType', 'colwidth', 'id']) delete kept[name];
   return [type, kept, children];
 }

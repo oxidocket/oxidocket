@@ -171,7 +171,7 @@ pub struct AuditEntry {
 /// who opened it, nor that pages went to one or came from one.
 const NO_SPACE: &str = "(space_owner_id IS NULL AND target_type <> 'space'
             AND NOT starts_with(action, 'space.')
-            AND (data -> 'other_side') IS NULL
+            AND (data -> 'other_side') IS NULL AND data ->> 'scope' IS DISTINCT FROM 'space'
             AND NOT EXISTS (SELECT 1 FROM projects s
                              WHERE s.id = audit_log.project_id AND s.kind = 'personal'))";
 

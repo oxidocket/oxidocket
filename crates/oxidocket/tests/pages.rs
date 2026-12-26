@@ -13,7 +13,7 @@ use std::collections::HashSet;
 
 use axum::http::Method;
 use common::{TestApp, TestResponse, TestUser, own_pool};
-use log_support::Logs;
+use log_support::{Logs, statements};
 use oxidocket::pages::{MAX_DEPTH, MAX_PAGES, MAX_TEXT, MAX_VERSIONS, trash};
 use portability_support::run_jobs;
 use serde_json::{Value, json};
@@ -335,7 +335,7 @@ async fn every_operation_checks_the_role_in_a_space(pool: PgPool) {
         "project": { "key": null, "id": uuid::Uuid::now_v7() }
     });
     let logs = Logs::default();
-    let _guard = logs.capture_statements(app.db()).await;
+    let _guard = logs.capture();
     let counted = async |by: &TestUser, method: &Method, path: &str, body: &Value| {
         let before = logs.statements();
         let res = send(&app, by, method.clone(), path, body.clone()).await;
@@ -921,7 +921,7 @@ async fn only_old_versions_beyond_the_newest_go(pool: PgPool) {
     };
     let save = async |version: i32| {
         let body = json!({ "version": version, "body": format!("b{version}") });
-        let (n, res) = statements(&pool, patch(&app, &t.member, &p, body)).await;
+        let (n, res) = statements(patch(&app, &t.member, &p, body)).await;
         res.assert_status(200);
         assert_sound(&pool).await;
         n
@@ -1192,7 +1192,7 @@ async fn a_page_moves_to_another_project_with_everything(pool: PgPool) {
         "SELECT action, project_id = $1::uuid, data FROM audit_log WHERE action LIKE 'page.move%' ORDER BY id",
     )
     .bind(t.id()).fetch_all(&pool).await.unwrap();
-    let pages = json!({ "pages": 2 });
+    let pages = json!({ "pages": 2, "files": 0, "files_copied": 0 });
     assert_eq!(
         logged,
         [
@@ -1757,17 +1757,6 @@ async fn fill(pool: &PgPool, project: &str, n: i32) {
     .unwrap();
 }
 
-/// How many statements `work` sends to the database.
-async fn statements<T>(pool: &PgPool, work: impl Future<Output = T>) -> (usize, T) {
-    let logs = Logs::default();
-    let _guard = logs.capture_statements(pool).await;
-    let before = logs.statements();
-    let out = work.await;
-    let n = logs.statements() - before;
-    assert!(n > 3, "statements are logged");
-    (n, out)
-}
-
 /// Everyone who writes in the project waits for these: they may not take one
 /// round trip per page.
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
@@ -1786,12 +1775,12 @@ async fn large_trees_take_no_more_statements_than_small_ones(pool: PgPool) {
                 delete(&app, &t.member, &child).await.assert_status(204);
             }
         }
-        let (trash, res) = statements(&pool, delete(&app, &t.admin, &top)).await;
+        let (trash, res) = statements(delete(&app, &t.admin, &top)).await;
         res.assert_status(204);
-        let (back, res) = statements(&pool, restore(&app, &t.admin, &top)).await;
+        let (back, res) = statements(restore(&app, &t.admin, &top)).await;
         res.assert_status(200);
         delete(&app, &t.admin, &top).await.assert_status(204);
-        let (purge, res) = statements(&pool, delete_forever(&app, &t.admin, &top)).await;
+        let (purge, res) = statements(delete_forever(&app, &t.admin, &top)).await;
         res.assert_status(204);
         // The same tree, moved out.
         let top = page(&app, &t.member, "SEC", "top", None).await;
@@ -1802,7 +1791,7 @@ async fn large_trees_take_no_more_statements_than_small_ones(pool: PgPool) {
             }
         }
         let to = json!({ "project": "OWN", "parent_id": null });
-        let (out, res) = statements(&pool, move_to(&app, &t.admin, &top, to)).await;
+        let (out, res) = statements(move_to(&app, &t.admin, &top, to)).await;
         res.assert_status(200);
         counts.push([trash, back, purge, out]);
         assert_sound(&pool).await;
@@ -1829,7 +1818,7 @@ async fn respacing_a_long_list_takes_few_statements(pool: PgPool) {
             .await
             .unwrap();
         let body = json!({ "title": "new", "after_id": middle });
-        let (n, res) = statements(&pool, post(&app, &t.member, "/projects/SEC/pages", body)).await;
+        let (n, res) = statements(post(&app, &t.member, "/projects/SEC/pages", body)).await;
         res.assert_status(201);
         counts.push(n);
     }
@@ -1915,6 +1904,7 @@ async fn pages_left_behind_go_below_the_old_parent(pool: PgPool) {
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn the_texts_of_a_project_have_a_limit(pool: PgPool) {
+    let pool = common::own_pool(pool).await;
     let app = TestApp::new(pool.clone());
     let t = team(&app, "SEC").await;
     create_project(&app, &t.member, "OWN").await;
@@ -1972,6 +1962,7 @@ async fn the_texts_of_a_project_have_a_limit(pool: PgPool) {
     new().await.assert_status(409);
     delete_forever(&app, &t.admin, &p).await.assert_status(204);
     new().await.assert_status(201);
+    pool.close().await;
 }
 
 /// Run `request` until it waits for the lock of `project`, change something

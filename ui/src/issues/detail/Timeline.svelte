@@ -13,15 +13,16 @@
   import RichEditor from '../../editor/RichEditor.svelte';
   import { tick, untrack } from 'svelte';
   import { nav } from '../../state/nav.svelte.js';
-  import { api } from '../../lib/api.js';
+  import { ApiError, api } from '../../lib/api.js';
+  import { serverNow } from '../../lib/clock.js';
   import KeptDraft from '../../components/KeptDraft.svelte';
   import KeptTexts from './KeptTexts.svelte';
   import { takeStrayKeys } from '../../lib/strayKeys.js';
   import { showsIssue } from '../../lib/issueKeys.js';
   import { askDiscard, guardUnsaved } from '../../state/leaveGuard.js';
-  import { onItsWay, sendNew, takeAnswers } from '../../state/outbox.svelte.js';
+  import { hasArrived, onItsWay, sendNew, takeAnswers } from '../../state/outbox.svelte.js';
   import { withNew } from '../../lib/lists.js';
-  import { STILL_UNSAVED, clearDraft, keptText, loadDraft, restAfter, saveDraft } from '../../lib/drafts.js';
+  import { STILL_UNSAVED, clearDraft, clearSent, keptText, loadDraft, loadSent, noteSent, restAfter, saveDraft } from '../../lib/drafts.js';
   import { writesPaused } from '../../state/instance.svelte.js';
   import { describeChange } from '../../lib/activityText.js';
   import { formatDateTime, relativeTime } from '../../lib/format.js';
@@ -55,6 +56,8 @@
       known = false;
       draft = found = loadDraft(k, 'comment') ?? '';
       draftFor = k;
+      // Also if both have the same, such as nothing.
+      composer?.begin();
     });
   });
   /** The comment on its way: from here, or from an earlier visit. */
@@ -115,20 +118,25 @@ $effect(() => {
     });
   });
 });
+  /** All of it. `get` asks for the first page, which may be prefetched with the issue. */
+  async function activityOf(issueKey, get = fetchSection) {
+    const first = issuePaths(issueKey).activity;
+    let page = await get(first);
+    const list = [...page.items];
+    while (page.next_cursor) {
+      page = await api.get(`${first}&cursor=${encodeURIComponent(page.next_cursor)}`);
+      list.push(...page.items);
+    }
+    return list;
+  }
   let loadSeq = 0;
   let loading = false;
   async function load() {
+    let list;
     const mine = ++loadSeq;
     loading = true;
     try {
-      // First page possibly prefetched with the issue; then any further pages.
-      const first = issuePaths(key).activity;
-      let page = await fetchSection(first);
-      const list = [...page.items];
-      while (page.next_cursor) {
-        page = await api.get(`${first}&cursor=${encodeURIComponent(page.next_cursor)}`);
-        list.push(...page.items);
-      }
+      list = await activityOf(key);
       if (mine !== loadSeq) return;
       // Someone deleted the comment that is being edited.
       if (editing && !list.some((a) => a.id === editing)) {
@@ -147,6 +155,7 @@ $effect(() => {
     } finally {
       if (mine === loadSeq) loading = false;
     }
+    if (list && mine === loadSeq) noticeSent(list);
   }
   /** Show a change that the server has. A list asked for before it may lack it. */
   function change(next) {
@@ -196,17 +205,66 @@ $effect(() => {
     if (!text.trim()) return;
     const at = key;
     try {
-      await sendNew(outgoing(at), text, () => api.post(`${base}/comments`, { body: text }), () => saveDraft(at, 'comment', restAfter(text, loadDraft(at, 'comment') ?? '')));
+      await sendNew(outgoing(at), text, () => sendOnce(at, text), () => saveDraft(at, 'comment', restAfter(text, loadDraft(at, 'comment') ?? '')));
     } catch (e) {
-      failToast(`Your comment${on(at)} wasn't posted`, e);
+      if (loadSent(at, 'comment')) toast.error(`The server did not answer, so your comment${on(at)} may or may not be posted. If you send the same text again, we check first.`);
+      else failToast(`Your comment${on(at)} wasn't posted`, e);
+    }
+  }
+  /** Longer, and nobody knows any more (ms). */
+  const PATIENCE = 30_000;
+  /** Not when nothing answered, or only something in between: then it may have arrived. */
+  const isAnswer = (e) => e instanceof ApiError && (e.blocked || ![0, 502, 504].includes(e.status));
+  /** The comment that `sent` became, if it is in the list. */
+  const madeFrom = (sent, list) => {
+    const a = list.find((x) => x.kind === 'comment' && x.actor?.id === session.user?.id && x.body.trim() === sent.text.trim() && Date.parse(x.at) >= sent.since);
+    return a && { id: a.id, created_at: a.at, author: a.actor, body: a.body };
+  };
+  /** The list can have a comment before its answer comes, or without one. */
+  function noticeSent(list) {
+    const sent = loadSent(key, 'comment');
+    const made = sent && madeFrom(sent, list);
+    if (!made) return;
+    clearSent(key, 'comment');
+    if (hasArrived(outgoing(key), made)) return;
+    posted(made, sent.text);
+    toast.success('Your comment was posted');
+  }
+  /** Post a comment, unless it turns out that it arrived the last time. */
+  async function sendOnce(at, text) {
+    const path = `/issues/${encodeURIComponent(at)}/comments`;
+    const sentBefore = loadSent(at, 'comment');
+    const before = sentBefore?.text === text ? sentBefore : null;
+    if (before) {
+      const list = await activityOf(at, (first) => api.get(first, { signal: AbortSignal.timeout(PATIENCE) }));
+      const made = madeFrom(before, list);
+      if (made) {
+        clearSent(at, 'comment');
+        return made;
+      }
+    }
+    // The clock of the server, give or take a little.
+    const note = before ?? { text, since: serverNow() - 5000 };
+    noteSent(at, 'comment', note);
+    // Another comment may be on its way by the time this one is answered.
+    const settled = () => loadSent(at, 'comment')?.since === note.since && clearSent(at, 'comment');
+    try {
+      const made = await api.post(path, { body: text }, { signal: AbortSignal.timeout(PATIENCE) });
+      settled();
+      return made;
+    } catch (e) {
+      if (isAnswer(e)) settled();
+      throw e;
     }
   }
   function posted(c, text) {
     composer?.flush();
     const writing = !!document.activeElement?.closest('.composer');
-    draft = restAfter(text, draft);
-    // Another text takes the caret away.
-    if (draft && writing) tick().then(() => composer?.focus());
+    const rest = restAfter(text, draft);
+    if (composer) composer.goOn(rest);
+    else draft = rest;
+    // The button that was pressed is no place to write on.
+    if (draft && writing) tick().then(() => document.activeElement?.closest('.composer .text') || composer?.focus());
     // The live update may have brought it already.
     change((list) => withNew(list, { kind: 'comment', id: c.id, at: c.created_at, actor: c.author, body: c.body }));
   }
@@ -228,7 +286,8 @@ $effect(() => {
 
   async function cancelEdit() {
     const id = editing;
-    if (editText !== editBase && !(await askDiscard({ sent: id in sent }))) return commentEditor?.focus();
+    const files = commentEditor?.missing() ?? [];
+    if ((editText !== editBase || files.length) && !(await askDiscard({ sent: id in sent, files }))) return commentEditor?.focus();
     if (editing === id) stopEdit();
   }
 
@@ -247,7 +306,7 @@ $effect(() => {
         return;
       }
       commentEditor?.flush();
-      if (editText === text) return stopEdit();
+      if (editText === text && !commentEditor?.isWaiting()) return stopEdit();
       editBase = text;
       keepEdit(editText);
       saved('Comment', { detail: STILL_UNSAVED });

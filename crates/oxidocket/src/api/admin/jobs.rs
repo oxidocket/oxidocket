@@ -19,7 +19,7 @@ use super::CountedPage;
 use crate::{
     api::pagination::{Page, PageParams},
     audit,
-    auth::AdminUser,
+    auth::{AdminUser, AuthUser},
     coord::jobs::{self, JOB_COLUMNS, Job},
     error::{ApiError, ApiResult, Problem},
     state::AppState,
@@ -28,8 +28,10 @@ use crate::{
 
 pub const STATUSES: [&str; 5] = ["queued", "running", "succeeded", "failed", "cancelled"];
 const MAX_KIND: usize = 100;
-/// Filter shared by the job list and its count.
-const FILTER: &str = "($1::text IS NULL OR status = $1) AND ($2::text IS NULL OR kind = $2)";
+/// Filter shared by the job list and its count. `$3`: whether personal spaces are
+/// included, as in [`Job::for_viewer`].
+const FILTER: &str = "($1::text IS NULL OR status = $1) AND ($2::text IS NULL OR kind = $2)
+           AND ($3 OR payload ->> 'scope' IS DISTINCT FROM 'space')";
 
 #[derive(Debug, sqlx::FromRow)]
 struct Row {
@@ -203,7 +205,7 @@ fn hint(r: &Row, registered: bool, now: DateTime<Utc>) -> String {
     }
 }
 
-async fn to_admin(state: &AppState, rows: Vec<Row>) -> ApiResult<Vec<AdminJob>> {
+async fn to_admin(state: &AppState, admin: &AdminUser, rows: Vec<Row>) -> ApiResult<Vec<AdminJob>> {
     let ids: Vec<Uuid> = rows.iter().filter_map(|r| r.job.created_by).collect();
     let refs = users::refs_by_ids(&state.db, &state.config.secret_key, &ids).await?;
     let mut project_ids: Vec<Uuid> = rows
@@ -225,10 +227,14 @@ async fn to_admin(state: &AppState, rows: Vec<Row>) -> ApiResult<Vec<AdminJob>> 
         .collect()
     };
     let now = Utc::now();
+    let viewer = admin.user().map(AuthUser::viewer);
     Ok(rows
         .into_iter()
-        .map(|mut r| {
-            r.job.reveal(&state.config.secret_key);
+        .filter_map(|r| {
+            let job = r.job.for_viewer(&state.config.secret_key, viewer)?;
+            Some(Row { job, ..r })
+        })
+        .map(|r| {
             let registered = state.jobs.kinds().any(|k| *k == r.job.kind);
             AdminJob {
                 hint: hint(&r, registered, now),
@@ -246,13 +252,14 @@ async fn to_admin(state: &AppState, rows: Vec<Row>) -> ApiResult<Vec<AdminJob>> 
         .collect())
 }
 
-async fn load(state: &AppState, id: Uuid) -> ApiResult<AdminJob> {
+async fn load(state: &AppState, admin: &AdminUser, id: Uuid) -> ApiResult<AdminJob> {
     let row: Row = sqlx::query_as(sqlx::AssertSqlSafe(row_sql("WHERE id = $1")))
         .bind(id)
         .fetch_optional(&state.db)
         .await?
         .ok_or_else(|| ApiError::not_found("job"))?;
-    Ok(to_admin(state, vec![row]).await?.remove(0))
+    let mut seen = to_admin(state, admin, vec![row]).await?;
+    seen.pop().ok_or_else(|| ApiError::not_found("job"))
 }
 
 #[derive(Debug, Deserialize, IntoParams)]
@@ -301,7 +308,7 @@ impl JobFilter {
 )]
 async fn list_jobs(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    admin: AdminUser,
     Query(filter): Query<JobFilter>,
     Query(page): Query<PageParams>,
 ) -> ApiResult<Json<CountedPage<AdminJob>>> {
@@ -309,11 +316,12 @@ async fn list_jobs(
     let after: Option<(DateTime<Utc>, Uuid)> = page.after()?;
     let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(row_sql(&format!(
         "WHERE {FILTER}
-           AND ($3::timestamptz IS NULL OR (created_at, id) < ($3, $4))
-         ORDER BY created_at DESC, id DESC LIMIT $5"
+           AND ($4::timestamptz IS NULL OR (created_at, id) < ($4, $5))
+         ORDER BY created_at DESC, id DESC LIMIT $6"
     ))))
     .bind(&status)
     .bind(&kind)
+    .bind(admin.knows_spaces())
     .bind(after.map(|a| a.0))
     .bind(after.map(|a| a.1))
     .bind(i64::from(page.limit()) + 1)
@@ -324,10 +332,11 @@ async fn list_jobs(
     )))
     .bind(&status)
     .bind(&kind)
+    .bind(admin.knows_spaces())
     .fetch_one(&state.db)
     .await?;
     let rows = Page::from_rows(rows, page.limit(), |r| (r.job.created_at, r.job.id));
-    let items = to_admin(&state, rows.items).await?;
+    let items = to_admin(&state, &admin, rows.items).await?;
     Ok(Json(CountedPage::new(
         Page {
             items,
@@ -349,10 +358,10 @@ async fn list_jobs(
 )]
 async fn get_job(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    admin: AdminUser,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<AdminJob>> {
-    Ok(Json(load(&state, id).await?))
+    Ok(Json(load(&state, &admin, id).await?))
 }
 
 async fn status_of(state: &AppState, id: Uuid) -> ApiResult<String> {
@@ -379,6 +388,8 @@ async fn retry_job(
     admin: AdminUser,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<AdminJob>> {
+    // Not for whoever may not know of it.
+    load(&state, &admin, id).await?;
     let mut tx = state.db.begin().await?;
     // Attempts restart at 0 (`finish` retries only while attempts < max), also
     // those that an email provider did not answer.
@@ -421,7 +432,7 @@ async fn retry_job(
     )
     .await?;
     tx.commit().await?;
-    Ok(Json(load(&state, id).await?))
+    Ok(Json(load(&state, &admin, id).await?))
 }
 
 /// Cancel a queued job. Running jobs cannot be stopped (409).
@@ -440,6 +451,8 @@ async fn cancel_job(
     admin: AdminUser,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<AdminJob>> {
+    // Not for whoever may not know of it.
+    load(&state, &admin, id).await?;
     let mut tx = state.db.begin().await?;
     let kind: Option<String> = sqlx::query_scalar("SELECT kind FROM jobs WHERE id = $1")
         .bind(id)
@@ -471,7 +484,7 @@ async fn cancel_job(
     )
     .await?;
     tx.commit().await?;
-    Ok(Json(load(&state, id).await?))
+    Ok(Json(load(&state, &admin, id).await?))
 }
 
 #[derive(Debug, Default, Serialize, ToSchema)]

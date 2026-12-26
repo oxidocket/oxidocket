@@ -42,6 +42,10 @@ pub fn job_registry() -> JobRegistry {
         .register(crate::token_warnings::JOB, crate::token_warnings::run_job)
         .limit(&[crate::invitations::JOB], 1)
         .limit(&[crate::token_warnings::JOB], 1);
+    reg.register(
+        crate::attachments::CLEANUP_JOB,
+        crate::attachments::run_cleanup_job,
+    );
     reg.register(crate::notifications::JOB, crate::notifications::run_job);
     reg.register(crate::pages::trash::JOB, crate::pages::trash::run_job);
     reg
@@ -142,17 +146,27 @@ fn assemble(state: &AppState, mcp: Option<crate::mcp::Dispatch>) -> Router {
     ))
 }
 
-/// Requests get 60 seconds; archive uploads, which stream large bodies,
-/// get `OXIDOCKET_UPLOAD_TIMEOUT_SECS` (default 15 minutes).
+/// How long a request may take: 60 seconds; archive and attachment uploads,
+/// which stream large bodies, get `OXIDOCKET_UPLOAD_TIMEOUT_SECS` (default 15
+/// minutes), and an archive that says it is large (`size`) gets more.
+fn time_limit(method: &axum::http::Method, path: &str, size: u64) -> Duration {
+    if api::portability::is_upload(method, path) {
+        crate::portability::archive_timeout(size)
+    } else if api::attachments::is_upload(method, path) {
+        crate::portability::upload_timeout()
+    } else {
+        Duration::from_secs(60)
+    }
+}
+
+/// Cut off a request after its [`time_limit`].
 async fn request_timeout(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    let limit = if api::portability::is_upload(req.method(), req.uri().path()) {
-        crate::portability::upload_timeout()
-    } else {
-        Duration::from_secs(60)
-    };
+    let size = req.headers().get(header::CONTENT_LENGTH);
+    let size = size.and_then(|v| v.to_str().ok()?.parse().ok());
+    let limit = time_limit(req.method(), req.uri().path(), size.unwrap_or(0));
     tokio::time::timeout(limit, next.run(req))
         .await
         .unwrap_or_else(|_| {
@@ -310,6 +324,29 @@ fn request_span(req: &axum::http::Request<axum::body::Body>) -> tracing::Span {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uploads_get_more_time_than_other_requests() {
+        use axum::http::Method;
+        let upload = crate::portability::upload_timeout();
+        assert!(upload > Duration::from_secs(60));
+        for (method, path, limit) in [
+            (Method::POST, "/api/v1/projects/OXI/attachments", upload),
+            (Method::POST, "/api/v1/projects/import", upload),
+            (
+                Method::GET,
+                "/api/v1/projects/OXI/attachments/usage",
+                Duration::from_secs(60),
+            ),
+        ] {
+            assert_eq!(time_limit(&method, path, 0), limit, "{path}");
+        }
+        // As much as an archive can be, at 2 MiB in a second, and not more.
+        let large = time_limit(&Method::POST, "/api/v1/projects/import", u64::MAX);
+        assert_eq!(large, upload + Duration::from_secs(8192));
+        let file = time_limit(&Method::POST, "/api/v1/projects/OXI/attachments", u64::MAX);
+        assert_eq!(file, upload);
+    }
 
     #[test]
     fn usernames_do_not_reach_the_logs() {

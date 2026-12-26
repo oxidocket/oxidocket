@@ -7,6 +7,8 @@
 //! same 404 as one that does not exist: a private project's, one in the trash
 //! (viewers cannot see the trash), or none.
 //!
+//! `attachments::live_ref!` says the same in SQL, for the files pages use.
+//!
 //! The role is always `project_role_of`'s, through [`find_project`], so a
 //! change to that rule covers pages.
 //!

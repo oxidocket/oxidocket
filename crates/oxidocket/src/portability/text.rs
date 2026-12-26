@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! Rewriting references inside imported Markdown: `@username` mentions of
-//! people who arrive under another username, and `KEY-12` issue keys of
-//! projects imported under a new key.
+//! people who arrive under another username, `KEY-12` issue keys of projects
+//! imported under a new key, and links to pages that get a new short id.
 //!
-//! Both are rewritten in one pass: each `@name` or `KEY-12` is looked up
+//! Each is rewritten in one pass: each `@name` or `KEY-12` is looked up
 //! once, as a whole, and replaced text is never read again, so renames that
 //! chain (`ada` -> `ada-imported` while `ada-imported` -> `ada-imported-2`)
 //! cannot pass a mention on to someone else.
@@ -12,9 +12,13 @@
 //! Only prose is touched, the way the web UI renders it (GFM, `marked`):
 //! code blocks (fenced, or indented by four columns more than the list item
 //! they are in), inline code spans, link destinations, autolinks, bare URLs
-//! and link reference definitions stay as written. Link text is prose.
+//! and link reference definitions stay as written, except where one leads to a
+//! page. Link text is prose.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, hash::BuildHasher};
+
+/// What a link to a page starts with, before its short id.
+pub(crate) const PAGE_PATH: &str = "/p/";
 
 /// `@old` -> `@new`, whole usernames only, ignoring case (usernames are
 /// case-insensitive) and writing `new` as given. A `.` that ends a sentence
@@ -41,6 +45,53 @@ pub fn rekey_references(text: &str, renamed: &[(String, String)]) -> String {
         .map(|(old, new)| (old.as_str(), new.as_str()))
         .collect();
     outside_code(text, |prose, out| issue_keys(prose, &keys, out))
+}
+
+/// Links to `/p/<old short id>` lead to the page's new one.
+pub fn relink_pages<S: BuildHasher>(text: &str, renamed: &HashMap<String, String, S>) -> String {
+    if renamed.is_empty() || !text.contains(PAGE_PATH) {
+        return text.to_owned();
+    }
+    rewrite_pieces(text, |piece, out| match piece {
+        Piece::Target(target) => page_target(target, renamed, out),
+        Piece::Prose(text) | Piece::Label(text) | Piece::Code(text) | Piece::Link(text) => {
+            out.push_str(text);
+        }
+    })
+}
+
+/// `target` is `(/p/<id> "title")` or what follows `[label]:`.
+fn page_target<S: BuildHasher>(
+    target: &str,
+    renamed: &HashMap<String, String, S>,
+    out: &mut String,
+) {
+    let path = target_path(target);
+    let new = path.strip_prefix(PAGE_PATH).and_then(|rest| {
+        let end = rest.find(['?', '#']).unwrap_or(rest.len());
+        Some((renamed.get(&rest[..end])?, end))
+    });
+    let Some((new, end)) = new else {
+        return out.push_str(target);
+    };
+    // `path` is a part of `target`.
+    let at = path.as_ptr().addr() - target.as_ptr().addr() + PAGE_PATH.len();
+    out.push_str(&target[..at]);
+    out.push_str(new);
+    out.push_str(&target[at + end..]);
+}
+
+/// Where a [`Piece::Target`] leads, without its title.
+pub(crate) fn target_path(target: &str) -> &str {
+    let target = target
+        .strip_prefix('(')
+        .unwrap_or(target)
+        .trim_start_matches(|c: char| c.is_whitespace() || c == '>');
+    match target.strip_prefix('<') {
+        Some(rest) => rest.split('>').next(),
+        None => target.split(|c: char| c.is_whitespace() || c == ')').next(),
+    }
+    .unwrap_or_default()
 }
 
 fn username_char(c: char) -> bool {
@@ -312,13 +363,18 @@ fn fence_open(body: &str) -> Option<(char, usize)> {
 
 /// Apply `f` to the prose of a Markdown text (see the module docs).
 fn outside_code(text: &str, f: impl Fn(&str, &mut String)) -> String {
+    rewrite_pieces(text, |piece, out| match piece {
+        Piece::Prose(text) | Piece::Label(text) => f(text, out),
+        Piece::Code(text) | Piece::Link(text) | Piece::Target(text) => out.push_str(text),
+    })
+}
+
+/// The text with each piece outside of code blocks written by `f`.
+fn rewrite_pieces(text: &str, f: impl Fn(Piece<'_>, &mut String)) -> String {
     let mut out = String::with_capacity(text.len());
     blocks(text, |block| match block {
         Block::Code(raw) => out.push_str(raw),
-        Block::Prose(prose) | Block::Fence(prose) => inline(prose, |piece| match piece {
-            Piece::Prose(text) => f(text, &mut out),
-            Piece::Code(text) | Piece::Link(text) | Piece::Target(text) => out.push_str(text),
-        }),
+        Block::Prose(prose) | Block::Fence(prose) => inline(prose, |piece| f(piece, &mut out)),
     });
     out
 }
@@ -630,6 +686,9 @@ pub(crate) enum Piece<'a> {
     Link(&'a str),
     /// Where a link goes: `(…)` after its text, or what follows `[label]:`.
     Target(&'a str),
+    /// Words that are not part of the text: what an image shows if it cannot be
+    /// loaded, and the `[label]:` of a link definition.
+    Label(&'a str),
 }
 
 /// Split the text of a block into its code spans, link targets, autolinks and
@@ -642,8 +701,14 @@ pub(crate) fn inline<'a>(prose: Prose<'a>, mut each: impl FnMut(Piece<'a>)) {
     let bytes = text.as_bytes();
     let ahead = Ahead::new(text);
     let (mut start, mut i) = (0, 0);
-    // The `[` before here without their `]`, and the place after a `]` that had one.
-    let (mut open, mut closed) = (0usize, None);
+    // The pieces, and by how much the number of images that they are in changes
+    // at each of them.
+    let (mut pieces, mut images) = (Vec::new(), HashMap::<usize, isize>::new());
+    // The `[` before here without their `]` (of an image: its first piece), and
+    // the place after a `]` that had one, with that.
+    let (mut open, mut closed) = (Vec::new(), None);
+    // The place after a `!` that is not escaped.
+    let mut bang = None;
     // Definitions come before the text of a paragraph.
     let mut definitions = true;
     while i < bytes.len() {
@@ -659,7 +724,7 @@ pub(crate) fn inline<'a>(prose: Prose<'a>, mut each: impl FnMut(Piece<'a>)) {
                     .code_span(i)
                     .map(|to| (i, to, Piece::Code as Kind<'a>)),
                 b'<' => autolink(&text[i..]).map(|n| (i, i + n, Piece::Link as Kind<'a>)),
-                b'(' if closed == Some(i) => ahead
+                b'(' if closed.is_some_and(|(at, _)| at == i) => ahead
                     .destination(i)
                     .map(|to| (i, to, Piece::Target as Kind<'a>)),
                 b'h' | b'H' | b'w' | b'W'
@@ -671,8 +736,17 @@ pub(crate) fn inline<'a>(prose: Prose<'a>, mut each: impl FnMut(Piece<'a>)) {
             });
         match special {
             Some((from, to, kind)) => {
-                each(Piece::Prose(&text[start..from]));
-                each(kind(&text[from..to]));
+                let before = &text[start..from];
+                pieces.push(if definition.is_some() {
+                    Piece::Label(before)
+                } else {
+                    Piece::Prose(before)
+                });
+                if let (b'(', Some((_, Some(image)))) = (bytes[i], closed) {
+                    *images.entry(image).or_default() += 1;
+                    *images.entry(pieces.len()).or_default() -= 1;
+                }
+                pieces.push(kind(&text[from..to]));
                 start = to;
                 i = to;
             }
@@ -682,18 +756,33 @@ pub(crate) fn inline<'a>(prose: Prose<'a>, mut each: impl FnMut(Piece<'a>)) {
                 i += 2;
             }
             None if bytes[i] == b'[' => {
-                open += 1;
+                let image = bang == Some(i);
+                if image {
+                    pieces.push(Piece::Prose(&text[start..i]));
+                    start = i;
+                }
+                open.push(image.then_some(pieces.len()));
                 i += 1;
             }
             None if bytes[i] == b']' => {
                 i += 1;
-                closed = (open > 0).then_some(i);
-                open = open.saturating_sub(1);
+                closed = open.pop().map(|image| (i, image));
             }
-            None => i += text[i..].chars().next().map_or(1, char::len_utf8),
+            None => {
+                bang = (bytes[i] == b'!').then_some(i + 1);
+                i += text[i..].chars().next().map_or(1, char::len_utf8);
+            }
         }
     }
-    each(Piece::Prose(&text[start..]));
+    pieces.push(Piece::Prose(&text[start..]));
+    let mut inside = 0;
+    for (n, piece) in pieces.into_iter().enumerate() {
+        inside += images.get(&n).copied().unwrap_or(0);
+        each(match piece {
+            Piece::Prose(text) if inside > 0 => Piece::Label(text),
+            piece => piece,
+        });
+    }
 }
 
 /// The length of the run of backticks at `i`.
@@ -1024,6 +1113,35 @@ mod tests {
             "NEW-1, (NEW-22). XOXI-3 OXI-4a OXI- OXI `OXI-5` OXI_1 NEW-6"
         );
         assert_eq!(rekey_references("ünï OXI-7", &oxi), "ünï NEW-7");
+    }
+
+    #[test]
+    fn links_to_pages_follow_their_new_short_ids() {
+        let new = HashMap::from([
+            ("aaaaaaa2".to_owned(), "bbbbbbb2".to_owned()),
+            ("bbbbbbb2".to_owned(), "ccccccc2".to_owned()),
+        ]);
+        for (text, expected) in [
+            (
+                "[a](/p/aaaaaaa2) [b](/p/bbbbbbb2)",
+                "[a](/p/bbbbbbb2) [b](/p/ccccccc2)",
+            ),
+            (
+                "[a](</p/aaaaaaa2#x> \"/p/aaaaaaa2\")",
+                "[a](</p/bbbbbbb2#x> \"/p/aaaaaaa2\")",
+            ),
+            ("[a]: /p/aaaaaaa2?q\n", "[a]: /p/bbbbbbb2?q\n"),
+            (
+                "`[a](/p/aaaaaaa2)` /p/aaaaaaa2",
+                "`[a](/p/aaaaaaa2)` /p/aaaaaaa2",
+            ),
+            (
+                "[a](/p/aaaaaaa2x) [a](/x/p/aaaaaaa2)",
+                "[a](/p/aaaaaaa2x) [a](/x/p/aaaaaaa2)",
+            ),
+        ] {
+            assert_eq!(relink_pages(text, &new), expected);
+        }
     }
 
     #[test]

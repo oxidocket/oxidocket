@@ -50,10 +50,10 @@ describe('the area switches', () => {
   it('save at once, and take the ticket settings with them', async () => {
     open(ProjectSettings);
     await shows('Tickets and pages');
-    expect(tabs()).toEqual(['Details', 'Members', 'Statuses', 'Workflow', 'Issue types']);
+    expect(tabs()).toEqual(['Details', 'Members', 'Files', 'Statuses', 'Workflow', 'Issue types']);
     area('Tickets').focus();
     area('Tickets').click();
-    await vi.waitFor(() => expect(tabs()).toEqual(['Details', 'Members']));
+    await vi.waitFor(() => expect(tabs()).toEqual(['Details', 'Members', 'Files']));
     expect(api.patch).toHaveBeenCalledExactlyOnceWith(`/projects/${project.key}`, { tickets_enabled: false });
     // The last one cannot be switched off, and says how to.
     expect(document.activeElement).toBe(area('Tickets'));
@@ -86,7 +86,7 @@ describe('the area switches', () => {
     // Meanwhile someone else wrote a description.
     project.description = 'By someone else';
     area('Tickets').click();
-    await vi.waitFor(() => expect(tabs()).toEqual(['Details', 'Members']));
+    await vi.waitFor(() => expect(tabs()).toEqual(['Details', 'Members', 'Files']));
     flushSync();
     expect(name.value).toBe('Half a na');
     expect(description.value).toBe('By someone else');

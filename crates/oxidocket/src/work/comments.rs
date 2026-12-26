@@ -12,10 +12,11 @@ use uuid::Uuid;
 use super::{FieldErrors, publish_issue, watchers};
 use crate::{
     api::pagination::Read,
-    audit,
+    attachments, audit,
     coord::events::Events,
     crypto::SecretKey,
     error::{ApiError, ApiResult},
+    notifications::{Subject, before_delete},
     pi::{self, Owner},
     text_links::{self, Source},
     users::{self, UserRef},
@@ -158,6 +159,22 @@ pub struct CommentBody {
     pub body: String,
 }
 
+/// Record the attachments a comment refers to.
+async fn sync_refs(
+    conn: &mut PgConnection,
+    project_id: Uuid,
+    id: Uuid,
+    author: Uuid,
+    before: Option<&str>,
+    body: &str,
+) -> sqlx::Result<()> {
+    let (owner, by) = (
+        attachments::Owner::Comment(id),
+        attachments::By::User(author),
+    );
+    attachments::sync_refs(conn, project_id, owner, by, before.as_slice(), body).await
+}
+
 fn validate(body: &str) -> ApiResult<String> {
     let mut errors = FieldErrors::default();
     let body = errors.text("body", body, 1, 50_000);
@@ -175,6 +192,14 @@ pub async fn create(
     body: &str,
 ) -> ApiResult<Comment> {
     let body = validate(body)?;
+    // The ticket before the files of the comment: see the lock order.
+    let touched = sqlx::query("UPDATE issues SET updated_at = now() WHERE id = $1")
+        .bind(issue_id)
+        .execute(&mut *conn)
+        .await?;
+    if touched.rows_affected() == 0 {
+        return Err(ApiError::not_found("issue"));
+    }
     let id = Uuid::now_v7();
     let stored = pi::tokenise(
         conn,
@@ -193,10 +218,7 @@ pub async fn create(
         .execute(&mut *conn)
         .await?;
     text_links::add(conn, [(Source::Comment(id), stored.as_str())]).await?;
-    sqlx::query("UPDATE issues SET updated_at = now() WHERE id = $1")
-        .bind(issue_id)
-        .execute(&mut *conn)
-        .await?;
+    sync_refs(conn, project_id, id, actor, None, &body).await?;
     watchers::add_silently(conn, issue_id, actor).await?;
     let comment = get(&mut *conn, key, issue_id, id).await?;
     crate::notifications::comment_written(
@@ -304,6 +326,7 @@ pub async fn update(
     .execute(&mut *conn)
     .await?;
     text_links::sync(conn, Source::Comment(id), &stored).await?;
+    sync_refs(conn, project_id, id, actor, Some(&before), &body).await?;
     crate::notifications::comment_written(
         conn,
         key,
@@ -344,6 +367,7 @@ pub async fn delete(
         "comment.moderate_delete",
     )
     .await?;
+    before_delete(conn, Subject::Comment, &[id]).await?;
     sqlx::query("DELETE FROM comments WHERE issue_id = $1 AND id = $2")
         .bind(issue_id)
         .bind(id)

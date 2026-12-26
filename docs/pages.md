@@ -69,7 +69,13 @@ notifications too, and kept as it is: turn it on again and everything is back.
 | Pages in a project | 10,000, trash included |
 | Texts of a project's pages | 2 GiB, versions and trash included |
 
-<!-- Uploads, previews and exports of pages: each has its place here once it is merged. -->
+## Export
+
+The [export of a project](data-ownership.md#one-project-or-several-together) contains its
+pages with all versions, the trash, and the files they use, also while pages are turned off.
+An import keeps the links between pages, also when the pages get new ids.
+
+<!-- Uploads and previews of pages: each has its place here once it is merged. -->
 
 ## For scripts and agents
 

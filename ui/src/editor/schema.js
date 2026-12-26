@@ -4,7 +4,7 @@
 // with a few replaced, plus the layout blocks. Everything untrusted (link
 // targets, image sources, pasted HTML) passes the rules of lib/markdown.js here.
 import { codeBlockSchema, hardbreakSchema, headingAttr, headingSchema, htmlAttr, htmlSchema, imageSchema, linkSchema, schema as commonmarkSchema } from '@milkdown/preset-commonmark';
-import { footnoteDefinitionSchema, footnoteReferenceSchema, schema as gfmSchema } from '@milkdown/preset-gfm';
+import { footnoteDefinitionSchema, footnoteReferenceSchema, schema as gfmSchema, tableSchema } from '@milkdown/preset-gfm';
 import { Fragment } from '@milkdown/prose/model';
 import { $markSchema, $node, $nodeSchema } from '@milkdown/utils';
 import { layoutAttrs } from '../lib/layoutBlocks.js';
@@ -286,7 +286,7 @@ const doc = $node('doc', () => ({
 const layout = layoutNodes();
 
 /** The schema plugin of a node that has a view of its own (views.js). */
-export const viewedNode = (name) => (name === 'image' ? image : layout[name]).node;
+export const viewedNode = (name) => ({ image, table: tableSchema, ...layout })[name].node;
 
 /** Every node and mark; where two have the same name, the later one counts. */
 export const nodesAndMarks = [

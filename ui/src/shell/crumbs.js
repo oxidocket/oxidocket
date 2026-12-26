@@ -10,6 +10,7 @@ export const SETTINGS_TABS = [
   { id: 'notifications', label: 'Notifications', icon: 'bell' },
   { id: 'security', label: 'Password and sessions', icon: 'shield' },
   { id: 'tokens', label: 'API tokens', icon: 'key' },
+  { id: 'files', label: 'Files', icon: 'paperclip' },
 ];
 
 /** `lead`: a prefix of the label that must stay whole (an issue key) when it is truncated;

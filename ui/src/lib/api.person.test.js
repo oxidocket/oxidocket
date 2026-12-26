@@ -18,6 +18,7 @@ function watch(promise) {
 const SENDS = {
   get: () => api.get('/things'),
   'get, in full': () => api.get('/things', { full: true }),
+  'get, a file': () => api.get('/things', { blob: true }),
   list: () => api.list('/things'),
   post: () => api.post('/things', { a: 1 }),
   'post, a refusal expected': () => api.post('/things', { a: 1 }, { auth: false }),
@@ -27,7 +28,7 @@ const SENDS = {
   send: () => api.send('GET', '/things'),
   upload: () => api.upload('/things', new FormData()),
 };
-const READS = ['get', 'get, in full', 'list', 'send'];
+const READS = ['get', 'get, in full', 'get, a file', 'list', 'send'];
 /** Every way it can end. */
 const ENDS = {
   'an answer': json.bind(null, 200, { items: [], next_cursor: 'more' }),
@@ -183,6 +184,27 @@ it('never sends a write that waited while the person changed', async () => {
   await settle();
   expect(sent).toEqual([]);
   for (const s of seen) expect(s).not.toHaveBeenCalled();
+});
+
+it('says nothing of an upload that is stopped once the person has left', async () => {
+  let xhr;
+  vi.stubGlobal('XMLHttpRequest', class extends FakeXhr {
+    constructor() {
+      super();
+      xhr = this;
+    }
+    abort() {
+      this.onabort();
+    }
+  });
+  const own = new AbortController();
+  const here = watch(api.upload('/things', new FormData(), { signal: own.signal }));
+  await settle();
+  setDisplayedUser('jonas');
+  own.abort();
+  await settle();
+  expect(xhr).toBeDefined();
+  expect(here).not.toHaveBeenCalled();
 });
 
 it('says nothing more of the progress of an upload', async () => {

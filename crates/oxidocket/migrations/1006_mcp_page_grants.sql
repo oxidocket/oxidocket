@@ -96,6 +96,24 @@ CREATE FUNCTION spaces_seen_by(p_user uuid, p_reach text) RETURNS SETOF uuid LAN
     SELECT s.id FROM s WHERE project_role_of(p_user, s.id, p_reach) IS NOT NULL
 $$;
 
+-- Whether a request may read an area of a project: as `notification_area_open`,
+-- as far as the caller reaches (see `space_role_of`). Only for what a request
+-- reads or marks (`notifications::look`), never to decide what is left out of
+-- `notification_areas`: a token would hide entries from its person.
+CREATE FUNCTION notification_area_open(p_user uuid, p_area text, p_project uuid, p_reach text) RETURNS boolean
+LANGUAGE sql STABLE AS $$
+    SELECT CASE p_area WHEN 'tickets' THEN ticket_role_of(p_user, p_project) IS NOT NULL
+                       WHEN 'pages' THEN page_role_of(p_user, p_project, p_reach) IS NOT NULL
+                       -- The notices are about personal spaces.
+                       ELSE p_reach IN ('in_person', 'token') END
+$$;
+
+-- What the person can open. For the triggers of 1005 and `notifications::settle`.
+CREATE OR REPLACE FUNCTION notification_area_open(p_user uuid, p_area text, p_project uuid) RETURNS boolean
+LANGUAGE sql STABLE AS $$
+    SELECT notification_area_open(p_user, p_area, p_project, 'in_person')
+$$;
+
 DROP FUNCTION spaces_seen_by(uuid);
 DROP FUNCTION page_role_of(uuid, uuid);
 DROP FUNCTION project_role_of(uuid, uuid);

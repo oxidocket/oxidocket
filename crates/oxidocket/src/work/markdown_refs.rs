@@ -11,7 +11,9 @@ use std::collections::BTreeSet;
 use uuid::Uuid;
 
 use super::access::parse_issue_key;
-use crate::portability::text::{Block, Piece, Prose, blocks, inline, issue_key_words};
+use crate::portability::text::{
+    Block, PAGE_PATH, Piece, Prose, blocks, inline, issue_key_words, target_path,
+};
 
 /// The references in one text (or several, see [`Refs::add`]).
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -56,7 +58,7 @@ impl Refs {
 
     fn add_prose(&mut self, prose: Prose<'_>) {
         inline(prose, |piece| match piece {
-            Piece::Prose(text) => self.issues.extend(
+            Piece::Prose(text) | Piece::Label(text) => self.issues.extend(
                 issue_key_words(text)
                     .filter(|(_, key)| !key.contains(|c: char| c.is_ascii_lowercase()))
                     .filter_map(|(_, key)| parse_issue_key(key))
@@ -69,20 +71,11 @@ impl Refs {
 
     /// `target` is `(/path "title")` or what follows `[label]:`.
     fn add_target(&mut self, target: &str) {
-        let target = target
-            .strip_prefix('(')
-            .unwrap_or(target)
-            .trim_start_matches(|c: char| c.is_whitespace() || c == '>');
-        let path = match target.strip_prefix('<') {
-            Some(rest) => rest.split('>').next(),
-            None => target.split(|c: char| c.is_whitespace() || c == ')').next(),
-        };
-        let path = path
-            .unwrap_or_default()
+        let path = target_path(target)
             .split(['?', '#'])
             .next()
             .unwrap_or_default();
-        if let Some(id) = path.strip_prefix("/p/").filter(|id| is_short_id(id)) {
+        if let Some(id) = path.strip_prefix(PAGE_PATH).filter(|id| is_short_id(id)) {
             self.pages.insert(id.to_owned());
         } else if let Some(id) = path
             .strip_prefix("/api/v1/attachments/")

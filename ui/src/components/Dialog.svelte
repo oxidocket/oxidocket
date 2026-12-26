@@ -182,8 +182,8 @@
     border-top: 1px solid var(--border);
     background: var(--surface-2);
   }
-  /* Three or more buttons can be wider than a phone. */
-  footer:has(> :global(.btn ~ .btn ~ .btn)) {
+  /* Three or more buttons can be wider than a phone, and a save that waits says why below them. */
+  footer:has(> :global(:is(.btn ~ .btn ~ .btn, .hold))) {
     flex-wrap: wrap;
   }
   @keyframes rise {

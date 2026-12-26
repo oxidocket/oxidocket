@@ -2,7 +2,8 @@
 
 <script>
   // What only the owner of a space sees: its name, who can read it, whom it is
-  // shared with, and what administrators can do.
+  // shared with, what administrators can do, and the export. That is all there is
+  // while personal spaces are switched off.
   import Button from '../components/Button.svelte';
   import Choices from '../components/Choices.svelte';
   import DocsLink from '../components/DocsLink.svelte';
@@ -17,12 +18,14 @@
   import { correctAddress } from '../state/nav.svelte.js';
   import { adoptSpace } from '../state/spaces.svelte.js';
   import { saved } from '../state/toasts.svelte.js';
+  import ExportSpace from './ExportSpace.svelte';
   import NameField from './NameField.svelte';
   import { HONEST, SPACE_VISIBILITY } from './words.js';
 
   /** @type {{ meta: any }} */
   let { meta } = $props();
   const space = $derived(meta.space);
+  const off = $derived(space.read_only === 'switched_off');
 
   // svelte-ignore state_referenced_locally (the field starts with the name it has)
   let name = $state(space.name);
@@ -81,12 +84,13 @@
 
 <header class="head">
   <div class="grow">
-    <h1 tabindex="-1">Sharing and settings</h1>
-    <p>Of your personal space.</p>
+    <h1 tabindex="-1">{off ? 'Your personal space' : 'Sharing and settings'}</h1>
+    <p>{off ? meta.readOnly : 'Of your personal space.'}</p>
   </div>
   <Button href={pagesHref({ space: space.name })}>Back to pages</Button>
 </header>
 
+{#if !off}
 <fieldset class="content" disabled={writesPaused()}>
   <PausedNote />
   <section class="panel card" aria-labelledby="vis-h">
@@ -112,6 +116,8 @@
     <DocsLink path="personal-spaces.md">Read more about personal spaces</DocsLink>
   </section>
 </fieldset>
+{/if}
+<div class="content" class:after={!off}><ExportSpace /></div>
 
 <style>
   .head {
@@ -138,12 +144,16 @@
   }
   .content {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: var(--space-5);
     min-width: 0;
     max-width: 820px;
     margin: 0;
     padding: 0;
     border: 0;
+  }
+  .after {
+    margin-top: var(--space-5);
   }
   .content :global(.card) {
     padding: var(--space-6);

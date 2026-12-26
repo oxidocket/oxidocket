@@ -26,11 +26,14 @@ as read, except as described next.
 - link your account to a sign-on identity that they control;
 - change your account in the directory or identity provider you sign on with, if they
   run that too;
+- change the settings of the sign-on provider that you use, here or with an import, so
+  that a server they control says who you are;
 - read the database, if they run the server and have its secret key.
 
 OxiDocket cannot prevent this, and **sends you no notification of it**. In your
-account, they can also read your notifications and mark them as read. The first two
-are in the audit log, which only administrators read. If your password stops working
+account, they can also read your notifications and mark them as read. Password resets,
+linked identities and changed providers are in the audit log, which only administrators
+read. If your password stops working
 and you did not change it, or you are signed out everywhere, ask who reset it.
 
 Do not keep anything in a personal space that nobody who runs this server may ever
@@ -57,6 +60,56 @@ done with the master admin API key, or that administrator's account is deleted),
 all earlier ones. You cannot read the space any more unless its new owner shares it with
 you, but you can create a new one.
 
+## Exporting your space
+
+You can export your space as a file, under **Sharing and settings** in the space. While
+personal spaces are switched off, choose **Export** next to your space under **Spaces**. It
+holds everything you can read in it: the pages with all their versions and the trash,
+the files that they use, and whom the space is shared with. Only you can start this
+export and download the file.
+
+The file is not encrypted. Only administrators can import, so **whoever imports it for
+you can read it**. The imported space is private: share it again with the people you
+choose, under **Sharing and settings** in the space. You get a notification that says who
+imported it. See [Export, import and backup](data-ownership.md#your-personal-space).
+
+## What a backup shows
+
+Administrators can export the whole instance as a backup. Personal spaces are in it, but
+encrypted with the secret key of the server.
+
+| Someone with the file sees | but not |
+|---|---|
+| that a space exists, and whose it is | its name |
+| how much it holds in total | how many pages or files it has, or how large each is |
+| by comparing two backups, whether it changed, by how much it grew, and roughly where in the data the first change is | what changed |
+| the accounts of everyone on the instance | whom the space is shared with, or whether everyone can read it (but see below) |
+
+**Two backups together can show who reads a space.** The encrypted data also changes when
+the owner or someone it is shared with changes their password, email address or username, or
+is deactivated. Someone who knows of such a change, and has a backup from before and one from after it, can
+conclude which spaces that person can read.
+
+Someone who also has the secret key can decrypt it, just as they could read the database.
+
+**When a backup is restored,** your space goes back to you and nobody else. It needs your
+account with the same id: one that is on the instance, or that the same import restores.
+If you have another account there, your space is left out. It is also left out if your
+account there came with an earlier import and you sign on differently now, for example with
+a new password: it could be someone else's. If your account was deactivated,
+the 7 days start again. If it was deleted before the backup was made, the space has no
+owner there, and an administrator can give it away as described above. An administrator
+cannot give your space to someone else through an import, or by changing an account in the
+file. The exception is a sign-on provider that they control: with it they can sign on as
+you (see [Who can read your space](#who-can-read-your-space)). A backup in which someone
+changed your password or email address is refused as a whole.
+An older backup brings the space back as it was then, also for people whom you have removed
+since: check **Sharing and settings** after a restore.
+You get a notification that says who restored your space. It cannot be switched off.
+
+A backup does not contain the notifications about who opened your space, nor names on
+hold. On a new instance these start empty. The audit log is not in it either.
+
 ## In the API
 
 `GET /spaces` lists the spaces of others that you can read. `shared_with=me` leaves out
@@ -64,7 +117,8 @@ those that you can read only because everyone can, and `own=true` adds your own.
 pages, use the same endpoints as for a project, with the id of the space, `~<name>` or, for
 your own, `~me` in place of the project key: `GET /projects/~me/pages`. An API token needs
 the grant `spaces.include` for all of this. Without it, spaces are missing from the lists and
-are "not found", and creating one is refused (403).
+are "not found", as are their files, exports and the jobs that make these. Creating or
+exporting one is refused (403).
 
 ## Names
 
@@ -72,6 +126,9 @@ Usernames and names of spaces share one namespace, ignoring case. A name that is
 up is held for 90 days: only the person who had it can take it back. One person can
 have five names on hold. Some names (`admin`, `support`, `system` and others) are not
 allowed for spaces. Accounts can use them, but then need another name for their space.
+
+If someone else is just taking or giving up a name, or an import adds an account with
+it, you get `409` (`name_busy`) after half a second. Try again in a few minutes.
 
 `GET /me/space/name?name=...` says whether you could have a name, and nothing else.
 
@@ -106,6 +163,7 @@ Nothing is deleted, also not from the trash. Switch it on again, and everything 
 - that a space was created, renamed (not from what to what), or made readable for
   everyone or private again;
 - whom it is shared with, and as what;
+- that its owner exported it or downloaded the export, and that an import brought it back;
 - who opened it and why (with email addresses removed), and who gave it to whom.
 
 What happens to the pages in a space is not in it: not when one is written, moved within
@@ -130,6 +188,12 @@ spaces. Because something may be missing, these answers always say
 says it in the file: as the first line of NDJSON, or as a column in CSV. Someone who is signed on, a
 token with `spaces.include` and the master admin API key get everything, and `true`. What they
 exported is not shown to other tokens, because a filter can name a space.
+
+The list of jobs leaves out exports of a space for such a token. It can still export and
+import an instance, with the spaces in the archive, but the plan and the result do not say
+whether there are any: they have `"personal_spaces_included": false` instead. It cannot
+import the archive of one space (403). In the job of someone else's export, nobody is told
+which space it is.
 
 The ids of the entries are consecutive, so a gap tells such a token that something is missing at
 about that time: often an entry about a space, though a change that failed leaves a gap too. It is

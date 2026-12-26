@@ -192,9 +192,10 @@ async function doFetch(path, init) {
  * @param {string} method
  * @param {string} path  path under /api/v1, with query string
  * @param {any} [body]
- * @param {{ signal?: AbortSignal, headers?: Record<string,string>, auth?: boolean, full?: boolean, anyone?: boolean }} [opts]
+ * @param {{ signal?: AbortSignal, headers?: Record<string,string>, auth?: boolean, full?: boolean, blob?: boolean, anyone?: boolean }} [opts]
  *   `auth: false` marks calls where a 401 is an expected answer (login).
  *   `anyone: true` marks what is the same for everyone (see `sender`).
+ *   `blob: true` resolves to the content of a file, as a Blob.
  *   `full: true` resolves to `{ data, etag, headers }` instead of the body
  *   (`{ data: null, notModified: true, etag }` for a 304).
  */
@@ -227,22 +228,23 @@ async function request(method, path, body, opts = {}) {
   const res = await from.keep(doFetch(path, buildInit(method, body, undefined, { signal: from.signal(method, opts.signal), headers })));
   // A conditional read (`If-None-Match`) whose answer hasn't changed.
   if (res.status === 304 && opts.full) return { data: null, notModified: true, etag: res.headers.get('etag'), headers: res.headers };
-  const data = await from.keep(readBody(res));
+  const data = await from.keep(opts.blob && res.ok ? res.blob() : readBody(res));
   if (!res.ok) throw failure(res.status, data, res.headers, opts);
   return opts.full ? { data, etag: res.headers.get('etag'), headers: res.headers } : data;
 }
 
 /**
- * POST a form with upload progress (fetch cannot report it, so this uses
+ * POST a form or a file with upload progress (fetch cannot report it, so this uses
  * XMLHttpRequest), with the same guard, headers and errors as `request`.
  * @param {string} path
- * @param {FormData} form
- * @param {{ onProgress?: (fraction: number) => void, signal?: AbortSignal }} [opts]
+ * @param {FormData | Blob} form
+ * @param {{ onProgress?: (fraction: number) => void, signal?: AbortSignal, headers?: Record<string, string> }} [opts]
  */
-async function upload(path, form, { onProgress, signal } = {}) {
+async function upload(path, form, { onProgress, signal, headers: more } = {}) {
   const from = sender();
-  const headers = await from.keep(prepare('POST', {}, from));
+  const headers = await from.keep(prepare('POST', { headers: more }, from));
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(new DOMException('The upload was canceled', 'AbortError'));
     const xhr = new XMLHttpRequest();
     xhr.open('POST', BASE + path);
     for (const [k, v] of Object.entries({ 'X-Requested-With': 'oxidocket', Accept: 'application/json', ...headers })) xhr.setRequestHeader(k, v);

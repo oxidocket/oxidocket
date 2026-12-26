@@ -11,6 +11,7 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::{
     api::body::JsonBody,
+    attachments,
     audit::{self, IN_SPACES},
     auth::AdminUser,
     error::{ApiResult, Problem},
@@ -64,6 +65,9 @@ pub struct PiFound {
     /// has nothing of what is in them, and is not all there is to erase. `erase`
     /// covers them for every token.
     pub personal_spaces_included: bool,
+    /// How many attachments there are. Their names and contents are sealed
+    /// and not searched: check those that may hold the address yourself.
+    pub attachments_not_searched: i64,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -88,12 +92,16 @@ pub struct PiErased {
     /// False for a token that does not include personal spaces: the numbers
     /// here leave out what is in them, if there is anything.
     pub personal_spaces_counted: bool,
+    /// How many attachments there are. Their names and contents are left as
+    /// they are: delete the files that hold the address.
+    pub attachments_not_searched: i64,
 }
 
 /// Where an email address is written in free text (summaries, descriptions,
 /// comments, history, ...), for review before erasing it, and how many
-/// invitations were sent to it. A token that does not include personal spaces is
-/// not shown whether the address is in one (`personal_spaces_included`).
+/// invitations were sent to it. The names and contents of attachments are not
+/// searched. A token that does not include personal spaces is not shown whether the
+/// address is in one, nor how many attachments they have (`personal_spaces_included`).
 #[utoipa::path(
     post, path = "/admin/pi/find", tag = "admin", operation_id = "findPersonalInformation",
     request_body = PiRequest,
@@ -125,6 +133,7 @@ async fn find(
     }
     // Looking someone up is itself recorded (the count, never the address).
     audit::record(&mut *tx, admin.actor().entry("pi.find", "pi", &kind, data)).await?;
+    let attachments_not_searched = attachments::store::total(&mut *tx, spaces).await?;
     tx.commit().await?;
     let (exact, aliases) = (found.exact.told(spaces), found.aliases.told(spaces));
     Ok(Json(PiFound {
@@ -135,15 +144,17 @@ async fn find(
         owners: found.owners,
         invitations: found.invitations,
         personal_spaces_included: spaces,
+        attachments_not_searched,
     }))
 }
 
 /// Erase an email address from free text everywhere (crypto-shredding): the
 /// stored values are deleted, so every text that mentioned it reads
 /// `[removed]`, also in personal spaces, whatever the token. For a token that does
-/// not include those, the numbers leave them out (`personal_spaces_counted`). The
-/// invitations sent to the address are deleted too. Idempotent. The audit log
-/// records the counts and the kind, never the address.
+/// not include those, the numbers leave them out (`personal_spaces_counted`), also
+/// that of the attachments. The invitations sent to the address are deleted too.
+/// Idempotent. The audit log records the counts and the kind, never the address.
+/// Attachments that hold it, or have it in their name, stay: delete those files.
 #[utoipa::path(
     post, path = "/admin/pi/erase", tag = "admin", operation_id = "erasePersonalInformation",
     request_body = PiEraseRequest,
@@ -180,6 +191,7 @@ async fn erase(
     data["include_aliases"] = json!(body.include_aliases);
     data[IN_SPACES] = counts(|n| n.in_spaces);
     audit::record(&mut *tx, admin.actor().entry("pi.erase", "pi", &kind, data)).await?;
+    let attachments_not_searched = attachments::store::total(&mut *tx, spaces).await?;
     tx.commit().await?;
     let (exact, aliases) = (done.exact.told(spaces), done.aliases.told(spaces));
     Ok(Json(PiErased {
@@ -191,6 +203,7 @@ async fn erase(
         invitations: done.invitations,
         personal_spaces_erased: true,
         personal_spaces_counted: spaces,
+        attachments_not_searched,
     }))
 }
 

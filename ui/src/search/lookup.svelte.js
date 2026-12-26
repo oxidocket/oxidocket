@@ -11,9 +11,9 @@ export class Lookup {
   #last = $state.raw(null);
   /** @type {string | null} */ #next = null;
   #busy = false;
+  /** Until nothing more waits. */
+  #working = Promise.resolve();
   #run;
-  /** Counts resets: an answer from before is dropped, and not waited for. */
-  #turn = 0;
 
   /** @param {(query: string) => Promise<any>} run */
   constructor(run) {
@@ -23,19 +23,24 @@ export class Lookup {
   /** @param {string | null} query null for nothing more */
   ask(query) {
     this.#next = query;
-    if (!this.#busy) this.#work();
+    if (!this.#busy) this.#working = this.#work();
   }
   async #work() {
-    const turn = this.#turn;
     this.#busy = true;
     while (this.#next !== null) {
       const query = this.#next;
       this.#next = null;
       const res = await this.#run(query).catch(() => null);
-      if (turn !== this.#turn) return;
       this.#last = { query, res };
     }
     this.#busy = false;
+  }
+
+  /** The answer for this query; null if it failed, or a newer one was asked for first. */
+  async get(query) {
+    this.ask(query);
+    await this.#working;
+    return this.for(query)?.res ?? null;
   }
 
   /** The answer for this query, once it is there. */
@@ -43,8 +48,8 @@ export class Lookup {
     return this.#last?.query === query ? this.#last : null;
   }
 
+  /** For the next person. The answer to a request on its way never comes (lib/api.js). */
   reset() {
-    this.#turn++;
     this.#busy = false;
     this.#next = null;
     this.#last = null;

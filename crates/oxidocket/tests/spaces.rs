@@ -472,6 +472,66 @@ async fn a_space_is_shared_with_people(pool: PgPool) {
     assert_eq!(status(&w.vic, Method::GET, &one, Value::Null).await, 404);
 }
 
+/// The pages of a space have files like all others, for the people in it.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_space_has_files(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let w = world(&app).await;
+    let files = format!("/projects/{}/attachments", id(&w.space));
+    let up = async |who: &TestUser| {
+        app.post(&format!("/api/v1{files}?name=a"))
+            .token(who)
+            .body("", b"a file".to_vec())
+            .send()
+            .await
+    };
+    up(&w.out).await.assert_status(404);
+    up(&w.root).await.assert_status(404);
+    up(&w.vic).await.assert_status(403);
+    let file = up(&w.mem).await;
+    file.assert_status(201);
+    let content = file.json["content_url"].as_str().unwrap();
+    let reads = async |who: &TestUser| app.get(content).token(who).send().await.status.as_u16();
+    assert_eq!((reads(&w.mem).await, reads(&w.ada).await), (200, 404));
+    for (who, status) in [(&w.ada, 200), (&w.vic, 200), (&w.out, 404), (&w.root, 404)] {
+        for list in ["usage", "unused"] {
+            get(&app, who, &format!("{files}/{list}"))
+                .await
+                .assert_status(status);
+        }
+    }
+
+    let body = json!({ "title": "Files", "body": format!("![x]({content})") });
+    post(
+        &app,
+        &w.mem,
+        &format!("/projects/{}/pages", id(&w.space)),
+        body,
+    )
+    .await
+    .assert_status(201);
+    assert_eq!((reads(&w.ada).await, reads(&w.vic).await), (200, 200));
+    assert_eq!((reads(&w.out).await, reads(&w.root).await), (404, 404));
+
+    // Deleted by the owner. That is nothing for administrators to read about.
+    let file = format!("/attachments/{}", id(&file.json));
+    let res = send(&app, &w.ada, Method::DELETE, &file, Value::Null).await;
+    res.assert_status(204);
+    let logged: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action LIKE 'attachment%'")
+            .fetch_one(app.db())
+            .await
+            .unwrap();
+    assert_eq!(logged, 0);
+
+    // While spaces are off, the owner can only read.
+    switch(&app, &w.root, false).await;
+    let res = up(&w.ada).await;
+    res.assert_status(409);
+    assert_eq!(res.json["type"], "personal_spaces_off");
+    up(&w.mem).await.assert_status(404);
+}
+
 /// A space is no project, not even for its owner.
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn a_space_is_not_a_project(pool: PgPool) {
@@ -793,7 +853,8 @@ async fn the_log_of_a_project_does_not_name_the_space(pool: PgPool) {
     .await
     .unwrap();
     let doc = Some(id(&project.json).to_owned());
-    let pages = json!({ "pages": 1, "other_side": "a personal space" });
+    let pages =
+        json!({ "pages": 1, "files": 0, "files_copied": 0, "other_side": "a personal space" });
     let moved = |way: &str| (format!("page.{way}"), doc.clone(), pages.clone());
     assert_eq!(logged, [moved("move_out"), moved("move_in")]);
     let read = get(&app, &w.root, "/admin/audit").await.text();
@@ -942,7 +1003,7 @@ async fn new_accounts_cannot_have_the_name_of_a_space(pool: PgPool) {
 }
 
 /// People who arrive with an archive get another username if a space has theirs,
-/// and spaces are not in archives of projects.
+/// and spaces are not in archives of projects, nor open in those of instances.
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn imported_people_get_free_names(pool: PgPool) {
     let a = TestApp::new(pool.clone());
@@ -982,7 +1043,9 @@ async fn imported_people_get_free_names(pool: PgPool) {
     for (name, data) in &archived {
         let data = String::from_utf8_lossy(data);
         for hidden in [id(&s), id(&p), SENTINEL, "ada@example.com", "ticket 7"] {
-            assert!(!data.contains(hidden), "{hidden} in {name}");
+            // Which spaces there are is on the administrators' list.
+            let known = hidden == id(&s) && name == "sealed_spaces.ndjson";
+            assert!(known || !data.contains(hidden), "{hidden} in {name}");
         }
     }
     let (c, name) = fresh_instance(&pool).await;
@@ -1055,7 +1118,7 @@ async fn an_administrator_reads_a_space_for_an_hour(pool: PgPool) {
     // The owner is told, by whom and why.
     let (kind, event) = bell.next().await;
     assert_eq!(kind, "notification.created");
-    assert_eq!(event["data"]["unread"], 1);
+    assert_eq!(event["data"]["space_id"], s["id"]);
     let inbox = get(&app, &w.ada, "/notifications").await.json;
     let n = &inbox["items"][0];
     assert_eq!(n["reasons"], json!(["space_opened"]));
@@ -1094,6 +1157,89 @@ async fn an_administrator_reads_a_space_for_an_hour(pool: PgPool) {
 }
 
 /// Their own space needs no permission, and the master key opens none.
+/// An import holds the names of its new accounts until it ends. Whoever wants
+/// one is told soon to try again, and cleaning up passes over them.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn nobody_waits_long_for_a_name(pool: PgPool) {
+    let app = TestApp::new(own_pool(pool).await);
+    let w = world(&app).await;
+    let key = &app.state.config.secret_key;
+    let claim = async |conn: &mut sqlx::PgConnection, name: &str| {
+        sqlx::query("SELECT claim_name($1, $2, NULL, NULL)")
+            .bind(oxidocket::users::name::username_index(key, name).as_slice())
+            .bind(w.root.id)
+            .execute(conn)
+            .await
+            .unwrap();
+    };
+    let mut held = app.db().begin().await.unwrap();
+    claim(&mut held, "old").await;
+    sqlx::query(
+        "UPDATE space_names SET released_at = now() - interval '1 year', user_id = NULL
+          WHERE name_bidx = $1",
+    )
+    .bind(oxidocket::users::name::username_index(key, "old").as_slice())
+    .execute(&mut *held)
+    .await
+    .unwrap();
+    held.commit().await.unwrap();
+
+    let mut import = app.db().begin().await.unwrap();
+    claim(&mut import, "old").await;
+    claim(&mut import, "newcomer").await;
+    let soon = std::time::Duration::from_secs(5);
+    let named = json!({ "name": "newcomer", "visibility": "internal" });
+    let made = tokio::time::timeout(soon, post(&app, &w.mem, "/me/space", named.clone())).await;
+    assert_code(&made.expect("a new space waited"), 409, "name_busy");
+    let changed = tokio::time::timeout(soon, patch(&app, &w.ada, "/me/space", named.clone())).await;
+    assert_code(&changed.expect("a change waited"), 409, "name_busy");
+    let pruned = tokio::time::timeout(soon, oxidocket::spaces::prune(app.db())).await;
+    pruned.expect("cleaning up waited").unwrap();
+    import.rollback().await.unwrap();
+
+    post(&app, &w.mem, "/me/space", named)
+        .await
+        .assert_status(201);
+    oxidocket::spaces::prune(app.db()).await.unwrap();
+    let old: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM space_names WHERE released_at < now() - interval '90 days'",
+    )
+    .fetch_one(app.db())
+    .await
+    .unwrap();
+    assert_eq!(old, 0);
+    app.db().close().await;
+}
+
+/// Twice at the same time: the second request sees the access of the first, and
+/// the owner is told once.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn an_administrator_opens_a_space_once(pool: PgPool) {
+    let app = TestApp::new(own_pool(pool).await);
+    let w = world(&app).await;
+    let s = &w.space;
+    let mut held = app.db().begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM projects WHERE id = $1::uuid FOR UPDATE")
+        .bind(id(s))
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let (one, two, ()) = tokio::join!(ask(&app, &w.root, s), ask(&app, &w.root, s), async {
+        app.waiting_for_a_lock(2).await;
+        held.rollback().await.unwrap();
+    });
+    let (first, second) = if one.status == 201 {
+        (one, two)
+    } else {
+        (two, one)
+    };
+    first.assert_status(201);
+    assert_code(&second, 409, "space_open");
+    let inbox = get(&app, &w.ada, "/notifications").await.json;
+    assert_eq!(inbox["items"].as_array().unwrap().len(), 1, "{inbox}");
+    app.db().close().await;
+}
+
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn an_administrator_has_a_space_too(pool: PgPool) {
     let app = TestApp::new(pool);
@@ -1740,7 +1886,7 @@ async fn hidden_and_missing_spaces_look_the_same(pool: PgPool) {
     let p = page(&app, &w.ada, id(&w.space), SENTINEL).await;
     let missing = Uuid::now_v7().to_string();
     let logs = Logs::default();
-    let _guard = logs.capture_statements(app.db()).await;
+    let _guard = logs.capture();
     let counted = async |by: &TestUser, path: &str| {
         let before = logs.statements();
         let res = get(&app, by, &path.replace(' ', "%20")).await;

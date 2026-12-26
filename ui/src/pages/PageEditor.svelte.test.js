@@ -10,6 +10,7 @@ vi.mock('../lib/api.js', async (original) => ({ ...(await original()), api: { ge
 vi.mock('../state/live.svelte.js', () => ({ live: { subscribe: () => () => {} }, liveState: { status: 'live' } }));
 vi.mock('../state/nav.svelte.js', async (original) => ({ ...(await original()), navigate: vi.fn() }));
 
+const { rememberMode } = await import('../editor/mode.js');
 const { fakeLayout } = await import('../editor/testing.js');
 const { api, ApiError } = await import('../lib/api.js');
 const { setDraftOwner } = await import('../lib/drafts.js');
@@ -94,6 +95,62 @@ describe('saving', () => {
     cmdEnter();
     await vi.waitFor(() => expect(api.post).toHaveBeenCalledWith(`/projects/${home.ref}/pages`, { title: 'Install', body: '', parent_id: null }));
   });
+});
+
+it('waits for files before it saves', async () => {
+  let arrive;
+  api.upload = vi.fn(() => new Promise((ok) => (arrive = () => ok({ id: '0197f0a2-9999-4abc-8def-0123456789ab' }))));
+  api.get.mockResolvedValue({ max_file_bytes: 1e6 });
+  api.patch.mockResolvedValue(page({ version: 2 }));
+  edit();
+  await writeText('x ');
+  const input = document.querySelector('input[type=file]');
+  Object.defineProperty(input, 'files', { value: [new File(['abc'], 'a.txt')] });
+  input.dispatchEvent(new Event('change', { bubbles: true }));
+  await vi.waitFor(() => expect(api.upload).toHaveBeenCalled());
+  await shows('a.txt');
+  cmdEnter();
+  await shows('Not saved yet. Waiting for a.txt.');
+  expect(api.patch).not.toHaveBeenCalled();
+  arrive();
+  await vi.waitFor(() => expect(api.patch).toHaveBeenCalled());
+  expect(api.patch.mock.calls[0][1].body).toContain('::file[a.txt]{ref=0197f0a2-9999-4abc-8def-0123456789ab}');
+});
+
+it('asks before a file that was not uploaded is lost, and names it', async () => {
+  api.upload = vi.fn(async () => Promise.reject(new Error('offline')));
+  api.get.mockResolvedValue({ max_file_bytes: 1e6 });
+  edit();
+  const input = document.querySelector('input[type=file]');
+  Object.defineProperty(input, 'files', { value: [new File(['abc'], 'a.txt')] });
+  input.dispatchEvent(new Event('change', { bubbles: true }));
+  await shows('Try again');
+  [...document.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Cancel').click();
+  await vi.waitFor(() => expect(confirmState.request?.body).toBe('What you wrote will be gone. a.txt is not uploaded and will be gone.'));
+  cmdEnter();
+  await shows('Not saved yet. a.txt could not be uploaded.');
+  expect(api.patch).not.toHaveBeenCalled();
+});
+
+it('goes on when the page moves to another project, where its files have other ids', async () => {
+  const [a, b] = ['1', '2'].map((n) => `0197f0a2-${n.repeat(4)}-4abc-8def-0123456789ab`);
+  const text = (id) => `Old text\n\n![x](/api/v1/attachments/${id}/content)`;
+  opened.page = page({ body: text(a) });
+  edit();
+  await writeText('new words ');
+  // Within the pause before the editor hands its text over.
+  const surface = document.activeElement;
+  opened.page = page({ version: 2, body: text(b) });
+  flushSync();
+  expect(document.activeElement).toBe(surface);
+  expect(surface.textContent).toContain('new words');
+  api.patch.mockResolvedValue(page({ version: 3 }));
+  cmdEnter();
+  await vi.waitFor(() => expect(api.patch).toHaveBeenCalled());
+  const [, sent] = api.patch.mock.calls[0];
+  expect(sent.body).toContain('new words');
+  expect(sent.body).toContain(b);
+  expect(sent.body).not.toContain(a);
 });
 
 /** A server that answers when told to. */
@@ -232,6 +289,43 @@ it('opens at the paragraph someone was reading, with the caret in it', async () 
     vi.unstubAllGlobals();
   }
 });
+it('puts the caret below the bars when they cover where that paragraph starts', async () => {
+  const box = Element.prototype.getBoundingClientRect;
+  Element.prototype.getBoundingClientRect = function () {
+    if (this.matches('.editor > .bar')) return new DOMRect(0, 100, 100, 40);
+    const at = this.parentElement?.matches('.ProseMirror, .markdown') ? [...this.parentElement.children].indexOf(this) : 0;
+    return new DOMRect(0, 60 + at * 100, 100, 100);
+  };
+  vi.stubGlobal('scrollBy', vi.fn());
+  try {
+    opened = new Opened(page({ body: 'One\n\nTwo\n\nThree' }));
+    pageUi.place = { index: 0, of: 3, y: 60 };
+    edit();
+    await vi.waitFor(() => (flushSync(), expect(document.activeElement?.classList.contains('ProseMirror')).toBe(true)), { timeout: 4000 });
+    const at = getSelection().anchorNode;
+    expect((at.nodeType === 1 ? at : at.parentElement).textContent).toBe('Two');
+  } finally {
+    Element.prototype.getBoundingClientRect = box;
+    vi.unstubAllGlobals();
+  }
+});
+it('says how far down its bars reach while it is open', () => {
+  edit();
+  expect(document.documentElement.style.getPropertyValue('--covered')).toMatch(/^calc\(var\(--topbar-height\) \+ \d+px\)$/);
+  stop();
+  expect(document.documentElement.style.getPropertyValue('--covered')).toBe('');
+});
+it('takes a pasted title as one line, as something to undo', () => {
+  document.execCommand = vi.fn(() => false);
+  edit();
+  field().select();
+  const paste = Object.assign(new Event('paste', { bubbles: true, cancelable: true }), { clipboardData: { getData: () => ' Set\r\nup \n' } });
+  field().dispatchEvent(paste);
+  expect(paste.defaultPrevented).toBe(true);
+  expect(document.execCommand).toHaveBeenCalledWith('insertText', false, 'Set up');
+  expect(field().value).toBe('Set up');
+  delete document.execCommand;
+});
 it('Cancel asks only when there is something to lose', async () => {
   edit();
   await writeText('last words ');
@@ -283,6 +377,45 @@ describe('drafts', () => {
     edit();
     expect(document.body.textContent).not.toContain('Restored');
   });
+  it.each(['rich', 'source'])('can be discarded with a file on its way, which is gone with it (%s)', async (mode) => {
+    const signals = [];
+    api.upload = vi.fn((_, __, { signal } = {}) => (signals.push(signal), new Promise(() => {})));
+    api.get.mockResolvedValue({ max_file_bytes: 1e6 });
+    edit();
+    retitle('Half a tit');
+    stop();
+    rememberMode(mode);
+    edit();
+    const input = document.querySelector('input[type=file]');
+    Object.defineProperty(input, 'files', { value: [new File(['abc'], 'late.txt')] });
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+    await vi.waitFor(() => expect(api.upload).toHaveBeenCalled());
+    await vi.waitFor(() => (flushSync(), expect(document.querySelector('.editor').textContent + (document.querySelector('.editor textarea')?.value ?? '')).toContain('late.txt')));
+    button('Discard it').click();
+    answerConfirm(true);
+    await vi.waitFor(() => (flushSync(), expect(field().value).toBe('Install')));
+    await tick();
+    flushSync();
+    const editor = document.querySelector('.editor');
+    expect(editor.textContent).not.toContain('late.txt');
+    expect(mode === 'rich' ? editor.querySelector('.ProseMirror').textContent : editor.querySelector('textarea').value).toBe('Old text');
+  });
+  it('cannot be undone back into their fields once they are discarded', async () => {
+    edit();
+    retitle('Half a tit');
+    stop();
+    rememberMode('source');
+    edit();
+    const [title, text] = [field(), document.querySelector('.editor textarea')];
+    button('Discard it').click();
+    answerConfirm(true);
+    await vi.waitFor(() => (flushSync(), expect(field().value).toBe('Install')));
+    await tick();
+    expect(field()).not.toBe(title);
+    // The dialog gives the focus back to the text: its button is gone.
+    expect(confirmState.returnFocus()).toBe(document.querySelector('.editor textarea'));
+    expect(document.querySelector('.editor textarea')).not.toBe(text);
+  });
   it('are gone once saved', async () => {
     api.patch.mockImplementation(async () => page({ version: 2, title: 'Set up' }));
     edit();
@@ -316,8 +449,11 @@ describe('when someone else saves meanwhile', () => {
     await shows('Grace Hopper');
     button('View theirs').click();
     await shows('Theirs again');
+    const mine = field();
     button('Use theirs and discard mine').click();
     flushSync();
+    // Undo in the same field would mix them.
+    expect(field() === mine).toBe(false);
     expect(field().value).toBe('Theirs again');
   });
   it('shows a clash that only the server knew about, and saves nothing', async () => {

@@ -37,11 +37,13 @@
   import { projectMeta } from '../../state/projectMeta.svelte.js';
   import { issueUi } from '../../state/issueUi.svelte.js';
   import { live } from '../../state/live.svelte.js';
-  import { navigate, page } from '../../state/nav.svelte.js';
+  import { nav, navigate, page } from '../../state/nav.svelte.js';
+  import { refsHeard } from '../../state/references.svelte.js';
   import { registerCommands } from '../../state/registry.svelte.js';
   import { session } from '../../state/session.svelte.js';
   import { saved, toast } from '../../state/toasts.svelte.js';
   import { recordView } from '../../search/recent.js';
+  import MentionedIn from '../../links/MentionedIn.svelte';
   import { takeStrayKeys } from '../../lib/strayKeys.js';
   import { typedText } from '../../lib/typeahead.js';
   import { askDiscard, guardUnsaved } from '../../state/leaveGuard.js';
@@ -151,7 +153,8 @@
   );
 
   $effect(() => {
-    issueUi.contextProject = projectKey;
+    // Beside a page, the project (or space) of the page stays the one in view.
+    if (nav.route?.name !== 'page') issueUi.contextProject = projectKey;
   });
 
   // Usually the event of the change brings the whole issue. If none comes, ask.
@@ -211,6 +214,7 @@
     const pid = projectId;
     if (!id || !pid) return;
     return live.subscribe([`project:${pid}`], (ev) => {
+      refsHeard(ev);
       if (ev.kind === 'resync') {
         issueStore.refresh(key).catch(() => {});
         return bump('activity', 'links', 'watchers', 'subs');
@@ -435,7 +439,7 @@ $effect(() =>
   guardUnsaved('Your description is not saved yet.', (href) => {
     if (href && showsIssue(href, issueKey)) return false;
     descEditor?.flush();
-    return editingDesc && descDraft !== descBaseText;
+    return editingDesc && (descDraft !== descBaseText || descEditor?.isWaiting());
   }),
 );
 
@@ -448,7 +452,8 @@ function stopDesc() {
 
 async function cancelDesc() {
   const at = descFor;
-  if (descDraft !== descBaseText && !(await askDiscard({ sent: savingDesc === at }))) return descEditor?.focus();
+  const files = descEditor?.missing() ?? [];
+  if ((descDraft !== descBaseText || files.length) && !(await askDiscard({ sent: savingDesc === at, files }))) return descEditor?.focus();
   if (descFor === at) stopDesc();
 }
 
@@ -488,7 +493,7 @@ async function saveDesc(text) {
       return;
     }
     descEditor?.flush();
-    if (descDraft === text) return stopDesc();
+    if (descDraft === text && !descEditor?.isWaiting()) return stopDesc();
     // What was written since is not saved: go on from what is.
     if (now.description?.trimEnd() === text.trimEnd()) {
       descBase = now.updated_at;
@@ -686,6 +691,7 @@ async function keepMine() {
 
         <SubIssues {issue} {meta} {level} rev={subsRev} />
         <Links {issue} {meta} {level} rev={linksRev} />
+        <MentionedIn path="/issues/{encodeURIComponent(issue.key)}/pages" project={projectId} {level} />
         <Timeline bind:this={timeline} {issue} {meta} {level} {why} rev={activityRev} />
       </div>
 

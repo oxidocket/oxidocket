@@ -12,6 +12,8 @@
 export const STILL_UNSAVED = 'What you wrote since then is not saved yet.';
 
 const PREFIX = 'oxidocket.draft.';
+/** Other things that are kept for the person, not a text that waits to be saved. */
+const KEPT = 'oxidocket.kept.';
 const OWNER = 'oxidocket.draftOwner';
 let owner = null;
 
@@ -34,7 +36,7 @@ function stored(prefix) {
 /** Whether anything unsaved is kept in this tab, for any screen. */
 export function hasDrafts() {
   try {
-    return !!owner && stored(`${PREFIX}${owner}.`).length > 0;
+    return !!owner && stored(`${PREFIX}${owner}.`).some((k) => !k.endsWith(baseField('')));
   } catch {
     return false;
   }
@@ -56,10 +58,10 @@ export function keptText(issueKey, field) {
   return body === null ? null : { title: '', body };
 }
 
-/** Remove every draft in this tab (sign-out, account switch). */
+/** Remove every draft in this tab and what else is kept for the person (sign-out, account switch). */
 export function clearAllDrafts() {
   try {
-    stored(PREFIX).forEach((k) => storage()?.removeItem(k));
+    [...stored(PREFIX), ...stored(KEPT)].forEach((k) => storage()?.removeItem(k));
   } catch {
     /* nothing stored */
   }
@@ -112,6 +114,13 @@ export function loadDraft(issueKey, field) {
 
 export const clearDraft = (issueKey, field) => saveDraft(issueKey, field, '');
 
+// A new text that was sent and has no answer (yet): `{ text, since }`, with the
+// time of the server. Nobody knows whether it arrived, also after a reload.
+export const noteSent = (issueKey, field, sent) => saveDraft(issueKey, baseField(field), JSON.stringify(sent));
+export const clearSent = (issueKey, field) => clearDraft(issueKey, baseField(field));
+/** @returns {{ text: string, since: number } | null} */
+export const loadSent = (issueKey, field) => JSON.parse(loadDraft(issueKey, baseField(field)) ?? 'null');
+
 /**
  * `sent` was saved, and more was written meanwhile: what is left to send, if
  * it only follows it. A text that changed in other ways stays whole.
@@ -120,6 +129,29 @@ export function restAfter(sent, now) {
   const start = sent.trimEnd();
   if (now.trimEnd() === start) return '';
   return now.startsWith(start) && /^\s/.test(now.slice(start.length)) ? now.slice(start.length).trimStart() : now;
+}
+
+/**
+ * Keep something for the person in this tab, also over a reload, and no longer
+ * than drafts: the next person never sees it. Null removes it.
+ */
+export function keepForPerson(name, text) {
+  if (!owner) return;
+  try {
+    if (text === null) storage()?.removeItem(KEPT + name);
+    else storage()?.setItem(KEPT + name, text);
+  } catch {
+    /* storage unavailable: it just won't survive */
+  }
+}
+
+/** @returns {string|null} */
+export function keptForPerson(name) {
+  try {
+    return owner ? (storage()?.getItem(KEPT + name) ?? null) : null;
+  } catch {
+    return null;
+  }
 }
 
 // A draft that remembers the version it was based on (`{ updatedAt, text }`),
