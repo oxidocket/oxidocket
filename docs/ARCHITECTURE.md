@@ -639,9 +639,29 @@ place. On read, each reference is replaced by its address.
   - At most two pages are drawn at once in all documents, and one on a phone.
     At most four documents are open, two on a phone; those out of view make
     room (`openDocuments.js`). At most 8 pages of a document exist at a time
-    and at most 1000 are shown. Canvases, images, orders to draw, pieces of
-    text and links have limits too. PDF.js has no limit for the orders, so
-    ours counts them in its messages: check that after an update of PDF.js. Each limit has a test that fails without it.
+    and at most 1000 are shown.
+  - Each page has budgets of its own, counted where the costs arise, and a
+    document draws one page at a time, so no page pays for another. A page
+    that goes over ends there, with a note and the download link.
+    - Reading (`readerBudget.js`): 1,000,000 orders to draw, 32 MB of points
+      in paths, 64 megapixels of images. Many images on a page are made
+      smaller, and large ones are unpacked one after the other. PDF.js cannot
+      do that: `ui/vite-pdfjs.js` changes one place in it, and the build fails
+      when that place is gone.
+    - Drawing (`pace.js`): 2,000,000 dashes, and a limit for how often the
+      edges of one shape cross the page. Dashes finer than a pixel are drawn
+      as a lighter solid line.
+    - Text (`pdfDocument.js`): 200,000 characters in 20,000 pieces, laid out in
+      portions. What is beyond cannot be selected or found by the search.
+  - Not everything can be counted cheaply. What a gradient, a pattern or a
+    blend costs depends on the browser and its graphics processor. For these
+    there is only the time limit, and waiting for the browser after some
+    orders. One such order that takes seconds can still stop the page for
+    that long. Unpacking one very large image can take several hundred
+    megabytes for a moment.
+  - The budgets read messages of PDF.js that are no public interface.
+    `readerBudget.test.js` runs the real PDF.js and fails when they change.
+    Each limit has a test that fails without it.
   - A converted preview can lack things that the file shows, such as charts.
     The server knows (`incomplete`), and the viewer says so above the pages.
   - The file is loaded in parts (`Range`), through `lib/api.js`.
