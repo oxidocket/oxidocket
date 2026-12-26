@@ -309,7 +309,7 @@ async fn strangers_share_the_part_of_one_person(pool: PgPool) {
         created.send().await.assert_status(201);
     };
     tokio::select! {
-        done = holders => panic!("answered: {:?}", done.first().map(|r| r.text())),
+        done = holders => panic!("answered: {:?}", done.first().map(common::TestResponse::text)),
         () = scenario => {}
     }
 }

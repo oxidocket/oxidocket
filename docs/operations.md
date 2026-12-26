@@ -331,6 +331,7 @@ it gets `408`. The limits are per pod and cannot be configured.
 
 Long answers are limited as well. A list ends early at 512 KiB of texts, with a `next_cursor` for the
 rest. The long answers that a pod builds or sends at once take at most 48 MiB, and 12 MiB for one
+person; answers to changes that the client has not read yet take at most 128 MiB more, and 10 MiB for one
 person. Whoever is over the limit waits for up to 2 seconds (agents: 10). Then a list comes in
 shorter pages, and a single text over 64 KiB gets `503` with `Retry-After`, as does a list that
 begins with a very long one. A slow client gets its whole answer, but one that takes nothing of

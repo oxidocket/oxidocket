@@ -89,8 +89,18 @@ pub struct Taken {
 }
 
 impl Taken {
+    /// Give back the part of all, but not the person's.
+    pub fn only_own(&mut self) {
+        drop(self.all.split(self.all.num_permits()));
+    }
+
+    /// Whether others could be waiting for this: there is none left.
+    pub fn is_needed(&self) -> bool {
+        self.all.num_permits() > 0 && self.left() == 0
+    }
+
     /// How much nobody has now.
-    pub fn left(&self) -> usize {
+    fn left(&self) -> usize {
         self.all.semaphore().available_permits()
     }
 }

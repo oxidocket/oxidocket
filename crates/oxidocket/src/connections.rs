@@ -8,8 +8,9 @@
 //!   handed to the system for the last byte. Over the limit it gets 503 before
 //!   anything is done.
 //! * **Changes** ([`Limits::changes`]) take a slot before they begin, so that 503
-//!   means that nothing was changed. If the answer is long and there is no room
-//!   for it, they keep the slot until it is sent.
+//!   means that nothing was changed. While a long answer is not sent, it
+//!   counts as one of the person's changes, but not as one of all, unless there is
+//!   too much of these ([`Limits::changed`]).
 //! * **Long answers** keep their [`Room`] until they are sent. One that comes
 //!   without a room gets one here, or 503.
 //! * **Streams of events** ([`Limits::events`]) and **archives** that are sent to
@@ -81,6 +82,8 @@ pub struct Limits {
     pub unfinished: (u32, u32),
     /// Changes of all people and of one at a time.
     pub changes: (u32, u32),
+    /// Bytes of long answers to changes, of all people and of one.
+    pub changed: (u32, u32),
     /// Archives that are sent to the server, by all people and by one. Each has a
     /// connection to the database while it arrives.
     pub uploads: (u32, u32),
@@ -109,6 +112,7 @@ impl Default for Limits {
         Self {
             unfinished: (1024, 64),
             changes: (15, 4),
+            changed: (128 << 20, 10 << 20),
             uploads: (4, 2),
             events: (4096, 32),
             strangers: 128,
@@ -120,6 +124,7 @@ impl Default for Limits {
 struct Gates {
     unfinished: Share,
     changes: Share,
+    changed: Rooms,
     uploads: Share,
     events: Share,
     strangers: Share,
@@ -211,8 +216,7 @@ struct Keep {
 impl Keep {
     /// Whether others could be waiting for something of this.
     fn is_needed(&self) -> bool {
-        self.room.as_ref().is_some_and(Room::is_needed)
-            || self.places.iter().any(|place| place.left() == 0)
+        self.room.as_ref().is_some_and(Room::is_needed) || self.places.iter().any(Taken::is_needed)
     }
 }
 
@@ -294,11 +298,14 @@ impl Gates {
                 room = if safe {
                     Some(self.rooms.sized(person, built).await?)
                 } else {
-                    self.rooms.at_once(person, built).await
+                    self.changed.at_once(person, built).await
                 };
             }
-            if long && room.is_none() {
-                places.extend(held.change);
+            if let Some(mut change) = held.change.filter(|_| long) {
+                if room.is_some() {
+                    change.only_own();
+                }
+                places.push(change);
             }
         } else if longer_than(SHORT) {
             let wait = Duration::from_secs(2);
@@ -552,6 +559,11 @@ pub async fn serve(
     let gates = Arc::new(Gates {
         unfinished: share(limits.unfinished),
         changes: share(limits.changes),
+        changed: Rooms::new(answers::Limits {
+            total: limits.changed.0,
+            each: limits.changed.1,
+            patience: Duration::ZERO,
+        }),
         uploads: share(limits.uploads),
         events: share(limits.events),
         strangers: Share::new(limits.strangers, limits.strangers),

@@ -421,7 +421,7 @@ Limits per person do not add up to more than those per pod. Over a limit the ans
 | Read that waits for a database connection | as unfinished requests | as unfinished requests | |
 | Long answer while it is built (texts, JSON) and until its last byte is sent | 12 MiB | 48 MiB | `answers::Rooms` |
 | List that got no room | 4 of at most 384 KiB | 32 | `Rooms::list` |
-| Long answer of a change | in a room; without one it keeps the slot of the change | the same | `connections` |
+| Long answer of a change until its last byte is sent | 10 MiB, and it counts as one of their changes | 128 MiB; over that it also keeps its slot of all changes | `Limits::changed` |
 | Long answer to someone unknown (UI files, the API description, which all share) | | 128, each with one part of 64 KiB | `Limits::strangers` |
 | Short answer (up to 64 KiB) that is not read | as unfinished requests | as unfinished requests | `connections` |
 | Compressing an answer (gzip, about 300 KiB) | in the room; as unfinished requests for short ones | the same | `answers::ENCODER` |

@@ -131,15 +131,10 @@ async fn until(what: &str, done: impl AsyncFn() -> bool) {
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn a_change_without_a_place_changes_nothing(pool: PgPool) {
     let limits = Limits {
-        changes: (4, 2),
+        changes: (2, 2),
         ..Limits::default()
     };
-    // No room for them, or they would give back their places for that.
-    let rooms = answers::Limits {
-        each: 1024,
-        ..rooms()
-    };
-    let server = Server::new(pool, limits, rooms);
+    let server = Server::new(pool, limits, rooms());
     let ada = server.app.user("ada").await;
     let bob = server.app.admin("bob").await;
     let page = server.page(&ada).await;
