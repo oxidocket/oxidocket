@@ -3,7 +3,8 @@
 // Part of the worker that draws. A browser may only write down what is to be
 // drawn, and do it later in another process. A small file can order minutes of
 // work that way in a moment, and whoever then needs the picture waits for all
-// of it: in WebKit that was the page itself, for 15 seconds. So the worker
+// of it: in WebKit that was the page itself, for 15 seconds, when no graphics
+// processor drew. So the worker
 // never gets far ahead of the drawing: after some orders it reads a pixel,
 // which waits until they are done.
 const ORDERS = ['stroke', 'fill', 'fillRect', 'strokeRect', 'fillText', 'strokeText', 'drawImage', 'putImageData', 'clip'];

@@ -171,6 +171,11 @@ describe('drawing', () => {
     expect(() => new pdfjs.options.CanvasFactory({}).create(1, 1)).toThrow();
   });
 
+  it('uses the graphics processor, without which WebKit takes minutes', async () => {
+    await open();
+    expect(pdfjs.options.enableHWA).toBe(true);
+  });
+
   it('is not tried in a browser that cannot draw in a worker', async () => {
     vi.stubGlobal('OffscreenCanvas', undefined);
     await expect(open()).rejects.toMatchObject({ reason: 'browser' });

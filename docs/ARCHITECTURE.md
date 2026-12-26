@@ -619,7 +619,7 @@ place. On read, each reference is replaced by its address.
     the workers, because a document can keep timers from running
     (`patience.js`). A worker that does not answer after that is ended.
   - The worker waits for the browser to finish drawing before it goes on
-    (`pace.js`). Without that, WebKit freezes the page for 15 seconds.
+    (`pace.js`). Without that, WebKit can freeze the page for 15 seconds.
   - At most two pages are drawn at once in all documents, and one on a phone.
     At most four documents are open, two on a phone; those out of view make
     room (`openDocuments.js`). At most 8 pages of a document exist at a time

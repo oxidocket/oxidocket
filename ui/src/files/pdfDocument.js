@@ -167,6 +167,9 @@ export async function openPdf(url, { signal, onproblem }) {
         enableXfa: false,
         useWasm: false,
         enableWebGPU: false,
+        // Without it PDF.js asks for canvases in software. WebKit needs half a
+        // minute for a drawing then that otherwise takes a second or two.
+        enableHWA: true,
         CanvasFactory: Canvases,
         maxImageSize: MAX_IMAGE[device()],
         canvasMaxAreaInBytes: 4 * maxPixels(),
