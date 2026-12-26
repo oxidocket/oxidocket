@@ -323,6 +323,10 @@
   background: var(--surface-3);
   color: var(--text-muted);
 }
+/* It has no size, so the name stands in the middle. */
+.markdown .md-file :is(.gone, :has(> .gone-note)) .md-file-name::after {
+  display: none;
+}
 /* What stands for an image that is not shown. */
 .markdown .image-chip {
   display: inline-block;
