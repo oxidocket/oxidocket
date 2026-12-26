@@ -255,7 +255,6 @@
   $effect(() => {
     if (untrack(() => page)) return;
     return takeAnswers(outgoing, (next, sent) => {
-      settle();
       clearPageDraft(key);
       key = next.short_id;
       created = next;

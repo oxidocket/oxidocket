@@ -264,7 +264,7 @@
   {/if}
 </div>
 
-<IssuePanel issueKey={openKey} onclose={closePanel} available={meta.status === 'ready' && meta.ticketsOn && !!board} bind:open={panelOpen} />
+<IssuePanel issueKey={openKey} onclose={closePanel} available={meta.status === 'ready' && !!board} bind:open={panelOpen} />
 
 {#if project}
   <CreateBoardDialog bind:open={createOpen} projectKey={project.key} oncreated={(b) => meta.loadBoards({ force: true }).then(() => navigate(boardHref(meta.key, b.id)))} />

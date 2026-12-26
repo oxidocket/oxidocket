@@ -444,6 +444,19 @@ describe.each([
     await vi.waitFor(() => expect(text()).not.toContain('kept in this tab'));
   });
   if (call === 'post') {
+    it('keeps what was written on it before you left', async () => {
+      start();
+      await write();
+      const answer = Promise.withResolvers();
+      api.post.mockReturnValueOnce(answer.promise);
+      button(name).click();
+      await vi.waitFor(() => expect(api.post).toHaveBeenCalled());
+      await writeText(' and more');
+      leave();
+      answer.resolve({ ...page, id, short_id: 'n2345678', title: 'My title', body: api.post.mock.lastCall[1].body, version: 1 });
+      await settled();
+      expect(kept()).toContain('and more');
+    });
     it('is not sent again by who comes back before it is there', async () => {
       start();
       await write();

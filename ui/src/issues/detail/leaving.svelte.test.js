@@ -558,6 +558,25 @@ it.each([['a project that is not there', () => (gone = 'project'), 'No project c
   else await vi.waitFor(() => (flushSync(), expect(nav.path).toBe(`/projects/${project.key}/pages`)));
   expect(document.querySelector('.side-panel')).toBeNull();
 });
+it('a board of a project whose tickets were switched off opens no side panel, and asks for no issue', async () => {
+  await leave();
+  const at = `/projects/${project.key}/boards/b1`;
+  const visit = (query = '') => {
+    navigate(`${at}${query}`, { force: true });
+    app = mount(Board, { target: document.body, props: { params: { key: project.key, board: 'b1' } } });
+  };
+  visit();
+  await vi.waitFor(() => (flushSync(), expect(projectMeta(project.key).boards).toHaveLength(1)));
+  project.tickets_enabled = false;
+  emit('project.updated');
+  await shows('Tickets are off in Oxi');
+  await leave();
+  api.get.mockClear();
+  visit(`?issue=${issue.key}`);
+  await settle();
+  expect(document.querySelector('.side-panel')).toBeNull();
+  expect(api.get.mock.calls.map(([path]) => path).filter((path) => path.startsWith('/issues/'))).toEqual([]);
+});
 it('finds out by itself, or when asked, that your access is back', async () => {
   await shows('Summary 1');
   gone = 'project';
@@ -966,6 +985,24 @@ it('a comment stays, though a list asked for before it arrives late', async () =
   late.resolve(before);
   await settle();
   expect(document.getElementById('comment-c9')).not.toBeNull();
+});
+it('a deleted comment stays away, though a list asked for before it arrives late', async () => {
+  await vi.waitFor(() => (flushSync(), expect(document.getElementById('comment-c1')).not.toBeNull()));
+  const late = Promise.withResolvers();
+  const usual = api.get.getMockImplementation();
+  api.get.mockImplementation((path) => (/\/activity/.test(path) ? late.promise : usual(path)));
+  const before = { items: comments, next_cursor: null };
+  const sent = slow(api.delete);
+  button('Delete comment', document.getElementById('comment-c1')).click();
+  // The list from before the deletion arrives first, then the answer to it.
+  emit('comment.updated');
+  flushSync();
+  late.resolve(before);
+  await settle();
+  sent.resolve();
+  await settle();
+  expect(document.getElementById('comment-c1')).toBeNull();
+  expect(document.getElementById('comment-c2')).not.toBeNull();
 });
 it.each([[false, 'c1 c2'], [true, '']])('a comment that could not be deleted is back in its place, and only at its issue (left: %s)', async (left, shown) => {
   await bothSeen();
