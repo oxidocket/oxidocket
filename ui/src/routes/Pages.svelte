@@ -13,7 +13,7 @@
   import { newPageKey } from '../lib/pages/drafts.js';
   import { pagesHref, shortIdIn } from '../lib/pages/paths.js';
   import { MISSING_PROJECT } from '../lib/projects.js';
-  import { typedText } from '../lib/typeahead.js';
+  import { takeStrayKeys } from '../lib/strayKeys.js';
   import { pageUi } from '../pages/actions.svelte.js';
   import { projectHome } from '../pages/home.svelte.js';
   import KeptDraft from '../pages/KeptDraft.svelte';
@@ -135,28 +135,13 @@
   // Writing ended without your doing: what you wrote is shown at the top.
   const wrote = (v) => ['edit', 'new'].includes(v);
   let writing = false;
-  /** Someone still typing means none of the shortcuts their letters are: take the keys until they pause. */
   let ignoring = () => {};
-  function stopTyping() {
-    ignoring();
-    let pause;
-    const take = (e) => {
-      if (typedText(e) === null && e.key !== 'Backspace' && e.key !== 'Delete') return;
-      e.preventDefault();
-      e.stopPropagation();
-      wait();
-    };
-    const wait = () => (clearTimeout(pause), (pause = setTimeout(() => ignoring(), 1000)));
-    ignoring = () => (clearTimeout(pause), removeEventListener('keydown', take, true));
-    addEventListener('keydown', take, true);
-    wait();
-  }
   $effect(() => () => ignoring());
   $effect(() => {
     const now = status === 'ready' ? view : status;
     if (writing && !wrote(now) && now !== 'loading' && wrote(query.view)) {
       scrollTo({ top: 0, behavior: 'instant' });
-      stopTyping();
+      ignoring = takeStrayKeys();
     }
     if (now !== 'loading') writing = wrote(now);
   });
