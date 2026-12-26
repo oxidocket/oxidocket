@@ -52,7 +52,7 @@
   const note = $derived.by(() => {
     if (!drawn) return '';
     if (failed) return 'This page could not be drawn again in this size, so it is less sharp. Download the file to see it better.';
-    if (!complete) return 'This page is not complete: there is too much to draw. Download the file to see all of it.';
+    if (!complete) return 'This page is not complete: a part of it is damaged, or too much to draw. Download the file to see all of it.';
     return text && !text.whole ? 'Not all text of this page can be selected and found: there is too much. Download the file to have it all.' : '';
   });
 
