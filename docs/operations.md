@@ -518,7 +518,7 @@ known gaps are in [ARCHITECTURE.md](ARCHITECTURE.md#personal-data-in-free-text-d
   kind and count, never the address. A lookup lists at most 500 places (and
   the total). It does not touch the account of a user with that address, also
   one created with an invitation: deactivate or delete the user separately.
-- **Pages** are named in `find` by their `page` short id, so open `/p/<short id>`.
+- **Pages** are named in `find` by their `page_short_id`, so open `/p/<short id>`.
   A page in someone's personal space is
   [counted, but not shown](personal-spaces.md#for-administrators).
 - **Archives** carry the text as written (users own their data); an archive
@@ -646,7 +646,8 @@ known gaps are in [ARCHITECTURE.md](ARCHITECTURE.md#personal-data-in-free-text-d
   after two full 60-second rescans. A rename updates one entry, so the
   directory is not rebuilt; the full rescan is the only time two copies exist.
 - **Logs** never contain names, addresses or user agents at info level or above
-  (request logs show `/users/:username`, `/spaces/:name` and `/u/:path` instead).
+  (request logs show `/users/:username`, `/spaces/:name`, `/projects/:name` and
+  `/u/:path` instead).
 
 ## Upgrading
 

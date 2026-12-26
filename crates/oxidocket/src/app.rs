@@ -232,7 +232,8 @@ async fn readyz(State(state): State<AppState>) -> impl IntoResponse {
 }
 
 /// The path as it may be logged: a username in `/users/{id or username}` is
-/// personal data, so anything there that is not an id becomes `:username`.
+/// personal data, so anything there that is not an id becomes `:username`,
+/// and in `/projects/{key, id or ~name}` what is not a key or an id `:name`.
 /// The address of a page (served to a browser that opens it) holds the titles
 /// of private pages, and that of a personal space also a username.
 fn loggable_path(path: &str) -> std::borrow::Cow<'_, str> {
@@ -244,11 +245,14 @@ fn loggable_path(path: &str) -> std::borrow::Cow<'_, str> {
         .and_then(|rest| rest.split_once("/pages/"))
         && !page.is_empty()
     {
+        let project = if is_key(project) { project } else { ":name" };
         return format!("/projects/{project}/pages/:path").into();
     }
     let named = [
         ("/api/v1/users/", ":username"),
         ("/api/v1/spaces/", ":name"),
+        ("/api/v1/projects/", ":name"),
+        ("/projects/", ":name"),
     ];
     let Some((prefix, mask, rest)) = named
         .iter()
@@ -257,7 +261,9 @@ fn loggable_path(path: &str) -> std::borrow::Cow<'_, str> {
         return path.into();
     };
     let (first, tail) = rest.split_once('/').map_or((rest, ""), |(a, b)| (a, b));
-    if first.is_empty() || first.parse::<uuid::Uuid>().is_ok() {
+    let known =
+        first.parse::<uuid::Uuid>().is_ok() || (prefix.ends_with("/projects/") && is_key(first));
+    if first.is_empty() || known {
         return path.into();
     }
     if tail.is_empty() {
@@ -265,6 +271,13 @@ fn loggable_path(path: &str) -> std::borrow::Cow<'_, str> {
     } else {
         format!("{prefix}{mask}/{tail}").into()
     }
+}
+
+/// Written like a project key, in any case. `~ada` and `%7Eada` are not.
+fn is_key(ident: &str) -> bool {
+    ident
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 /// Request span with the path only: query strings can carry OAuth codes,
@@ -309,6 +322,22 @@ mod tests {
             loggable_path("/api/v1/projects/OXI"),
             "/api/v1/projects/OXI"
         );
+        for (path, logged) in [
+            (
+                "/api/v1/projects/~ada/pages",
+                "/api/v1/projects/:name/pages",
+            ),
+            (
+                "/api/v1/projects/%7Eada/pages/top",
+                "/api/v1/projects/:name/pages/top",
+            ),
+            ("/projects/~ada/pages/plan", "/projects/:name/pages/:path"),
+            ("/projects/~ada", "/projects/:name"),
+        ] {
+            assert_eq!(loggable_path(path), logged);
+        }
+        let path = format!("/api/v1/projects/{id}/pages");
+        assert_eq!(loggable_path(&path), path);
     }
 
     #[test]

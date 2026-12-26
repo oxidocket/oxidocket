@@ -1758,6 +1758,14 @@ async fn hidden_and_missing_spaces_look_the_same(pool: PgPool) {
                 format!("/projects/{missing}/pages"),
             ),
             (
+                "/projects/~ada/pages".into(),
+                "/projects/~nobody/pages".into(),
+            ),
+            (
+                "/projects/~ada/pages/top".into(),
+                "/projects/~not a name/pages/top".into(),
+            ),
+            (
                 format!("/projects/{}/members", id(&w.space)),
                 format!("/projects/{missing}/members"),
             ),
