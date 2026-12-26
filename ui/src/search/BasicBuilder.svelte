@@ -55,6 +55,7 @@
     clearTimeout(timer);
     timer = setTimeout(() => set('text', text), 300);
   }
+  $effect(() => () => clearTimeout(timer));
   const any = $derived(BASIC_FIELDS.some((f) => value[f].length) || !!value.text || !!value.order);
 </script>
 
