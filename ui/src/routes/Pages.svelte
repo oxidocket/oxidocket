@@ -87,6 +87,15 @@
     untrack(() => m.load());
     return m.follow();
   });
+  // Your access is back: so is the page, perhaps.
+  let lost = false;
+  $effect(() => {
+    const now = meta?.status;
+    if (now === 'missing') lost = true;
+    if (now !== 'ready' || !lost) return;
+    lost = false;
+    untrack(() => one && ['noaccess', 'missing'].includes(open.status) && open.load(nav.path));
+  });
   const store = $derived(home?.store ?? null);
   $effect(() => {
     if (store) untrack(() => store.load());

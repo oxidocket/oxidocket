@@ -4,7 +4,9 @@
 // the project itself, its statuses and transitions, issue types and members.
 // One instance per project key, shared and kept fresh over SSE while any
 // screen follows it.
+import { untrack } from 'svelte';
 import { api } from '../lib/api.js';
+import { onForget } from '../lib/forget.js';
 import { makeShared } from '../lib/shared.svelte.js';
 import { live } from './live.svelte.js';
 import { session } from './session.svelte.js';
@@ -84,6 +86,7 @@ class ProjectMeta {
   #loading = null;
   #followers = 0;
   #unsubscribe = null;
+  #unsubscribeOwn = null;
 
   constructor(key) {
     this.key = key;
@@ -185,20 +188,28 @@ class ProjectMeta {
     return this.members.find((m) => m.user.id === id)?.user ?? null;
   }
 
-  /** Nothing tells us that access came back, so whoever returns to the tab, or asks, finds out. */
+  /** Whoever is told that they are a member again, returns to the tab or asks, finds out whether access came back. */
   recheck = () => {
-    if (this.status === 'missing') this.load({ quiet: true });
+    if (this.status !== 'missing') return;
+    // What is on its way may be from before.
+    if (this.#loading) this.#loading.then(this.recheck);
+    else this.load({ quiet: true });
   };
 
   /** Keep this project's settings fresh while at least one screen follows it. */
   follow() {
     if (this.#followers++ === 0) {
       globalThis.addEventListener?.('focus', this.recheck);
+      // Which project it is about does not matter: without access we know no id.
+      const me = untrack(() => session.user?.id);
+      if (me) this.#unsubscribeOwn = live.subscribe([`user:${me}`], (ev) => ['member.added', 'resync'].includes(ev.kind) && this.recheck());
       if (this.project) this.#subscribe();
     }
     return () => {
       if (--this.#followers === 0) {
         globalThis.removeEventListener?.('focus', this.recheck);
+        this.#unsubscribeOwn?.();
+        this.#unsubscribeOwn = null;
         this.#unsubscribe?.();
         this.#unsubscribe = null;
       }
@@ -225,6 +236,7 @@ class ProjectMeta {
 }
 
 const cache = new Map();
+onForget(() => cache.clear());
 
 /** The shared metadata for a project key (case-insensitive). Call `.load()`. */
 export function projectMeta(key) {

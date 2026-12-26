@@ -3,6 +3,7 @@
 // What you can do with a page, wherever it is listed: one menu for the tree,
 // the outline and the page itself.
 import { homeOf } from './home.svelte.js';
+import { onForget } from '../lib/forget.js';
 import { copyText } from '../lib/clipboard.js';
 import { buildPath, pagesHref, permanentPath } from '../lib/pages/paths.js';
 import { findPages } from '../lib/pages/tree.js';
@@ -21,6 +22,8 @@ export const pageUi = $state({
   /** The paragraph an editor should open at. @type {null | import('../lib/pages/place.js').Place} */ place: null,
   /** The page the move dialog is about. @type {null | { id: string, title: string }} */ moving: null,
 });
+
+onForget(() => Object.assign(pageUi, { openId: null, space: null, place: null, moving: null }));
 
 /** Start a new page. @param {Home} home @param {{ parent?: any, after?: any }} [at] the page to put it in, or after */
 export const newPage = (home, { parent, after } = {}) => navigate(pagesHref(home.base, { view: 'new', parent: parent?.short_id, after: after?.short_id }));

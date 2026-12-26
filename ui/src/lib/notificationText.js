@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 // Words for notifications: what happened, from the reader's point of view.
+import { serverNow } from './clock.js';
 import { formatCount } from './format.js';
 import { basePath } from './pages/paths.js';
 import { stripBidi } from './text.js';
@@ -72,7 +73,7 @@ export function describeNotification(n) {
 }
 
 /** How long an administrator can read, or could. */
-function accessText(until, now = Date.now()) {
+function accessText(until, now = serverNow()) {
   if (!until) return '';
   const time = new Date(until).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
   return Date.parse(until) > now ? `They can read it until ${time}` : `They could read it until ${time}`;

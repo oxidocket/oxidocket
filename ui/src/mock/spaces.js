@@ -68,7 +68,7 @@ export function spaceRoutes({ Problem, invalid, notFound, adminOnly, publish }) 
     if (!available(db, user, name)) throw invalid({ name: ['is already taken'] });
     return name;
   };
-  const tell = (user, s) => [s.owner?.id, ...s.members.map((m) => m.user_id)].forEach((to) => to && publish(`user:${to}`, 'space.updated', { project_id: s.id, actor_id: user.id }));
+  const tell = (s) => [s.owner?.id, ...s.members.map((m) => m.user_id)].forEach((to) => to && publish(`user:${to}`, 'space.updated', { space_id: s.id }));
 
   /** A space whose member list this is about: only its owner has one. */
   const shared = (db, user, id) => {
@@ -99,7 +99,7 @@ export function spaceRoutes({ Problem, invalid, notFound, adminOnly, publish }) 
         if (!s) throw notFound();
         if (body.name !== undefined) s.name = named(db, user, body.name);
         if (body.visibility) s.visibility = body.visibility;
-        tell(user, s);
+        tell(s);
         return view(db, user, s);
       }),
       route('GET', '/me/space/name', 'checkSpaceName', 'Whether a name is available for your space.', ({ db, user, query }) => ({ available: available(db, user, query.name ?? '') }), { query: ['name'] }),
@@ -118,19 +118,20 @@ export function spaceRoutes({ Problem, invalid, notFound, adminOnly, publish }) 
         const s = shared(db, user, params.key) ?? (() => { throw notFound(); })();
         const m = { user_id: body.user_id, role: body.role };
         s.members = [...s.members.filter((x) => x.user_id !== m.user_id), m];
-        tell(user, s);
+        tell(s);
         return memberOf(db, m);
       }, { status: 201 }),
       route('PATCH', '/projects/{key}/members/{user}', 'updateProjectMember', 'Change what someone can do in your space.', ({ db, user, params, body }) => {
         const m = shared(db, user, params.key)?.members.find((x) => x.user_id === params.user);
         if (!m) throw notFound();
         m.role = body.role;
+        tell(byId(db, params.key));
         return memberOf(db, m);
       }),
       route('DELETE', '/projects/{key}/members/{user}', 'removeProjectMember', 'Stop sharing your space with someone, or leave one.', ({ db, user, params }) => {
         const s = params.user === user.id ? byId(db, params.key) : shared(db, user, params.key);
         if (!s?.members.some((m) => m.user_id === params.user)) throw notFound();
-        tell(user, s);
+        tell(s);
         s.members = s.members.filter((m) => m.user_id !== params.user);
       }, { status: 204 }),
       route('GET', '/admin/spaces', 'listAllSpaces', 'Every personal space. Administrators only.', ({ db, user, query }) => (adminOnly(user), page(db.spaces.filter((s) => matches(s, query.q)).map((s) => listed(db, user, s)))), { query: ['q', 'limit', 'cursor'] }),

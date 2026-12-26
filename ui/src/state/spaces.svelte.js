@@ -3,7 +3,9 @@
 // Personal spaces: your own, those that people shared with you, and the one
 // on the screen. Page screens use a `SpaceMeta` as they use the `ProjectMeta`
 // of a project (pages/home.svelte.js).
+import { untrack } from 'svelte';
 import { api } from '../lib/api.js';
+import { onForget, samePerson } from '../lib/forget.js';
 import { makeShared } from '../lib/shared.svelte.js';
 import { writesPaused } from './instance.svelte.js';
 import { live } from './live.svelte.js';
@@ -26,7 +28,6 @@ export const sharedSpaces = () => spaces.items.filter((s) => !isMine(s));
 
 let inflight = null;
 let again = false;
-let person = 0;
 export function loadSpaces({ force = false } = {}) {
   if (inflight) {
     again ||= force;
@@ -35,26 +36,32 @@ export function loadSpaces({ force = false } = {}) {
   if (spaces.status === 'ready' && !force) return Promise.resolve();
   if (spaces.status !== 'ready') spaces.status = 'loading';
   again = false;
-  const mine = person;
+  const still = samePerson();
   inflight = api
     .list('/spaces?shared_with=me&own=true&limit=100')
     .then((items) => {
-      if (mine === person) Object.assign(spaces, { items, status: 'ready' });
+      if (still()) Object.assign(spaces, { items, status: 'ready' });
     })
     .catch(() => {
-      if (mine === person && spaces.status !== 'ready') spaces.status = 'error';
+      if (still() && spaces.status !== 'ready') spaces.status = 'error';
     })
     .finally(() => {
-      if (mine !== person) return;
+      if (!still()) return;
       inflight = null;
       if (again) loadSpaces({ force: true });
     });
   return inflight;
 }
 
+/** Which one it is about, a space of yours or one shared with you, changed. */
+const CHANGED = 'space.updated';
+/** They were switched on or off, perhaps. */
+const SETTINGS = 'settings.updated';
+const RELOADS = [CHANGED, SETTINGS, 'resync'];
+
 /** Keep the list fresh while the shell shows it. */
 export function followSpaces(userId) {
-  return live.subscribe([`user:${userId}`], (ev) => ['space.updated', 'resync'].includes(ev.kind) && loadSpaces({ force: true }));
+  return live.subscribe([`user:${userId}`, 'instance'], (ev) => RELOADS.includes(ev.kind) && loadSpaces({ force: true }));
 }
 
 /** A space as the server just returned it, changed or new. */
@@ -113,8 +120,12 @@ class SpaceMeta {
   }
 
   #loading = null;
+  #again = false;
+  #stale = false;
   #followers = 0;
   #unsubscribe = null;
+  /** The id of the space we follow, or null while we know of none. */
+  #followed = null;
 
   constructor(name) {
     this.name = name;
@@ -125,13 +136,19 @@ class SpaceMeta {
     this.status = 'ready';
     this.error = '';
     this.over = false;
-    if (this.#followers && !this.#unsubscribe) this.#subscribe();
+    this.#listen();
   }
 
-  load({ force = false } = {}) {
-    if (this.#loading) return this.#loading;
-    if (this.status === 'ready' && (this.membersKnown || !this.isAdmin) && !force) return Promise.resolve();
-    if (this.status !== 'ready') this.status = 'loading';
+  /** `quiet`: what is shown stays until there is an answer. */
+  load({ force = false, quiet = false } = {}) {
+    if (this.#loading) {
+      // What is on its way may be from before the change.
+      this.#again ||= force;
+      return this.#loading;
+    }
+    if (this.status === 'ready' && (this.membersKnown || !this.isAdmin) && !force && !this.#stale) return Promise.resolve();
+    if (this.status !== 'ready' && !quiet) this.status = 'loading';
+    this.#stale = false;
     this.#loading = this.#fetch()
       .then(async (space) => {
         this.adopt(space);
@@ -142,12 +159,20 @@ class SpaceMeta {
         // Signed out or offline for a moment: keep what we have.
         if (this.status === 'ready' && e?.status !== 404) return;
         if (e?.status === 404 && this.space) loadSpaces({ force: true });
-        this.over = !!this.space?.access_expires_at;
+        this.over ||= !!this.space?.access_expires_at;
         this.status = e?.status === 404 ? 'missing' : 'error';
         this.error = e?.message ?? '';
-        if (e?.status === 404) this.space = null;
+        if (e?.status === 404) {
+          this.space = null;
+          this.#listen();
+        }
       })
-      .finally(() => (this.#loading = null));
+      .finally(() => {
+        this.#loading = null;
+        if (!this.#again) return;
+        this.#again = false;
+        return this.load({ force: true, quiet: true });
+      });
     return this.#loading;
   }
 
@@ -179,15 +204,29 @@ class SpaceMeta {
   }
 
   follow() {
-    if (this.#followers++ === 0 && this.space) this.#subscribe();
+    this.#followers++;
+    // An effect that follows it must not run again for every change in it.
+    untrack(() => this.#listen());
     return () => {
       if (--this.#followers > 0) return;
       this.#unsubscribe?.();
       this.#unsubscribe = null;
+      // Nobody tells us of changes now, so ask when it is on the screen again.
+      this.#stale = true;
     };
   }
-  #subscribe() {
-    this.#unsubscribe = live.subscribe([`project:${this.space.id}`], (ev) => ['project.updated', 'resync', 'revoked'].includes(ev.kind) && this.load({ force: true }));
+
+  /** Hear of what changes in it, and while there is none, of what is shared with you. */
+  #listen() {
+    const id = this.space?.id ?? null;
+    if (!this.#followers || (this.#unsubscribe && this.#followed === id)) return;
+    this.#unsubscribe?.();
+    this.#followed = id;
+    const topics = [`user:${session.user?.id}`, 'instance', ...(id ? [`project:${id}`] : [])];
+    this.#unsubscribe = live.subscribe(topics, (ev) => {
+      if (ev.kind === CHANGED && id && ev.data?.space_id !== id) return;
+      if ([...RELOADS, 'project.updated', 'revoked'].includes(ev.kind)) this.load({ force: true, quiet: true });
+    });
   }
 }
 
@@ -200,11 +239,9 @@ export function spaceMeta(name) {
   return cache.get(key);
 }
 
-/** Forget everything: another person signs on. */
-export function resetSpaces() {
-  person++;
+export const resetSpaces = onForget(() => {
   inflight = null;
   again = false;
   cache.clear();
   Object.assign(spaces, { items: [], status: 'idle' });
-}
+});

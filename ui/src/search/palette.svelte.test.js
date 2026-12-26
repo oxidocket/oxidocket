@@ -11,6 +11,7 @@ vi.mock('../state/nav.svelte.js', async (original) => ({ ...(await original()), 
 
 const { api } = await import('../lib/api.js');
 const { navigate } = await import('../state/nav.svelte.js');
+const { forgetPerson } = await import('../lib/forget.js');
 const { paletteSearch } = await import('./palette.svelte.js');
 
 const page = (id, title) => ({ id, short_id: 'p4x8w2nc', title, path: `/projects/OPS/pages/${id}`, project: { id: 'p', key: 'OPS', name: 'Operations' }, space: null, ancestors: [] });
@@ -30,7 +31,7 @@ beforeEach(() => {
       asked.push({ q: q.get('q'), kinds: q.get('kinds') ?? 'issues', answer: (res) => resolve({ query: q.get('q'), issues: [], projects: [], pages: [], ...res }), fail: () => reject(new Error('429')) });
     });
   });
-  paletteSearch.reset();
+  forgetPerson();
   paletteSearch.opened();
 });
 afterEach(() => vi.useRealTimers());
@@ -132,7 +133,7 @@ it('forgets everything when someone signs out', async () => {
   await type('backup');
   under('issues')[0].answer(hits);
   await settle();
-  paletteSearch.reset();
+  forgetPerson();
   under('pages')[0].answer(pages);
   await settle();
   expect(groups('backup')).toEqual([]);

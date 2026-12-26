@@ -4,6 +4,7 @@
 // and the palette, and kept fresh over SSE while a screen follows it. Changes
 // show at once, roll back when the server refuses them and can be undone.
 import { api } from '../lib/api.js';
+import { onForget } from '../lib/forget.js';
 import { makeShared } from '../lib/shared.svelte.js';
 import { createRetry } from '../lib/retry.js';
 import { stripBidi } from '../lib/text.js';
@@ -315,5 +316,4 @@ export function pageTree(ref) {
   return cache.get(ref);
 }
 
-/** Forget every tree: another person signed in. */
-export const resetPageTrees = () => cache.clear();
+export const resetPageTrees = onForget(() => cache.clear());

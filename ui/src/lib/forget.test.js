@@ -1,0 +1,68 @@
+// SPDX-License-Identifier: MPL-2.0
+
+// @vitest-environment node
+// Whatever outlives the screens could show one person's things to the next who
+// signs on in the same tab. So each file with such state either says how to
+// forget it (lib/forget.js), or stands here with the reason why it need not.
+import { readdirSync, readFileSync } from 'node:fs';
+import { join, relative } from 'node:path';
+import { expect, it, vi } from 'vitest';
+import { forgetPerson, onForget, samePerson } from './forget.js';
+
+const NOT_PERSONAL = {
+  'boards/density.svelte.js': 'how this device shows boards',
+  'components/DocsLink.svelte': 'the same links for everyone',
+  'editor/rich.js': 'goes with the text it was made from',
+  'lib/api.js': 'handlers, and the signed-on user, whom state/session sets',
+  'lib/board/columns.js': 'a counter',
+  'lib/clock.js': 'the clock of the server',
+  'lib/drafts.js': 'whose drafts these are: state/session sets it, which clears those of another',
+  'lib/markdown.js': 'a setting of the instance',
+  'lib/openapiDoc.js': 'the same document for everyone',
+  'lib/pages/tree.js': 'an empty list',
+  'lib/password.js': 'the same rules for everyone',
+  'lib/projects.js': 'warnings for developers',
+  'lib/router.js': 'the routes of the app',
+  'lib/strayKeys.js': 'a listener that ends by itself',
+  'lib/tooltip.js': 'a tooltip goes when its control does',
+  'state/connection.svelte.js': 'whether the server can be reached',
+  'state/instance.svelte.js': 'the same for everyone',
+  'state/leaveGuard.js': 'screens take back what they register',
+  'state/live.svelte.js': 'the state of the connection',
+  'state/nav.svelte.js': 'the address, and what the screen there says about itself',
+  'state/registry.svelte.js': 'screens take back what they register',
+  'state/session.svelte.js': 'who is signed on: this is what decides',
+  'state/theme.svelte.js': 'the theme of this device',
+  'state/tokens.svelte.js': 'knows whose they are, and shows them to nobody else',
+  'state/ui.svelte.js': 'what is open in the shell',
+};
+
+const SRC = join(import.meta.dirname, '..');
+const files = readdirSync(SRC, { recursive: true })
+  .map((f) => relative(SRC, join(SRC, f)))
+  .filter((f) => /\.(js|svelte)$/.test(f) && !/\.test\.js$|^mock\/|__fixtures__|testing\.js$/.test(f));
+/** State at the top of a module; a set or list that is written out is a constant. */
+const STATE = /^(?:export )?(?:let \w+|const \w+ = (?:\$state\b|new (?:Weak)?(?:Map|Set)\(\)|makeShared\(|\[\]|\{\}))/m;
+function moduleOf(file) {
+  const text = readFileSync(join(SRC, file), 'utf8');
+  if (file.endsWith('.js')) return text;
+  return (/<script module>(.*?)<\/script>/s.exec(text)?.[1] ?? '').replace(/^ {2}/gm, '');
+}
+const stateful = files.filter((f) => STATE.test(moduleOf(f)));
+
+it('every file with shared state forgets it for the next person, or says why not', () => {
+  const forgets = (f) => /\bonForget\(/.test(moduleOf(f));
+  expect(stateful.filter((f) => !forgets(f) && !NOT_PERSONAL[f])).toEqual([]);
+  // The list stays true.
+  expect(Object.keys(NOT_PERSONAL).filter((f) => !stateful.includes(f) || forgets(f))).toEqual([]);
+});
+
+it('forgets, and tells an answer that comes too late', () => {
+  const reset = vi.fn();
+  expect(onForget(reset)).toBe(reset);
+  const still = samePerson();
+  expect(still()).toBe(true);
+  forgetPerson();
+  expect(reset).toHaveBeenCalledOnce();
+  expect(still()).toBe(false);
+});

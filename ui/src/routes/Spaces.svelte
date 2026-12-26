@@ -2,6 +2,7 @@
 
 <script>
   // Personal spaces: your own, or how to get one, and those of others you can read.
+  import { tick } from 'svelte';
   import Avatar from '../components/Avatar.svelte';
   import Button from '../components/Button.svelte';
   import EmptyState from '../components/EmptyState.svelte';
@@ -50,6 +51,7 @@
   });
   const others = $derived(found.items.length > 0 || !!found.next || !!found.q || !!query.trim() || found.status === 'error');
 
+  let sharedHeading = $state();
   async function leave(space) {
     const yes = await confirmAction({
       title: `Leave ${space.name}?`,
@@ -62,6 +64,9 @@
       await api.delete(`/projects/${space.id}/members/${session.user.id}`);
       await loadSpaces({ force: true });
       saved(space.name, { verb: 'is not shared with you any more' });
+      // The button that was pressed is gone.
+      await tick();
+      sharedHeading?.focus();
     } catch (e) {
       failToast(`You didn’t leave ${space.name}`, e);
     }
@@ -101,7 +106,7 @@
 
     {#if on}
       <section aria-labelledby="shared-h">
-        <h2 id="shared-h">Shared with you</h2>
+        <h2 id="shared-h" tabindex="-1" bind:this={sharedHeading}>Shared with you</h2>
         {#if shared.length}<SpaceList items={shared} label="Spaces shared with you" onleave={leave} />
         {:else}<p class="none">When someone shares their space with you, you find it here.</p>{/if}
       </section>
@@ -135,7 +140,8 @@
     font-size: var(--text-3xl);
     letter-spacing: -0.03em;
   }
-  h1:focus {
+  h1:focus,
+  #shared-h:focus {
     outline: none;
   }
   header p,

@@ -2,6 +2,7 @@
 
 // Cross-screen issue UI state: the create dialog, and the project it
 // defaults to (the one you're looking at, else the last one you used).
+import { onForget } from '../lib/forget.js';
 import { projects } from './projects.svelte.js';
 import { toast } from './toasts.svelte.js';
 import { writesPaused, WRITES_PAUSED } from './instance.svelte.js';
@@ -31,6 +32,9 @@ export const issueUi = $state({
   contextProject: '',
   lastProject: readLast(),
 });
+
+// The last project stays: a key that is only used by those who see it.
+onForget(() => Object.assign(issueUi, { create: null, contextProject: '' }));
 
 /**
  * Why creating an issue (in project `key`, or anywhere) isn't possible, or

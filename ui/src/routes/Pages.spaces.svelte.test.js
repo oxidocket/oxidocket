@@ -7,11 +7,14 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 
 vi.mock('../lib/api.js', async (original) => ({ ...(await original()), api: { get: vi.fn(), list: vi.fn(), post: vi.fn(), patch: vi.fn(), delete: vi.fn() } }));
-vi.mock('../state/live.svelte.js', () => ({ live: { subscribe: () => () => {} }, liveState: { status: 'live' } }));
+const listeners = new Set();
+vi.mock('../state/live.svelte.js', () => ({ live: { subscribe: (topics, fn) => (listeners.add(fn), () => listeners.delete(fn)) }, liveState: { status: 'live' } }));
 
 const { fakeLayout } = await import('../editor/testing.js');
 const { api, ApiError } = await import('../lib/api.js');
+const { noteServerTime } = await import('../lib/clock.js');
 const { crumbsFor, documentTitle, titleSettled } = await import('../shell/crumbs.js');
+const { issueUi } = await import('../state/issueUi.svelte.js');
 const { nav, page: shellPage } = await import('../state/nav.svelte.js');
 const { session } = await import('../state/session.svelte.js');
 const { loadSpaces, resetSpaces } = await import('../state/spaces.svelte.js');
@@ -22,6 +25,7 @@ const grace = { id: 'g', username: 'grace', display_name: 'Grace Hopper' };
 let space;
 let component;
 beforeEach(() => {
+  vi.clearAllMocks();
   fakeLayout();
   localStorage.clear();
   resetSpaces();
@@ -56,6 +60,13 @@ it('is the outline of a project, with whose space it is above', async () => {
   await shows('My space');
   await shows('Only you can read this');
   await shows('Write your first page');
+  // Asks once, and once more for each change.
+  for (const times of [1, 2, 3]) {
+    for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 10));
+    flushSync();
+    expect(api.get.mock.calls.filter(([p]) => p === '/spaces/ada')).toHaveLength(times);
+    for (const tell of [...listeners]) tell({ kind: 'space.updated', data: { space_id: 's1' } });
+  }
   expect(crumbsFor(nav, shellPage).map((c) => c.label)).toEqual(['Spaces', 'My space']);
 });
 
@@ -98,4 +109,71 @@ it('says when the hour is over, and where to ask again', async () => {
   await vi.waitFor(() => expect(text()).toContain('Your hour in this space is over'), 4000);
   await titled('grace’s space – Spaces – OxiDocket');
   expect(document.querySelector('a[href="/admin/spaces"]')).toBeTruthy();
+});
+
+it('asks now and then, not all the time, when it should be over but is not', async () => {
+  vi.useFakeTimers();
+  try {
+    Object.assign(space, { owner: grace, name: 'grace', my_role: 'viewer', access_expires_at: new Date(Date.now() - 60_000).toISOString() });
+    open('grace');
+    await vi.advanceTimersByTimeAsync(100);
+    const asked = () => api.get.mock.calls.filter(([p]) => p === '/spaces/grace').length;
+    const before = asked();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(asked() - before).toBe(1);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(asked() - before).toBe(3);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('counts the hour by the clock of the server', async () => {
+  const server = Date.now() - 45 * 60_000;
+  noteServerTime(new Date(server).toUTCString(), Date.now());
+  try {
+    Object.assign(space, { owner: grace, name: 'grace', my_role: 'viewer', access_expires_at: new Date(server + 30 * 60_000 + 5000).toISOString() });
+    open('grace');
+    await shows('30 minutes left');
+  } finally {
+    noteServerTime(new Date().toUTCString(), Date.now());
+  }
+});
+
+it('shows its settings to nobody but the owner', async () => {
+  open('ada', { view: 'settings' });
+  await shows('Sharing and settings');
+  unmount(component);
+  resetSpaces();
+  Object.assign(space, { owner: grace, name: 'grace', my_role: 'member', shared_with_me: true });
+  open('grace', { view: 'settings' });
+  await shows('Personal space of Grace Hopper');
+  expect(text()).not.toContain('Sharing and settings');
+});
+
+it('does not say that only you can read it when it does not know', async () => {
+  const answer = api.get.getMockImplementation();
+  api.get.mockImplementation(async (path) => {
+    if (path.endsWith('/members')) throw new ApiError(500, { status: 500 });
+    return answer(path);
+  });
+  open('ada');
+  await shows('Only you and people you choose can read this');
+  expect(text()).not.toContain('Only you can read this');
+});
+
+it('is no place for the commands of the project you were in', async () => {
+  issueUi.contextProject = 'ONE';
+  open('ada');
+  await shows('My space');
+  expect(issueUi.contextProject).toBe('');
+});
+
+it('ends writing for the owner when spaces are switched off, and says so', async () => {
+  open('ada', { view: 'new' });
+  await vi.waitFor(() => (flushSync(), expect(document.querySelector('.editor')).not.toBeNull()));
+  Object.assign(space, { my_role: 'viewer', read_only: 'switched_off' });
+  for (const tell of [...listeners]) tell({ kind: 'settings.updated', data: {} });
+  await shows('Personal spaces are switched off here. You can still read yours');
+  expect(document.querySelector('.editor')).toBeNull();
 });

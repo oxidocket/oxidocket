@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { serverNow } from './clock.js';
 import { api, ApiError, onUnauthorized, onBeforeWrite, onIdentityChanged, onMaintenance, retryPhrase, setDisplayedUser, setInstanceName, itemsOf } from './api.js';
 
 function respond(status, body, type = 'application/json') {
@@ -19,6 +20,16 @@ afterEach(() => {
   onBeforeWrite(null);
   setDisplayedUser(null);
   onIdentityChanged(null);
+});
+
+it('learns the time of the server from every answer', async () => {
+  const at = async (server) => {
+    fetchMock.mockResolvedValue(new Response('{}', { headers: { 'content-type': 'application/json', date: new Date(server).toUTCString() } }));
+    await api.get('/me');
+    return Math.abs(serverNow() - server);
+  };
+  expect(await at(Date.now() - 45 * 60_000)).toBeLessThan(3000);
+  expect(await at(Date.now())).toBeLessThan(3000);
 });
 
 describe('displayed user', () => {

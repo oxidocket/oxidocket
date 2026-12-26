@@ -216,6 +216,8 @@ through `crate::pi`.
   `issue:<id>`, `page:<id>` and `user:<id>`. Keep `data` small (ids and changed fields);
   the UI fetches again what it needs. Issue, comment and page events carry
   `actor_id` (who made the change). Never put the title of a page in one.
+- Someone who gets access to something follows no topic of it yet, so also tell them on
+  `user:<id>`, as `work::members` (`member.*`) and `spaces::Writer` (`space.updated`) do.
 - To announce one change on several topics, publish copies made with
   `event.on_topic(other)`. Events with the same `id` must differ only in
   `topic`, because clients drop duplicates by `id`.
@@ -323,6 +325,10 @@ the test vectors in `crates/oxidocket/tests/fixtures/mentions.json`.
 - A hidden space, or a page in one, must cost the same number of queries as one that
   does not exist. Find and check it in one query (`work::access::find_space`,
   `pages::access::page`). `tests/spaces.rs` counts the statements.
+- When a space or its owner changes, `Writer::tell_all` sends `space.updated` with its id to
+  the owner and to everyone it is shared with, each on their own topic. Never send it more
+  widely: that would tell of a space that was private. Who only reads a space because
+  everyone can hears of it while it is open (`project:<id>`), and `/u` asks on each visit.
 - The notices `space_opened` and `space_reassigned` belong to the person who owned the
   space at the time. Nothing may delete, hide or filter them, also not a cleanup job.
   Deleting a space would (`notifications.project_id`): whoever adds that must keep them.
@@ -516,6 +522,9 @@ place. On read, each reference is replaced by its address.
   (creating, settings, the notice of an administrator's hour), `state/spaces.svelte.js`
   the list and each space. Never say that something is shared with nobody, or why a
   name is not available, unless the server said so.
+- State that outlives a screen must not show to the next person who signs on in the tab:
+  empty it with `onForget` (`lib/forget.js`). `lib/forget.test.js` finds what does not.
+- Judge what expires with `serverNow()` (`lib/clock.js`), never with `Date.now()`.
 - The router returns to the reading position on Back, on every screen
   (`lib/scrollMemory.js`). A screen that loads its text calls `contentReady()`
   once it is there, and does not scroll while `returningToPlace()`.

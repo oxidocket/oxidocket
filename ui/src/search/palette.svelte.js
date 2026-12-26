@@ -5,6 +5,7 @@
 // "search all issues". The palette calls `opened()` when it opens,
 // `request(query)` as you type and renders `sections(query)`.
 import { api } from '../lib/api.js';
+import { onForget, samePerson } from '../lib/forget.js';
 import { quickSections } from '../lib/oql/quick.js';
 import { searchHref } from '../lib/oql/url.js';
 import { samePath } from '../lib/pages/paths.js';
@@ -27,8 +28,12 @@ const tickets = new Lookup(search(''));
 const pages = new Lookup(search('&kinds=pages'));
 const state = $state({ /** @type {any[]} */ starred: [], /** @type {any[]} */ viewed: [] });
 let timer = 0;
-/** Counts sign-outs: what was asked before is nobody's any more. */
-let person = 0;
+onForget(() => {
+  clearTimeout(timer);
+  tickets.reset();
+  pages.reset();
+  Object.assign(state, { starred: [], viewed: [] });
+});
 
 const actions = {
   openIssue,
@@ -57,8 +62,8 @@ const isHere = ({ issue, page }) => samePath(location.pathname, page ? page.path
 
 export const paletteSearch = {
   opened() {
-    const mine = person;
-    const keep = (name) => (items) => mine === person && (state[name] = items);
+    const still = samePerson();
+    const keep = (name) => (items) => still() && (state[name] = items);
     api.get('/filters?scope=starred&limit=20').then((page) => keep('starred')(page.items ?? []), () => {});
     // One more, as one of them may be here.
     loadViewed(VIEWED + 1).then(keep('viewed'), () => {});
@@ -96,15 +101,6 @@ export const paletteSearch = {
       looking: q.length >= MIN_LENGTH && !(found && read),
       note: noteFor(found, read),
     };
-  },
-
-  /** Someone else may use this tab next. */
-  reset() {
-    person++;
-    clearTimeout(timer);
-    tickets.reset();
-    pages.reset();
-    Object.assign(state, { starred: [], viewed: [] });
   },
 };
 
