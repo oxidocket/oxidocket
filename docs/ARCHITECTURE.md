@@ -395,6 +395,10 @@ the test vectors in `crates/oxidocket/tests/fixtures/mentions.json`.
 - `guard::page_scope` is `guard::scope` for pages. It counts personal spaces.
 
 **Personal spaces** (`crate::spaces`; the module docs have the details)
+- An instance export holds them sealed (`portability::sealed`), and an import gives them
+  back to their owner only (`portability::plan_spaces`). Whatever is added to a space
+  must be added to its sealed stream (`Entity::in_a_space`), and never to a plain file,
+  a count or a message.
 - A space is a row in `projects` with `kind = 'personal'` and an `owner_id`. It
   has pages and members; to everything else it is not a project.
   `work::access::project` does not find it, `project_or_space` does. A query that

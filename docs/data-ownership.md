@@ -35,9 +35,13 @@ The archive holds:
 - the project and its members;
 - its issue types and workflow (statuses and transitions);
 - its issues, comments, links, watchers and full change history;
+- its pages with all their versions, also those in the trash;
+- the files that its texts use (not files that no text uses);
 - its boards (columns, card order), sprints and the saved filters shared
   with it (and their stars);
 - the people all of these refer to, by name.
+
+Tickets or pages that are turned off for the project are in the archive, too.
 
 **Links to issues in other projects** are left out when you export one
 project. The job's
@@ -62,11 +66,33 @@ identical bytes. Treat archives that include emails (every instance export
 does) as personal data, and keep them out of shared places. While an archive
 waits in the database (24 hours) it is stored sealed.
 
+### Your personal space
+
+The owner of a [personal space](personal-spaces.md) can export it, also while personal
+spaces are switched off on the instance:
+
+```sh
+curl -s -X POST -H "$AUTH" $OXI/me/space/export
+```
+
+The archive holds the space, whom it is shared with, its pages with all their versions
+and the trash, and the files in them. Only the owner can start this export and
+download the file. **The archive is not encrypted.** Imports are for administrators, so
+whoever imports it for you elsewhere can read everything in it.
+
+Administrators see in the audit log and in the job list that you exported your space,
+but not what is in it.
+
 ### The whole instance
 
-Instance administrators can export everything: all users and projects, every
-saved filter, the instance settings, and the single sign-on providers
-(without their secrets).
+Instance administrators can export everything: all users and projects with their
+pages and files, every saved filter, the instance settings, and the single sign-on
+providers (without their secrets).
+
+Personal spaces are in the archive as well, but sealed: administrators cannot read
+them. **Only an instance with the same `OXIDOCKET_SECRET_KEY` can bring them back.**
+Keep the key with the archive. See
+[What a backup shows](personal-spaces.md#what-a-backup-shows).
 
 ```sh
 curl -s -X POST -H "$AUTH" "$OXI/admin/export"
@@ -88,18 +114,27 @@ tar --zstd -xf oxidocket-oxi-20261130T201503Z.tar.zst   # GNU tar; on macOS: tar
 ls
 # manifest.json users.ndjson instance_settings.ndjson auth_providers.ndjson
 # projects.ndjson members.ndjson issue_types.ndjson statuses.ndjson
-# transitions.ndjson issues.ndjson comments.ndjson links.ndjson
-# watchers.ndjson history.ndjson boards.ndjson board_columns.ndjson
-# board_ranks.ndjson sprints.ndjson sprint_issues.ndjson
-# saved_filters.ndjson saved_filter_stars.ndjson
+# transitions.ndjson attachments.ndjson pages.ndjson issues.ndjson
+# comments.ndjson links.ndjson watchers.ndjson history.ndjson
+# boards.ndjson board_columns.ndjson board_ranks.ndjson sprints.ndjson
+# sprint_issues.ndjson saved_filters.ndjson saved_filter_stars.ndjson
+# page_versions.ndjson attachment_data.ndjson spaces.ndjson
 jq -c 'select(.priority == "highest") | {number, summary}' issues.ndjson
+```
+
+The bytes of files are in `attachment_data.ndjson`, in base64. To get one file out:
+
+```sh
+ID=$(jq -r 'select(.name == "plan.pdf") | .content_id' attachments.ndjson | head -1)
+jq -r --arg id "$ID" 'select(.content_id == $id) | .data' attachment_data.ndjson |
+  while read -r piece; do printf %s "$piece" | base64 -d; done > plan.pdf
 ```
 
 Every file is newline-delimited JSON (one record per line), so `jq`, `grep`,
 spreadsheets and your own scripts can read it. `manifest.json` lists the
-SHA-256 of every file. Descriptions and comments are Markdown. Every file
+SHA-256 of every file. Descriptions, comments and pages are Markdown. Every file
 is present even when it is empty; instance archives also hold
-`notification_settings.ndjson`.
+`notification_settings.ndjson` and `sealed_spaces.ndjson`.
 
 To repack an archive by hand on macOS, set `COPYFILE_DISABLE=1`. Without it,
 macOS tar adds `._*` metadata files, and imports refuse those. Keep the
@@ -119,8 +154,8 @@ document.
 ## Backups
 
 An instance export is a **logical backup**. It is portable across OxiDocket
-versions and database versions, and readable without OxiDocket. To make one
-nightly:
+versions and database versions, and readable without OxiDocket, except for personal
+spaces: they need the instance's `OXIDOCKET_SECRET_KEY`. To make one nightly:
 
 ```sh
 set -eu
@@ -214,6 +249,9 @@ keep the original authors and timestamps.
      not carry, but this instance has (by key or name), gets an
      `oql_names_local_project` warning: after the import it will search
      that local project, which may not be the one its author meant.
+   - `spaces`: each personal space by its owner, and whether it is `imported`. A
+     warning says why one is left out; see [Restoring personal
+     spaces](#restoring-personal-spaces).
    - `last_failure`: why the last apply failed, if one did. While the plan
      is unchanged it stays `ready: false`, and applying the same plan again
      is refused (409) unless you change something or pass `"retry": true`.
@@ -256,12 +294,16 @@ here get new ids too (the job result counts them as `ids_regenerated`). That hap
 instance under a new key. Ids and issue keys inside its history are updated
 too, so reports on the copy stay correct.
 
-Text is updated too. In issue descriptions and comments, `@name` mentions of a
+Pages keep their versions with their numbers, authors and dates. Nobody is notified of
+mentions in imported texts.
+
+Text is updated too. If pages or files get new ids, links to them are rewritten, in
+every version of a page. In issue descriptions, comments and pages, `@name` mentions of a
 person who arrives under another username (a free name such as
 `ada-imported`, or the account you mapped them to) are rewritten to that
 username (`@Ada` too: usernames ignore case). Issue keys of a project
 imported under a new key (`OXI-42` becomes `OXI2-42`) are rewritten in
-descriptions, summaries and comments. Each mention and key is replaced
+descriptions, summaries, comments and pages. Each mention and key is replaced
 once. So when two renames overlap (`ada` to `ada-imported` while the
 archive's own `ada-imported` becomes `ada-imported-imported`), every mention
 still points to the right person. Code (spans and blocks, as the UI renders
@@ -269,6 +311,28 @@ them, including inside list items), link destinations, autolinks and bare
 URLs are left as written; link text is updated. Saved filters and board
 queries are updated to match a new key in their `project`, `key` and
 `parent` conditions.
+
+### Restoring personal spaces
+
+From an **instance archive**, a personal space goes back to its owner or to nobody:
+
+| On this instance | What happens to the space |
+|---|---|
+| Its owner has the same account (the same id), or the import restores it | It is imported and belongs to its owner, also if the account is deactivated. |
+| Its owner was matched to an account with another id | It is left out (`space_owner_differs`). Choose `"create"` for them in `user_mapping`, or let them export the space themselves. |
+| Its owner's account was already deleted when the archive was made | It is imported without an owner. Nobody but the people it is shared with can read it. |
+| The secret key is another one | It is left out (`space_other_key`). |
+| The space, or the account of its owner or of someone it is shared with, was changed in the archive | It is left out (`space_damaged`). |
+| The space is here already, or its owner has another one | It is left out (`space_exists`, `space_owner_has_one`). What is here does not change. |
+
+An import never gives a space to someone else. For that, the rules for [giving a space
+away](personal-spaces.md#for-administrators) apply: the owner's account must be
+deleted, or deactivated for 7 days (the 7 days start again with the import), and the
+owner is notified. A space stays shared only with people who have the same account here.
+
+From **the archive that an owner made**, the space goes to the account that the owner is
+matched to. If the owner's own account is here, it can go only to that one. Upload it like
+a project archive, to `POST /projects/import`.
 
 ## Sizing and limits
 
@@ -280,8 +344,8 @@ hashing and JSON run on background threads.
   comes first) and at most 16 MiB of decoded records waiting to be written,
   plus the zstd window.
 - **Export.** Encodes 16 rows or about 8 MiB at a time, plus the zstd window.
-- **Upload check.** Keeps a small index entry per issue, comment, link and
-  watcher (to resolve references), so it grows with the *number* of records,
+- **Upload check.** Keeps a small index entry per issue, comment, link,
+  watcher, page, version and file (to resolve references), so it grows with the *number* of records,
   by roughly 100–200 bytes each.
 - **Database connections.** Exports and imports use a database pool of their
   own; see the connection budget in [Scaling](operations.md#scaling). A
@@ -330,6 +394,12 @@ Guidance:
     imported at 141 MB, and a 28 MB Jira JSON file peaked at 265 MB while
     being converted. Allow about 10 × `OXIDOCKET_JIRA_MAX_BYTES` if you raise
     the Jira limit.
+- **Files.** An archive holds files in base64, compressed. So files that are compressed
+  already (pictures, PDFs) take about their own size, and those in personal spaces about
+  a third more. An export of more than `OXIDOCKET_EXPORT_MAX_BYTES` (16 GiB) fails with
+  a message that says so. If the import limits of the instance would refuse its own
+  export, the result of the export has the warning `import_limits`, which names the
+  settings to change.
 - **Database.** Archives are kept in the database until they expire: plan for
   the compressed size of the exports and uploads kept at once. A project
   archive is typically a third to a half of its text's size.
@@ -371,6 +441,10 @@ Guidance:
 3. Apply. Issue keys, links between issues and history all carry over, so
    bookmarks to `…/issues/OXI-42` keep working once DNS points to the new
    instance.
+
+Personal spaces come along only if the new instance has the same
+`OXIDOCKET_SECRET_KEY` as the old one. Set it before the first start of the new instance,
+because it cannot be changed later.
 
 Exporting the new instance gives the same data files back; see the
 [round-trip guarantee](export-format.md#round-trip-guarantee).
