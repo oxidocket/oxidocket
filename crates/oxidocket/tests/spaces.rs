@@ -1577,7 +1577,7 @@ async fn hidden_and_missing_spaces_look_the_same(pool: PgPool) {
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn the_internal_key_shows_nowhere(pool: PgPool) {
     let logs = Logs::default();
-    let _guard = logs.capture();
+    let _guard = logs.capture_statements(app.db()).await;
     let app = TestApp::new(own_pool(pool).await);
     let w = world(&app).await;
     let s = &w.space;

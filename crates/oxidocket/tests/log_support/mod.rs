@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: MPL-2.0
 
-//! Captures what is logged, for tests that a secret never is.
+//! Captures what is logged, for tests that a secret never is, and that count
+//! statements.
 #![allow(dead_code, clippy::unwrap_used)]
 
 use std::{
     io::Write,
     sync::{Arc, Mutex, Once},
 };
+
+use sqlx::PgPool;
 
 /// Everything logged on this thread while the guard lives.
 #[derive(Clone, Default)]
@@ -40,6 +43,20 @@ impl Logs {
         );
         tracing::callsite::rebuild_interest_cache();
         guard
+    }
+    /// Capture, once it is certain that statements are logged. The first time
+    /// one is, another thread may be deciding just then, for the whole process
+    /// and as of before [`Self::capture`], that nobody listens.
+    pub async fn capture_statements(&self, pool: &PgPool) -> tracing::subscriber::DefaultGuard {
+        let guard = self.capture();
+        for _ in 0..100 {
+            sqlx::query("SELECT 1").execute(pool).await.unwrap();
+            if self.statements() > 0 {
+                return guard;
+            }
+            tracing::callsite::rebuild_interest_cache();
+        }
+        panic!("statements are not logged");
     }
     /// How many SQL statements were run: a request that does more for what is
     /// hidden than for what is missing tells them apart by its time.
