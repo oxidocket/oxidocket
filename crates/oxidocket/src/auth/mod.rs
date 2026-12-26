@@ -485,6 +485,12 @@ impl AdminUser {
         }
     }
 
+    /// Whether what this caller reads has personal spaces, and traces of them,
+    /// in it: see `spaces::admin::knows_spaces`.
+    pub fn knows_spaces(&self) -> bool {
+        crate::spaces::admin::knows_spaces(self.user().map(AuthUser::viewer))
+    }
+
     /// The administrator's account, if the caller has one.
     pub fn user(&self) -> Option<&AuthUser> {
         match self {

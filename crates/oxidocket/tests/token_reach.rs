@@ -4,7 +4,7 @@
 //! `spaces.include` was switched on for it, and never by the hour that an
 //! administrator has in a space they opened. The tools have the same rule (see
 //! `mcp_pages.rs`), and `spaces.rs` tests that hidden and missing look alike.
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::too_many_lines)]
 
 mod common;
 mod portability_support;
@@ -439,4 +439,528 @@ async fn a_token_searches_as_someone_from_whom_things_are_hidden(pool: PgPool) {
             .unwrap();
         assert_eq!(bitmaps == "off", restricted, "{reach:?}");
     }
+}
+
+const EMAIL: &str = "find.me@example.com";
+
+/// Traces of the spaces of [`World`] that administrators read: Ada's was opened
+/// for a reason and a page of hers has two versions and the address [`EMAIL`],
+/// one moved from the project DOC to Bob's (after it was in the trash) and one
+/// the other way.
+struct Traces {
+    /// An administrator, signed on, and their tokens.
+    person: TestUser,
+    plain: TestUser,
+    full: TestUser,
+    /// The page that is in Bob's space now.
+    moved: Value,
+}
+
+async fn traces(app: &TestApp, w: &World) -> Traces {
+    let root = app.admin("root").await;
+    let person = app.in_person(&root).await;
+    let scopes = ["read", "write", "admin"];
+    let plain = app.key_with(&root, &scopes, &[]).await;
+    let full = app.key_with(&root, &scopes, &INCLUDED).await;
+    let space = text(&w.spaces[0], "id");
+    let path = format!("/admin/spaces/{space}/access");
+    let reason = json!({ "reason": format!("{WORD}: {EMAIL} asked") });
+    made(app, &person, &path, reason).await;
+    let path = format!("/pages/{}", text(&w.pages[0], "id"));
+    for (version, body) in [
+        (1, format!("{WORD} {EMAIL}")),
+        (2, format!("{EMAIL} again")),
+    ] {
+        let body = json!({ "version": version, "body": body });
+        send(app, &w.ada, Method::PATCH, &path, body)
+            .await
+            .assert_status(200);
+    }
+    let contact = json!({ "title": "Contact", "body": EMAIL });
+    made(app, &w.bob, "/projects/DOC/pages", contact).await;
+    let theirs = format!("/projects/{}/pages", text(&w.spaces[1], "id"));
+    let moved = made(
+        app,
+        &w.bob,
+        "/projects/DOC/pages",
+        json!({ "title": "Out" }),
+    )
+    .await;
+    let back = made(app, &w.bob, &theirs, json!({ "title": "In" })).await;
+    let trashed = format!("/pages/{}", text(&moved, "id"));
+    send(app, &w.bob, Method::DELETE, &trashed, Value::Null)
+        .await
+        .assert_status(204);
+    post(app, &w.bob, &format!("{trashed}/restore"), json!({}))
+        .await
+        .assert_status(200);
+    for (page, to) in [(&moved, text(&w.spaces[1], "id")), (&back, "DOC")] {
+        let path = format!("/pages/{}/move", text(page, "id"));
+        let body = json!({ "project": to, "parent_id": null });
+        post(app, &w.bob, &path, body).await.assert_status(200);
+    }
+    run_jobs(app).await;
+    Traces {
+        person,
+        plain,
+        full,
+        moved,
+    }
+}
+
+/// The log says who has a space and who opened it, which a token that does not
+/// include spaces is not shown. That something may be missing it is told always.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn the_audit_log_leaves_out_personal_spaces(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let empty = app.admin("early").await;
+    let early = app.key_with(&empty, &["read", "admin"], &[]).await;
+    let list = "/admin/audit?limit=200";
+    let nothing_yet = get(&app, &early, list).await.json;
+    assert_eq!(nothing_yet["personal_spaces_included"], false);
+    let w = world(&app).await;
+    let t = traces(&app, &w).await;
+
+    let of_spaces = |e: &Value| {
+        !e["space_owner_id"].is_null()
+            || e["target_type"] == "space"
+            || !e["data"]["other_side"].is_null()
+            || w.spaces.iter().any(|s| s["id"] == e["project_id"])
+    };
+    let all = get(&app, &t.person, list).await.json;
+    let all_items = all["items"].as_array().unwrap().clone();
+    let mut kinds: Vec<&str> = all_items
+        .iter()
+        .filter(|e| of_spaces(e))
+        .map(|e| text(e, "action"))
+        .collect();
+    kinds.sort_unstable();
+    kinds.dedup();
+    assert_eq!(
+        kinds,
+        [
+            "page.move_in",
+            "page.move_out",
+            "project.member_added",
+            "space.create",
+            "space.open"
+        ]
+    );
+    for by in [&t.person, &t.full] {
+        let seen = get(&app, by, list).await.json;
+        assert_eq!(seen["personal_spaces_included"], true);
+        assert_eq!(seen["items"], all["items"]);
+    }
+    let seen = get(&app, &t.plain, list).await.json;
+    assert_eq!(seen["personal_spaces_included"], false);
+    let expected: Vec<&Value> = all_items.iter().filter(|e| !of_spaces(e)).collect();
+    let items = seen["items"].as_array().unwrap();
+    let ids = |items: &[&Value]| -> Vec<Value> { items.iter().map(|e| e["id"].clone()).collect() };
+    assert_eq!(ids(&items.iter().collect::<Vec<_>>()), ids(&expected));
+    // Where a page of the project is now is not said either.
+    let moved = items
+        .iter()
+        .filter(|e| e["target_id"] == t.moved["id"])
+        .collect::<Vec<_>>();
+    assert_eq!(moved.len(), 2, "to the trash and back");
+    assert!(moved.iter().all(|e| e["target_name"].is_null()));
+
+    // Asked for, there is nothing, as for a space that does not exist.
+    let space = text(&w.spaces[0], "id");
+    for filter in [
+        "action=space.".to_owned(),
+        "target_type=space".into(),
+        format!("project_id={space}"),
+        format!("target_id={space}"),
+        "action=page.move".into(),
+    ] {
+        let path = format!("/admin/audit?{filter}");
+        let seen = get(&app, &t.plain, &path).await.json;
+        let none = json!({ "items": [], "next_cursor": null, "personal_spaces_included": false });
+        assert_eq!(seen, none, "{filter}");
+        let seen = get(&app, &t.full, &path).await.json;
+        assert!(!seen["items"].as_array().unwrap().is_empty(), "{filter}");
+    }
+
+    let facets = get(&app, &t.plain, "/admin/audit/facets").await.json;
+    assert_eq!(facets["personal_spaces_included"], false);
+    let count = |facets: &Value, list: &str| -> i64 {
+        let facets = facets[list].as_array().unwrap().iter();
+        facets.map(|f| f["count"].as_i64().unwrap()).sum()
+    };
+    for list in ["actions", "target_types"] {
+        assert_eq!(
+            usize::try_from(count(&facets, list)).unwrap(),
+            expected.len()
+        );
+        assert!(!facets[list].to_string().contains("space"), "{facets}");
+    }
+    let facets = get(&app, &t.person, "/admin/audit/facets").await.json;
+    assert_eq!(facets["personal_spaces_included"], true);
+    assert_eq!(
+        usize::try_from(count(&facets, "actions")).unwrap(),
+        all_items.len()
+    );
+
+    for (format, head) in [
+        ("ndjson", "{\"personal_spaces_included\":false}\n"),
+        (
+            "csv",
+            "id,at,actor_id,actor_username,action,target_type,target_id,project_id,data,\
+             space_owner_id,personal_spaces_included\r\n",
+        ),
+    ] {
+        let path = format!("/admin/audit/export?format={format}");
+        let res = get(&app, &t.plain, &path).await;
+        assert!(res.text().starts_with(head), "{format}");
+        let name = res.header("content-disposition").unwrap();
+        assert!(name.contains("-without-personal-spaces"), "{name}");
+        // (The log also has the filter of each export, such as `space.` below.)
+        for hidden in ["space.open", "space.create", "other_side", space] {
+            assert!(!res.text().contains(hidden), "{format}: {hidden}");
+        }
+        // Also when there is nothing to export.
+        let none = get(&app, &t.plain, &format!("{path}&action=space.")).await;
+        assert_eq!(none.text(), head);
+        let res = get(&app, &t.person, &path).await;
+        assert!(!res.text().starts_with(head));
+        assert!(res.text().contains("space.open") && res.text().contains("other_side"));
+        let name = res.header("content-disposition").unwrap();
+        assert!(!name.contains("without"), "{name}");
+    }
+}
+
+/// A search for personal data that is silently incomplete would be dangerous,
+/// and where the address is in someone's space is not for such a token.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn an_address_in_a_personal_space_is_not_shown_but_erased(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let w = world(&app).await;
+    let t = traces(&app, &w).await;
+    let find = async |by: &TestUser, email: &str| {
+        let res = post(&app, by, "/admin/pi/find", json!({ "email": email })).await;
+        res.assert_status(200);
+        res.json
+    };
+    // The page, its older version, the reason, and the page of the project.
+    for by in [&t.person, &t.full] {
+        let found = find(by, EMAIL).await;
+        assert_eq!(found["personal_spaces_included"], true);
+        let mut places: Vec<&str> = found["owners"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| text(o, "owner_table"))
+            .collect();
+        places.dedup();
+        assert_eq!(places, ["page_versions", "pages", "space_access"]);
+        assert!(found["count"].as_i64().unwrap() >= 4, "{found}");
+    }
+    let found = find(&t.plain, EMAIL).await;
+    assert_eq!(found["personal_spaces_included"], false);
+    // The page of the project and its version.
+    let outside = 2;
+    assert_eq!(found["count"], outside);
+    assert_eq!(found["exact"], outside);
+    let owners = found["owners"].as_array().unwrap();
+    assert_eq!(owners.len(), 2);
+    assert!(owners.iter().all(|o| o["project_key"] == "DOC"), "{found}");
+    // The same where there is nothing to leave out.
+    let found = find(&t.plain, "nobody@example.com").await;
+    assert_eq!(found["personal_spaces_included"], false);
+    assert_eq!(found["count"], 0);
+
+    // Erasing is for the person whose address it is, so it is done everywhere.
+    // The numbers leave spaces out, and the answer says so, always the same.
+    let path = format!("/projects/{}/pages", text(&w.spaces[0], "id"));
+    let glued = json!({ "title": "Glued", "body": format!("{EMAIL}.Thanks") });
+    made(&app, &w.ada, &path, glued).await;
+    let before = find(&t.person, EMAIL).await;
+    let number = |v: &Value, field: &str| v[field].as_i64().unwrap();
+    let (exact, aliases) = (number(&before, "exact"), number(&before, "aliases"));
+    assert!(exact >= outside + 3 && aliases >= 1, "{before}");
+    let erase = async |by: &TestUser, email: &str, include_aliases: bool| {
+        let body = json!({ "email": email, "include_aliases": include_aliases });
+        let res = post(&app, by, "/admin/pi/erase", body).await;
+        res.assert_status(200);
+        res.json
+    };
+    let answer = |exact: i64, aliases: i64, kept: i64, counted: bool| {
+        json!({ "kind": "email", "erased": exact + aliases, "exact": exact, "aliases": aliases,
+            "aliases_kept": kept, "invitations": 0, "personal_spaces_erased": true,
+            "personal_spaces_counted": counted })
+    };
+    assert_eq!(
+        erase(&t.plain, EMAIL, false).await,
+        answer(outside, 0, 0, false)
+    );
+    let nobody = erase(&t.plain, "nobody@example.com", false).await;
+    assert_eq!(nobody, answer(0, 0, 0, false));
+    let after = find(&t.person, EMAIL).await;
+    assert_eq!(
+        (&after["exact"], number(&after, "aliases")),
+        (&json!(0), aliases)
+    );
+    assert_eq!(
+        erase(&t.full, EMAIL, true).await,
+        answer(0, aliases, 0, true)
+    );
+    assert_eq!(find(&t.person, EMAIL).await["count"], 0);
+
+    // The log has all numbers, but shows those of spaces only to who may know.
+    let log = async |by: &TestUser, action: &str| {
+        let path = format!("/admin/audit?limit=200&action={action}");
+        get(&app, by, &path).await.json["items"].clone()
+    };
+    // The newest first: with aliases, of nobody, and of the address.
+    let entry = log(&t.person, "pi.erase").await[2].clone();
+    assert_eq!(
+        (&entry["data"]["erased"], &entry["data"]["exact"]),
+        (&json!(outside), &json!(outside))
+    );
+    assert_eq!(
+        entry["data"]["in_personal_spaces"],
+        json!({ "erased": exact - outside, "exact": exact - outside, "aliases": 0, "aliases_kept": aliases })
+    );
+    let sentence = text(&entry, "summary").to_owned();
+    assert!(sentence.contains(&format!("({exact} stored")), "{sentence}");
+    let entry = log(&t.plain, "pi.erase").await[2].clone();
+    assert!(text(&entry, "summary").contains("(2 stored"), "{entry}");
+    for action in ["pi.erase", "pi.find"] {
+        let seen = log(&t.person, action).await.to_string();
+        assert!(seen.contains("in_personal_spaces"), "{action}: {seen}");
+        let seen = log(&t.plain, action).await.to_string();
+        assert!(!seen.contains("in_personal_spaces"), "{action}: {seen}");
+        let path = format!("/admin/audit/export?action={action}");
+        let seen = get(&app, &t.plain, &path).await.text();
+        assert!(seen.contains(action), "{seen}");
+        assert!(!seen.contains("in_personal_spaces"), "{action}: {seen}");
+    }
+}
+
+/// Operations that change something and name no project, page or space, nor
+/// answer with what is in one. A new one belongs here, or in [`ABOUT_SPACES`]
+/// with a test of its own.
+const WITHOUT_SPACES: &str = "
+    acceptInvitation addSprintIssues addWatcher applyImport cancelAdminJob cancelJob
+    cancelSsoLogin changePassword completeSprint completeSsoLogin createAuthProvider
+    createComment createFilter createInvitation createIssueLink createProject createSprint
+    createToken createUser deleteAuthProvider deleteBoard deleteComment deleteEmailSettings
+    deleteFilter deleteImport deleteIssue deleteIssueLink deleteSprint exportInstance
+    exportProjects ldapLogin linkUserIdentity login logout lookUpInvitation moveCard planImport
+    putNotificationSettings putPreferences rankCards rankIssue removeSprintIssues removeWatcher
+    resendInvitation resetUserPassword retryJob revokeAllTokens revokeAnySession
+    revokeInvitation revokeSession revokeToken revokeUserSessions revokeUserToken samlAcs
+    searchIssues sendTestEmail setBoardColumns signup starFilter startSprint testAuthProvider
+    unlinkUserIdentity unlockUser unstarFilter updateAuthProvider updateAuthSettings
+    updateBoard updateComment updateEmailSettings updateFilter updateInstanceSettings
+    updateIssue updateMe updateSprint updateToken updateUser uploadInstanceImport
+    uploadJiraImport uploadProjectImport";
+
+/// Those that can reach a space by something else than its address: each has a
+/// test above (`createMySpace` and `updateMySpace` for the owner's own).
+const ABOUT_SPACES: [&str; 6] = [
+    "createMySpace",
+    "erasePersonalInformation",
+    "findPersonalInformation",
+    "markNotificationsRead",
+    "recordRecentIssue",
+    "updateMySpace",
+];
+
+/// Every operation of the API, with the token of an administrator who has access
+/// to spaces in person: reading shows no trace of one, and an address of
+/// something in a space gives the answer of one of nothing. A query that forgets
+/// the reach shows up here, and a new operation that is not declared.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn no_operation_forgets_the_reach(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let w = world(&app).await;
+    let t = traces(&app, &w).await;
+    // In person they also have a space of their own, shared ones and notices.
+    let path = format!("/projects/{}/members", text(&w.spaces[1], "id"));
+    let member = json!({ "user_id": t.person.id, "role": "member" });
+    post(&app, &w.bob, &path, member).await.assert_status(201);
+    let body = json!({ "title": format!("{WORD} own"), "body": "@root" });
+    let own = made(&app, &t.person, "/me/space", json!({ "name": "zqxden" })).await;
+    for (by, space) in [(&t.person, &own), (&w.bob, &w.spaces[1])] {
+        let path = format!("/projects/{}/pages", text(space, "id"));
+        made(&app, by, &path, body.clone()).await;
+    }
+    run_jobs(&app).await;
+
+    let mut sentinels = vec![WORD.to_owned(), "zqxden".into()];
+    for (thing, fields) in [(&w.spaces, vec!["id"]), (&w.pages, vec!["id", "short_id"])] {
+        for one in thing {
+            sentinels.extend(fields.iter().map(|f| text(one, f).to_owned()));
+        }
+    }
+    sentinels.push(text(&own, "id").to_owned());
+    sentinels.push(text(&t.moved, "short_id").to_owned());
+    let short = text(&w.pages[1], "short_id");
+    let query = |path: &str| match path {
+        "/search" | "/search/pages" => format!("?q={WORD}&kinds=issues,projects,pages"),
+        "/search/issues" | "/search/facets" | "/search/validate" => "?oql=".to_owned(),
+        "/search/suggest" => "?q=project%20%3D%20&cursor=10".to_owned(),
+        "/references" => format!("?pages={short}"),
+        "/pages/resolve" => format!("?path={}", text(&w.pages[1], "path")),
+        "/me/space/name" => "?name=bob".to_owned(),
+        "/admin/audit" | "/notifications" | "/admin/jobs" => "?limit=200".to_owned(),
+        "/spaces" => "?own=true".to_owned(),
+        _ => String::new(),
+    };
+    let space = text(&w.spaces[1], "id");
+    let page = text(&w.pages[1], "id");
+    let nothing = Uuid::now_v7().to_string();
+    // Of something in a space, or of nothing.
+    let address = |path: &str, real: bool| {
+        let of = |id: &str| if real { id.to_owned() } else { nothing.clone() };
+        let id = if path.starts_with("/admin/spaces/") {
+            of(space)
+        } else if path.starts_with("/users/") || path.starts_with("/admin/users/") {
+            w.bob.id.to_string()
+        } else {
+            nothing.clone()
+        };
+        let path = path
+            .replace("{key}", &of(space))
+            .replace("{page}", &of(page))
+            .replace("{name}", if real { "bob" } else { "nobody" })
+            .replace("{version}", "1")
+            .replace("{user_id}", &w.ada.id.to_string())
+            .replace("{id}", &id);
+        common::fill_path(&path)
+    };
+    let shows = |res: &TestResponse| {
+        // A search repeats what was asked for.
+        let all = res.text().replace(&format!("\"query\":\"{WORD}\""), "");
+        sentinels.iter().find(|s| all.contains(s.as_str())).cloned()
+    };
+
+    let without: Vec<&str> = WITHOUT_SPACES.split_whitespace().collect();
+    let mut undeclared = Vec::new();
+    let mut leaks = Vec::new();
+    let (mut told, mut compared) = (Vec::new(), 0);
+    let spec = serde_json::to_value(oxidocket::api::openapi()).unwrap();
+    for (template, item) in spec["paths"].as_object().unwrap() {
+        let template = template.strip_prefix("/api/v1").unwrap_or(template);
+        for (method, op) in item.as_object().unwrap() {
+            let Ok(method) = method.to_uppercase().parse::<Method>() else {
+                continue;
+            };
+            let name = op["operationId"].as_str().unwrap();
+            let in_place = ["{key}", "{page}", "{name}", "/admin/spaces/"]
+                .iter()
+                .any(|p| template.contains(p));
+            let reads = method == Method::GET;
+            let body = if reads || method == Method::DELETE {
+                Value::Null
+            } else {
+                json!({})
+            };
+            // It does not end; `notifications_about_spaces_need_the_grant`.
+            if name == "streamEvents" {
+                continue;
+            }
+            if in_place {
+                let ask = async |real: bool| {
+                    let path = format!("{}{}", address(template, real), query(template));
+                    send(&app, &t.plain, method.clone(), &path, body.clone()).await
+                };
+                let (hidden, missing) = (ask(true).await, ask(false).await);
+                if (hidden.status, hidden.text()) != (missing.status, missing.text()) {
+                    leaks.push(format!("{name}: {} {}", hidden.status, hidden.text()));
+                }
+                compared += 1;
+            } else if !reads {
+                if without.contains(&name) == ABOUT_SPACES.contains(&name) {
+                    undeclared.push(name.to_owned());
+                }
+                continue;
+            }
+            if reads {
+                let path = format!("{}{}", address(template, true), query(template));
+                let res = send(&app, &t.plain, Method::GET, &path, Value::Null).await;
+                if let Some(trace) = shows(&res) {
+                    leaks.push(format!("{name} shows {trace}: {}", res.text()));
+                }
+                let res = send(&app, &t.person, Method::GET, &path, Value::Null).await;
+                if shows(&res).is_some() {
+                    told.push(name.to_owned());
+                }
+            }
+        }
+    }
+    assert!(leaks.is_empty(), "{}", leaks.join("\n"));
+    assert!(undeclared.is_empty(), "not declared: {undeclared:?}");
+    assert!(compared > 40, "only {compared} addresses compared");
+    // That there was something to see, for the same person signed on.
+    for name in [
+        "listAuditLog",
+        "exportAuditLog",
+        "listAllSpaces",
+        "listSpaces",
+        "getMySpace",
+        "getSpace",
+        "getPage",
+        "listPages",
+        "listTopPages",
+        "listPageVersions",
+        "resolvePage",
+        "resolveReferences",
+        "searchPages",
+        "quickSearch",
+        "listNotifications",
+    ] {
+        assert!(told.iter().any(|t| t == name), "{name}: {told:?}");
+    }
+}
+
+/// One entry stands for many mentions by one person, also of several projects:
+/// for a token it neither lists nor counts those in spaces.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn an_entry_for_many_mentions_leaves_out_spaces(pool: PgPool) {
+    use oxidocket::notifications::MAX_UNREAD;
+    let app = TestApp::new(pool);
+    let w = world(&app).await;
+    let plain = app.key_with(&w.ada, &["read"], &[]).await;
+    let full = app.key_with(&w.ada, &["read"], &INCLUDED).await;
+    let mention = async |project: &str| {
+        let path = format!("/projects/{project}/pages");
+        made(&app, &w.bob, &path, json!({ "title": "m", "body": "@ada" })).await;
+        run_jobs(&app).await;
+    };
+    // One more than are shown alone, then in turn.
+    for _ in 0..=MAX_UNREAD {
+        mention("DOC").await;
+    }
+    let space = text(&w.spaces[1], "id");
+    for project in [space, "DOC", space, "DOC"] {
+        mention(project).await;
+    }
+    let first = async |by: &TestUser| {
+        let inbox = get(&app, by, "/notifications").await.json;
+        inbox["items"][0].clone()
+    };
+    let more = |entry: &Value| {
+        let pages = entry["more_pages"].as_array().unwrap();
+        let in_space = pages.iter().filter(|p| p["project"]["id"] == space).count();
+        (
+            entry["more_pages_count"].as_i64().unwrap(),
+            pages.len(),
+            in_space,
+        )
+    };
+    let all = first(&full).await;
+    let (count, listed, in_space) = more(&all);
+    assert!(in_space >= 2, "{all}");
+    let limited = first(&plain).await;
+    assert_eq!(
+        limited["page"]["id"], all["page"]["id"],
+        "the newest is in DOC"
+    );
+    let in_space = i64::try_from(in_space).unwrap();
+    let left = usize::try_from(count - in_space).unwrap();
+    assert_eq!(more(&limited), (count - in_space, left, 0));
+    assert_eq!(listed, usize::try_from(count).unwrap());
 }

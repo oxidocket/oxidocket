@@ -27,7 +27,7 @@ use crate::{
         body::QueryParams,
         pagination::{Page, PageParams},
     },
-    audit,
+    audit::{self, IN_SPACES},
     auth::AdminUser,
     crypto::SecretKey,
     error::{ApiError, ApiResult, Problem},
@@ -68,6 +68,9 @@ struct Resolved {
     project_id: Option<Uuid>,
     from: Option<DateTime<Utc>>,
     to: Option<DateTime<Utc>>,
+    /// Whether entries about personal spaces are for the caller.
+    #[serde(skip)]
+    spaces: bool,
 }
 
 fn text_filter(errs: &mut FieldErrors, name: &str, v: Option<String>) -> Option<String> {
@@ -84,7 +87,7 @@ fn text_filter(errs: &mut FieldErrors, name: &str, v: Option<String>) -> Option<
 }
 
 impl AuditFilter {
-    async fn resolve(self, db: &PgPool, secret: &SecretKey) -> ApiResult<Resolved> {
+    async fn resolve(self, state: &AppState, admin: &AdminUser) -> ApiResult<Resolved> {
         let mut errs = FieldErrors::default();
         let actor = text_filter(&mut errs, "actor", self.actor);
         let action = text_filter(&mut errs, "action", self.action);
@@ -99,7 +102,7 @@ impl AuditFilter {
         let actor_id = match actor {
             None => None,
             Some(key) => Some(
-                users::id_by_key(db, secret, &key)
+                users::id_by_key(&state.db, &state.config.secret_key, &key)
                     .await
                     .map_err(|_| ApiError::invalid("actor", "no such user"))?,
             ),
@@ -112,6 +115,7 @@ impl AuditFilter {
             project_id: self.project_id,
             from: self.from,
             to: self.to,
+            spaces: admin.knows_spaces(),
         })
     }
 }
@@ -163,10 +167,20 @@ pub struct AuditEntry {
     pub project_key: Option<String>,
 }
 
-/// Newest first, keyset on `id` (unique and insertion-ordered).
+/// True of the entries that say nothing about personal spaces: not who has one,
+/// who opened it, nor that pages went to one or came from one.
+const NO_SPACE: &str = "(space_owner_id IS NULL AND target_type <> 'space'
+            AND NOT starts_with(action, 'space.')
+            AND (data -> 'other_side') IS NULL
+            AND NOT EXISTS (SELECT 1 FROM projects s
+                             WHERE s.id = audit_log.project_id AND s.kind = 'personal'))";
+
+/// Newest first, keyset on `id` (unique and insertion-ordered). Without spaces,
+/// also without what an entry about something else counted in them.
 async fn fetch(db: &PgPool, f: &Resolved, before: Option<i64>, limit: i64) -> ApiResult<Vec<Row>> {
-    Ok(sqlx::query_as(
-        "SELECT id, at, actor_id, action, target_type, target_id, project_id, space_owner_id, data
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT id, at, actor_id, action, target_type, target_id, project_id, space_owner_id,
+                CASE WHEN $11 THEN data ELSE data - '{IN_SPACES}' END AS data
            FROM audit_log
           WHERE ($1::uuid IS NULL OR actor_id = $1)
             AND ($2::text IS NULL OR (action ~>=~ $2 AND ($10::text IS NULL OR action ~<~ $10)
@@ -177,9 +191,10 @@ async fn fetch(db: &PgPool, f: &Resolved, before: Option<i64>, limit: i64) -> Ap
             AND ($6::timestamptz IS NULL OR at >= $6)
             AND ($7::timestamptz IS NULL OR at < $7)
             AND ($8::bigint IS NULL OR id < $8)
+            AND ($11 OR {NO_SPACE})
           ORDER BY id DESC
-          LIMIT $9",
-    )
+          LIMIT $9"
+    )))
     .bind(f.actor_id)
     .bind(&f.action)
     .bind(&f.target_type)
@@ -190,6 +205,7 @@ async fn fetch(db: &PgPool, f: &Resolved, before: Option<i64>, limit: i64) -> Ap
     .bind(before)
     .bind(limit)
     .bind(f.action.as_deref().and_then(prefix_upper_bound))
+    .bind(f.spaces)
     .fetch_all(db)
     .await?)
 }
@@ -219,7 +235,8 @@ fn subject_id(r: &Row) -> Option<Uuid> {
 }
 
 /// Display names for targets, by target type: one query per type present.
-/// `(type, SQL)`; each query takes the ids as `$1` and returns `(id, name)`.
+/// `(type, SQL)`; each query takes the ids as `$1`, whether personal spaces are
+/// for the caller as `$2`, and returns `(id, name)`.
 const TARGET_NAMES: [(&str, &str); 11] = [
     (
         "project",
@@ -266,10 +283,11 @@ const TARGET_NAMES: [(&str, &str); 11] = [
           WHERE c.id = ANY($1)",
     ),
     // Not its title: administrators read this log, also about pages that they
-    // cannot open.
+    // cannot open. The page may have moved to a space since.
     (
         "page",
-        "SELECT id::text, short_id FROM pages WHERE id = ANY($1)",
+        "SELECT g.id::text, g.short_id FROM pages g JOIN projects p ON p.id = g.project_id
+          WHERE g.id = ANY($1) AND ($2 OR p.kind = 'team')",
     ),
 ];
 
@@ -288,6 +306,7 @@ async fn target_names(
     db: &PgPool,
     key: &SecretKey,
     rows: &[Row],
+    spaces: bool,
 ) -> ApiResult<HashMap<(String, String), String>> {
     let mut out = HashMap::new();
     for (kind, sql) in TARGET_NAMES {
@@ -303,6 +322,7 @@ async fn target_names(
         ids.dedup();
         let mut found: Vec<(String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .bind(&ids)
+            .bind(spaces)
             .fetch_all(db)
             .await?;
         // Names that people type are stored tokenised (`crate::pi`).
@@ -350,6 +370,7 @@ async fn entries(
     key: &SecretKey,
     mut rows: Vec<Row>,
     resolve: Resolve,
+    spaces: bool,
 ) -> ApiResult<Vec<AuditEntry>> {
     let full = resolve == Resolve::Full;
     let mut ids: Vec<Uuid> = rows
@@ -369,7 +390,7 @@ async fn entries(
         audit::open_fields(key, &mut r.data);
     }
     let names = if full {
-        target_names(db, key, &rows).await?
+        target_names(db, key, &rows, spaces).await?
     } else {
         HashMap::new()
     };
@@ -454,23 +475,33 @@ async fn entries(
         .collect())
 }
 
-/// Browse the audit log, newest first. All filters combine.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AuditPage {
+    pub items: Vec<AuditEntry>,
+    pub next_cursor: Option<String>,
+    /// False for a token that does not include personal spaces: entries about
+    /// them are left out of what it reads, if there are any.
+    pub personal_spaces_included: bool,
+}
+
+/// Browse the audit log, newest first. All filters combine. For a token that does
+/// not include personal spaces, entries about them are left out.
 #[utoipa::path(
     get, path = "/admin/audit", tag = "admin", operation_id = "listAuditLog",
     params(AuditFilter, PageParams),
     responses(
-        (status = 200, body = Page<AuditEntry>),
+        (status = 200, body = AuditPage),
         (status = 401, body = Problem), (status = 403, body = Problem), (status = 422, body = Problem),
     ),
     extensions(("x-oxidocket-admin" = json!(true))),
 )]
 async fn list_audit(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    admin: AdminUser,
     QueryParams(filter): QueryParams<AuditFilter>,
     QueryParams(page): QueryParams<PageParams>,
-) -> ApiResult<Json<Page<AuditEntry>>> {
-    let filter = filter.resolve(&state.db, &state.config.secret_key).await?;
+) -> ApiResult<Json<AuditPage>> {
+    let filter = filter.resolve(&state, &admin).await?;
     let rows = fetch(
         &state.db,
         &filter,
@@ -479,15 +510,17 @@ async fn list_audit(
     )
     .await?;
     let page_rows = Page::from_rows(rows, page.limit(), |r| r.id);
-    Ok(Json(Page {
+    Ok(Json(AuditPage {
         items: entries(
             &state.db,
             &state.config.secret_key,
             page_rows.items,
             Resolve::Full,
+            filter.spaces,
         )
         .await?,
         next_cursor: page_rows.next_cursor,
+        personal_spaces_included: filter.spaces,
     }))
 }
 
@@ -506,8 +539,20 @@ pub struct ExportParams {
     pub format: Option<ExportFormat>,
 }
 
-const CSV_HEADER: &str =
-    "id,at,actor_id,actor_username,action,target_type,target_id,project_id,data,space_owner_id\r\n";
+const CSV_COLUMNS: &str =
+    "id,at,actor_id,actor_username,action,target_type,target_id,project_id,data,space_owner_id";
+
+/// What an export starts with. One without personal spaces says so in the file
+/// itself, also if it has no entries: as its first line, and in CSV as a column
+/// ([`render`] fills it), since every line there is an entry.
+fn export_head(format: ExportFormat, spaces: bool) -> String {
+    match (format, spaces) {
+        (ExportFormat::Ndjson, true) => String::new(),
+        (ExportFormat::Ndjson, false) => "{\"personal_spaces_included\":false}\n".to_owned(),
+        (ExportFormat::Csv, true) => format!("{CSV_COLUMNS}\r\n"),
+        (ExportFormat::Csv, false) => format!("{CSV_COLUMNS},personal_spaces_included\r\n"),
+    }
+}
 
 /// Leading characters that make spreadsheets evaluate a cell as a formula,
 /// including the full-width forms some of them normalise.
@@ -526,7 +571,7 @@ fn csv_cell(s: &str) -> String {
     format!("\"{}\"", guarded.replace('"', "\"\""))
 }
 
-fn render(format: ExportFormat, entries: &[AuditEntry]) -> String {
+fn render(format: ExportFormat, entries: &[AuditEntry], spaces: bool) -> String {
     let mut out = String::new();
     for e in entries {
         match format {
@@ -559,7 +604,10 @@ fn render(format: ExportFormat, entries: &[AuditEntry]) -> String {
                     e.data.to_string(),
                     opt(e.space_owner_id),
                 ];
-                let row: Vec<String> = cells.iter().map(|c| csv_cell(c)).collect();
+                let mut row: Vec<String> = cells.iter().map(|c| csv_cell(c)).collect();
+                if !spaces {
+                    row.push(csv_cell("false"));
+                }
                 out.push_str(&row.join(","));
                 out.push_str("\r\n");
             }
@@ -570,7 +618,11 @@ fn render(format: ExportFormat, entries: &[AuditEntry]) -> String {
 
 /// Export the audit log for compliance, newest first, honouring the same
 /// filters as `GET /admin/audit`. Streams NDJSON (one entry per line) or
-/// CSV. The export itself is audited.
+/// CSV. The export itself is audited. For a token that does not include personal
+/// spaces, entries about them are left out, and the export says so whether there
+/// are any or not: NDJSON starts with the line
+/// `{"personal_spaces_included":false}`, CSV has a column of that name, and the
+/// name of the file ends in `-without-personal-spaces`.
 #[utoipa::path(
     get, path = "/admin/audit/export", tag = "admin", operation_id = "exportAuditLog",
     params(AuditFilter, ExportParams),
@@ -588,21 +640,24 @@ async fn export_audit(
     QueryParams(params): QueryParams<ExportParams>,
 ) -> ApiResult<Response> {
     let format = params.format.unwrap_or_default();
-    let filter = filter.resolve(&state.db, &state.config.secret_key).await?;
+    let filter = filter.resolve(&state, &admin).await?;
     audit::record(
         &state.db,
         admin.actor().entry(
             "audit.export",
             "audit_log",
             &"export",
-            json!({ "format": format!("{format:?}").to_lowercase(), "filter": filter }),
+            json!({ "format": format!("{format:?}").to_lowercase(), "filter": filter,
+                "personal_spaces_included": filter.spaces }),
         ),
     )
     .await?;
 
     let db = state.db.clone();
     let secret = state.config.secret_key.clone();
-    let header = matches!(format, ExportFormat::Csv).then(|| Ok(Bytes::from(CSV_HEADER)));
+    let spaces = filter.spaces;
+    let head = export_head(format, spaces);
+    let head = (!head.is_empty()).then(|| Ok(Bytes::from(head)));
     // State: (cursor, finished). Each step fetches one batch, so no
     // connection or transaction is held for the whole download.
     let batches = futures_util::stream::try_unfold((None::<i64>, false), move |(before, done)| {
@@ -618,19 +673,25 @@ async fn export_audit(
             };
             let chunk = render(
                 format,
-                &entries(&db, &secret, rows, Resolve::ActorsOnly).await?,
+                &entries(&db, &secret, rows, Resolve::ActorsOnly, spaces).await?,
+                spaces,
             );
             Ok(Some((Bytes::from(chunk), (Some(last), finished))))
         }
     });
-    let body = Body::from_stream(futures_util::stream::iter(header).chain(batches));
+    let body = Body::from_stream(futures_util::stream::iter(head).chain(batches));
     let (content_type, ext) = match format {
         ExportFormat::Ndjson => ("application/x-ndjson", "ndjson"),
         ExportFormat::Csv => ("text/csv; charset=utf-8", "csv"),
     };
     let filename = format!(
-        "attachment; filename=\"oxidocket-audit-{}.{ext}\"",
-        Utc::now().format("%Y%m%dT%H%M%SZ")
+        "attachment; filename=\"oxidocket-audit-{}{}.{ext}\"",
+        Utc::now().format("%Y%m%dT%H%M%SZ"),
+        if spaces {
+            ""
+        } else {
+            "-without-personal-spaces"
+        }
     );
     let mut res = body.into_response();
     let headers = res.headers_mut();
@@ -660,6 +721,9 @@ pub struct Facet {
 pub struct AuditFacets {
     pub actions: Vec<Facet>,
     pub target_types: Vec<Facet>,
+    /// False for a token that does not include personal spaces: entries about
+    /// them are not counted.
+    pub personal_spaces_included: bool,
 }
 
 /// Distinct actions and target types in the audit log, with counts, for the
@@ -674,24 +738,24 @@ pub struct AuditFacets {
 )]
 async fn audit_facets(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    admin: AdminUser,
 ) -> ApiResult<Json<AuditFacets>> {
-    // Both columns are indexed, so these are index-only scans.
-    let actions = sqlx::query_as(
-        "SELECT action AS value, count(*) AS count FROM audit_log
-          GROUP BY action ORDER BY count(*) DESC, action",
-    )
-    .fetch_all(&state.db)
-    .await?;
-    let target_types = sqlx::query_as(
-        "SELECT target_type AS value, count(*) AS count FROM audit_log
-          GROUP BY target_type ORDER BY count(*) DESC, target_type",
-    )
-    .fetch_all(&state.db)
-    .await?;
+    let spaces = admin.knows_spaces();
+    // Both columns are indexed, so without the condition these are index-only
+    // scans.
+    let entries = if spaces { "true" } else { NO_SPACE };
+    let count = async |column: &str| {
+        sqlx::query_as::<_, Facet>(sqlx::AssertSqlSafe(format!(
+            "SELECT {column} AS value, count(*) AS count FROM audit_log
+              WHERE {entries} GROUP BY {column} ORDER BY count(*) DESC, {column}"
+        )))
+        .fetch_all(&state.db)
+        .await
+    };
     Ok(Json(AuditFacets {
-        actions,
-        target_types,
+        actions: count("action").await?,
+        target_types: count("target_type").await?,
+        personal_spaces_included: spaces,
     }))
 }
 

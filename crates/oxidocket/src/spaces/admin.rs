@@ -70,8 +70,9 @@ impl AdminSpace {
 }
 
 /// Whether spaces exist for this administrator (`None`: the master key). For a
-/// token that does not include them, there are none here either.
-fn knows_spaces(viewer: Option<Viewer>) -> bool {
+/// token that does not include them, there are none here either. Every answer to
+/// an administrator that has traces of spaces asks this.
+pub fn knows_spaces(viewer: Option<Viewer>) -> bool {
     viewer.is_none_or(|v| v.reach != Reach::None)
 }
 
