@@ -430,6 +430,7 @@
     color: var(--warn);
   }
   .settings tr.risky th :global(.icon) {
+    display: inline-block;
     margin-right: 4px;
     vertical-align: -2px;
   }

@@ -186,6 +186,12 @@ fn indent(line: &str) -> (usize, usize) {
     (c.indent(), line.run([' ', '\t']))
 }
 
+/// Whether the rest of a line is blank, as the page has it: a no-break space is
+/// a character like any other.
+fn only_spaces(rest: &str) -> bool {
+    !rest.has(|c| !matches!(c, ' ' | '\t' | '\r'))
+}
+
 /// A position in a line, in columns: tabs advance to the next multiple of
 /// 4 and may be consumed in part (`pending` columns of one remain).
 #[derive(Clone, Copy)]
@@ -257,7 +263,7 @@ impl<'a> Cursor<'a> {
     }
 
     fn blank(&self) -> bool {
-        self.rest.blank()
+        only_spaces(self.rest)
     }
 }
 
@@ -358,7 +364,7 @@ struct Fence {
 
 impl Fence {
     fn closes(&self, rel: usize, body: &str) -> bool {
-        rel <= 3 && body.run(self.mark) >= self.len && body.skip(self.mark).blank()
+        rel <= 3 && body.run(self.mark) >= self.len && only_spaces(body.skip(self.mark))
     }
 }
 
@@ -708,7 +714,7 @@ fn dense_lines(text: &str) -> Vec<bool> {
         let marks = cols <= 3 && line.run(' ') == bytes;
         if let Some((mark, len)) = fence {
             let run = body.run(mark);
-            if marks && run >= len && body[run..].blank() {
+            if marks && run >= len && only_spaces(&body[run..]) {
                 fence = None;
             }
         } else if let Some(open) = fence_open(body).filter(|_| marks) {

@@ -255,7 +255,7 @@ keep the original authors and timestamps.
    - `last_failure`: why the last apply failed, if one did. While the plan
      is unchanged it stays `ready: false`, and applying the same plan again
      is refused (409) unless you change something or pass `"retry": true`.
-   - `fingerprint`: identifies the plan's decisions.
+   - `fingerprint`: identifies the plan's decisions. Send it with the apply.
 
 2. **Adjust (optional).** Try options without writing anything:
 
@@ -274,9 +274,14 @@ keep the original authors and timestamps.
    left behind, and the job queue retries it.
 
    ```sh
-   curl -s -H "$AUTH" -H 'Content-Type: application/json' $OXI/imports/$ID/apply -d '{"project_key":"OXI2"}'
+   curl -s -H "$AUTH" -H 'Content-Type: application/json' $OXI/imports/$ID/apply -d '{"project_key":"OXI2","fingerprint":"<of the plan you reviewed>"}'
    curl -s -H "$AUTH" $OXI/jobs/<job_id>     # result: new project ids, the user map, accounts created
    ```
+
+   With the `fingerprint`, only the plan you reviewed is applied: if the
+   settings or something else it depends on changed since, the apply is refused
+   (409). Without it, it is refused if there is a warning of a high risk that
+   the last dry run did not have. Look at the plan again, then apply.
 
    Failures that a retry cannot fix are not retried: invalid data, or a
    conflict such as a record that already exists. The job fails at once with

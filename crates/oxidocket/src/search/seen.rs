@@ -56,6 +56,9 @@ pub fn seen(markdown: &str) -> String {
     out.shown
 }
 
+/// What a line of a paragraph after the first can still have before its text.
+const QUOTE: [char; 3] = [' ', '\t', '>'];
+
 /// The labels that links by reference can use: those of `[label]: address`.
 fn labels(markdown: &str) -> HashSet<String> {
     let mut found = HashSet::new();
@@ -203,7 +206,12 @@ impl Text {
                     let code = span.skip('`').drop_end('`');
                     let inner = code.strip_prefix(' ').and_then(|c| c.strip_suffix(' '));
                     let inner = inner.filter(|c| !c.blank());
-                    self.shown.push_str(inner.unwrap_or(code));
+                    for (n, line) in inner.unwrap_or(code).split('\n').enumerate() {
+                        // As in `words`: the `>` of a quote.
+                        let marks = if n > 0 { line.run(QUOTE) } else { 0 };
+                        self.shown.push_str(if n > 0 { "\n" } else { "" });
+                        self.shown.push_str(&line[marks..]);
+                    }
                 }
                 Piece::Link(link) => {
                     let bare = link.strip_prefix('<').and_then(|l| l.strip_suffix('>'));
@@ -249,7 +257,7 @@ impl Text {
                 '\n' => {
                     self.shown.push('\n');
                     // Lines after the first still have the `>` of a quote.
-                    used = 1 + rest[1..].run([' ', '\t', '>']);
+                    used = 1 + rest[1..].run(QUOTE);
                 }
                 '*' | '_' | '~' if !dense => {
                     used = rest.run(c);
@@ -547,6 +555,13 @@ mod tests {
             .concat();
         assert_eq!(line(&forged), forged);
         assert!(!seen(&forged).contains(reference::is_part));
+    }
+
+    #[test]
+    fn code_over_several_lines_has_no_marks_of_a_quote() {
+        assert_eq!(line("> `a\n> b` c"), "a b c");
+        assert_eq!(line("> - `a\n>   b` c"), "a b c");
+        assert_eq!(line("> ``a > b\n> `c` ``"), "a > b `c`");
     }
 
     #[test]
