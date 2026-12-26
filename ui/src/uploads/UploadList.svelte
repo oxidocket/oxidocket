@@ -22,12 +22,14 @@
   const rows = $derived.by(() => (listed = uploads.filter((u) => u.state !== 'done' || u.isLarge || saysPlace(u) || ((busy.length || pressed) && listed.includes(u)))));
   const isNew = $derived(uploads.some((u) => u.state === 'done'));
   const removed = $derived(uploads.filter((u) => u.state === 'done' && u.place === 'removed'));
+  const unsigned = $derived(removed.filter((u) => u.unsigned));
   const asking = $derived(missing.filter((u) => u.state === 'asking'));
   const files = (n) => (n === 1 ? '1 file' : `${n} files`);
   const spoken = $derived(
     [
       busy.length ? `Uploading ${files(busy.length)}.` : asking.length ? `${files(asking.length)} not uploaded yet: there is a question about where ${asking.length === 1 ? 'it was' : 'they were'} taken.` : missing.length ? `${files(missing.length)} not uploaded.` : isNew ? 'All files are uploaded.' : '',
       !busy.length && removed.length ? `The place was removed from ${inWords(removed.map((u) => u.name))}.` : '',
+      !busy.length && unsigned.length ? `The Content Credentials of ${inWords(unsigned.map((u) => u.name))} were removed, too.` : '',
     ].join(' ').trim(),
   );
 
@@ -40,8 +42,20 @@
     kept: 'It may say where it was taken, and everyone who can open it can read that.',
     unchecked: 'Videos are not checked: it may say where it was taken.',
   };
+  /** They are signed for the photo as it was. */
+  const UNSIGNED = 'The place where it was taken was removed, and its Content Credentials with it: they can name the place, and cannot be changed.';
   const saysPlace = (u) => u.place in PLACES;
-  const said = (u) => [u.isLarge ? `${sizeText(u.file.size)}, kept as it is.` : '', PLACES[u.place] ?? ''].filter(Boolean).join(' ') || 'Uploaded.';
+  const said = (u) => [u.isLarge ? `${sizeText(u.file.size)}, kept as it is.` : '', u.place === 'removed' && u.unsigned ? UNSIGNED : (PLACES[u.place] ?? '')].filter(Boolean).join(' ') || 'Uploaded.';
+
+  // A button that was pressed gives way to others. Whoever uses the keyboard
+  // stays in the row, and not on “Cancel”, which a second press would hit.
+  /** @type {HTMLElement | undefined} */ let group = $state();
+  /** The row that has the focus. @type {HTMLElement | null} */ let row = null;
+  const follow = ({ target }) => (row = group?.contains(target) ? target.closest('li') : null);
+  $effect(() => {
+    rows.forEach((u) => [u.state, u.place, u.isLarge]);
+    if (row && document.activeElement === document.body) (row.isConnected ? row : group)?.focus({ preventScroll: true });
+  });
 </script>
 
 {#snippet title(id, name)}
@@ -52,15 +66,15 @@
   <Button size="sm" aria-label="Use a smaller copy of {u.name}" onclick={() => u.useSmaller()}>Use a smaller copy</Button>
 {/snippet}
 
-<svelte:window onpointerdown={() => (pressed = true)} onpointerup={release} onpointercancel={release} />
+<svelte:window onfocusin={follow} onpointerdown={() => ((pressed = true), (row = null))} onpointerup={release} onpointercancel={release} />
 
 <div class="visually-hidden" role="status">{spoken}</div>
 {#if uploads.length || strangers.length}
-  <div class="uploads" role="group" aria-label="Files in this text">
+  <div class="uploads" role="group" aria-label="Files in this text" tabindex="-1" bind:this={group}>
     {#if rows.length || strangers.length}
       <ul role="list">
         {#each rows as u (u)}
-          <li class:bad={u.state === 'failed'}>
+          <li class:bad={u.state === 'failed'} tabindex="-1">
             <span class="icon"><Icon name={u.state === 'failed' ? 'alert' : u.isImage ? 'image' : 'paperclip'} size={16} /></span>
             <div class="what">
               {@render title(u.id, u.name)}
