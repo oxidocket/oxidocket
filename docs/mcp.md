@@ -46,8 +46,8 @@ curl -X POST https://oxi.example.com/api/v1/me/tokens \
 | `pages.delete` | `delete_page` | put pages in the trash, never delete them for good |
 | `spaces.include` | none of its own | everything the token may do, also over REST, then includes [personal spaces](personal-spaces.md) |
 
-`pages.update` and `pages.delete` need `pages.read` beside them, because what these tools
-return shows the page. `pages.create` works alone: the answer is then only the id and the
+`pages.update` and `pages.delete` need `pages.read` beside them: what a change returns shows
+the page, and nobody should delete what they cannot read. `pages.create` works alone: the answer is then only the id and the
 short address of the new page.
 
 **Issues and pages are separate.** A grant for one opens nothing of the other, also not in
@@ -255,7 +255,6 @@ the agent can retry with the exact username.
   script. A longer text gets a tool error. A request over 3 MiB gets `413` and a JSON-RPC error
   without its id, because the server does not read it to the end. Nothing of a request is
   read before the token is checked.
-* All REST calls made by one
-  tool call share 45 seconds, and each may take at most 25 seconds. So a slow
+* All REST calls made by one tool call share 45 seconds, and each may take at most 25 seconds. So a slow
   `update_issue` can still report what it saved. Audit entries do not yet show
   that a change came through MCP: they record the token's owner as the actor.

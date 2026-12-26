@@ -10,7 +10,8 @@ ALTER TABLE api_tokens
                             'pages.search', 'pages.read', 'pages.create',
                             'pages.update', 'pages.delete', 'spaces.include']::text[]
     ),
-    -- What these return shows the page: its title, its place, who wrote it.
+    -- What a change returns shows the page: its title, its place, who wrote it.
+    -- And nobody should delete what they cannot read.
     ADD CONSTRAINT api_tokens_mcp_grants_need_reading CHECK (
         NOT mcp_grants && ARRAY['pages.update', 'pages.delete']
         OR mcp_grants @> ARRAY['pages.read']

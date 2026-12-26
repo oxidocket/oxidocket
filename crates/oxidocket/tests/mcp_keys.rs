@@ -79,7 +79,7 @@ async fn grant_validation(pool: PgPool) {
     .await;
     work_support::assert_invalid(&res, "mcp_grants");
 
-    // To change or delete a page needs reading it: the answers show it.
+    // To change or delete a page needs reading it.
     for grant in ["pages.update", "pages.delete"] {
         let alone = json!({ "name": "x", "mcp_grants": ["pages.create", grant] });
         let res = create_key(&app, &cookie, alone).await;

@@ -660,10 +660,7 @@ fn effective_grants(requested: &[String], has_scopes: bool) -> Result<Vec<String
     if !grants.contains(&Grant::PagesRead)
         && let Some(g) = grants.iter().find(|g| g.needs_reading())
     {
-        return Err(vec![format!(
-            "{} needs pages.read: what it returns shows the page",
-            g.as_str()
-        )]);
+        return Err(vec![format!("{} needs pages.read as well", g.as_str())]);
     }
     let for_pages = grants.iter().any(|g| g.is_for_pages());
     if grants.contains(&Grant::SpacesInclude) && !for_pages && !has_scopes {

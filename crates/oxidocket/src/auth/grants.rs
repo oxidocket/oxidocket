@@ -117,7 +117,8 @@ impl Grant {
         )
     }
 
-    /// Works only along with [`Self::PagesRead`]: what it returns shows the page.
+    /// Works only along with [`Self::PagesRead`]: what a change returns shows the
+    /// page, and nobody should delete what they cannot read.
     pub const fn needs_reading(self) -> bool {
         matches!(self, Self::PagesUpdate | Self::PagesDelete)
     }
