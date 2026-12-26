@@ -1459,8 +1459,16 @@ async fn switched_off_the_owner_can_still_read(pool: PgPool) {
         }
     }
     let edit = json!({ "version": 1, "body": "b" });
-    patch(&app, &w.ada, &one, edit).await.assert_status(403);
     let off = "personal_spaces_off";
+    // Not that it takes another role: she is the owner.
+    assert_code(&patch(&app, &w.ada, &one, edit).await, 409, off);
+    for (what, body) in [
+        ("pages", json!({ "title": "t" })),
+        ("members", json!({ "user_id": w.out.id, "role": "viewer" })),
+    ] {
+        let path = format!("/projects/{}/{what}", id(s));
+        assert_code(&post(&app, &w.ada, &path, body).await, 409, off);
+    }
     let name = json!({ "name": "other" });
     assert_code(&patch(&app, &w.ada, "/me/space", name).await, 409, off);
     assert_code(&post(&app, &w.out, "/me/space", json!({})).await, 409, off);
@@ -1592,6 +1600,67 @@ async fn open_streams_end_with_access(pool: PgPool) {
     switch(&app, &w.root, true).await;
     page(&app, &w.ada, id(s), "Next").await;
     assert_eq!(ada.next().await.0, "page.created");
+}
+
+/// Whoever has a space in their list hears of what changes in it, on their own
+/// topic, as the name is in every link. Nobody else learns that there is one.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn everyone_it_is_shared_with_hears_of_a_change(pool: PgPool) {
+    let app = TestApp::new(own_pool(pool).await);
+    let w = world(&app).await;
+    let s = &w.space;
+    listen(&app).await;
+    let own = async |who: &TestUser| follow(&app, who, &format!("user:{}", who.id)).await;
+    let (mut ada, mut mem, mut vic) = (own(&w.ada).await, own(&w.mem).await, own(&w.vic).await);
+    let (mut out, mut root) = (own(&w.out).await, own(&w.root).await);
+    // Which space, and nothing else: no name, and not who else is told.
+    let told = async |reader: &mut SseReader, what: &str| {
+        let (kind, event) = reader.next().await;
+        assert_eq!(kind, "space.updated", "{what}");
+        assert_eq!(event["data"], json!({ "space_id": s["id"] }), "{what}");
+    };
+
+    for change in [
+        json!({ "name": "countess" }),
+        json!({ "visibility": "internal" }),
+        json!({ "visibility": "private" }),
+    ] {
+        patch(&app, &w.ada, "/me/space", change.clone())
+            .await
+            .assert_status(200);
+        for reader in [&mut ada, &mut mem, &mut vic] {
+            told(reader, &change.to_string()).await;
+        }
+    }
+    // While its owner is away nobody can change it.
+    for on in [false, true] {
+        set_active(&app, &w.root, &w.ada, on).await;
+        for reader in [&mut mem, &mut vic] {
+            told(reader, "the account of its owner").await;
+        }
+    }
+    let member = |who: &TestUser| format!("/projects/{}/members/{}", id(s), who.id);
+    send(&app, &w.mem, Method::DELETE, &member(&w.mem), Value::Null)
+        .await
+        .assert_status(204);
+    told(&mut mem, "left").await;
+    set_active(&app, &w.root, &w.ada, false).await;
+    told(&mut vic, "its owner went").await;
+    gone_for(&app, &w.ada, 8.0).await;
+    give(&app, &w.root, s, &w.mem).await.assert_status(200);
+    told(&mut mem, "the new owner").await;
+    told(&mut vic, "given away").await;
+    send(&app, &w.mem, Method::DELETE, &member(&w.vic), Value::Null)
+        .await
+        .assert_status(204);
+    told(&mut vic, "no longer shared").await;
+
+    // The first that the others hear of is a space of their own.
+    for (who, reader) in [(&w.out, &mut out), (&w.root, &mut root)] {
+        let mine = space(&app, who, json!({})).await;
+        let (_, event) = reader.next().await;
+        assert_eq!(event["data"], json!({ "space_id": mine["id"] }));
+    }
 }
 
 // ------------------------------------------------------------------- secrecy

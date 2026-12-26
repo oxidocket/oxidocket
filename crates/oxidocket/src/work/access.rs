@@ -9,7 +9,7 @@
 //! for queries over many projects.
 
 use serde::Serialize;
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -17,6 +17,7 @@ use crate::{
     auth::{AuthUser, authz::ProjectRole},
     crypto::SecretKey,
     error::{ApiError, ApiResult},
+    spaces,
     users::name::username_index,
 };
 
@@ -44,6 +45,21 @@ pub struct ProjectAccess {
 }
 
 impl ProjectAccess {
+    /// 403 unless the role is at least `min`. In a personal space, where a role
+    /// is not what people know of, it says what is the matter: 409
+    /// `personal_spaces_off` tells its owner, who can only read it then.
+    pub async fn require(&self, conn: &mut PgConnection, min: ProjectRole) -> ApiResult<()> {
+        if self.kind == ProjectKind::Team || self.role >= min {
+            return self.role.require(min);
+        }
+        spaces::ensure_on(conn).await?;
+        Err(ApiError::forbidden(if min == ProjectRole::Admin {
+            "only the owner of this personal space can do this"
+        } else {
+            "you can only read this personal space"
+        }))
+    }
+
     /// Changes to an archived project's content are rejected until unarchived.
     pub fn ensure_active(&self) -> ApiResult<()> {
         if self.is_archived {
@@ -177,7 +193,9 @@ async fn find(
         .await?
         .filter(wanted)
         .ok_or_else(|| ApiError::not_found("project"))?;
-    p.role.require(min)?;
+    if p.role < min {
+        p.require(&mut *db.acquire().await?, min).await?;
+    }
     Ok(p)
 }
 

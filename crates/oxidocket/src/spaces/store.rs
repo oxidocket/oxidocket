@@ -433,10 +433,23 @@ pub async fn update(w: &mut Writer<'_>, user: Uuid, patch: SpacePatch) -> ApiRes
     .await?;
     let fields: Vec<&str> = changes.keys().map(String::as_str).collect();
     w.announce(id, &fields).await?;
-    w.tell(user, id).await?;
+    w.tell_all(id).await?;
     let data = json!({ "changes": Value::Object(changes) });
     w.audit(Actor::User(user), "space.update", id, data).await?;
     get(w.conn, w.secret, user, id).await
+}
+
+/// After the account of `owner` was activated or deactivated: nobody can change
+/// their space meanwhile, so tell who has it in their list.
+pub async fn owner_changed(w: &mut Writer<'_>, owner: Uuid) -> ApiResult<()> {
+    let id: Option<Uuid> = sqlx::query_scalar("SELECT id FROM projects WHERE owner_id = $1")
+        .bind(owner)
+        .fetch_optional(&mut *w.conn)
+        .await?;
+    match id {
+        Some(id) => w.tell_all(id).await,
+        None => Ok(()),
+    }
 }
 
 /// Before the people of a space change, by its owner or by someone who leaves:

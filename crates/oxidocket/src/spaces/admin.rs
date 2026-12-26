@@ -244,7 +244,7 @@ pub async fn reassign(
         notifications::space_reassigned(w.conn, w.events, old_owner, viewer, id).await?;
     }
     w.announce(id, &["owner"]).await?;
-    w.tell(new_owner, id).await?;
+    w.tell_all(id).await?;
     get(w.conn, w.secret, viewer, id).await
 }
 
