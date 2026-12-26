@@ -54,7 +54,8 @@ you, but you can create a new one.
 
 ## Exporting your space
 
-You can export your space as a file, also while personal spaces are switched off. It
+You can export your space as a file, under **Sharing and settings** in the space. While
+personal spaces are switched off, choose **Export** next to your space under **Spaces**. It
 holds everything you can read in it: the pages with all their versions and the trash,
 the files that they use, and whom the space is shared with. Only you can start this
 export and download the file.

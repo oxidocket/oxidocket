@@ -177,6 +177,29 @@ it('is no place for the commands of the project you were in', async () => {
   expect(issueUi.contextProject).toBe('');
 });
 
+it('lets the owner export the space, also while spaces are switched off', async () => {
+  const heading = () => document.querySelector('h1')?.textContent;
+  const exports = () => [...document.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Export your space');
+  open('ada', { view: 'settings' });
+  await shows('Export your space');
+  expect(heading()).toBe('Sharing and settings');
+  expect(exports().closest('fieldset')).toBeNull();
+  Object.assign(space, { my_role: 'viewer', read_only: 'switched_off' });
+  for (const tell of [...listeners]) tell({ kind: 'settings.updated', data: {} });
+  await shows('Personal spaces are switched off here. You can still read yours');
+  expect(heading()).toBe('Your personal space');
+  expect(exports().disabled).toBe(false);
+  expect(text()).not.toContain('Who can read it');
+});
+
+it('offers nobody else an export', async () => {
+  session.user = grace;
+  Object.assign(space, { my_role: 'viewer', read_only: 'no_owner' });
+  open('ada', { view: 'settings' });
+  await shows('Personal space of Ada Lovelace');
+  expect(text()).not.toContain('Export your space');
+});
+
 it('ends writing for the owner when spaces are switched off, and says so', async () => {
   open('ada', { view: 'new' });
   await vi.waitFor(() => (flushSync(), expect(document.querySelector('.editor')).not.toBeNull()));
