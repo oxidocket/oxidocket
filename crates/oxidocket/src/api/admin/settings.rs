@@ -169,6 +169,10 @@ pub struct SettingsPatch {
     session_ttl_hours: Option<u32>,
     /// 30, 90 or 365.
     max_token_lifetime_days: Option<u32>,
+    /// 1 to 1024, and not more than `max_project_attachments_mib`.
+    max_attachment_mib: Option<u32>,
+    /// 1 to 1048576.
+    max_project_attachments_mib: Option<u32>,
     /// What happens to the API tokens over the maximum lifetime. Required when
     /// the maximum gets shorter (or is set for the first time). Without a new
     /// maximum it applies the one in force, e.g. after an earlier `keep`. Not

@@ -34,8 +34,7 @@ use super::{
     },
 };
 
-/// Compressed bytes per stored chunk.
-pub const CHUNK: usize = 1 << 20;
+pub use crate::chunks::CHUNK;
 /// zstd level: a good ratio at a speed that suits background jobs.
 const LEVEL: i32 = 12;
 /// Decoder window cap: 2^24 = 16 MiB (level 12 uses at most 2^23). Archives

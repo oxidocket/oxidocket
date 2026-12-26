@@ -27,6 +27,7 @@ use super::{
     statuses::{StatusCategory, Transition},
 };
 use crate::{
+    attachments,
     auth::authz::ProjectRole,
     crypto::SecretKey,
     error::{ApiError, ApiResult},
@@ -337,6 +338,7 @@ pub async fn insert_issue(
     issues::insert_record(
         conn,
         key,
+        attachments::By::Import,
         &IssueRecord {
             id: issue.id,
             project_id,
@@ -462,7 +464,26 @@ pub async fn insert_comment(
     .execute(&mut *conn)
     .await
     .map_err(exists(format!("comment {}", c.id)))?;
+    comment_refs(conn, c.id, c.issue_id, &c.body).await?;
     Ok(())
+}
+
+/// Record the attachments an imported comment refers to.
+pub async fn comment_refs(
+    conn: &mut PgConnection,
+    id: Uuid,
+    issue_id: Uuid,
+    body: &str,
+) -> sqlx::Result<()> {
+    if !attachments::mentioned(body) {
+        return Ok(());
+    }
+    let project_id = sqlx::query_scalar("SELECT project_id FROM issues WHERE id = $1")
+        .bind(issue_id)
+        .fetch_one(&mut *conn)
+        .await?;
+    let owner = attachments::Owner::Comment(id);
+    attachments::sync_refs(conn, project_id, owner, attachments::By::Import, &[], body).await
 }
 
 /// One field change, as recorded by `history::record_changes`.
