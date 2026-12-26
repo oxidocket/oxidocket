@@ -52,9 +52,9 @@ fn setting(key: &str) -> &str {
         "default_project_visibility" => "new project visibility",
         "session_ttl_hours" => "session length",
         "max_token_lifetime_days" => "maximum API token lifetime",
+        "personal_spaces_enabled" => "personal spaces",
         "max_attachment_mib" => "largest attachment",
         "max_project_attachments_mib" => "attachment space per project",
-        "personal_spaces_enabled" => "personal spaces",
         "maintenance" => "maintenance mode",
         other => other,
     }

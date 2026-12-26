@@ -21,6 +21,7 @@ use crate::{
     crypto::SecretKey,
     error::{ApiError, ApiResult},
     pi::{self, Owner},
+    text_links::{self, Source},
     users::{self, UserRef},
 };
 
@@ -582,6 +583,7 @@ pub(super) async fn insert_record(
     .execute(&mut *conn)
     .await
     .map_err(reference_error)?;
+    text_links::add(conn, [(Source::Issue(r.id), description.as_str())]).await?;
     let owner = attachments::Owner::Issue(r.id);
     attachments::sync_refs(conn, r.project_id, owner, by, &[], &r.description).await?;
     Ok(())
@@ -659,7 +661,7 @@ pub async fn create(
     new: NewIssue,
 ) -> ApiResult<Issue> {
     let mut errors = FieldErrors::default();
-    let summary = errors.text("summary", &new.summary, 1, 255);
+    let summary = errors.title("summary", &new.summary, 255);
     check_description(&mut errors, &new.description);
     let labels = normalize_labels(&mut errors, "labels", &new.labels);
     check_estimate(&mut errors, new.estimate);
@@ -876,7 +878,7 @@ struct Values {
 fn apply_plain(errors: &mut FieldErrors, before: &Issue, changes: &IssueChanges) -> Values {
     let summary = changes.summary.as_deref().map_or_else(
         || before.summary.clone(),
-        |s| errors.text("summary", s, 1, 255),
+        |s| errors.title("summary", s, 255),
     );
     let description = changes.description.as_deref().map_or_else(
         || before.description.clone().unwrap_or_default(),
@@ -1150,6 +1152,9 @@ pub async fn apply(
     .execute(&mut *conn)
     .await
     .map_err(reference_error)?;
+    if let Some(text) = &description {
+        text_links::sync(conn, Source::Issue(issue_id), text).await?;
+    }
     if description.is_some() {
         let (owner, by) = (
             attachments::Owner::Issue(issue_id),

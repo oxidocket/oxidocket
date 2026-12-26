@@ -2,8 +2,9 @@
 
 <script>
   // The address of a link, next to the text it is for.
+  import IconButton from '../components/IconButton.svelte';
   import FieldPanel from './FieldPanel.svelte';
-  import { linkAddress } from './linkAddress.js';
+  import { linkAddress, openLink } from './linkAddress.js';
 
   /** `href`: the link at the caret, if any. `onset('')` removes it.
    * @type {{ href: string, style: string, onset: (href: string) => void, onclose: () => void }} */
@@ -21,4 +22,6 @@
   address
   read={linkAddress}
   {...rest}
-/>
+>
+  {#if href}<IconButton icon="external" size="sm" label="Open in a new tab" onclick={() => openLink(href)} />{/if}
+</FieldPanel>

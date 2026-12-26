@@ -111,6 +111,22 @@ describe('the pages of the mock API', () => {
     expect((await call('GET', `/pages/${below.id}`)).status).toBe(404);
   });
 
+  it('finds pages, what mentions them and what was viewed', async () => {
+    const target = await create('Turbine hall');
+    const source = await create('Manual', { body: `See [it](/p/${target.short_id}) and PAY-7 about oil.` });
+    expect((await ok('GET', `/pages/${target.id}/backlinks`)).items).toMatchObject([{ kind: 'page', page: { title: 'Manual', path: source.path } }]);
+    expect((await ok('GET', '/issues/PAY-7/pages')).items.map((p) => p.id)).toEqual([source.id]);
+    expect((await ok('GET', '/issues/PAY-77/pages')).items).toEqual([]);
+    expect((await ok('GET', `/references?issues=PAY-7&pages=${target.short_id},zzzzzzzz`)).pages.map((p) => p.id)).toEqual([target.id]);
+    expect((await ok('GET', '/search?kinds=pages&q=turbine')).pages).toMatchObject([{ matched: 'title', snippet: null, page: { id: target.id } }]);
+    expect((await ok('GET', '/search?kinds=pages&q=manual%20oil')).pages[0]).toMatchObject({ matched: 'body', snippet: expect.stringContaining('about oil') });
+    expect((await ok('GET', '/search?kinds=pages&q=anual%20oil')).pages).toEqual([]);
+    expect((await ok('GET', '/search?q=turbine')).pages).toEqual([]);
+    for (const page of [source, target]) await ok('POST', '/search/recent', { page: page.short_id });
+    expect(await ok('GET', '/search/recent')).toMatchObject({ items: [], pages: [{ id: target.id }, { id: source.id }], order: [target.id, source.id] });
+    expect((await call('POST', '/search/recent', {})).status).toBe(422);
+  });
+
   it('lets viewers read only, and hides pages that are switched off', async () => {
     expect((await call('POST', '/projects/MOB/pages', { title: 'No' })).status).toBe(403);
     const page = await create('Hidden');

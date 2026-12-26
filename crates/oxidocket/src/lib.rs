@@ -35,6 +35,7 @@ pub mod spaces;
 pub mod sso;
 pub mod state;
 pub mod telemetry;
+pub mod text_links;
 pub mod token_warnings;
 pub mod users;
 pub mod work;

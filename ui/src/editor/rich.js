@@ -34,7 +34,7 @@ import { Decoration, DecorationSet } from '@milkdown/prose/view';
 import { commandsCtx, inputRulesCtx, parserCtx, serializerCtx } from '@milkdown/core';
 import { $inputRule, $prose } from '@milkdown/utils';
 import { contentUrl, fileIdIn } from '../lib/attachments.js';
-import { bareLinks, trimBack } from '../lib/bareLinks.js';
+import { linkedAddresses } from '../lib/bareLinks.js';
 import { isSafeHref } from '../lib/markdown.js';
 import { findMentions } from '../lib/mentions.js';
 import { addColumn, arrangedAt, arrangementOf, beside, columnsAt, deleteColumns, insertColumns, insertFiles, moveBlock, moveColumn, naturalSize, placeForBlocks, removeBlock, removeFile, setBlock, stackColumns, widthFor, writeCaption } from './blockCommands.js';
@@ -42,9 +42,12 @@ import { namedFiles } from './copying.js';
 import { createEngine } from './engine.js';
 import { expressible, isWhole, pasteWhole } from './expressible.js';
 import { plainEnds } from './keepSource.js';
+import { linkAddress, openLink } from './linkAddress.js';
+import { cleanPasted } from './pastedHtml.js';
 import { addColumnAfter, deleteColumn, deleteRow, deleteTable, orderForReaders, readAs, readersOrder } from './tableCommands.js';
+import { referenceChips } from './references.svelte.js';
 import { viewedNode } from './schema.js';
-import { nodeViews } from './views.js';
+import { nodeViews, showCell } from './views.js';
 
 /**
  * A rule at the caret and a line to type on after it; after the table or
@@ -148,10 +151,7 @@ const readings = new WeakMap();
 function readText(node) {
   let read = readings.get(node);
   if (read) return read;
-  const links = [];
-  if (!node.marks.some((m) => m.type.name === 'link')) {
-    for (const { start, end } of bareLinks(node.text)) links.push([start, trimBack(node.text, end, '.,:;!?\'")]*_~')]);
-  }
+  const links = node.marks.some((m) => m.type.name === 'link') ? [] : [...linkedAddresses(node.text)].map(({ start, end }) => [start, end]);
   const people = findMentions(node.text).map(({ start, name }) => [start, start + 1 + name.length, name.toLowerCase()]);
   read = { links, people };
   readings.set(node, read);
@@ -171,7 +171,7 @@ const decorate = (doc, lookup) => {
     }
     if (!node.isText || parent.type.spec.code || node.marks.some((m) => ['inlineCode', 'escaped_at'].includes(m.type.name))) return;
     const { links, people } = readText(node);
-    for (const [from, to] of links) found.push(Decoration.inline(pos + from, pos + to, { class: 'bare-link' }));
+    for (const [from, to] of links) found.push(Decoration.inline(pos + from, pos + to, { class: 'bare-link', 'data-address': node.text.slice(from, to) }));
     for (const [from, to, name] of people) if (lookup(name)) found.push(Decoration.inline(pos + from, pos + to, { class: 'mention' }));
   });
   return DecorationSet.create(doc, found);
@@ -274,7 +274,7 @@ export async function mountRich({ root, value, attributes, remoteImages, lookup,
   engine = await createEngine({
     root,
     value,
-    extend: [expressible, watch, looksPlugin(lookup), taskCheckboxPlugin, escapedAtRule, taskRule, ruleRule, $prose(() => gapCursor()), $prose(() => dropCursor({ color: false, class: 'drop-cursor', width: 3 })), ...nodeViews({ remoteImages, node: viewedNode, files })].flat(),
+    extend: [expressible, watch, looksPlugin(lookup), $prose(referenceChips), taskCheckboxPlugin, escapedAtRule, taskRule, ruleRule, $prose(() => gapCursor()), $prose(() => dropCursor({ color: false, class: 'drop-cursor', width: 3 })), ...nodeViews({ remoteImages, node: viewedNode, files })].flat(),
     view: {
       attributes,
       handleKeyDown: (view, e) => onkey(e) || (e.key === 'Enter' && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey && (deleteBlocks(view) || splitDoneTask(engine.ctx, view))),
@@ -284,7 +284,7 @@ export async function mountRich({ root, value, attributes, remoteImages, lookup,
         if (copied) copied.text = text;
         return text;
       },
-      transformPastedHTML: (html) => files?.ofData?.(html) ?? html,
+      transformPastedHTML: (html) => cleanPasted(files?.ofData?.(html) ?? html),
       transformCopied: (whole) => {
         const slice = files?.missing ? namedFiles(whole, files.missing) : whole;
         copied = slice === whole ? null : { whole };
@@ -311,9 +311,13 @@ export async function mountRich({ root, value, attributes, remoteImages, lookup,
         }
         return pasteWhole(view, slice);
       },
+      // The editor goes on from there: it scrolls to the caret.
+      handleScrollToSelection: (view) => (showCell(view), false),
       handleClick: (_, __, e) => {
-        const href = (e.metaKey || e.ctrlKey) && e.target.closest?.('a[href]')?.href;
-        if (href) window.open(href, '_blank', 'noopener,noreferrer');
+        const link = (e.metaKey || e.ctrlKey) && e.target.closest?.('a[href], .bare-link');
+        // A bare address is no link here, but readers get one.
+        const href = link && (link.href ?? linkAddress(link.dataset.address));
+        if (href) openLink(href);
         return !!href;
       },
       handleDOMEvents: {
@@ -332,6 +336,10 @@ export async function mountRich({ root, value, attributes, remoteImages, lookup,
   // What is dragged within the text moves as it is.
   const ondragstart = () => copied && view.dragging && (view.dragging.slice = copied.whole);
   root.addEventListener('dragstart', ondragstart);
+  /** Whether anyone has been in the text: until then, its caret says nothing. */
+  let entered = false;
+  root.addEventListener('focusin', () => (entered = true), { once: true });
+  const toEnd = () => view.dispatch(view.state.tr.setSelection(Selection.atEnd(view.state.doc)));
   // A shortcut for a block (`# `, `---`) is a text in a cell or caption: it
   // would tear the table or replace the figure. And in place of a selected
   // block nothing is a shortcut: it would be read from the blocks before it.
@@ -361,7 +369,7 @@ export async function mountRich({ root, value, attributes, remoteImages, lookup,
     },
     /** Focus, by default with the caret at the end. */
     focus(where = 'end') {
-      if (where === 'end') view.dispatch(view.state.tr.setSelection(Selection.atEnd(view.state.doc)));
+      if (where === 'end') toEnd();
       view.focus();
     },
     /** Insert text at the caret as if typed: one undo step. */
@@ -388,7 +396,8 @@ export async function mountRich({ root, value, attributes, remoteImages, lookup,
       else engine.run(command[0], payload ?? command[1]);
     },
     /**
-     * Put files into the text, `{ id, name, isImage }`, at the selection or at a point of the window.
+     * Put files into the text, `{ id, name, isImage }`, at the selection or at a point of the window;
+     * after the text if nobody has been in it.
      * @param {{ left: number, top: number }} [point]
      */
     insertFiles(items, point) {
@@ -399,7 +408,7 @@ export async function mountRich({ root, value, attributes, remoteImages, lookup,
         const $at = doc.resolve(at.pos);
         const inside = at.inside >= 0 && doc.nodeAt(at.inside);
         view.dispatch(tr.setSelection($at.parent.inlineContent ? TextSelection.create(doc, at.pos) : inside && NodeSelection.isSelectable(inside) ? NodeSelection.create(doc, at.inside) : Selection.near($at, -1)));
-      }
+      } else if (!entered && view.state.selection.eq(Selection.atStart(view.state.doc))) toEnd();
       const list = items.map(({ id, name, isImage }) => ({ ref: id, src: contentUrl(id), name: labelFor(name), isImage }));
       insertFiles(list)(view.state, view.dispatch);
       view.focus();
@@ -439,7 +448,7 @@ export async function mountRich({ root, value, attributes, remoteImages, lookup,
       engine.run(href ? setLinkCommand : removeLinkCommand, { href, text: href.replace(/^mailto:/, '') });
       view.focus();
     },
-    /** The text before the caret in its paragraph, or null where nobody can be mentioned. */
+    /** The text before the caret in its paragraph, or null where nothing can be picked. */
     textBeforeCaret() {
       const { empty, $from } = view.state.selection;
       if (!empty || $from.parent.type.spec.code || $from.marks().some((m) => ['inlineCode', 'raw_html'].includes(m.type.name))) return null;
@@ -451,11 +460,19 @@ export async function mountRich({ root, value, attributes, remoteImages, lookup,
       });
       return text;
     },
-    /** Replace the `length` characters before the caret, and leave the caret after `text`. */
-    replaceBeforeCaret(length, text) {
-      const { from } = view.state.selection;
-      const spaced = /^\s/.test(view.state.selection.$from.nodeAfter?.text ?? '');
-      const tr = view.state.tr.insertText(spaced ? text.trimEnd() : text, from - length, from);
+    /** Replace the `length` characters before the caret, and leave the caret after `text`, a link with `href`, and a space. */
+    replaceBeforeCaret(length, { text, href } = { text: '' }) {
+      const { from, $from } = view.state.selection;
+      const { schema, tr } = view.state;
+      const next = $from.nodeAfter?.text ?? '';
+      // Bold or italic as the words around it.
+      const marks = $from.marks().filter((m) => m.type.name !== 'link');
+      const linked = href ? schema.marks.link.create({ href }).addToSet(marks) : marks;
+      // A title mentions nobody.
+      const put = (href ? text.split(/(@)/) : [text]).filter(Boolean).map((t) => schema.text(t, href && t === '@' ? schema.marks.escaped_at.create().addToSet(linked) : linked));
+      if (!/^[\s.,;:!?)\]}'"]/.test(next)) put.push(schema.text(' ', marks));
+      if (text) tr.replaceWith(from - length, from, put);
+      else tr.delete(from - length, from);
       view.dispatch(tr.scrollIntoView());
       view.focus();
     },

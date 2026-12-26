@@ -204,8 +204,18 @@ describe('what is typed', () => {
     const { rich } = await mount('');
     rich.insertText('hi @gr');
     expect(rich.textBeforeCaret()).toBe('hi @gr');
-    rich.replaceBeforeCaret(3, '@grace ');
-    expect(rich.getMarkdown()).toMatch(/^hi @grace/);
+    rich.replaceBeforeCaret(3, { text: '@grace' });
+    rich.insertText('there');
+    expect(rich.getMarkdown()).toBe('hi @grace there');
+  });
+  it('puts in a link to a picked page, and goes on after it as text', async () => {
+    const { rich } = await mount('**read** and more');
+    rich.view.dispatch(rich.view.state.tr.setSelection(TextSelection.create(rich.view.state.doc, 5)));
+    rich.insertText(' [[in');
+    rich.replaceBeforeCaret(4, { text: 'a [b] *c* @ada', href: '/p/k7m2qx9a' });
+    rich.insertText('now');
+    const text = rich.getMarkdown();
+    expect(text).toBe('**read [a \\[b\\] \\*c\\* \\@ada](/p/k7m2qx9a)now** and more');
   });
   it('mentions nobody after an escaped @ or in code', async () => {
     const escaped = await mount('\\@ad');

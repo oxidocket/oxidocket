@@ -30,6 +30,7 @@ export const BUTTONS = [
 
 /** The Insert menu. */
 export const INSERT = [
+  { id: 'page', icon: 'page', label: 'Link to a page', shortcut: '[[' },
   { id: 'quote', icon: 'quote', label: 'Quote', shortcut: 'mod+shift+b' },
   { id: 'codeblock', icon: 'code-block', label: 'Code block', shortcut: 'mod+alt+c' },
   { id: 'table', icon: 'table', label: 'Table' },

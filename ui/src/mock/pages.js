@@ -68,6 +68,12 @@ export function pageRoutes({ Problem, invalid, notFound, findProject, publish })
   }
 
   function view(db, page) {
+    const { body, version, parent_id, slug, created_by, updated_by, created_at, updated_at, deleted_at } = page;
+    return { ...card(db, page), parent_id, slug, body, version, created_by, updated_by, created_at, updated_at, deleted_at, my_role: projectOf(db, page).my_role };
+  }
+
+  /** A page as other screens show it (the server's PageCard). */
+  function card(db, page) {
     const project = projectOf(db, page);
     const ancestors = [];
     for (let up = page.parent_id; up; ) {
@@ -76,10 +82,10 @@ export function pageRoutes({ Problem, invalid, notFound, findProject, publish })
       ancestors.unshift({ id: p.id, short_id: p.short_id, title: p.title, slug: p.slug });
       up = p.parent_id;
     }
-    const { id, short_id, parent_id, title, slug, body, version, created_by, updated_by, created_at, updated_at, deleted_at } = page;
+    const { id, short_id, title, slug } = page;
     const home = { project: { id: project.id, key: project.key, name: project.name, kind: project.kind ?? 'team' }, space: project.space ? { name: project.name, owner: project.space.owner } : null };
     const path = buildPath(baseOf(home), [...ancestors.map((a) => a.slug), slug], short_id);
-    return { id, short_id, ...home, parent_id, ancestors, title, slug, body, version, path, created_by, updated_by, created_at, updated_at, deleted_at, my_role: project.my_role };
+    return { id, short_id, title, path, ...home, ancestors };
   }
 
   const tell = (user, page, kind, data, project_id = page.project_id) => publish(`project:${project_id}`, kind, { page_id: page.id, project_id, actor_id: user.id, ...data });
@@ -117,6 +123,28 @@ export function pageRoutes({ Problem, invalid, notFound, findProject, publish })
   }
   const versionOf = (page, version) => page.versions.find((v) => v.version === Number(version)) ?? (() => { throw notFound(); })();
   const listed = ({ body: _b, ...v }) => v;
+  /** Every page the caller can open, last changed first. */
+  const readable = (db) => db.pages.filter((p) => !p.deleted_at && projectOf(db, p).pages_enabled).sort((a, b) => (a.updated_at < b.updated_at ? 1 : -1));
+  const mentions = (page, link) => page.body.split(/[^\w/-]+/).some((word) => word === link);
+  const onePage = (items) => ({ items, next_cursor: null });
+
+  /** The pages with every word of `q`: in the title, or beginning a word of the title or the text. */
+  function find(db, q) {
+    if (q.length < 3) return [];
+    const words = q.toLowerCase().split(/\s+/);
+    const inside = (text) => words.every((w) => text.toLowerCase().includes(w));
+    const begins = (text) => words.every((w) => ` ${text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ')}`.includes(` ${w.replace(/[^\p{L}\p{N}]+/gu, ' ').trim()}`));
+    const hit = (p, matched, score) => ({ page: card(db, p), matched, snippet: matched === 'body' ? excerpt(p.body, words[0]) : null, score });
+    return readable(db)
+      .map((p) => (p.short_id === q ? hit(p, 'id', 100) : inside(p.title) ? hit(p, 'title', 4) : begins(`${p.title} ${p.body}`) ? hit(p, 'body', 0.5) : null))
+      .filter(Boolean)
+      .sort((a, b) => b.score - a.score);
+  }
+  function excerpt(body, word) {
+    const line = body.replace(/\s+/g, ' ');
+    const at = Math.max(0, line.toLowerCase().indexOf(word) - 60);
+    return `${at ? '…' : ''}${line.slice(at, at + 240)}${at + 240 < line.length ? '…' : ''}`;
+  }
   const route = (method, path, op, summary, handler, more = {}) => ({ method, path, tag: 'pages', op, summary, handler, ...more });
 
   return [
@@ -200,6 +228,35 @@ export function pageRoutes({ Problem, invalid, notFound, findProject, publish })
       if (back.length) tell(user, page, 'page.restored', { parent_id: page.parent_id, pages: back.length });
       return view(db, page);
     }),
+    // The mock has no tickets: only pages mention pages, and no ticket is found.
+    route('GET', '/pages/{page}/backlinks', 'listPageBacklinks', 'What mentions a page.', ({ db, params }) => {
+      const target = open(db, params.page, 'viewer', { trashed: true });
+      const from = readable(db).filter((p) => p.id !== target.id && mentions(p, `/p/${target.short_id}`));
+      return onePage(from.map((p) => ({ kind: 'page', page: card(db, p), updated_at: p.updated_at })));
+    }, { query: ['limit', 'cursor'] }),
+    route('GET', '/issues/{issue_key}/pages', 'listIssuePages', 'The pages that mention a ticket.', ({ db, params }) =>
+      onePage(readable(db).filter((p) => mentions(p, params.issue_key)).map((p) => card(db, p))), { tag: 'issues', query: ['limit', 'cursor'] }),
+    route('GET', '/references', 'resolveReferences', 'Look up many issue keys and page ids at once.', ({ db, query }) => {
+      const ids = (query.pages ?? '').split(',');
+      return { issues: [], pages: readable(db).filter((p) => ids.includes(p.short_id)).map((p) => card(db, p)) };
+    }, { tag: 'search', query: ['issues', 'pages'] }),
+    route('GET', '/search', 'quickSearch', 'Quick search: issues, projects and, if asked for, pages.', ({ db, query }) => {
+      const q = (query.q ?? '').trim();
+      const kinds = (query.kinds ?? 'issues,projects').split(',');
+      const pages = kinds.includes('pages') ? find(db, q).slice(0, Number(query.limit) || 10) : [];
+      return { query: q, issues: [], projects: [], pages, pages_incomplete: false };
+    }, { tag: 'search', query: ['q', 'limit', 'kinds'] }),
+    route('GET', '/search/recent', 'recentIssues', 'Issues and pages you viewed recently.', ({ db, user }) => {
+      const pages = (db.recentPages?.[user.id] ?? []).map((id) => readable(db).find((p) => p.id === id)).filter(Boolean);
+      return { items: [], pages: pages.map((p) => card(db, p)), order: pages.map((p) => p.id) };
+    }, { tag: 'search', query: ['limit'] }),
+    route('POST', '/search/recent', 'recordRecentIssue', 'Record that you viewed an issue or a page.', ({ db, user, body }) => {
+      if (!body.issue === !body.page) throw invalid({ issue: ['give either issue or page'] });
+      if (!body.page) throw notFound();
+      const page = open(db, body.page);
+      const mine = db.recentPages?.[user.id] ?? [];
+      db.recentPages = { ...db.recentPages, [user.id]: [page.id, ...mine.filter((id) => id !== page.id)].slice(0, 20) };
+    }, { status: 204, tag: 'search' }),
     route('GET', '/pages/{page}/versions', 'listPageVersions', 'The versions of a page, newest first.', ({ db, params }) => ({ items: open(db, params.page, 'viewer', { trashed: true }).versions.map(listed).reverse(), next_cursor: null }), { query: ['limit', 'cursor'] }),
     route('GET', '/pages/{page}/versions/{version}', 'getPageVersion', 'One version with its text.', ({ db, params }) => versionOf(open(db, params.page, 'viewer', { trashed: true }), params.version)),
     route('POST', '/pages/{page}/versions/{version}/restore', 'restorePageVersion', 'Make an old version the current one, as a new version.', ({ db, user, params }) => {

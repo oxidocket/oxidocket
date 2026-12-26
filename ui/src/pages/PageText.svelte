@@ -46,6 +46,7 @@
   /** What holds the paragraphs. */
   export const blocks = () => root?.querySelector('.markdown');
   /** The headings as they stand on the screen, for the table of contents. */
+  export const element = () => root?.querySelector('.markdown');
   export const positions = () => headings.map((h) => findSection(root, h.slug)?.getBoundingClientRect().top ?? Infinity);
 </script>
 

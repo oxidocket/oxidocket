@@ -325,7 +325,7 @@ for spaces is in `space_role_of`. `auth::authz` and
 every query that filters by visibility use it, so the rule lives in one place.
 A query that shows ticket content of several projects uses `ticket_role_of`
 instead (migration 1000): the same role, but NULL while the tickets are off.
-`page_role_of` is the same for pages, for such a query to use; none does yet.
+`page_role_of` is the same for pages; add `deleted_at IS NULL`, or the trash shows.
 
 **Ranks**: orderable things (issues, boards, pages) use `work::rank`:
 fixed-width base-36 strings that sort with plain string comparison. Describe
@@ -339,9 +339,21 @@ event listing `{id, rank}` so clients patch them in place.
 and related functions in their transaction. That call only enqueues a
 `notifications.fanout` job. The job decides who to notify: mentioned people,
 the new assignee and watchers. It never notifies the actor, and it notifies
-only people who can see the project. It pushes `notification.created` on
-`user:<id>`. Events by the same actor on one issue are merged into one unread
-entry. `@mentions` stay plain Markdown text. The server and UI parsers share
+only people who can see the project. Events by the same actor on one issue are
+merged into one unread entry. A page only tells people who are newly mentioned
+in it; an import or a restored version tells nobody. Beyond 20 unread mentions
+in pages by one author, one entry per project stands for the others
+(`notification_pages`).
+- A delivery does not count. `notification.created` on `user:<id>` says that
+  something is new, and the client asks for the badge, every 2 s at most.
+- The inbox and the badge find the areas (tickets, pages) of the projects that
+  someone has entries in, check access once for each, and read the entries of
+  the visible ones only. For this, the `project_id` of an entry must be right:
+  whoever moves pages calls `notifications::pages_moved`.
+- Hidden entries stay as they are, also when their reader marks all read, and
+  come back with the access.
+
+`@mentions` stay plain Markdown text. The server and UI parsers share
 the test vectors in `crates/oxidocket/tests/fixtures/mentions.json`.
 
 **Pages** (`crate::pages`; the module docs have the details)
@@ -366,6 +378,30 @@ the test vectors in `crates/oxidocket/tests/fixtures/mentions.json`.
   must leave them out.
 - Titles and slugs of pages stay out of logs, events and audit entries. Use the
   short id.
+
+**Links in texts** (`crate::text_links`; the module docs have the details)
+- Every save of a page, a description or a comment calls `text_links::sync` (an
+  import, `add`) with the text as stored, never as typed: a key inside an email
+  address must not be kept. A new way to write one of these texts must too.
+- A link is stored by what the text says (a short id, or a key and a number), so
+  it survives renames and moves and may point at something that does not exist
+  yet. At most 500 are kept per text.
+- Lists of links leave out what the reader cannot open and never say so: no
+  counts, no gaps. `GET /references` looks up many keys and short ids at once;
+  a hidden target answers like a missing one.
+- To show a page outside its own screen, use `pages::cards::of`.
+
+**Finding pages** (`crate::search::pages`)
+- Quick search (`kinds=pages`) covers the title and text of every page the
+  caller can see. It finds the beginnings of words, not parts of them, and any
+  part of a sentence in Chinese, Japanese and other scripts without spaces.
+- The words are in `page_words`, written by `pages::store::save_text` and
+  nowhere else; they hold nothing of an email address. There is no index on
+  them: its lists would hold hidden pages.
+- Ids and titles are found by a statement of their own. If the one for the texts
+  takes too long, the answer has those hits and `pages_incomplete`. Never limit
+  a search in another way without saying so in the answer.
+- `guard::page_scope` is `guard::scope` for pages. It counts personal spaces.
 
 **Personal spaces** (`crate::spaces`; the module docs have the details)
 - A space is a row in `projects` with `kind = 'personal'` and an `owner_id`. It
@@ -398,7 +434,10 @@ the test vectors in `crates/oxidocket/tests/fixtures/mentions.json`.
   streams too (`api::events`: an administrator's hour, the instance setting).
 
 **Background work**: register a handler in `app::job_registry()` and enqueue it
-with `coord::jobs::enqueue(&mut *tx, "kind", payload, Some(user.id))`. Clients
+with `coord::jobs::enqueue(&mut *tx, "kind", payload, Some(user.id))`. Workers
+take turns by person and kind, and one person's jobs of a kind get at most half
+of a pod's workers. So always say who caused a job. If administrators must not
+see who it was, use `enqueue_unnamed`. Clients
 poll `GET /api/v1/jobs/{id}` for `progress` and `result`. Handlers must be
 idempotent because they are retried with backoff.
 
@@ -536,7 +575,7 @@ place. On read, each reference is replaced by its address.
 - **Search.** `text ~`, `summary ~`, `description ~`, `comment ~`, quick search
   and the issue list `q` find an address typed whole (any case) through the
   blind index; the rest of the text is searched as before (the trigram indexes
-  see references, not addresses). A fragment of an address (`ada@exa`,
+  see references, not addresses). Quick search finds pages the same way. A fragment of an address (`ada@exa`,
   `example.com`) finds nothing. Saved filters and boards keep an address
   literal in their query: the reference is replaced by the address before the
   OQL parser sees it. Each row is looked up through the owner index of
@@ -567,7 +606,8 @@ place. On read, each reference is replaced by its address.
 
 ## UI
 
-- Svelte 5 (runes) with plain JavaScript and JSDoc types, built with Vite.
+- Svelte 5 (runes) with plain JavaScript and JSDoc types, built with Vite. It rewrites new
+  syntax for older browsers, but not new functions: `lib/browsers.test.js` finds those.
   There is no CSS framework: the design tokens are CSS custom properties.
 - **Dark theme by default.** Light theme is
   selectable, saved in the user's preferences, and follows
@@ -612,12 +652,44 @@ place. On read, each reference is replaced by its address.
   leaving, another item in the same editor, lost access, a deleted item and
   signing out (`issues/detail/leaving.svelte.test.js`), with
   `focusoutOnRemoval`: a browser takes the focus from an editor while it closes.
+- **A comment without an answer** may have arrived. It has a time limit, the screen says
+  that nobody knows, and the same text is only sent again after a look at the issue's
+  activity (`sendOnce` in `issues/detail/Timeline.svelte`), also after a reload. Once the
+  list has the comment, it is posted, whatever becomes of the answer.
 - An answer and its live event come in any order, and a list asked for before a
   change can arrive after it. Add to lists with `lib/lists.js`, which takes
   each thing once, and ask again when a request was under way. Every kind of
   save is tested with `inAnyOrder` (`components/__fixtures__/orders.js`).
 - State shared between screens is made with `makeShared` (`lib/shared.svelte.js`):
   a `$derived` never wakes for state that was made inside it.
+- **What a text refers to** (`lib/references.js`, the same rules as on the server) is
+  shown as it is now, in the reading view (`links/showReferences.svelte.js`) and in the
+  editor (`editor/references.svelte.js`). `state/references.svelte.js` looks it up in
+  batches. The Markdown stays plain links and keys. What the server leaves out stays as
+  written: never hint that there is something hidden, also not in "Mentioned in"
+  (`links/MentionedIn.svelte`). What arrives late keeps the reader’s place (`lib/keepPlace.js`),
+  and what someone loses access to goes from the screen (`state/access.svelte.js`).
+- **Others never change an author’s sentence.** The words of a link stand; the title and
+  place that a page has now are in its tooltip. Only a bare address that stands alone in
+  its paragraph or list item shows the title, and an issue key keeps its place before title
+  and status. In headings and table cells a key or an address has nothing beside it, as they
+  are linked and sorted by it. Quotes and copies
+  (`links/copying.js`) are what was written, and pasting (`editor/pastedHtml.js`) takes out
+  what chips show, so nothing of it is ever saved.
+- A click on a link in an editor puts the caret there (`lib/router.js`). ⌘/Ctrl+click and
+  “Open in a new tab” in the link panel follow it, and the tooltip says so.
+- Text that goes to other readers names them first: `openCreateIssue({ from })` lets the
+  person choose the project, and no single Enter sends it.
+- Titles of issues and pages have no hidden characters, and something to see: `cleanTitle`
+  (`lib/text.js`) and `FieldErrors::title` (`work/mod.rs`) are one rule, with shared vectors.
+- **Picking while writing** (people, pages, issues) is one mechanism for both editor
+  modes: `editor/suggest.svelte.js`, with a source for each kind in `editor/suggestions.js`.
+  Titles go into Markdown through `lib/asMarkdown.js`.
+- A search as you type goes through `Lookup` (`search/lookup.svelte.js`): one request at a
+  time, and the newest query waits. A canceled request keeps its search slot on the
+  server, and each person has two. The palette asks for pages apart from tickets, so
+  that they never delay them.
+- An issue opened from a page stands beside it (`?issue=`, `issues/jump.js`).
 - Boards live in `ui/src/boards/` (screens) and `ui/src/lib/board/`
   (framework-free, tested logic: the board model, the live store, keyboard
   drag, backlog, column editor). Drag and drop (pointer and keyboard) is

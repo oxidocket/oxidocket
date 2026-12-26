@@ -17,15 +17,18 @@
   import { tooltip } from '../lib/tooltip.js';
   import { writesPaused } from '../state/instance.svelte.js';
   import { contentReady, navigate, returningToPlace } from '../state/nav.svelte.js';
+  import MentionedIn from '../links/MentionedIn.svelte';
+  import { recordView } from '../search/recent.js';
   import { registerCommands } from '../state/registry.svelte.js';
   import { copyLink, newPage, pageMenu, pageUi } from './actions.svelte.js';
   import Contents from './Contents.svelte';
   import KeptDraft from './KeptDraft.svelte';
   import PageText from './PageText.svelte';
+  import TicketFromText from './TicketFromText.svelte';
   import TrashedNote from './TrashedNote.svelte';
 
-  /** @type {{ home: import('./home.svelte.js').Home, open: import('../state/openPage.svelte.js').OpenPage, who: (id: string|null) => string }} */
-  let { home, open, who } = $props();
+  /** @type {{ home: import('./home.svelte.js').Home, open: import('../state/openPage.svelte.js').OpenPage, who: (id: string|null) => string, beside?: boolean }} `beside`: an issue is open beside it, whose shortcuts count */
+  let { home, open, who, beside = false } = $props();
   const page = $derived(open.page);
   const canEdit = $derived(home.canEdit && !page.deleted_at);
 
@@ -55,6 +58,10 @@
   // An address with a section: go there once the text is in place. The text
   // renders at once, but pictures and fonts may still push it down.
   const id = $derived(page.id);
+  const trashed = $derived(!!page.deleted_at);
+  $effect(() => {
+    if (!trashed) recordView({ page: id });
+  });
   $effect(() => {
     void id;
     const { hash } = location;
@@ -113,6 +120,7 @@
 
   $effect(() => {
     const can = canEdit;
+    if (beside) return;
     return registerCommands([
       ...(can
         ? [
@@ -180,7 +188,10 @@
     </header>
 
     {#if page.body.trim()}
-      <PageText bind:this={text} bind:headings source={page.body} project={home.project} />
+      <div class="text">
+        <PageText bind:this={text} bind:headings source={page.body} project={home.project} />
+        {#key page.id}<TicketFromText {open} {canEdit} element={() => text?.element()} />{/key}
+      </div>
     {:else}
       <div class="blank">
         <p>This page has no text yet.</p>
@@ -200,6 +211,7 @@
         </ul>
       </section>
     {/if}
+    {#if !page.deleted_at}<MentionedIn path="/pages/{page.id}/backlinks" project={page.project.id} big />{/if}
   </div>
   <aside class="rail">
     {#if long}<Contents {headings} positions={() => text?.positions() ?? []} />{/if}
@@ -304,6 +316,9 @@
     margin: var(--space-3) 0 0;
     color: var(--text-muted);
     font-size: var(--text-sm);
+  }
+  .text {
+    position: relative;
   }
   .blank {
     display: grid;

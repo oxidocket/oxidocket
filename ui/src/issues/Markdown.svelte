@@ -8,12 +8,14 @@
   import { renderMarkdown } from '../lib/markdown.js';
   import { session } from '../state/session.svelte.js';
   import { mentionNames } from '../lib/mentions.js';
+  import { showReferences } from '../links/showReferences.svelte.js';
   import { mentionResolver, requestMentions } from '../state/mentions.svelte.js';
 
   /** `project` (key): resolve @mentions of people who can see it into chips.
+   * `references`: show what page links and issue keys lead to.
    * `still`: its tables are only shown, without a way to sort or filter them.
-   * @type {{ source: string|null|undefined, empty?: string, compact?: boolean, project?: string, still?: boolean }} */
-  let { source, empty = '', compact = false, project = '', still = false } = $props();
+   * @type {{ source: string|null|undefined, empty?: string, compact?: boolean, project?: string, references?: boolean, still?: boolean }} */
+  let { source, empty = '', compact = false, project = '', references = true, still = false } = $props();
   const names = $derived(project ? mentionNames(source) : []);
   $effect(() => requestMentions(project, names));
   // Remote images only if you opted in (Settings, Appearance): they reveal your IP.
@@ -41,7 +43,7 @@
 <!-- A boundary, so one unrenderable comment never takes down the feed around it. -->
 <svelte:boundary onerror={(e) => console.warn('Markdown failed to render', e)}>
   {#if html}
-    <div class="markdown" class:compact bind:this={box}>{@html html}</div>
+    <div class="markdown" class:compact bind:this={box} {@attach references && showReferences(() => html)}>{@html html}</div>
   {:else if empty}
     <p class="markdown-empty">{empty}</p>
   {/if}

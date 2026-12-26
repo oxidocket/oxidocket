@@ -29,6 +29,24 @@ beforeEach(async () => {
   await open.load(PATH);
 });
 
+describe('asking again whether it is back', () => {
+  it('leaves a page alone that is there', async () => {
+    api.get.mockClear();
+    await open.recheck(PATH);
+    expect(api.get).not.toHaveBeenCalled();
+  });
+  it('shows one that went away as soon as it is', async () => {
+    answer = missing();
+    await open.refresh();
+    expect(open.status).toBe('noaccess');
+    await open.recheck(PATH);
+    expect(open.status).toBe('noaccess');
+    answer = page();
+    await open.recheck(PATH);
+    expect(open).toMatchObject({ status: 'ready', page: { title: 'Install' } });
+  });
+});
+
 describe('opening', () => {
   it('asks the server where the address leads', () => {
     expect(api.get).toHaveBeenCalledWith(`/pages/resolve?path=${encodeURIComponent(PATH)}`);

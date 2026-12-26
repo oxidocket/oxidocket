@@ -30,7 +30,7 @@ pub mod moves;
 pub mod name;
 pub mod store;
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, ops::Range};
 
 use serde_json::{Value, json};
 use sqlx::{Connection, PgConnection};
@@ -46,8 +46,15 @@ pub const CLEANUP_JOB: &str = "attachments.cleanup";
 
 /// The path of an attachment, before its id.
 const PATH: &str = "/api/v1/attachments/";
+/// What follows the id in the address of the bytes.
+const CONTENT: &str = "/content";
 /// The start of a line that shows a file: `::file[Name]{ref=<id>}`.
 const FILE_BLOCK: &str = "::file";
+
+/// Where the bytes of a file are, and how Markdown refers to it.
+pub fn content_url(id: Uuid) -> String {
+    format!("{PATH}{id}{CONTENT}")
+}
 
 /// A row whose text can refer to attachments. A new kind needs:
 /// 1. a branch in [`live_ref!`], which says when it can be read;
@@ -143,6 +150,37 @@ fn referenced(texts: &[&str]) -> BTreeSet<Uuid> {
         }
     }
     ids
+}
+
+/// Where `text` names a file that it refers to: each of the ids of
+/// [`referenced`], wherever it is, with the path around it. That is how a file
+/// is found, not something people wrote: the search leaves it out, so the words
+/// of a page stay right when a move puts the ids of copies there.
+pub fn addresses(text: &str) -> Vec<Range<usize>> {
+    if !mentioned(text) {
+        return Vec::new();
+    }
+    let ids = referenced(&[text]);
+    let mut found = Vec::new();
+    let mut at = 0;
+    while let Some(id) = text.as_bytes().get(at..at + 36) {
+        let is_file = id[8] == b'-'
+            && id[23] == b'-'
+            && Uuid::try_parse_ascii(id).is_ok_and(|id| ids.contains(&id));
+        if !is_file {
+            at += 1;
+            continue;
+        }
+        let start = text.as_bytes()[..at]
+            .strip_suffix(PATH.as_bytes())
+            .map_or(at, <[u8]>::len);
+        at += 36;
+        if text.as_bytes()[at..].starts_with(CONTENT.as_bytes()) {
+            at += CONTENT.len();
+        }
+        found.push(start..at);
+    }
+    found
 }
 
 /// Lock the files of the project that `text` refers to, and all that `owners`
@@ -338,6 +376,26 @@ pub async fn run_cleanup_job(state: AppState, job: Job) -> anyhow::Result<Value>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_address_of_a_file_is_found_with_all_that_belongs_to_it() {
+        let (a, b) = (Uuid::from_u128(0xa), Uuid::from_u128(0xb));
+        let text = format!(
+            "é ![x]({PATH}{a}/content) {b} {} ::file[R]{{ref={a} view=card}} {PATH}{a}",
+            a.to_string().to_uppercase()
+        );
+        let cut: Vec<&str> = addresses(&text).into_iter().map(|r| &text[r]).collect();
+        assert_eq!(
+            cut,
+            [
+                format!("{PATH}{a}/content"),
+                a.to_string().to_uppercase(),
+                a.to_string(),
+                format!("{PATH}{a}")
+            ]
+        );
+        assert_eq!(addresses(&format!("{a} {b}")).len(), 0);
+    }
 
     #[test]
     fn a_reference_is_an_id_after_the_path_or_in_a_file_line() {

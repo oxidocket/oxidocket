@@ -218,13 +218,16 @@ async fn remove(
             .fetch_one(&mut *w.conn)
             .await?;
     tree::leave_behind(w, project_id, page_id, &ids, parent).await?;
-    // Before the pages: their deletion would take the versions one page at a
-    // time. The current text is a version too, so this one statement also locks
-    // all files of the pages at once, by id (`attachment_refs_owned_delete`).
-    sqlx::query("DELETE FROM page_versions WHERE page_id = ANY($1)")
-        .bind(&ids)
-        .execute(&mut *w.conn)
-        .await?;
+    // Before the pages: their deletion would take these one page at a time.
+    // The current text is a version too, so the first statement also locks all
+    // files of the pages at once, by id (`attachment_refs_owned_delete`).
+    for sql in [
+        "DELETE FROM page_versions WHERE page_id = ANY($1)",
+        "DELETE FROM text_links WHERE page_id = ANY($1)",
+        "DELETE FROM page_words WHERE page_id = ANY($1)",
+    ] {
+        sqlx::query(sql).bind(&ids).execute(&mut *w.conn).await?;
+    }
     sqlx::query("DELETE FROM pages WHERE id = ANY($1)")
         .bind(&ids)
         .execute(&mut *w.conn)

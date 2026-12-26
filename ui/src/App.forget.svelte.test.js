@@ -6,15 +6,19 @@
 // (lib/forget.test.js finds shared state that nobody thought of,
 // lib/api.person.test.js shows that no request answers the wrong person.)
 import { flushSync, mount, unmount } from 'svelte';
-import { afterEach, beforeAll, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { modelModals } from './components/__fixtures__/modal.js';
+import { paste } from './components/__fixtures__/paste.js';
 import { fakeLayout } from './editor/testing.js';
 
 vi.mock('./state/live.svelte.js', () => ({ live: { subscribe: () => () => {}, resume() {} }, liveState: { status: 'live' } }));
 
 const { default: App } = await import('./App.svelte');
-const { answerConfirm, confirmAction } = await import('./state/confirm.svelte.js');
-const { issueUi } = await import('./state/issueUi.svelte.js');
+const { hasDrafts } = await import('./lib/drafts.js');
+const { forgetPerson } = await import('./lib/forget.js');
+const { boundCommands } = await import('./state/commands.js');
+const { answerConfirm, confirmAction, confirmState } = await import('./state/confirm.svelte.js');
+const { issueUi, openCreateIssue } = await import('./state/issueUi.svelte.js');
 const { mentionResolver, requestMentions } = await import('./state/mentions.svelte.js');
 const { navigate } = await import('./state/nav.svelte.js');
 const { loadInbox, notifications } = await import('./state/notifications.svelte.js');
@@ -23,12 +27,12 @@ const { loadPeople, people } = await import('./state/people.svelte.js');
 const { pageUi } = await import('./pages/actions.svelte.js');
 const { createProject, loadProjects, projects } = await import('./state/projects.svelte.js');
 const { loadInstance } = await import('./state/instance.svelte.js');
-const { login, savePrefs, session, verifyIdentity } = await import('./state/session.svelte.js');
+const { endSession, login, savePrefs, session, verifyIdentity } = await import('./state/session.svelte.js');
 const { createToken, loadTokens, tokens } = await import('./state/tokens.svelte.js');
 const { sendNew, onItsWay } = await import('./state/outbox.svelte.js');
 const { api } = await import('./lib/api.js');
 const { signOut } = await import('./state/signOut.js');
-const { toast } = await import('./state/toasts.svelte.js');
+const { toast, toasts } = await import('./state/toasts.svelte.js');
 const { ui } = await import('./state/ui.svelte.js');
 
 /** In everything that only Ada can see. */
@@ -65,12 +69,16 @@ function answer(path) {
   return { items: [], next_cursor: null };
 }
 
-/** How the server answers now: `(path, method) => body`, or a promise of one. */
+const json = (status, body) => new Response(JSON.stringify(body ?? null), { status, headers: { 'content-type': 'application/json' } });
+/** How the server answers now: `(path, method) => body` or a whole response, or a promise of one. */
 let serve;
 
 let app;
 beforeAll(() => {
-  vi.stubGlobal('fetch', async (url, init) => new Response(JSON.stringify((await serve(url.replace('/api/v1', ''), init.method)) ?? null), { headers: { 'content-type': 'application/json' } }));
+  vi.stubGlobal('fetch', async (url, init) => {
+    const body = await serve(url.replace('/api/v1', ''), init.method);
+    return body instanceof Response ? body : json(200, body);
+  });
   modelModals();
   fakeLayout();
   Element.prototype.showPopover ??= () => {};
@@ -81,9 +89,18 @@ beforeAll(() => {
   Element.prototype.scrollIntoView ??= () => {};
   window.matchMedia ??= () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
 });
+// Whatever a test left behind, also one that failed halfway: the next starts afresh.
 afterEach(async () => {
   answerConfirm(false);
   if (app) await unmount(app);
+  app = null;
+  endSession();
+  forgetPerson();
+  Object.assign(session, { status: 'loading', expired: false, switchedTo: null });
+  ui.paletteOpen = false;
+  toasts.items = [];
+  sessionStorage.clear();
+  localStorage.clear();
   document.body.replaceChildren();
 });
 const shown = () => (flushSync(), document.documentElement.textContent + document.body.innerHTML);
@@ -190,3 +207,106 @@ it('leaves nothing of the last person to the next', async () => {
   await vi.waitFor(() => expect(projects.items.map((p) => p.key)).toEqual(['BOB']));
   await vi.waitFor(() => expect([tokens.status, people.loaded]).toEqual(['ready', true]));
 }, 30_000);
+
+/** Places where something is written, and how it is sent. */
+const input = (el, text) => ((el.value = text), el.dispatchEvent(new Event('input', { bubbles: true })), flushSync());
+const found = (selector) => vi.waitFor(() => (flushSync(), document.querySelector(selector) ?? Promise.reject(new Error(`no ${selector}`))), { timeout: 4000 });
+async function write(within, words) {
+  (await found(`${within} .editor`)).querySelector('textarea, [tabindex]')?.focus();
+  paste(await found(`${within} .rich:not([hidden]) .ProseMirror`), words);
+}
+const press = (within, name) => [...document.querySelectorAll(`${within} button`)].find((b) => b.textContent.trim() === name).click();
+const WRITING = {
+  'a new issue': {
+    at: '/projects',
+    within: '.create-issue',
+    method: 'POST',
+    async open() {
+      await vi.waitFor(() => expect(projects.status).toBe('ready'));
+      openCreateIssue({ projectKey: 'ONE' });
+      input(await found('.create-issue .summary input'), 'Zebra thing');
+      await vi.waitFor(() => expect(shown()).toContain('Zebra type'));
+    },
+    send: () => document.querySelector('#create-issue').requestSubmit(),
+    made: { ...issue, id: 'i9', key: 'ONE-9' },
+  },
+  'a comment': { at: '/issues/ONE-1', within: '.composer', method: 'POST', send: () => press('.composer', 'Comment'), made: { id: 'c1', body: 'Zebra', author: ada, created_at: '2026-01-01T00:00:00Z' } },
+  'a description': {
+    at: '/issues/ONE-1',
+    within: 'section.desc',
+    method: 'PATCH',
+    open: async () => {
+      await vi.waitFor(() => expect(shown()).toContain('Zebra issue'));
+      await vi.waitFor(() => boundCommands().find((c) => c.id === 'issue-edit-description').run());
+    },
+    send: () => press('section.desc', 'Save'),
+    made: { ...issue, description: 'Zebra words', updated_at: '2026-01-02T00:00:00Z' },
+  },
+  'a new page': {
+    at: '/projects/ONE/pages?view=new',
+    within: 'form.editing',
+    method: 'POST',
+    open: async () => input(await found('textarea.title'), 'Zebra page'),
+    send: () => document.querySelector('form.editing').requestSubmit(),
+    made: { ...pageOf('page'), version: 1, body: '', path: '/projects/ONE/pages/x-x2345678', project: { id: 'p1', key: 'ONE' } },
+  },
+};
+const ENDS = { 'comes through': 200, 'is forbidden': 403, 'is refused': 422, 'meets a newer version': 409, 'fails': 500, 'gets lost': 'lost' };
+
+/** Ada writes, sends if `end` says how that ends, writes on and leaves at once; Bob signs on, and then the answer comes. */
+async function adaLeavesBobComes(what, end) {
+  const { at, within, method, open, send, made } = WRITING[what];
+  serve = answer;
+  localStorage.clear();
+  history.replaceState(null, '', at);
+  app = mount(App, { target: document.body });
+  await vi.waitFor(() => (flushSync(), expect(session.status).toBe('authed')));
+  await open?.();
+  await write(within, 'Zebra words');
+  const reply = Promise.withResolvers();
+  const sent = vi.fn();
+  if (end && end !== 'ended') {
+    serve = (path, m) => (m === method && !path.startsWith('/auth/') && !path.startsWith('/search/') ? (sent(path), reply.promise) : answer(path));
+    send();
+    await vi.waitFor(() => expect(sent).toHaveBeenCalledOnce());
+    await write(within, ' and more Zebra words');
+  }
+  // The answer to a sign-out or sign-on is not the one that is held.
+  const held = serve;
+  serve = (path, m) => (path === '/me' ? bob : path.startsWith('/auth/') ? null : held(path, m));
+  if (end === 'ended') {
+    // Asks nothing, so the editor still holds the last words.
+    endSession();
+    navigate('/login', { force: true });
+  } else {
+    const leaving = signOut('/login');
+    await vi.waitFor(() => expect(confirmState.request?.title).toBe('Sign out without saving?'));
+    answerConfirm(true);
+    await leaving;
+  }
+  await login('bob', 'x');
+  toasts.items = [];
+  if (end === 'lost') reply.reject(new TypeError('failed'));
+  else if (made && end >= 200) reply.resolve(json(end, end === 200 ? made : { type: 'refused', title: 'Zebra', status: end, detail: 'Zebra', errors: {}, current: made }));
+  // Longer than the editor waits before it hands over what was typed.
+  await new Promise((r) => setTimeout(r, 250));
+  await settle();
+}
+
+describe.each(Object.keys(WRITING))('%s of someone who signed out', (what) => {
+  it.each([['is not sent', null], ['is cut off by the end of the session', 'ended'], ...Object.entries(ENDS)])('leaves the next person nothing when it %s', async (_, end) => {
+    await adaLeavesBobComes(what, end);
+    expect(session.user.id).toBe('u2');
+    expect(toasts.items).toEqual([]);
+    expect(hasDrafts()).toBe(false);
+    expect(JSON.stringify({ ...sessionStorage })).not.toMatch(/words/);
+    // Bob can write there himself: nothing is locked, or said to be on its way.
+    const { at, open, within } = WRITING[what];
+    navigate(at);
+    await open?.();
+    await write(within, 'His own');
+    await settle();
+    expect(shown()).not.toMatch(/Zebra words|still being sent/i);
+    expect(document.querySelectorAll(`${within} [aria-busy="true"], ${within} button:disabled`)).toHaveLength(0);
+  });
+}, 20_000);

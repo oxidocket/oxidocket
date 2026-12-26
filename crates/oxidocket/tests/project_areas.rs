@@ -628,7 +628,9 @@ async fn a_live_badge_leaves_out_hidden_notifications(pool: PgPool) {
     run_jobs(&app).await;
     let (kind, event) = stream.next().await;
     assert_eq!(kind, "notification.created");
-    assert_eq!(event["data"]["unread"], 1, "{event}");
+    let badge = app.get("/api/v1/notifications/unread-count");
+    let badge = badge.token(&w.t.member).send().await.json;
+    assert_eq!(badge["unread"], 1, "{event}");
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]

@@ -65,6 +65,7 @@
     clearTimeout(timer);
     timer = setTimeout(() => setFilter({ q: q.trim() }), 250);
   }
+  $effect(() => () => clearTimeout(timer));
 
   // ---- drawer and create dialog
   const openId = $derived(query.user ?? null);

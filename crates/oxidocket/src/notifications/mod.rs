@@ -9,7 +9,7 @@
 //!
 //! | reason      | who                                                   |
 //! |-------------|-------------------------------------------------------|
-//! | `mentioned` | `@username` in a description or comment (new mentions) |
+//! | `mentioned` | `@username` in a description, comment or page (new mentions) |
 //! | `assigned`  | the new assignee                                      |
 //! | `commented` | watchers, on a new comment                            |
 //! | `updated`   | watchers, when issue fields change                    |
@@ -19,8 +19,26 @@
 //! `commented`/`updated`/`resolved` for it (mentions and assignments still
 //! arrive). Nobody is told about their own action, people who cannot see the
 //! project are never told anything, and each person's [`Settings`] filter
-//! the reasons. Every event by the same actor on the same issue folds into
+//! the reasons. Every event by the same actor on the same issue or page folds into
 //! one unread entry until it is read.
+//!
+//! **Pages** have mentions only, and no watchers. Their readers are often
+//! many, and anybody can write in their own space, so a page cannot be used to
+//! flood people. No mention is dropped for that:
+//! * the same author mentioning the same person in the same page again within
+//!   [`QUIET_HOURS`] is not news: that person has the first one, read or not;
+//! * beyond [`MAX_UNREAD`] unread entries of one author in someone's inbox,
+//!   the author's next mentions share one entry for each project. So nobody's
+//!   inbox grows with how often one person mentions them. The entry knows all
+//!   of its pages (`notification_pages`), counts those that its reader can
+//!   see, and names the newest [`MAX_PAGES`] of them;
+//! * a job tells [`MAX_PEOPLE`] of those who can see the page and leaves the
+//!   others to a next one.
+//!
+//! **Cost.** A delivery does not count: its event says that something is new,
+//! and the client asks for the badge when it likes. Jobs take turns by whose
+//! they are ([`crate::coord::jobs`]), so what one person does cannot hold up the
+//! news of others.
 //!
 //! Two kinds are about no issue. `space_opened` tells the owner of a personal
 //! space that an administrator opened it, `space_reassigned` a former owner that
@@ -30,19 +48,27 @@
 //! depend on who owns the space now or on the setting for spaces, and no job
 //! deletes them. Only their reader marks them read.
 //!
-//! **Reading.** Every query only returns notifications about issues that the
-//! user can still see (`visible!`), so losing access,
-//! or switching the project's tickets off, hides them.
+//! **Reading.** Every query only returns notifications about issues and pages that the
+//! user can still see, so losing access, or switching the project's tickets
+//! off, hides them. The inbox and the badge first find out which areas (tickets,
+//! pages) of which projects there are entries in, then ask for access to each
+//! of those once, and read the entries of the visible ones only (`seen!`). So
+//! hidden entries take no time and no room, however many they are. The badge
+//! counts to [`MAX_COUNTED`], and what is slow is given up ([`in_time`]). For
+//! this, an entry's `project_id` follows its page ([`pages_moved`]).
 //! New and changed entries are pushed on the user's `user:<id>` SSE topic.
 
 pub mod mentions;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    time::{Duration, Instant},
+};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::{PgConnection, PgExecutor};
+use sqlx::{Connection, PgConnection, PgExecutor, PgPool};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -53,19 +79,102 @@ use crate::{
     },
     crypto::SecretKey,
     error::{ApiError, ApiResult},
+    pages::cards::{self, PageCard},
+    search::guard::is_timeout,
     state::AppState,
     users::{UserRef, name},
     work::issues::Issue,
 };
 
-/// SQL: the reader of notification `n` can still see the issue it is about. One
-/// about their space stays, whoever has the space now.
-macro_rules! visible {
-    () => {
-        "CASE WHEN n.issue_id IS NOT NULL THEN ticket_role_of(n.user_id, n.project_id) IS NOT NULL
-              ELSE n.reasons && ARRAY['space_opened', 'space_reassigned'] END"
+/// SQL: `$user` can open the area `$area` of the project `$project`.
+macro_rules! open_area {
+    ($user:literal, $area:literal, $project:literal) => {
+        concat!(
+            "CASE ",
+            $area,
+            " WHEN 'tickets' THEN ticket_role_of(",
+            $user,
+            ", ",
+            $project,
+            ") IS NOT NULL
+              WHEN 'pages' THEN page_role_of(",
+            $user,
+            ", ",
+            $project,
+            ") IS NOT NULL
+              ELSE true END"
+        )
     };
 }
+
+/// SQL: the page `$id` is in the project that the notification `n` says (only
+/// for that one, access was checked), and not in the trash. A subquery by id,
+/// so that nothing makes the planner go through the pages of the project.
+macro_rules! page_there {
+    ($id:literal) => {
+        concat!(
+            "(SELECT g.project_id = n.project_id AND g.deleted_at IS NULL FROM pages g WHERE g.id = ",
+            $id,
+            ") IS TRUE"
+        )
+    };
+}
+
+/// SQL: what the notification `n` is about is there.
+macro_rules! there {
+    () => {
+        concat!(
+            "CASE WHEN n.page_id IS NOT NULL THEN ",
+            page_there!("n.page_id"),
+            " WHEN n.bundle IS NOT NULL THEN EXISTS (
+                   SELECT 1 FROM notification_pages m WHERE m.bundle = n.bundle AND ",
+            page_there!("m.page_id"),
+            ") ELSE true END"
+        )
+    };
+}
+
+/// SQL, the start of a query: `area`s, the areas that `$1` has entries in
+/// (`$unread`: "" or a condition), and `seen`, those that they can open.
+/// It jumps from one to the next, whatever the number of entries.
+macro_rules! seen {
+    ($unread:literal) => {
+        concat!(
+            "WITH RECURSIVE areas AS (
+                 (SELECT area, project_id FROM notifications WHERE user_id = $1 ",
+            $unread,
+            "      ORDER BY area, project_id LIMIT 1)
+                 UNION ALL
+                 SELECT x.area, x.project_id FROM areas a CROSS JOIN LATERAL (
+                     SELECT area, project_id FROM notifications
+                      WHERE user_id = $1 AND (area, project_id) > (a.area, a.project_id) ",
+            $unread,
+            "         ORDER BY area, project_id LIMIT 1) x
+             ), seen AS MATERIALIZED (
+                 SELECT area, project_id FROM areas a WHERE ",
+            open_area!("$1", "a.area", "a.project_id"),
+            ") "
+        )
+    };
+}
+
+/// The most people one job tells of a page.
+pub const MAX_PEOPLE: usize = 100;
+/// How long a repeated mention in a page is not news.
+pub const QUIET_HOURS: i32 = 24;
+/// Unread mentions in pages by one author that are entries of their own.
+/// Beyond, they share one.
+pub const MAX_UNREAD: i64 = 20;
+/// The most pages named in a shared entry.
+pub const MAX_PAGES: usize = 20;
+/// The most unread entries that the badge counts.
+pub const MAX_COUNTED: i64 = 1000;
+/// How many entries "mark all read" changes at once,
+const PORTION: usize = 1000;
+/// and how long it may take. What is left then stays unread.
+const CLEARING: Duration = Duration::from_secs(3);
+/// How long reading an inbox, or counting for its badge, may take.
+const TIMEOUT: &str = "2s";
 
 /// The background job kind that turns activity into notifications.
 pub const JOB: &str = "notifications.fanout";
@@ -119,7 +228,11 @@ impl Reason {
 /// What happened, as queued for the fan-out job.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Activity {
-    pub issue_id: Uuid,
+    /// The issue it is about, or the page.
+    #[serde(default)]
+    pub issue_id: Option<Uuid>,
+    #[serde(default)]
+    pub page_id: Option<Uuid>,
     pub actor_id: Uuid,
     /// Users newly mentioned (by id: a name never goes into a job).
     #[serde(default)]
@@ -157,7 +270,9 @@ pub async fn queue(conn: &mut PgConnection, activity: &Activity) -> ApiResult<()
         return Ok(());
     }
     let payload = serde_json::to_value(activity).map_err(anyhow::Error::from)?;
-    jobs::enqueue(&mut *conn, JOB, payload, Some(activity.actor_id)).await?;
+    // Nobody's job: administrators read jobs, and who mentions someone, maybe
+    // in a page that they cannot open, is not theirs to know.
+    jobs::enqueue_unnamed(&mut *conn, JOB, payload, activity.actor_id).await?;
     Ok(())
 }
 
@@ -199,7 +314,7 @@ pub async fn issue_created(
     queue(
         conn,
         &Activity {
-            issue_id: issue.id,
+            issue_id: Some(issue.id),
             actor_id: actor,
             mentioned,
             assigned_to: issue.assignee.as_ref().map(|a| a.id),
@@ -246,7 +361,7 @@ pub async fn issue_changed(
     queue(
         conn,
         &Activity {
-            issue_id: after.id,
+            issue_id: Some(after.id),
             actor_id: actor,
             mentioned,
             assigned_to,
@@ -275,7 +390,7 @@ pub async fn comment_written(
     queue(
         conn,
         &Activity {
-            issue_id,
+            issue_id: Some(issue_id),
             actor_id: actor,
             mentioned,
             comment_id: Some(comment_id),
@@ -285,6 +400,29 @@ pub async fn comment_written(
         },
     )
     .await
+}
+
+/// After a page is created (`before` is `None`) or edited by `actor`.
+pub async fn page_written(
+    conn: &mut PgConnection,
+    key: &SecretKey,
+    actor: Option<Uuid>,
+    page_id: Uuid,
+    before: Option<&str>,
+    body: &str,
+) -> ApiResult<()> {
+    let Some(actor_id) = actor else {
+        return Ok(());
+    };
+    let mentioned = new_mentions(conn, key, before, body).await?;
+    let activity = Activity {
+        page_id: Some(page_id),
+        actor_id,
+        mentioned,
+        at: Utc::now(),
+        ..Activity::default()
+    };
+    queue(conn, &activity).await
 }
 
 /// The fan-out job: idempotent (keyed by the job id), one transaction.
@@ -364,14 +502,58 @@ async fn audience(
     Ok(who)
 }
 
+/// Of `people`, by id, those for whom a mention in the page is news, and
+/// whether it goes into the entry that they share (see the module docs).
+async fn page_news(
+    conn: &mut PgConnection,
+    page: Uuid,
+    actor: Uuid,
+    people: &[Uuid],
+) -> sqlx::Result<Vec<(Uuid, bool)>> {
+    sqlx::query_as(
+        "SELECT u.id, (SELECT count(*) FROM notifications n
+                        WHERE n.user_id = u.id AND n.actor_id = $3 AND n.page_id <> $2
+                          AND n.read_at IS NULL) >= $5
+           FROM unnest($1::uuid[]) AS u(id)
+          WHERE NOT EXISTS (SELECT 1 FROM notifications n
+                             WHERE n.page_id = $2 AND n.user_id = u.id AND n.actor_id = $3
+                               AND n.updated_at > now() - make_interval(hours => $4))
+            AND NOT EXISTS (SELECT 1 FROM notification_pages m JOIN notifications n ON n.bundle = m.bundle
+                             WHERE m.page_id = $2 AND n.user_id = u.id AND n.actor_id = $3
+                               AND m.mentioned_at > now() - make_interval(hours => $4))
+          ORDER BY u.id",
+    )
+    .bind(people)
+    .bind(page)
+    .bind(actor)
+    .bind(QUIET_HOURS)
+    .bind(MAX_UNREAD)
+    .fetch_all(conn)
+    .await
+}
+
+/// The project of what `a` is about; `None` if it is gone meanwhile.
+async fn project_of(conn: &mut PgConnection, a: &Activity) -> sqlx::Result<Option<Uuid>> {
+    if let Some(page) = a.page_id {
+        // Held, so that deleting the page for good, or moving it to another
+        // project, waits for the entries written here, and never the other
+        // way round.
+        return sqlx::query_scalar(
+            "SELECT project_id FROM pages WHERE id = $1 AND deleted_at IS NULL FOR SHARE",
+        )
+        .bind(page)
+        .fetch_optional(conn)
+        .await;
+    }
+    sqlx::query_scalar("SELECT project_id FROM issues WHERE id = $1")
+        .bind(a.issue_id)
+        .fetch_optional(conn)
+        .await
+}
+
 async fn fan_out(conn: &mut PgConnection, events: &Events, a: &Activity) -> ApiResult<usize> {
-    let Some(project_id): Option<Uuid> =
-        sqlx::query_scalar("SELECT project_id FROM issues WHERE id = $1")
-            .bind(a.issue_id)
-            .fetch_optional(&mut *conn)
-            .await?
-    else {
-        return Ok(0); // deleted meanwhile
+    let Some(project_id) = project_of(conn, a).await? else {
+        return Ok(0);
     };
     let who = audience(conn, a).await?;
     if who.is_empty() {
@@ -383,11 +565,13 @@ async fn fan_out(conn: &mut PgConnection, events: &Events, a: &Activity) -> ApiR
         "SELECT u.id, COALESCE(s.mentioned, true), COALESCE(s.assigned, true),
                 COALESCE(s.commented, true), COALESCE(s.updated, true), COALESCE(s.resolved, true)
            FROM users u LEFT JOIN notification_settings s ON s.user_id = u.id
-          WHERE u.id = ANY($1) AND u.is_active AND ticket_role_of(u.id, $2) IS NOT NULL
+          WHERE u.id = ANY($1) AND u.is_active
+            AND CASE WHEN $3 THEN page_role_of(u.id, $2) ELSE ticket_role_of(u.id, $2) END IS NOT NULL
           ORDER BY u.id",
     )
     .bind(&ids)
     .bind(project_id)
+    .bind(a.page_id.is_some())
     .fetch_all(&mut *conn)
     .await?;
     let mut users = Vec::new();
@@ -410,40 +594,81 @@ async fn fan_out(conn: &mut PgConnection, events: &Events, a: &Activity) -> ApiR
             reasons.push(wanted.join(","));
         }
     }
+    let mut delivered = Vec::new();
+    if let Some(page) = a.page_id {
+        let mut news = page_news(conn, page, a.actor_id, &users).await?;
+        if news.len() > MAX_PEOPLE {
+            let rest = Activity {
+                mentioned: news.split_off(MAX_PEOPLE).iter().map(|n| n.0).collect(),
+                ..a.clone()
+            };
+            queue(conn, &rest).await?;
+        }
+        let shared: Vec<Uuid> = news.iter().filter(|n| n.1).map(|n| n.0).collect();
+        users = news.iter().filter(|n| !n.1).map(|n| n.0).collect();
+        // The only reason is that they are mentioned.
+        reasons.truncate(users.len());
+        delivered = upsert_all(conn, project_id, a, &users, &reasons).await?;
+        delivered.extend(upsert_shared(conn, project_id, page, a, &shared).await?);
+        users.extend(shared);
+    } else if !users.is_empty() {
+        // `users` is in id order (above, and in `page_news`), so concurrent
+        // jobs take the unread rows' locks in the same order and cannot deadlock.
+        delivered = upsert_all(conn, project_id, a, &users, &reasons).await?;
+    }
     if users.is_empty() {
         return Ok(0);
     }
-    // `users` is in id order (above), so concurrent jobs take the unread
-    // rows' locks in the same order and cannot deadlock.
-    let delivered = upsert_all(conn, project_id, a, &users, &reasons).await?;
-    // One grouped count for the badges, then one round trip of events.
-    let unread: Vec<(Uuid, i64)> = sqlx::query_as(concat!(
-        "SELECT n.user_id, count(*) FROM notifications n
-          WHERE n.user_id = ANY($1) AND n.read_at IS NULL
-            AND ",
-        visible!(),
-        " GROUP BY n.user_id"
-    ))
-    .bind(&users)
-    .fetch_all(&mut *conn)
-    .await?;
-    let unread: BTreeMap<Uuid, i64> = unread.into_iter().collect();
     let batch: Vec<Event> = delivered
         .iter()
-        .map(|(id, user_id)| {
-            Event::new(
-                format!("user:{user_id}"),
-                "notification.created",
-                json!({ "id": id, "issue_id": a.issue_id, "unread": unread.get(user_id).copied().unwrap_or(0) }),
-            )
-        })
+        .map(|(id, person)| news(*person, *id, a.issue_id, a.page_id, None))
         .collect();
     events.publish_many(&mut *conn, &batch).await?;
     Ok(delivered.len())
 }
 
+/// Tells `person` that there is something new for them. No number: counting
+/// takes time, and the client asks for the badge when it wants to show it.
+fn news(
+    person: Uuid,
+    id: Uuid,
+    issue_id: Option<Uuid>,
+    page_id: Option<Uuid>,
+    space_id: Option<Uuid>,
+) -> Event {
+    Event::new(
+        format!("user:{person}"),
+        "notification.created",
+        json!({ "id": id, "issue_id": issue_id, "page_id": page_id, "space_id": space_id }),
+    )
+}
+
+/// `$unread`: the unique index on unread entries of the kind.
+macro_rules! upsert {
+    ($unread:literal) => {
+        concat!(
+            "INSERT INTO notifications AS n (id, user_id, issue_id, page_id, project_id, actor_id, reasons,
+                                              fields, comment_id, comments, created_at, updated_at)
+             SELECT x.id, x.user_id, $4, $11, $5, $6,
+                    ARRAY(SELECT r FROM unnest(string_to_array(x.reasons, ',')) r ORDER BY r),
+                    $7, $8, $9, $10, $10
+               FROM unnest($1::uuid[], $2::uuid[], $3::text[]) AS x(id, user_id, reasons)
+             ON CONFLICT ",
+            $unread,
+            " DO UPDATE SET
+                    reasons = ARRAY(SELECT DISTINCT unnest(n.reasons || EXCLUDED.reasons) ORDER BY 1),
+                    fields = ARRAY(SELECT DISTINCT unnest(n.fields || EXCLUDED.fields) ORDER BY 1),
+                    comment_id = COALESCE(EXCLUDED.comment_id, n.comment_id),
+                    events = n.events + 1,
+                    comments = n.comments + EXCLUDED.comments,
+                    updated_at = GREATEST(n.updated_at, EXCLUDED.updated_at), arrived_at = now()
+             RETURNING n.id, n.user_id"
+        )
+    };
+}
+
 /// Add an unread entry for each user, or fold this event into the one they
-/// already have for this issue and actor (one statement; the unique index
+/// already have for this issue or page and actor (one statement; the unique index
 /// on unread entries makes it safe under concurrent jobs). Returns
 /// `(notification id, user id)` per user.
 async fn upsert_all(
@@ -457,22 +682,11 @@ async fn upsert_all(
     let mut fields = a.fields.clone();
     fields.sort();
     fields.dedup();
-    sqlx::query_as(
-        "INSERT INTO notifications AS n (id, user_id, issue_id, project_id, actor_id, reasons, fields,
-                                          comment_id, comments, created_at, updated_at)
-         SELECT x.id, x.user_id, $4, $5, $6,
-                ARRAY(SELECT r FROM unnest(string_to_array(x.reasons, ',')) r ORDER BY r),
-                $7, $8, $9, $10, $10
-           FROM unnest($1::uuid[], $2::uuid[], $3::text[]) AS x(id, user_id, reasons)
-         ON CONFLICT (user_id, issue_id, actor_id) WHERE read_at IS NULL DO UPDATE SET
-                reasons = ARRAY(SELECT DISTINCT unnest(n.reasons || EXCLUDED.reasons) ORDER BY 1),
-                fields = ARRAY(SELECT DISTINCT unnest(n.fields || EXCLUDED.fields) ORDER BY 1),
-                comment_id = COALESCE(EXCLUDED.comment_id, n.comment_id),
-                events = n.events + 1,
-                comments = n.comments + EXCLUDED.comments,
-                updated_at = GREATEST(n.updated_at, EXCLUDED.updated_at)
-         RETURNING n.id, n.user_id",
-    )
+    sqlx::query_as(if a.page_id.is_some() {
+        upsert!("(user_id, page_id, actor_id) WHERE read_at IS NULL AND page_id IS NOT NULL")
+    } else {
+        upsert!("(user_id, issue_id, actor_id) WHERE read_at IS NULL")
+    })
     .bind(&new_ids)
     .bind(users)
     .bind(reasons)
@@ -483,8 +697,97 @@ async fn upsert_all(
     .bind(a.comment_id)
     .bind(i32::from(a.new_comment))
     .bind(a.at)
+    .bind(a.page_id)
     .fetch_all(&mut *conn)
     .await
+}
+
+/// Add `page` to the entry that `users` have for many mentions by this author.
+/// The entry gets a new id: marking it read by the one that its reader saw
+/// must not hide what came later.
+async fn upsert_shared(
+    conn: &mut PgConnection,
+    project_id: Uuid,
+    page: Uuid,
+    a: &Activity,
+    users: &[Uuid],
+) -> sqlx::Result<Vec<(Uuid, Uuid)>> {
+    let new_ids = || -> Vec<Uuid> { users.iter().map(|_| Uuid::now_v7()).collect() };
+    let entries: Vec<(Uuid, Uuid, Uuid)> = sqlx::query_as(
+        "INSERT INTO notifications AS n (id, user_id, bundle, project_id, actor_id, reasons, created_at, updated_at)
+         SELECT x.id, x.user_id, x.bundle, $4, $5, ARRAY['mentioned'], $6, $6
+           FROM unnest($1::uuid[], $2::uuid[], $3::uuid[]) AS x(id, user_id, bundle)
+         ON CONFLICT (user_id, actor_id, project_id) WHERE read_at IS NULL AND bundle IS NOT NULL
+         DO UPDATE SET id = EXCLUDED.id, updated_at = GREATEST(n.updated_at, EXCLUDED.updated_at),
+                       arrived_at = now()
+         RETURNING n.id, n.user_id, n.bundle",
+    )
+    .bind(new_ids())
+    .bind(users)
+    .bind(new_ids())
+    .bind(project_id)
+    .bind(a.actor_id)
+    .bind(a.at)
+    .fetch_all(&mut *conn)
+    .await?;
+    let bundles: Vec<Uuid> = entries.iter().map(|e| e.2).collect();
+    sqlx::query(
+        "INSERT INTO notification_pages AS m (bundle, page_id, mentioned_at)
+         SELECT unnest($1::uuid[]), $2, $3
+         ON CONFLICT (bundle, page_id)
+         DO UPDATE SET mentioned_at = GREATEST(m.mentioned_at, EXCLUDED.mentioned_at)",
+    )
+    .bind(&bundles)
+    .bind(page)
+    .bind(a.at)
+    .execute(&mut *conn)
+    .await?;
+    Ok(entries.into_iter().map(|e| (e.0, e.1)).collect())
+}
+
+/// `pages` are in the project `to` now: so are the entries about them, and
+/// their place in an entry for many mentions goes to one of that project.
+pub async fn pages_moved(conn: &mut PgConnection, pages: &[Uuid], to: Uuid) -> sqlx::Result<()> {
+    sqlx::query("UPDATE notifications SET project_id = $2 WHERE page_id = ANY($1)")
+        .bind(pages)
+        .bind(to)
+        .execute(&mut *conn)
+        .await?;
+    // An unread entry joins the one that its reader has in the project, if any.
+    let left: Vec<Uuid> = sqlx::query_scalar(
+        "WITH old AS MATERIALIZED (
+             SELECT n.bundle, gen_random_uuid() AS new_bundle, n.user_id, n.actor_id, n.read_at,
+                    min(m.mentioned_at) AS first, max(m.mentioned_at) AS last
+               FROM notification_pages m JOIN notifications n ON n.bundle = m.bundle
+              WHERE m.page_id = ANY($1) AND n.project_id <> $2
+              GROUP BY n.id
+         ), new AS (
+             INSERT INTO notifications AS n (id, user_id, bundle, project_id, actor_id, reasons, created_at, updated_at, read_at)
+             SELECT gen_random_uuid(), user_id, new_bundle, $2, actor_id, ARRAY['mentioned'], first, last, read_at
+               FROM old ORDER BY user_id, actor_id
+             ON CONFLICT (user_id, actor_id, project_id) WHERE read_at IS NULL AND bundle IS NOT NULL
+             DO UPDATE SET id = EXCLUDED.id, updated_at = GREATEST(n.updated_at, EXCLUDED.updated_at)
+             RETURNING n.bundle, n.user_id, n.actor_id, n.read_at
+         )
+         UPDATE notification_pages m SET bundle = new.bundle
+           FROM old JOIN new ON new.bundle = old.new_bundle
+                             OR (old.read_at IS NULL AND new.read_at IS NULL
+                                 AND (new.user_id, new.actor_id) = (old.user_id, old.actor_id))
+          WHERE m.bundle = old.bundle AND m.page_id = ANY($1)
+         RETURNING old.bundle",
+    )
+    .bind(pages)
+    .bind(to)
+    .fetch_all(&mut *conn)
+    .await?;
+    sqlx::query(
+        "DELETE FROM notifications n WHERE bundle = ANY($1)
+            AND NOT EXISTS (SELECT 1 FROM notification_pages m WHERE m.bundle = n.bundle)",
+    )
+    .bind(&left)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
 }
 
 /// Tell the owner of a personal space that an administrator opened it.
@@ -535,10 +838,9 @@ async fn about_space(
     .bind(reason.as_str())
     .execute(&mut *conn)
     .await?;
-    let unread = unread_count(&mut *conn, person).await?;
-    let data = json!({ "id": id, "space_id": space, "unread": unread });
-    let event = Event::new(format!("user:{person}"), "notification.created", data);
-    events.publish(&mut *conn, &event).await?;
+    events
+        .publish(&mut *conn, &news(person, id, None, None, Some(space)))
+        .await?;
     Ok(())
 }
 
@@ -567,10 +869,18 @@ pub struct NotificationSpace {
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct Notification {
     pub id: Uuid,
-    /// The issue it is about, `null` for `space_opened` and
-    /// `space_reassigned`.
+    /// The issue it is about, if any. One of `issue`, `page` and `space` is set.
     pub issue: Option<NotificationIssue>,
-    /// For those two: the space, which may not be yours any more.
+    /// The page you are mentioned in.
+    pub page: Option<PageCard>,
+    /// When someone mentions you in many pages of a project, one entry stands
+    /// for all of them: `page` is the newest that you can open, and these are
+    /// the next (at most 19), newest first.
+    pub more_pages: Vec<PageCard>,
+    /// How many of those pages you can open, besides `page`. At most 999.
+    pub more_pages_count: usize,
+    /// For `space_opened` and `space_reassigned`: the space, which may not be
+    /// yours any more.
     pub space: Option<NotificationSpace>,
     /// Who did it (`null` if their account was deleted, or for the master
     /// admin API key).
@@ -581,7 +891,8 @@ pub struct Notification {
     pub fields: Vec<String>,
     /// The latest comment involved (for `commented` and comment mentions).
     pub comment_id: Option<Uuid>,
-    /// How many events were folded into this entry...
+    /// How many events were folded into this entry (for many pages: how many
+    /// pages)...
     pub events: i32,
     /// ...and how many of them were comments (the rest were edits).
     pub comments: i32,
@@ -626,6 +937,8 @@ struct AccessRow {
 struct Row {
     id: Uuid,
     project_id: Uuid,
+    page_id: Option<Uuid>,
+    bundle: Option<Uuid>,
     #[sqlx(flatten)]
     issue: IssueRow,
     #[sqlx(flatten)]
@@ -645,17 +958,34 @@ struct Row {
 }
 
 impl Row {
-    /// With the id of the access that its reason belongs to.
-    fn into_notification(self, key: &SecretKey) -> (Option<Uuid>, Notification) {
+    /// With the id of the access that its reason belongs to. `pages`: the
+    /// cards of those that notifications name; `of_many`: the pages of each
+    /// entry for many, newest first.
+    fn into_notification(
+        self,
+        key: &SecretKey,
+        pages: &HashMap<Uuid, PageCard>,
+        of_many: &HashMap<Uuid, Vec<Uuid>>,
+    ) -> (Option<Uuid>, Notification) {
         let r = self;
         let mut reasons: Vec<Reason> = r.reasons.iter().filter_map(|s| Reason::parse(s)).collect();
         reasons.sort();
         let about_space = reasons
             .iter()
             .any(|r| matches!(r, Reason::SpaceOpened | Reason::SpaceReassigned));
+        let of_many = r.bundle.and_then(|b| of_many.get(&b));
+        let mut named = r
+            .page_id
+            .as_slice()
+            .iter()
+            .chain(of_many.into_iter().flatten().take(MAX_PAGES))
+            .filter_map(|id| pages.get(id).cloned());
         let notification = Notification {
             id: r.id,
             issue: r.issue.into_issue(r.project_id),
+            page: named.next(),
+            more_pages: named.collect(),
+            more_pages_count: of_many.map_or(0, |p| p.len().saturating_sub(1)),
             space: about_space.then_some(NotificationSpace {
                 id: r.project_id,
                 reason: r.access.reason,
@@ -671,7 +1001,7 @@ impl Row {
             reasons,
             fields: r.fields,
             comment_id: r.comment_id,
-            events: r.events,
+            events: of_many.map_or(r.events, |p| i32::try_from(p.len()).unwrap_or(i32::MAX)),
             comments: r.comments,
             created_at: r.created_at,
             updated_at: r.updated_at,
@@ -684,6 +1014,30 @@ impl Row {
 /// Keyset cursor: `(updated_at, id)` of the last entry.
 pub type Cursor = (DateTime<Utc>, Uuid);
 
+/// `work`, or `None` if it took too long. It only reads.
+async fn in_time<T>(
+    conn: &mut PgConnection,
+    work: impl AsyncFnOnce(&mut PgConnection) -> ApiResult<T>,
+) -> ApiResult<Option<T>> {
+    let mut attempt = conn.begin().await?;
+    sqlx::query("SELECT set_config('statement_timeout', $1, true)")
+        .bind(TIMEOUT)
+        .execute(&mut *attempt)
+        .await?;
+    let done = work(&mut attempt).await;
+    // Rolled back in any case: in a transaction, this is a savepoint, and what
+    // follows has all the time again.
+    attempt.rollback().await?;
+    match done {
+        Ok(done) => Ok(Some(done)),
+        Err(ApiError::Internal(e)) if e.downcast_ref().is_some_and(is_timeout) => {
+            tracing::warn!("reading notifications took too long");
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// `user_id`'s notifications, newest first, at most `limit + 1` rows.
 pub async fn list(
     conn: &mut PgConnection,
@@ -693,36 +1047,72 @@ pub async fn list(
     after: Option<Cursor>,
     limit: u32,
 ) -> ApiResult<Vec<Notification>> {
+    in_time(conn, async |conn| {
+        read_list(conn, key, user_id, unread_only, after, limit).await
+    })
+    .await?
+    .ok_or(ApiError::Overloaded)
+}
+
+/// The newest entries of each area that the reader can open, and of those the
+/// newest. `$unread`: as in `seen!`.
+macro_rules! inbox {
+    ($unread:literal) => {
+        concat!(
+            seen!($unread),
+            "SELECT n.id, n.project_id, n.page_id, n.bundle, i.id AS issue_id, i.number, i.summary,
+                    CASE WHEN i.id IS NOT NULL THEN p.key END AS project_key,
+                    sa.id AS access_id, sa.reason AS access_reason, sa.expires_at AS access_expires_at,
+                    a.id AS actor_id, a.username_ct AS actor_username_ct,
+                    a.display_name_ct AS actor_display_name_ct,
+                    a.avatar_url_ct AS actor_avatar_url_ct, n.reasons, n.fields, n.comment_id, n.events, n.comments,
+                    n.created_at, n.updated_at, n.read_at
+               FROM seen s CROSS JOIN LATERAL (
+                    SELECT n.* FROM notifications n
+                     WHERE n.user_id = $1 AND n.area = s.area AND n.project_id = s.project_id ", $unread,
+            "          AND (n.updated_at, n.id) < (COALESCE($2::timestamptz, 'infinity'),
+                                                   COALESCE($3::uuid, 'ffffffff-ffff-ffff-ffff-ffffffffffff'))
+                       AND ", there!(),
+            "        ORDER BY n.updated_at DESC, n.id DESC LIMIT $4) n
+               JOIN projects p ON p.id = n.project_id
+          LEFT JOIN issues i ON i.id = n.issue_id
+          LEFT JOIN space_access sa ON sa.id = n.space_access_id
+          LEFT JOIN users a ON a.id = n.actor_id
+              ORDER BY n.updated_at DESC, n.id DESC
+              LIMIT $4"
+        )
+    };
+}
+
+async fn read_list(
+    conn: &mut PgConnection,
+    key: &SecretKey,
+    user_id: Uuid,
+    unread_only: bool,
+    after: Option<Cursor>,
+    limit: u32,
+) -> ApiResult<Vec<Notification>> {
     let (after_at, after_id) = after.unzip();
-    let rows: Vec<Row> = sqlx::query_as(concat!(
-        "SELECT n.id, n.project_id, i.id AS issue_id, i.number, i.summary,
-                CASE WHEN i.id IS NOT NULL THEN p.key END AS project_key,
-                sa.id AS access_id, sa.reason AS access_reason, sa.expires_at AS access_expires_at,
-                a.id AS actor_id, a.username_ct AS actor_username_ct,
-                a.display_name_ct AS actor_display_name_ct,
-                a.avatar_url_ct AS actor_avatar_url_ct, n.reasons, n.fields, n.comment_id, n.events, n.comments,
-                n.created_at, n.updated_at, n.read_at
-           FROM notifications n
-           JOIN projects p ON p.id = n.project_id
-      LEFT JOIN issues i ON i.id = n.issue_id
-      LEFT JOIN space_access sa ON sa.id = n.space_access_id
-      LEFT JOIN users a ON a.id = n.actor_id
-          WHERE n.user_id = $1
-            AND ",
-        visible!(),
-        " AND (NOT $2 OR n.read_at IS NULL)
-            AND ($3::timestamptz IS NULL OR (n.updated_at, n.id) < ($3, $4))
-          ORDER BY n.updated_at DESC, n.id DESC
-          LIMIT $5"
-    ))
+    let rows: Vec<Row> = sqlx::query_as(if unread_only {
+        inbox!("AND read_at IS NULL")
+    } else {
+        inbox!("")
+    })
     .bind(user_id)
-    .bind(unread_only)
     .bind(after_at)
     .bind(after_id)
     .bind(i64::from(limit) + 1)
     .fetch_all(&mut *conn)
     .await?;
-    let mut inbox: Vec<_> = rows.into_iter().map(|r| r.into_notification(key)).collect();
+    let bundles: Vec<Uuid> = rows.iter().filter_map(|r| r.bundle).collect();
+    let of_many = pages_of_many(conn, &bundles).await?;
+    let mut named: Vec<Uuid> = rows.iter().filter_map(|r| r.page_id).collect();
+    named.extend(of_many.values().flat_map(|p| p.iter().take(MAX_PAGES)));
+    let pages = cards::of(conn, key, &named).await?;
+    let mut inbox: Vec<_> = rows
+        .into_iter()
+        .map(|r| r.into_notification(key, &pages, &of_many))
+        .collect();
     let mut batch = crate::pi::Batch::new();
     for (access, n) in &mut inbox {
         if let Some(issue) = &mut n.issue {
@@ -738,32 +1128,68 @@ pub async fn list(
     Ok(inbox.into_iter().map(|(_, n)| n).collect())
 }
 
-/// Unread notifications `user_id` can still see.
-pub async fn unread_count<'e>(db: impl PgExecutor<'e>, user_id: Uuid) -> sqlx::Result<i64> {
-    sqlx::query_scalar(concat!(
-        "SELECT count(*) FROM notifications n
-          WHERE n.user_id = $1 AND n.read_at IS NULL AND ",
-        visible!()
+/// The pages of entries for many, newest first: the first [`MAX_COUNTED`] that
+/// are there. Whoever can see such an entry can open them.
+async fn pages_of_many(
+    conn: &mut PgConnection,
+    bundles: &[Uuid],
+) -> sqlx::Result<HashMap<Uuid, Vec<Uuid>>> {
+    if bundles.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let pages: Vec<(Uuid, Vec<Uuid>)> = sqlx::query_as(concat!(
+        "SELECT n.bundle, ARRAY(
+                SELECT m.page_id FROM notification_pages m
+                 WHERE m.bundle = n.bundle AND ",
+        page_there!("m.page_id"),
+        "
+                 ORDER BY m.mentioned_at DESC, m.page_id DESC LIMIT $2)
+           FROM notifications n WHERE n.bundle = ANY($1)"
     ))
-    .bind(user_id)
-    .fetch_one(db)
-    .await
+    .bind(bundles)
+    .bind(MAX_COUNTED)
+    .fetch_all(conn)
+    .await?;
+    Ok(pages.into_iter().collect())
 }
 
-/// Mark some (`Some(ids)`) or all of `user_id`'s visible notifications read,
-/// and tell their other tabs. Returns how many changed.
+/// Unread notifications `user_id` can still see, at most [`MAX_COUNTED`].
+pub async fn unread_count(conn: &mut PgConnection, user_id: Uuid) -> ApiResult<i64> {
+    in_time(conn, async |conn| {
+        Ok(sqlx::query_scalar(concat!(
+            seen!("AND read_at IS NULL"),
+            "SELECT count(*) FROM (
+                 SELECT 1 FROM seen s CROSS JOIN LATERAL (
+                     SELECT 1 FROM notifications n
+                      WHERE n.user_id = $1 AND n.read_at IS NULL
+                        AND n.area = s.area AND n.project_id = s.project_id AND ",
+            there!(),
+            "         ORDER BY n.updated_at DESC, n.id DESC LIMIT $2) n
+                  LIMIT $2) n"
+        ))
+        .bind(user_id)
+        .bind(MAX_COUNTED)
+        .fetch_one(conn)
+        .await?)
+    })
+    .await?
+    .ok_or(ApiError::Overloaded)
+}
+
+/// Mark these of `user_id`'s visible notifications read, and tell their other
+/// tabs. Returns how many changed.
 pub async fn mark_read(
     conn: &mut PgConnection,
     events: &Events,
     user_id: Uuid,
-    ids: Option<&[Uuid]>,
+    ids: &[Uuid],
 ) -> ApiResult<u64> {
     let marked = sqlx::query(concat!(
         "UPDATE notifications n SET read_at = now()
-          WHERE n.user_id = $1 AND n.read_at IS NULL
-            AND ($2::uuid[] IS NULL OR n.id = ANY($2))
-            AND ",
-        visible!()
+          WHERE n.user_id = $1 AND n.read_at IS NULL AND n.id = ANY($2) AND ",
+        open_area!("n.user_id", "n.area", "n.project_id"),
+        " AND ",
+        there!()
     ))
     .bind(user_id)
     .bind(ids)
@@ -771,13 +1197,72 @@ pub async fn mark_read(
     .await?
     .rows_affected();
     if marked > 0 {
-        let unread = unread_count(&mut *conn, user_id).await?;
-        let event = Event::new(
-            format!("user:{user_id}"),
-            "notifications.read",
-            json!({ "ids": ids, "unread": unread }),
-        );
-        events.publish(&mut *conn, &event).await?;
+        events
+            .publish(&mut *conn, &were_read(user_id, Some(ids)))
+            .await?;
+    }
+    Ok(marked)
+}
+
+/// `None`: all of them. No number, as in [`news`].
+fn were_read(user_id: Uuid, ids: Option<&[Uuid]>) -> Event {
+    Event::new(
+        format!("user:{user_id}"),
+        "notifications.read",
+        json!({ "ids": ids }),
+    )
+}
+
+/// Mark all of `user_id`'s visible notifications read, a portion at a time.
+/// Those that arrive meanwhile stay unread, and so do hidden ones: nobody saw
+/// them, and they may come back. Returns how many changed.
+pub async fn mark_all_read(db: &PgPool, events: &Events, user_id: Uuid) -> ApiResult<u64> {
+    let started = Instant::now();
+    let now: DateTime<Utc> = sqlx::query_scalar("SELECT now()").fetch_one(db).await?;
+    let areas: Vec<(String, Uuid)> = sqlx::query_as(concat!(
+        seen!("AND read_at IS NULL"),
+        "SELECT area, project_id FROM seen"
+    ))
+    .bind(user_id)
+    .fetch_all(db)
+    .await?;
+    let mut marked = 0;
+    'all: for (area, project_id) in areas {
+        let mut after = (DateTime::<Utc>::UNIX_EPOCH, Uuid::nil());
+        loop {
+            if started.elapsed() > CLEARING {
+                tracing::warn!("marking all notifications read took too long");
+                break 'all;
+            }
+            // Not those that something is just being added to: that is news.
+            let portion: Vec<(DateTime<Utc>, Uuid)> = sqlx::query_as(concat!(
+                "WITH portion AS (
+                     SELECT id FROM notifications n
+                      WHERE user_id = $1 AND read_at IS NULL AND area = $2 AND project_id = $3
+                        AND (updated_at, id) > ($4, $5) AND arrived_at <= $6 AND ",
+                there!(),
+                "     ORDER BY updated_at, id LIMIT $7 FOR UPDATE SKIP LOCKED)
+                 UPDATE notifications n SET read_at = now() FROM portion WHERE n.id = portion.id
+                 RETURNING n.updated_at, n.id"
+            ))
+            .bind(user_id)
+            .bind(&area)
+            .bind(project_id)
+            .bind(after.0)
+            .bind(after.1)
+            .bind(now)
+            .bind(i64::try_from(PORTION).unwrap_or(i64::MAX))
+            .fetch_all(db)
+            .await?;
+            marked += portion.len() as u64;
+            after = match portion.iter().max().copied() {
+                Some(last) if portion.len() == PORTION => last,
+                _ => break,
+            };
+        }
+    }
+    if marked > 0 {
+        events.publish(db, &were_read(user_id, None)).await?;
     }
     Ok(marked)
 }
@@ -790,7 +1275,7 @@ pub async fn mark_read(
 #[allow(clippy::struct_excessive_bools)] // one switch per reason: the API shape
 #[schema(as = NotificationSettings)]
 pub struct Settings {
-    /// Someone `@mentions` you in a description or comment.
+    /// Someone `@mentions` you in a description, a comment or a page.
     pub mentioned: bool,
     /// Someone assigns an issue to you.
     pub assigned: bool,

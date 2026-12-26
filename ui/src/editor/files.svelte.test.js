@@ -133,6 +133,18 @@ describe.each(['rich', 'source'])('%s', (mode) => {
     expect(list()).toBe('Only you can open new files until the text is saved.');
   });
 
+  it('puts a chosen file after the text while nobody has been in it', async () => {
+    const { at } = await open(mode, '> Words of a page\n\nFrom there');
+    const input = document.querySelector('input[type=file]');
+    Object.defineProperty(input, 'files', { value: [png()] });
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+    await settled();
+    sent[0].done();
+    await settled();
+    at.app.flush();
+    expect(at.value.trim()).toBe(`> Words of a page\n\nFrom there\n\n${IMG(1)}`);
+  });
+
   it('takes dropped and chosen files', async () => {
     const { field } = await open(mode, 'Hello');
     expect(send('dragover', field()).defaultPrevented).toBe(true);
@@ -373,6 +385,19 @@ it('leaves the text of an office program alone, and takes the pictures in it', a
   expect(at.value).toContain(`![Chart](${contentUrl(id(1))})`);
   expect(at.value).toContain('https://img.example/y.png');
   expect(at.value).not.toContain('data:');
+});
+
+it('takes a picture and a link to a page of ours from the same paste, both as they were written', async () => {
+  const { at, field } = await open('rich', 'x');
+  const data = `data:image/png;base64,${btoa(String.fromCharCode(...PNG))}`;
+  const html = `<p>See <a href="${location.origin}/p/k7m2qx9a">the guide</a></p><img src="${data}" alt="Chart">`;
+  send('paste', field(), { types: ['text/html'], getData: (t) => (t === 'text/html' ? html : '') });
+  await settled();
+  sent[0].done();
+  await settled();
+  at.app.flush();
+  expect(at.value).toContain('[the guide](/p/k7m2qx9a)');
+  expect(at.value).toContain(`![Chart](${contentUrl(id(1))})`);
 });
 
 it('does not save before a file that was just added is in the text', async () => {

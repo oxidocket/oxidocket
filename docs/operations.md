@@ -28,7 +28,7 @@ value stops the server at startup with a message that names the variable.
 | `OXIDOCKET_UI_DIR` | unset (the API only) | Directory of the built web UI. The image sets it to `/usr/share/oxidocket/ui`. |
 | `OXIDOCKET_DB_MAX_CONNECTIONS` | `20` (chart: `10`) | Maximum database connections per pod. See [Scaling](#scaling). |
 | `OXIDOCKET_SESSION_TTL_HOURS` | `336` (14 days) | Lifetime of a browser session. |
-| `OXIDOCKET_WORKERS` | `4` | Concurrent background jobs per pod. |
+| `OXIDOCKET_WORKERS` | `4` | Concurrent background jobs per pod. The jobs of one kind that one person caused take at most half of them. |
 | `OXIDOCKET_LOG_FORMAT` | `json` | `json` (structured logs, one object per line) or `pretty`. |
 | `OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD` | unset | If set and the database has **no users**, creates an `admin` account with this password at startup. Remove it once you have signed on. Alternatively use `oxidocket create-admin`; see [The first administrator](#the-first-administrator). **Secret.** |
 | `OXIDOCKET_ADMIN_API_KEY_HASH` | unset | Turns on the master admin API key: the SHA-256 of the key, as 64 lowercase hexadecimal characters. Never set it to the key itself. See [The master admin API key](#the-master-admin-api-key). Chart: `secrets.adminApiKeyHash`. |
@@ -718,9 +718,9 @@ and take effect on every pod within seconds, without a redeploy: instance
 name and logo, the default theme, an announcement banner (Markdown,
 severity, optional expiry), the signup policy (`off`, `open`, or
 `domains` with an allow-list), the default project visibility, a session
-lifetime, a [maximum API token lifetime](#maximum-api-token-lifetime), the
-[attachment limits](#attachments), whether people can have a
-[personal space](#personal-spaces), and maintenance mode. `GET /instance` is public and gives the sign-on
+lifetime, a [maximum API token lifetime](#maximum-api-token-lifetime), whether
+people can have a [personal space](#personal-spaces), the
+[attachment limits](#attachments) and maintenance mode. `GET /instance` is public and gives the sign-on
 page the name, logo, banner, signup availability and maintenance state. Every
 settings change is written to the audit log with a before/after diff. Two
 settings override environment variables when set, and fall back to them when
@@ -781,6 +781,13 @@ password, master admin API key, stuck or failed jobs, migrations, maintenance
 mode, signup policy, email)
 and returns `ok`, `warn` or `fail` with a hint for each. `GET /admin/system`
 shows the version, uptime, database, migrations, counts and job queue.
+
+### Personal spaces
+
+The setting `personal_spaces_enabled` (on by default) lets everyone keep a private space
+for pages. [Personal spaces](personal-spaces.md) says what administrators can and cannot
+see, how to give the space of someone who left to another person, and what the audit log
+and the search for email addresses show about them.
 
 ### Attachments
 
@@ -855,13 +862,6 @@ deletes nothing.
 - **Scanning.** OxiDocket does not scan files for malware. It finds the type of
   a file from its content and lets browsers show only images; anything else is
   a download.
-
-### Personal spaces
-
-The setting `personal_spaces_enabled` (on by default) lets everyone keep a private space
-for pages. [Personal spaces](personal-spaces.md) says what administrators can and cannot
-see, how to give the space of someone who left to another person, and what the audit log
-and the search for email addresses show about them.
 
 ### Maximum API token lifetime
 

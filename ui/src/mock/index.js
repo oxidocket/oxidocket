@@ -467,6 +467,10 @@ function findProject(db, key) {
   return p;
 }
 
+function ticketsOf(db, key) {
+  if (!findProject(db, key).tickets_enabled) throw new Problem(404, 'Not Found', 'tickets are turned off in this project', undefined, { type: 'tickets_disabled' });
+}
+
 /** The bytes of the attachments. Only here: they would not fit in localStorage. */
 const contents = new Map();
 function findAttachment(db, key) {
@@ -487,9 +491,6 @@ function mediaType(bytes) {
   if (/^RIFF.{4}WEBP/s.test(head)) return 'image/webp';
   if (head.startsWith('%PDF-')) return 'application/pdf';
   return bytes.includes(0) ? 'application/octet-stream' : 'text/plain';
-}
-function ticketsOf(db, key) {
-  if (!findProject(db, key).tickets_enabled) throw new Problem(404, 'Not Found', 'tickets are turned off in this project', undefined, { type: 'tickets_disabled' });
 }
 
 function openapi(base, fallback = false) {

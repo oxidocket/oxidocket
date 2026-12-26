@@ -27,7 +27,7 @@ use crate::{
     pages::{
         Writer, access,
         moves::{self, MovePage},
-        store::{self, Edited, NewPage, Page, PageNode, PagePatch},
+        store::{self, Edited, NewPage, Page, PageNode, PagePatch, TextFrom},
         trash::{self, TrashedPage},
         versions::{self, PageVersion, PageVersionInfo},
     },
@@ -163,7 +163,7 @@ async fn update_page(
         user.id,
         p.id,
         body,
-        false,
+        TextFrom::Author,
     )
     .await?;
     Ok(match edited {

@@ -115,6 +115,7 @@ pub const COLUMNS: &[(&str, &str, Class)] = &[
     ("login_attempts", "key", Class::Hashed),
     ("notifications", "reasons", Class::NotPii),
     ("notifications", "fields", Class::NotPii),
+    ("notifications", "area", Class::NotPii),
     ("oidc_used_states", "state_hash", Class::Hashed),
     ("portability_archives", "kind", Class::NotPii),
     ("portability_archives", "scope", Class::NotPii),
@@ -135,6 +136,9 @@ pub const COLUMNS: &[(&str, &str, Class)] = &[
     ("portability_chunks", "data", Class::Sealed),
     ("page_versions", "title", Class::Tokenised),
     ("page_versions", "body", Class::Tokenised),
+    // The words of the tokenised title and body: a reference leaves nothing.
+    ("page_words", "words", Class::Redacted),
+    ("page_words", "more", Class::Redacted),
     ("pages", "short_id", Class::NotPii),
     ("pages", "title", Class::Tokenised),
     // Made of a title or typed, after `pi::redact` took the addresses out.
@@ -172,6 +176,9 @@ pub const COLUMNS: &[(&str, &str, Class)] = &[
     ("statuses", "name", Class::NotPii),
     ("statuses", "category", Class::NotPii),
     ("statuses", "color", Class::NotPii),
+    // What a text links to: a page's short id, a ticket's key.
+    ("text_links", "to_page", Class::NotPii),
+    ("text_links", "to_key", Class::NotPii),
     ("users", "password_hash", Class::Hashed),
     ("users", "auth_source", Class::NotPii),
     ("users", "preferences", Class::NotPii),

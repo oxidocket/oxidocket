@@ -86,6 +86,18 @@ const block = (draw) => (node, view, getPos) => {
   };
 };
 
+/** Bring the whole cell of the caret into the box of its table, if it fits: its text can be selected, and the caret is only the end of that. */
+export function showCell(view) {
+  const { node } = view.domAtPos(view.state.selection.head);
+  const cell = (node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement)?.closest('td, th');
+  const box = cell?.closest('.tableWrapper');
+  if (!box) return;
+  const [at, room] = [cell, box].map((n) => n.getBoundingClientRect());
+  if (at.width > room.width) return;
+  if (at.left < room.left) box.scrollLeft -= room.left - at.left;
+  else if (at.right > room.right) box.scrollLeft += at.right - room.right;
+}
+
 /**
  * @param {{ remoteImages: () => boolean, node: (name: string) => any, files?: Files }} options `node`: the schema plugin of a node
  * @typedef {{ get: (id: string|null) => any, now: (address: string) => string, watch: (listener: (upload: any) => void) => () => void, onalt: () => void }} Files the uploads of this text
@@ -145,6 +157,15 @@ export function nodeViews({ remoteImages, node, files }) {
       dom.append(card);
       const destroy = follow(card, attrs.ref, () => [el('span', 'md-file-type', extensionOf(attrs.label)), el('span', 'md-file-name', visibleName(attrs.label))]);
       return { dom, destroy };
+    }),
+    // Scrolls by itself: the page never goes sideways for a wide table.
+    table: block(() => {
+      const dom = el('div', 'tableWrapper');
+      const contentDOM = el('tbody');
+      const table = el('table');
+      table.append(contentDOM);
+      dom.append(table);
+      return { dom, contentDOM };
     }),
     layout_table: block(({ attrs }) => {
       const dom = el('div', 'md-table');

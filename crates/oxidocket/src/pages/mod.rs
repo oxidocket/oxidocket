@@ -5,6 +5,7 @@
 //!
 //! * [`access`]: who may see or change a page, and the one gate every write
 //!   goes through ([`access::begin`]).
+//! * [`cards`]: a page as other screens show it.
 //! * [`paths`]: slugs, short ids and the addresses of pages.
 //! * [`store`]: read, create and edit; [`store::save_text`] is where every
 //!   title and body is written.
@@ -18,6 +19,7 @@
 //! true until it commits.
 
 pub mod access;
+pub mod cards;
 pub mod moves;
 pub mod paths;
 pub mod store;

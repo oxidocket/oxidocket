@@ -5,10 +5,10 @@
   import Button from '../components/Button.svelte';
   import IconButton from '../components/IconButton.svelte';
 
-  /** `read` makes of what was typed what `onset` gets, or null if it cannot be: then `problem` is said.
+  /** `children`: more buttons. `read` makes of what was typed what `onset` gets, or null if it cannot be: then `problem` is said.
    * @type {{ title: string, label: string, value: string, action: string, style: string, placeholder?: string, hint?: string, problem?: string,
-   *          remove?: string, address?: boolean, read?: (text: string) => string|null, onset: (value: string) => void, onclose: () => void }} */
-  let { title, label, value, action, style, placeholder = '', hint = '', problem = '', remove = '', address = false, read = (text) => text.trim(), onset, onclose } = $props();
+   *          remove?: string, address?: boolean, read?: (text: string) => string|null, children?: import('svelte').Snippet, onset: (value: string) => void, onclose: () => void }} */
+  let { title, label, value, action, style, placeholder = '', hint = '', problem = '', remove = '', address = false, read = (text) => text.trim(), children, onset, onclose } = $props();
   const uid = $props.id();
   // svelte-ignore state_referenced_locally (the panel opens anew each time)
   let text = $state(value);
@@ -54,6 +54,7 @@
       aria-describedby={bad || hint ? `${uid}-about` : undefined}
     />
     <Button size="sm" variant="primary" onclick={apply}>{action}</Button>
+    {@render children?.()}
     {#if remove}<IconButton icon="trash" size="sm" label={remove} onclick={() => onset('')} />{/if}
   </div>
   {#if bad}<p class="bad" id="{uid}-about" role="alert">{problem}</p>{:else if hint}<p id="{uid}-about">{hint}</p>{/if}

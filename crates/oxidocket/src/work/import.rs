@@ -32,6 +32,7 @@ use crate::{
     crypto::SecretKey,
     error::{ApiError, ApiResult},
     pi::{self, Owner},
+    text_links::{self, Source},
 };
 
 /// Map a unique violation to a clear conflict naming what already exists.
@@ -295,7 +296,7 @@ impl ImportedIssue {
         if self.number < 1 {
             errors.add("number", "must be positive");
         }
-        let summary = errors.text("summary", &self.summary, 1, 255);
+        let summary = errors.title("summary", &self.summary, 255);
         issues::check_description(&mut errors, &self.description);
         let labels = issues::normalize_labels(&mut errors, "labels", &self.labels);
         issues::check_estimate(&mut errors, self.estimate);
@@ -464,6 +465,7 @@ pub async fn insert_comment(
     .execute(&mut *conn)
     .await
     .map_err(exists(format!("comment {}", c.id)))?;
+    text_links::add(conn, [(Source::Comment(c.id), body.as_str())]).await?;
     comment_refs(conn, c.id, c.issue_id, &c.body).await?;
     Ok(())
 }

@@ -12,7 +12,7 @@ pub async fn schema_columns(pool: &PgPool) -> Vec<(String, String, String)> {
         "SELECT table_name::text, column_name::text, data_type::text
            FROM information_schema.columns
           WHERE table_schema = 'public' AND table_name <> '_sqlx_migrations'
-            AND data_type IN ('text', 'character varying', 'jsonb', 'json', 'inet', 'bytea', 'ARRAY')
+            AND data_type IN ('text', 'character varying', 'jsonb', 'json', 'inet', 'bytea', 'ARRAY', 'tsvector')
           ORDER BY 1, 2",
     )
     .fetch_all(pool)

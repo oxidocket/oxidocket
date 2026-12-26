@@ -204,6 +204,7 @@ fn operations(p: &Value) -> Vec<(Method, String, Value, &'static str)> {
         (Method::GET, at(""), Value::Null, "viewer"),
         (Method::GET, at("/versions"), Value::Null, "viewer"),
         (Method::GET, at("/versions/1"), Value::Null, "viewer"),
+        (Method::GET, at("/backlinks"), Value::Null, "viewer"),
         (
             Method::GET,
             format!("/pages/resolve?path=/p/{}", text(p, "short_id")),
@@ -386,7 +387,7 @@ async fn hidden_and_missing_pages_look_the_same(pool: PgPool) {
             );
             compared += 1;
         }
-        assert_eq!(compared, 10);
+        assert_eq!(compared, 11);
         // By path: with the id, without it, and by the short id.
         let path = text(hidden, "path");
         for p in [path, &path[..path.len() - 9], text(hidden, "short_id")] {

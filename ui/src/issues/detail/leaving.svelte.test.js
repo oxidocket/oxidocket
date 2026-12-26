@@ -252,6 +252,111 @@ describe('writing on while it is being saved', () => {
   });
 });
 
+describe('a comment without an answer', () => {
+  const said = () => toasts.items.map((t) => t.text ?? t.message).join();
+  const lost = (e = new ApiError(0, { detail: 'Could not reach the server.' })) => api.post.mockRejectedValueOnce(e);
+  const send = async (text) => {
+    if (text) await write('Add a comment', text);
+    press('Add a comment', 'Comment');
+    await settle();
+  };
+  const arrived = (more = {}) => comments.push({ kind: 'comment', id: 'c9', at: new Date().toISOString(), actor: ada, body: 'my comment', ...more });
+  beforeEach(async () => {
+    api.post.mockClear();
+    await bothSeen();
+  });
+
+  it('is given a time limit, and nobody claims to know', async () => {
+    lost();
+    await send('my comment');
+    expect(api.post.mock.lastCall[2].signal).toBeInstanceOf(AbortSignal);
+    await vi.waitFor(() => expect(said()).toContain('may or may not be posted'));
+    expect(loadDraft(issue.key, 'comment')).toBe('my comment');
+  });
+  it('is not sent again when it had arrived, also after a reload', async () => {
+    lost();
+    await send('my comment');
+    await vi.waitFor(() => expect(said()).toContain('may or may not'));
+    await leave();
+    app = mount(IssueDetail, { target: document.body, props });
+    await vi.waitFor(() => (flushSync(), expect(editor('Add a comment')?.textContent).toContain('my comment')));
+    arrived();
+    await send();
+    await vi.waitFor(() => expect(loadDraft(issue.key, 'comment')).toBeNull());
+    expect(commented()).toHaveLength(1);
+  });
+  const inBox = () => (flushSync(), editor('Add a comment')?.textContent ?? '');
+  it.each([
+    ['fails', (answer) => answer.reject(new ApiError(0, {}))],
+    ['comes', (answer) => answer.resolve({ id: 'c9', created_at: new Date().toISOString(), author: ada, body: 'my comment' })],
+  ])('is posted as soon as the list has it, also when the answer %s later', async (_, late) => {
+    const answer = slow(api.post);
+    await send('my comment');
+    arrived();
+    emit('comment.created');
+    await vi.waitFor(() => expect(loadDraft(issue.key, 'comment')).toBeNull());
+    await vi.waitFor(() => expect(inBox()).not.toContain('my comment'));
+    // The next one is sent meanwhile, and waits by itself.
+    const next = slow(api.post);
+    await send('another one');
+    late(answer);
+    await settle();
+    expect(said()).not.toMatch(/may or may not|wasn't posted/);
+    next.reject(new ApiError(0, {}));
+    await vi.waitFor(() => expect(said()).toContain('may or may not'));
+    expect(commented()).toHaveLength(2);
+    // The late answer did not end the wait for the next one.
+    arrived({ id: 'c10', body: 'another one' });
+    emit('comment.created');
+    await vi.waitFor(() => expect(said()).toContain('was posted'));
+    expect(inBox()).not.toContain('another one');
+  });
+  it('leaves the box when the list has it after all', async () => {
+    lost();
+    await send('my comment');
+    await vi.waitFor(() => expect(said()).toContain('may or may not'));
+    arrived();
+    emit('comment.created');
+    await vi.waitFor(() => expect(said()).toContain('was posted'));
+    expect(inBox()).not.toContain('my comment');
+    expect(loadDraft(issue.key, 'comment')).toBeNull();
+    expect(document.querySelectorAll('#comment-c9')).toHaveLength(1);
+  });
+  it.each([
+    ['nothing arrived', null],
+    ['the same words are older', { at: '2026-01-03T00:00:00Z' }],
+    ['the same words are from someone else', { actor: { ...ada, id: 'u2' } }],
+  ])('is sent again when %s', async (_, other) => {
+    lost();
+    await send('my comment');
+    await vi.waitFor(() => expect(said()).toContain('may or may not'));
+    if (other) arrived(other);
+    api.post.mockResolvedValueOnce({ id: 'c10', created_at: new Date().toISOString(), author: ada, body: 'my comment' });
+    await send();
+    await vi.waitFor(() => expect(loadDraft(issue.key, 'comment')).toBeNull());
+    expect(commented()).toHaveLength(2);
+  });
+  it('is not sent again when we cannot look', async () => {
+    lost();
+    await send('my comment');
+    await vi.waitFor(() => expect(said()).toContain('may or may not'));
+    api.get.mockRejectedValueOnce(new ApiError(500, {}));
+    await send();
+    await settle();
+    expect(commented()).toHaveLength(1);
+    expect(loadDraft(issue.key, 'comment')).toBe('my comment');
+  });
+  it('that was refused is just not posted, and sent again without a look', async () => {
+    lost(new ApiError(422, { detail: 'too long' }));
+    await send('my comment');
+    await vi.waitFor(() => expect(said()).toContain("wasn't posted"));
+    arrived();
+    api.post.mockResolvedValueOnce({ id: 'c10', created_at: new Date().toISOString(), author: ada, body: 'my comment' });
+    await send();
+    await vi.waitFor(() => expect(commented()).toHaveLength(2));
+  });
+});
+
 describe('leaving', () => {
   it.each([['Description', 'description'], ['Add a comment', 'comment']])('asks first, down to the last word (%s)', async (label, what) => {
     await vi.waitFor(() => (flushSync(), expect(button('Edit description')).toBeTruthy()), { timeout: 4000 });
@@ -294,8 +399,8 @@ describe('leaving', () => {
     navigate('/projects');
     expect(confirmState.request).toBeNull();
     await leave();
-    first.reject(new Error('offline'));
-    await vi.waitFor(() => expect(toasts.items.at(-1)?.message).toContain("wasn't posted"));
+    first.reject(new ApiError(0, {}));
+    await vi.waitFor(() => expect(toasts.items.at(-1)?.message).toContain('may or may not be posted'));
     expect(loadDraft(issue.key, 'comment')).toContain('my comment');
   });
   it('offers to go on with a description when you are back', async () => {
@@ -557,6 +662,25 @@ it.each([['a project that is not there', () => (gone = 'project'), 'No project c
   if (says) await shows(says);
   else await vi.waitFor(() => (flushSync(), expect(nav.path).toBe(`/projects/${project.key}/pages`)));
   expect(document.querySelector('.side-panel')).toBeNull();
+});
+it('a board of a project whose tickets were switched off opens no side panel, and asks for no issue', async () => {
+  await leave();
+  const at = `/projects/${project.key}/boards/b1`;
+  const visit = (query = '') => {
+    navigate(`${at}${query}`, { force: true });
+    app = mount(Board, { target: document.body, props: { params: { key: project.key, board: 'b1' } } });
+  };
+  visit();
+  await vi.waitFor(() => (flushSync(), expect(projectMeta(project.key).boards).toHaveLength(1)));
+  project.tickets_enabled = false;
+  emit('project.updated');
+  await shows('Tickets are off in Oxi');
+  await leave();
+  api.get.mockClear();
+  visit(`?issue=${issue.key}`);
+  await settle();
+  expect(document.querySelector('.side-panel')).toBeNull();
+  expect(api.get.mock.calls.map(([path]) => path).filter((path) => path.startsWith('/issues/'))).toEqual([]);
 });
 it('finds out by itself, or when asked, that your access is back', async () => {
   await shows('Summary 1');
@@ -914,7 +1038,7 @@ it('a comment refused while you were away is in the box again', async () => {
   await back();
   // Not twice: it is on its way.
   expect(button('Comment', editor('Add a comment')).disabled || editor('Add a comment').querySelector('[aria-busy="true"]')).toBeTruthy();
-  sent.reject(new Error('offline'));
+  sent.reject(new ApiError(422, {}));
   await vi.waitFor(() => expect(toasts.items.at(-1)?.message).toContain(`Your comment on ${issue.key} wasn't posted`));
   await settle();
   expect(written('Add a comment')).toBe('my comment');
@@ -966,6 +1090,24 @@ it('a comment stays, though a list asked for before it arrives late', async () =
   late.resolve(before);
   await settle();
   expect(document.getElementById('comment-c9')).not.toBeNull();
+});
+it('a deleted comment stays away, though a list asked for before it arrives late', async () => {
+  await vi.waitFor(() => (flushSync(), expect(document.getElementById('comment-c1')).not.toBeNull()));
+  const late = Promise.withResolvers();
+  const usual = api.get.getMockImplementation();
+  api.get.mockImplementation((path) => (/\/activity/.test(path) ? late.promise : usual(path)));
+  const before = { items: comments, next_cursor: null };
+  const sent = slow(api.delete);
+  button('Delete comment', document.getElementById('comment-c1')).click();
+  // The list from before the deletion arrives first, then the answer to it.
+  emit('comment.updated');
+  flushSync();
+  late.resolve(before);
+  await settle();
+  sent.resolve();
+  await settle();
+  expect(document.getElementById('comment-c1')).toBeNull();
+  expect(document.getElementById('comment-c2')).not.toBeNull();
 });
 it.each([[false, 'c1 c2'], [true, '']])('a comment that could not be deleted is back in its place, and only at its issue (left: %s)', async (left, shown) => {
   await bothSeen();

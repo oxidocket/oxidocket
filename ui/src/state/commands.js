@@ -10,6 +10,7 @@ import { session } from './session.svelte.js';
 import { signOut } from './signOut.js';
 import { projects } from './projects.svelte.js';
 import { nextTheme } from '../lib/theme.js';
+import { unreadText } from '../lib/notificationText.js';
 import { hasPages, hasTickets } from '../lib/projects.js';
 import { contextCommands } from './registry.svelte.js';
 import { issueUi, openCreateIssue, createIssueRefusal } from './issueUi.svelte.js';
@@ -76,7 +77,7 @@ export function baseCommands() {
     })(),
     { id: 'go-spaces', title: 'Go to spaces', group: 'Navigation', icon: 'users', keywords: 'personal spaces shared with me people pages', run: go('/u') },
     { id: 'go-explorer', title: 'Go to API explorer', group: 'Navigation', icon: 'api', keys: 'g a', keywords: 'openapi docs endpoints rest', run: go('/explorer') },
-    { id: 'go-notifications', title: 'Notifications', group: 'Navigation', icon: 'bell', keys: 'g n', keywords: 'inbox mentions bell alerts unread', hint: notifications.unread ? `${notifications.unread} unread` : undefined, run: go('/notifications') },
+    { id: 'go-notifications', title: 'Notifications', group: 'Navigation', icon: 'bell', keys: 'g n', keywords: 'inbox mentions bell alerts unread', hint: notifications.unread ? unreadText(notifications.unread) : undefined, run: go('/notifications') },
     { id: 'notifications-read', title: 'Mark all notifications read', group: 'Actions', icon: 'check', keywords: 'mark all read clear inbox notifications', run: () => markAllRead() },
     { id: 'go-settings', title: 'Go to settings', group: 'Navigation', icon: 'settings', keys: 'g s', keywords: 'profile account preferences', run: go('/settings') },
     { id: 'go-tokens', title: 'Go to API tokens', group: 'Navigation', icon: 'key', keys: 'g t', keywords: 'pat personal access', run: go('/settings/tokens') },

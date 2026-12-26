@@ -6,7 +6,7 @@ import { seedSpaces } from './spaces.js';
 // In-memory mock data, persisted to localStorage so reloads keep state.
 const KEY = 'oxidocket.mock.db';
 // Bump when the seed data or its shape changes; stale saved data is discarded.
-const SEED_VERSION = 6;
+const SEED_VERSION = 7;
 
 const now = Date.now();
 const ahead = (days) => new Date(now + days * 864e5).toISOString();
@@ -102,9 +102,9 @@ function seed(scenario) {
       default_project_visibility: 'private',
       session_ttl_hours: null,
       max_token_lifetime_days: null,
+      personal_spaces_enabled: true,
       max_attachment_mib: 25,
       max_project_attachments_mib: 5120,
-      personal_spaces_enabled: true,
       maintenance: { enabled: false, message: null, expected_end_at: null },
       version: 1,
       updated_at: ago(3),

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { describe, expect, it } from 'vitest';
-import { inWords, stripBidi } from './text.js';
+import vectors from '../../../crates/oxidocket/tests/fixtures/titles.json';
+import { cleanTitle, inWords, stripBidi } from './text.js';
 
 describe('stripBidi', () => {
   it('removes embedding, override and isolate controls', () => {
@@ -22,4 +23,11 @@ describe('inWords', () => {
     [['a', 'b', 'c', 'd'], 'a, b and 2 more'],
     [[], ''],
   ])('%j', (names, said) => expect(inWords(names)).toBe(said));
+});
+
+/** The vectors that the server tests, too (crates/oxidocket/src/work/mod.rs). */
+describe('cleanTitle', () => {
+  it.each(vectors)('$title', ({ title, clean }) => {
+    expect(cleanTitle(title)).toBe(clean);
+  });
 });

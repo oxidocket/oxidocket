@@ -18,6 +18,7 @@ use crate::{
     attachments::moves as files,
     auth::authz::ProjectRole,
     error::{ApiError, ApiResult},
+    notifications,
     work::{
         access::{ProjectAccess, ProjectKind},
         rank::Placement,
@@ -139,7 +140,8 @@ pub async fn move_page(
         if files.rewritten.contains(&page.id) {
             fields.push("body");
         }
-        move_values(w, target.id, &ids).await?;
+        move_texts(w, target.id, &ids).await?;
+        notifications::pages_moved(w.conn, &ids, target.id).await?;
         tree::check_text(w.conn, target.id).await?;
         // Two entries, one in the log of each project. Neither names the
         // other: not everyone who reads one may know of it. That pages went to
@@ -170,9 +172,9 @@ pub async fn move_page(
     w.publish(target.id, page.id, "page.moved", data).await
 }
 
-/// The sealed values in the texts of these pages and their versions belong to
-/// the pages' new project.
-async fn move_values(w: &mut Writer<'_>, project_id: Uuid, pages: &[Uuid]) -> ApiResult<()> {
+/// The sealed values in the texts of these pages and their versions, and the
+/// links in them, belong to the pages' new project.
+async fn move_texts(w: &mut Writer<'_>, project_id: Uuid, pages: &[Uuid]) -> ApiResult<()> {
     sqlx::query(
         "UPDATE pi_values SET project_id = $1
           WHERE (owner_table = 'pages' AND owner_id IN (SELECT id::text FROM unnest($2) AS id))
@@ -183,5 +185,10 @@ async fn move_values(w: &mut Writer<'_>, project_id: Uuid, pages: &[Uuid]) -> Ap
     .bind(pages)
     .execute(&mut *w.conn)
     .await?;
+    sqlx::query("UPDATE text_links SET project_id = $1 WHERE page_id = ANY($2)")
+        .bind(project_id)
+        .bind(pages)
+        .execute(&mut *w.conn)
+        .await?;
     Ok(())
 }

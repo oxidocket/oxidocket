@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { describe, expect, it } from 'vitest';
-import { describeNotification, eventCount, fieldList, groupBySubject, sortReasons, subjectOf } from './notificationText.js';
+import { describeNotification, eventCount, fieldList, groupBySubject, sortReasons, subjectOf, unreadText } from './notificationText.js';
 
 const ada = { display_name: 'Ada', username: 'ada' };
 
@@ -100,5 +100,30 @@ describe('personal spaces', () => {
     const issue = { id: 3, issue: { id: 'i', key: 'OXI-1', summary: 'Fix it' }, comment_id: 'c', read_at: null };
     const groups = groupBySubject([opened, issue, given]);
     expect(groups.map((g) => g.items.map((n) => n.href))).toEqual([['/u', '/u'], ['/issues/OXI-1#comment-c']]);
+  });
+});
+
+describe('mentions in pages', () => {
+  const page = { id: 'g', short_id: 'p4x8w2nc', title: 'Backups\u202E', path: '/projects/OPS/pages/backups-p4x8w2nc', project: { id: 'p', key: 'OPS', name: 'Operations' }, space: null, ancestors: [] };
+  const n = { id: 1, issue: null, space: null, page, more_pages: [], more_pages_count: 0, actor: ada, reasons: ['mentioned'], fields: [], comment_id: null, events: 1, comments: 0, read_at: null };
+
+  it('lead to the page', () => {
+    expect(describeNotification(n)).toEqual({ who: 'Ada', text: 'mentioned you', more: '' });
+    expect(subjectOf(n)).toEqual({ id: 'g', title: 'Backups', page, home: page.path, href: page.path });
+  });
+  it('say how many other pages an entry stands for', () => {
+    expect(describeNotification({ ...n, more_pages_count: 1, events: 2 }).text).toBe('mentioned you here and in 1 other page');
+    expect(describeNotification({ ...n, more_pages_count: 998, events: 999 })).toMatchObject({ text: 'mentioned you here and in 998 other pages', more: '' });
+    expect(describeNotification({ ...n, more_pages_count: 999, events: 1000 }).text).toBe('mentioned you here and in 999 or more other pages');
+  });
+  it('are left out when their page was deleted just now', () => {
+    expect(groupBySubject([{ ...n, page: null }, { ...n, id: 2 }]).map((g) => g.items.map((i) => i.id))).toEqual([[2]]);
+  });
+  it('are counted up to where the server counts', () => {
+    expect([1, 999, 1000].map(unreadText)).toEqual(['1 unread', '999 unread', '1,000 or more unread']);
+  });
+  it('stand beside those about issues', () => {
+    const issue = { id: 3, issue: { id: 'i', key: 'OXI-1', summary: 'Fix it' }, page: null, space: null, comment_id: null, read_at: null };
+    expect(groupBySubject([n, issue]).map((g) => g.subject.title)).toEqual(['Backups', 'Fix it']);
   });
 });

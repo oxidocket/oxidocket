@@ -37,11 +37,13 @@
   import { projectMeta } from '../../state/projectMeta.svelte.js';
   import { issueUi } from '../../state/issueUi.svelte.js';
   import { live } from '../../state/live.svelte.js';
-  import { navigate, page } from '../../state/nav.svelte.js';
+  import { nav, navigate, page } from '../../state/nav.svelte.js';
+  import { refsHeard } from '../../state/references.svelte.js';
   import { registerCommands } from '../../state/registry.svelte.js';
   import { session } from '../../state/session.svelte.js';
   import { saved, toast } from '../../state/toasts.svelte.js';
   import { recordView } from '../../search/recent.js';
+  import MentionedIn from '../../links/MentionedIn.svelte';
   import { takeStrayKeys } from '../../lib/strayKeys.js';
   import { typedText } from '../../lib/typeahead.js';
   import { askDiscard, guardUnsaved } from '../../state/leaveGuard.js';
@@ -118,7 +120,7 @@
         issue = i;
         status = 'ready';
         onready?.();
-        recordView(i.key);
+        recordView({ issue: i.key });
       })
       .catch((e) => {
         if (key !== issueKey) return;
@@ -149,7 +151,8 @@
   );
 
   $effect(() => {
-    issueUi.contextProject = projectKey;
+    // Beside a page, the project (or space) of the page stays the one in view.
+    if (nav.route?.name !== 'page') issueUi.contextProject = projectKey;
   });
   $effect(() => {
     if (mode === 'page' && liveKey) page.title = `${liveKey} ${issue?.summary ?? ''}`;
@@ -202,6 +205,7 @@
     const pid = projectId;
     if (!id || !pid) return;
     return live.subscribe([`project:${pid}`], (ev) => {
+      refsHeard(ev);
       if (ev.kind === 'resync') {
         issueStore.refresh(key).catch(() => {});
         return bump('activity', 'links', 'watchers', 'subs');
@@ -631,6 +635,7 @@ function keepMine() {
 
         <SubIssues {issue} {meta} {level} rev={subsRev} />
         <Links {issue} {meta} {level} rev={linksRev} />
+        <MentionedIn path="/issues/{encodeURIComponent(issue.key)}/pages" project={projectId} {level} />
         <Timeline bind:this={timeline} {issue} {meta} {level} {why} rev={activityRev} />
       </div>
 

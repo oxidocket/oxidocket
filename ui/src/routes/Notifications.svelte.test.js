@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: MPL-2.0
 
 // @vitest-environment jsdom
-// The inbox with notices that are about no issue: those about your space.
+// The inbox with notices that are about no issue: those about your space and about pages.
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 
 vi.mock('../lib/api.js', async (original) => ({ ...(await original()), api: { get: vi.fn(), list: vi.fn(async () => []), post: vi.fn(), patch: vi.fn() } }));
-vi.mock('../state/live.svelte.js', () => ({ live: { subscribe: () => () => {} }, liveState: { status: 'live' } }));
+vi.mock('../state/live.svelte.js', () => ({ live: { subscribe: vi.fn(() => () => {}) }, liveState: { status: 'live' } }));
 
-const { api } = await import('../lib/api.js');
+const { api, ApiError } = await import('../lib/api.js');
+const { toasts } = await import('../state/toasts.svelte.js');
+const { notifications } = await import('../state/notifications.svelte.js');
 const { session } = await import('../state/session.svelte.js');
 const { resetSpaces } = await import('../state/spaces.svelte.js');
 const { default: Notifications } = await import('./Notifications.svelte');
@@ -30,7 +32,7 @@ afterEach(() => {
 async function start(...items) {
   api.get.mockImplementation(async (path) => (path.startsWith('/notifications') ? { items, next_cursor: null, unread: items.length, count: items.length } : { items: [], next_cursor: null }));
   component = mount(Notifications, { target: document.body, props: { params: {}, query: {} } });
-  await vi.waitFor(() => (flushSync(), expect(document.querySelectorAll('a.entry')).toHaveLength(items.length)));
+  await vi.waitFor(() => (flushSync(), expect(document.querySelectorAll('.entry')).toHaveLength(items.length)));
 }
 const entries = () => [...document.querySelectorAll('a.entry')];
 
@@ -47,4 +49,50 @@ it('says that a space was given away, also when nobody is named', async () => {
   await start(notice({ reasons: ['space_reassigned'], actor: null }));
   expect(entries()[0].textContent).toContain('An administrator gave your personal space to someone else');
   expect(entries()[0].getAttribute('href')).toBe('/u');
+});
+
+const page = (id, title) => ({ id, short_id: `${id}short`, title, path: `/projects/OPS/pages/${id}`, project: { id: 'p', key: 'OPS', name: 'Operations' }, space: null, ancestors: [{ id: 'r', title: 'Runbooks' }] });
+const mention = (more) => notice({ reasons: ['mentioned'], space: null, page: page('g1', 'Backups'), more_pages: [], more_pages_count: 0, ...more });
+
+it('leads to the page someone mentioned you in, and says where it is', async () => {
+  await start(mention());
+  expect(document.querySelector('article h2').textContent.trim()).toBe('Backups');
+  expect(document.querySelector('article header').textContent).toContain('Operations / Runbooks');
+  expect(entries()[0].textContent).toContain('Root mentioned you');
+  expect(entries()[0].getAttribute('href')).toBe('/projects/OPS/pages/g1');
+  expect(document.querySelector('details')).toBeNull();
+});
+
+it('lists the other pages one entry stands for, and says how many it does not list', async () => {
+  await start(mention({ more_pages: [page('g2', 'Restore'), page('g3', 'On call')], more_pages_count: 7, events: 8 }));
+  const others = document.querySelector('details');
+  expect(others.querySelector('summary').textContent).toBe('Other pages');
+  expect([...others.querySelectorAll('a')].map((a) => [a.textContent, a.getAttribute('href')])).toEqual([
+    ['Restore', '/projects/OPS/pages/g2'],
+    ['On call', '/projects/OPS/pages/g3'],
+  ]);
+  expect(others.textContent).toContain('These are the newest of 7 other pages.');
+});
+
+it('offers to try again when the server is too busy, and keeps what is there', async () => {
+  await start(mention());
+  const inbox = api.get.getMockImplementation();
+  const busy = async (path) => {
+    if (path.startsWith('/notifications')) throw new ApiError(503, { type: 'overloaded' });
+    return inbox(path);
+  };
+  const again = () => [...document.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Try again');
+  api.get.mockImplementation(busy);
+  notifications.rev++;
+  await vi.waitFor(() => (flushSync(), expect(again()).toBeTruthy()));
+  expect(entries()).toHaveLength(1);
+  expect(toasts.items).toEqual([]);
+  // The other list is not passed off as this one.
+  [...document.querySelectorAll('[role=tab]')].find((t) => t.textContent.trim() === 'Unread').click();
+  await vi.waitFor(() => (flushSync(), expect(document.body.textContent).toContain('Notifications didn’t load')));
+  expect(entries()).toHaveLength(0);
+  api.get.mockImplementation(inbox);
+  again().click();
+  await vi.waitFor(() => (flushSync(), expect(entries()).toHaveLength(1)));
+  expect(again()).toBeUndefined();
 });

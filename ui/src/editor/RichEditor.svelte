@@ -34,10 +34,10 @@
   import BlockBar from './BlockBar.svelte';
   import FieldPanel from './FieldPanel.svelte';
   import LinkPanel from './LinkPanel.svelte';
-  import MentionList from './MentionList.svelte';
-  import { MentionSuggest } from './mentionSuggest.svelte.js';
   import { rememberMode, rememberedMode } from './mode.js';
   import SourceArea from './SourceArea.svelte';
+  import { Suggest } from './suggest.svelte.js';
+  import SuggestList from './SuggestList.svelte';
   import Toolbar from './Toolbar.svelte';
 
   const uid = $props.id();
@@ -93,10 +93,13 @@
   const unavailable = $derived({ failed: 'The rich editor could not be loaded. This is the Markdown text.', heavy: `This text is ${tried ? 'still ' : ''}too large for the rich editor. This is the Markdown text.` }[phase]);
   const plain = $derived(mode === 'source' || !!unavailable || (phase !== 'ready' && startsPlain));
 
-  const suggest = new MentionSuggest({
-    id: `${uid}-people`,
+  let fromMenu = false;
+  const suggest = new Suggest({
+    id: `${uid}-suggest`,
     project: () => project,
-    onpick: (user, at) => rich.replaceBeforeCaret(at.query.length + 1, `@${user.username} `),
+    onpick: (picked, { length }) => rich.replaceBeforeCaret(length, picked),
+    // The menu wrote the sign, not you.
+    onclose: ({ query, length }) => fromMenu && !query && rich.replaceBeforeCaret(length),
   });
 
   const field = $derived({
@@ -110,7 +113,8 @@
       id: `${uid}-text`,
       class: 'markdown',
       ...field,
-      ...(project ? { role: 'combobox', 'aria-expanded': String(suggest.open) } : { role: 'textbox', 'aria-multiline': 'true', 'aria-placeholder': placeholder }),
+      role: 'combobox',
+      'aria-expanded': String(suggest.open),
       ...suggest.aria,
     });
 
@@ -220,7 +224,7 @@
         onselect: selected,
       });
       if (mode !== RICH || holder !== root) return void surface.destroy();
-      // Not in the middle of a word being composed, or of picking a person.
+      // Not in the middle of a word being composed, or of picking something.
       await source?.settled();
       if (mode !== RICH || holder !== root) return void surface.destroy();
       const focused = wantsFocus || editor.contains(document.activeElement);
@@ -512,19 +516,20 @@
 
   function selected(next) {
     format = next;
-    lookForMention();
+    lookForPicks();
   }
-  function lookForMention() {
+  function lookForPicks() {
     if (!rich || rich.composing) return;
     suggest.check(rich.focused ? rich.textBeforeCaret() : null);
-    if (suggest.current) spot = besideCaret();
+    if (suggest.current) placeList();
+    else fromMenu = false;
   }
-  /** Under the caret, and inside the editor on both sides. */
-  function besideCaret(room = 240) {
+  const placeList = () => (spot = besideCaret(suggest.current.source.id === 'people' ? 240 : 440));
+  /** Under the caret, and inside the editor on both sides, also when its width changes. */
+  function besideCaret(room) {
     const caret = rich.caretRect();
     const box = editor.getBoundingClientRect();
-    const left = Math.max(8, Math.min(caret.left - box.left, box.width - room - 8));
-    return `left: ${left}px; top: ${caret.bottom - box.top + 6}px`;
+    return `left: max(8px, min(${caret.left - box.left}px, 100% - ${room + 8}px)); top: ${caret.bottom - box.top + 6}px`;
   }
 
   // What the field says about itself, and who is a chip, change without typing.
@@ -546,6 +551,13 @@
       pendingAction = id;
       wantsFocus = true;
       return load();
+    }
+    // As if typed: the list opens by itself.
+    if (id === 'page') {
+      rich.focus('here');
+      rich.insertText('[[');
+      fromMenu = true;
+      return;
     }
     if (id !== 'link') return rich.run(id);
     spot = besideCaret(360);
@@ -660,7 +672,7 @@
     {#if mode === RICH && !unavailable}
       <Toolbar bind:this={toolbar} {format} narrow={width < 520} controls="{uid}-text" onaction={act} onleave={() => rich?.focus('here')} />
     {:else}
-      <span class="hint" role="status">{unavailable ?? `Markdown${project ? ' · @ to mention' : ''}`}</span>
+      <span class="hint" role="status">{unavailable ?? `Markdown${project ? ' · @ to mention' : ''} · [[ to link a page`}</span>
     {/if}
     <span class="mode">
       {#if project}
@@ -694,13 +706,13 @@
       hidden={phase !== 'ready'}
       bind:this={holder}
       onfocusout={() => (flush(), setTimeout(() => !rich?.focused && suggest.close(), 150))}
-      oncompositionend={() => setTimeout(lookForMention, 30)}
-      onscroll={() => (placeBar(), suggest.current && (spot = besideCaret()))}
+      oncompositionend={() => setTimeout(lookForPicks, 30)}
+      onscroll={() => (placeBar(), suggest.current && placeList())}
       onloadcapture={placeBar}
     ></div>
     {#if phase === 'ready'}
       {#if format.empty}<p class="placeholder" aria-hidden="true">{placeholder}</p>{/if}
-      <MentionList {suggest} style={spot} />
+      <SuggestList {suggest} style={spot} />
       {#if linking}
         <LinkPanel
           href={format.href}

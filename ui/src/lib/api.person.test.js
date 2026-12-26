@@ -140,6 +140,33 @@ it.each(Object.keys(SENDS))('%s: stops a read of someone who left, never a save'
   expect(!!sent[0].signal?.aborted).toBe(READS.includes(name));
 });
 
+it('stops a read that has a signal of its own, too', async () => {
+  const ctrl = new AbortController();
+  watch(api.get('/things', { signal: ctrl.signal }));
+  await settle();
+  expect(sent[0].signal.aborted).toBe(false);
+  setDisplayedUser(null);
+  expect(sent[0].signal.aborted).toBe(true);
+});
+
+it('lets a screen cancel its upload, and hear of it only while the person is here', async () => {
+  vi.stubGlobal('XMLHttpRequest', class extends FakeXhr { abort() { this.onabort(); } });
+  const start = async () => {
+    const ctrl = new AbortController();
+    const seen = watch(api.upload('/things', new FormData(), { signal: ctrl.signal }));
+    await settle();
+    return [ctrl, seen];
+  };
+  const [stop, here] = await start();
+  stop.abort();
+  const [later, gone] = await start();
+  setDisplayedUser('jonas');
+  later.abort();
+  await settle();
+  expect(here).toHaveBeenCalledWith(expect.objectContaining({ name: 'AbortError' }));
+  expect(gone).not.toHaveBeenCalled();
+});
+
 it('still lets a screen cancel its own read, and hear of it', async () => {
   const ctrl = new AbortController();
   const read = api.get('/things', { signal: ctrl.signal });
@@ -204,4 +231,16 @@ it('keeps what was asked before anyone signed on, and what is the same for every
   await settle();
   expect(early).toHaveBeenCalled();
   expect(shared).toHaveBeenCalled();
+});
+
+it('reads with a signal of its own in a browser that cannot join signals', async () => {
+  vi.stubGlobal('fetch', async () => new Response('{"ok":true}', { headers: { 'content-type': 'application/json' } }));
+  const any = AbortSignal.any;
+  AbortSignal.any = undefined;
+  try {
+    setDisplayedUser('u1');
+    await expect(api.get('/me', { signal: new AbortController().signal })).resolves.toEqual({ ok: true });
+  } finally {
+    AbortSignal.any = any;
+  }
 });

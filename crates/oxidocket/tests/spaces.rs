@@ -1112,7 +1112,7 @@ async fn an_administrator_reads_a_space_for_an_hour(pool: PgPool) {
     // The owner is told, by whom and why.
     let (kind, event) = bell.next().await;
     assert_eq!(kind, "notification.created");
-    assert_eq!(event["data"]["unread"], 1);
+    assert_eq!(event["data"]["space_id"], s["id"]);
     let inbox = get(&app, &w.ada, "/notifications").await.json;
     let n = &inbox["items"][0];
     assert_eq!(n["reasons"], json!(["space_opened"]));
@@ -1355,6 +1355,58 @@ async fn a_space_is_not_taken_over_unnoticed(pool: PgPool) {
     let export = get(&app, &other, "/admin/audit/export?action=space.open").await;
     let line: Value = serde_json::from_str(export.text().lines().next().unwrap()).unwrap();
     assert_eq!(line["space_owner_id"], of_ada);
+}
+
+/// What the inbox can hold: a mention in a ticket and one in a page, and both
+/// notices about a space, also when it is someone else's by now.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn every_kind_of_notification_in_one_inbox(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let w = world(&app).await;
+    create_project(&app, &w.mem, "SEC").await;
+    add_member(&app, "SEC", &w.mem, &w.ada, "viewer").await;
+    let ticket = json!({ "summary": "t", "description": "@ada" });
+    post(&app, &w.mem, "/projects/SEC/issues", ticket)
+        .await
+        .assert_status(201);
+    let page = json!({ "title": "p", "body": "@ada" });
+    post(&app, &w.mem, "/projects/SEC/pages", page)
+        .await
+        .assert_status(201);
+    run_jobs(&app).await;
+    ask(&app, &w.root, &w.space).await.assert_status(201);
+    set_active(&app, &w.root, &w.ada, false).await;
+    gone_for(&app, &w.ada, 8.0).await;
+    give(&app, &w.root, &w.space, &w.out)
+        .await
+        .assert_status(200);
+    set_active(&app, &w.root, &w.ada, true).await;
+
+    let ada = app.key_with(&w.ada, &[], &[]).await;
+    let inbox = get(&app, &ada, "/notifications").await.json;
+    let mut kinds: Vec<(&str, [bool; 3])> = inbox["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| {
+            let about = ["issue", "page", "space"].map(|k| !n[k].is_null());
+            (n["reasons"][0].as_str().unwrap(), about)
+        })
+        .collect();
+    kinds.sort_unstable();
+    assert_eq!(
+        kinds,
+        [
+            ("mentioned", [false, true, false]),
+            ("mentioned", [true, false, false]),
+            ("space_opened", [false, false, true]),
+            ("space_reassigned", [false, false, true]),
+        ]
+    );
+    let unread = get(&app, &ada, "/notifications/unread-count").await;
+    assert_eq!(unread.json["unread"], 4);
+    let read = post(&app, &ada, "/notifications/read", json!({ "all": true })).await;
+    assert_eq!(read.json["unread"], 0);
 }
 
 /// Two administrators: the first opened the space before the second shared it.

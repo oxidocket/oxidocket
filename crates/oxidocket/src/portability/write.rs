@@ -41,6 +41,7 @@ use crate::{
     crypto::SecretKey,
     error::{ApiError, ApiResult},
     pi,
+    text_links::{self, Source},
     work::{
         import::{
             self, ImportedChange, ImportedComment, ImportedIssue, ImportedIssueType, ImportedStatus,
@@ -681,14 +682,7 @@ impl<'a> Writer<'a> {
             .map_err(|e| sqlx::Error::Protocol(e.to_string()));
         let inserted = match tokenised {
             Err(e) => Err(e),
-            Ok(()) => sqlx::query(
-            "INSERT INTO comments (id, issue_id, author_id, body, created_at, updated_at)
-             SELECT * FROM unnest($1::uuid[], $2::uuid[], $3::uuid[], $4::text[], $5::timestamptz[], $6::timestamptz[])",
-        )
-        .bind(id).bind(issue).bind(author).bind(body).bind(created).bind(updated)
-        .execute(&mut *self.conn)
-        .await
-        .map(|_| ()),
+            Ok(()) => insert_comments(self.conn, id, issue, author, body, created, updated).await,
         };
         let inserted = async {
             inserted?;
@@ -1035,6 +1029,32 @@ impl<'a> Writer<'a> {
     }
 }
 
+/// Insert comments, their texts already tokenised, and what they link to.
+async fn insert_comments(
+    conn: &mut PgConnection,
+    id: Vec<Uuid>,
+    issue: Vec<Uuid>,
+    author: Vec<Option<Uuid>>,
+    body: Vec<String>,
+    created: Vec<DateTime<Utc>>,
+    updated: Vec<DateTime<Utc>>,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO comments (id, issue_id, author_id, body, created_at, updated_at)
+         SELECT * FROM unnest($1::uuid[], $2::uuid[], $3::uuid[], $4::text[], $5::timestamptz[], $6::timestamptz[])",
+    )
+    .bind(&id)
+    .bind(issue)
+    .bind(author)
+    .bind(&body)
+    .bind(created)
+    .bind(updated)
+    .execute(&mut *conn)
+    .await?;
+    let texts = id.iter().map(|id| Source::Comment(*id));
+    text_links::add(conn, texts.zip(body.iter().map(String::as_str))).await
+}
+
 /// An issue ready to insert: where it came from, its project here, the
 /// record, and its checked summary and labels.
 type CheckedIssue = (At, String, Uuid, ImportedIssue, String, Vec<String>);
@@ -1119,13 +1139,13 @@ impl IssueColumns {
                          assignee_id, reporter_id, labels, due_date, estimate, rank, created_at,
                          updated_at, resolved_at)",
         )
-        .bind(self.id)
+        .bind(&self.id)
         .bind(self.project)
         .bind(self.number)
         .bind(self.type_id)
         .bind(self.status_id)
         .bind(self.summary)
-        .bind(self.description)
+        .bind(&self.description)
         .bind(self.priority)
         .bind(self.assignee)
         .bind(self.reporter)
@@ -1136,9 +1156,10 @@ impl IssueColumns {
         .bind(self.created)
         .bind(self.updated)
         .bind(self.resolved)
-        .execute(conn)
+        .execute(&mut *conn)
         .await?;
-        Ok(())
+        let texts = self.id.iter().map(|id| Source::Issue(*id));
+        text_links::add(conn, texts.zip(self.description.iter().map(String::as_str))).await
     }
 }
 
