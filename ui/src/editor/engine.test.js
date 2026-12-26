@@ -377,6 +377,13 @@ describe('tables', () => {
     rich.view.dispatch(rich.view.state.tr.insertText('Price', at, at + 1));
     expect(note()).toBe('Readers see this sorted by Price, largest first.');
   });
+  it('puts a rule where a deleted list was, not after the next block', async () => {
+    const { rich } = await mount('- a\n- b\n\n```\ncode\n```');
+    const { doc, tr } = rich.view.state;
+    rich.view.dispatch(tr.setSelection(TextSelection.create(doc, 3, doc.firstChild.nodeSize - 3)));
+    rich.run('rule');
+    expect(rich.getMarkdown().trimEnd()).toBe('---\n\n```\ncode\n```');
+  });
   it('keeps the spelling of the rows nobody touched', async () => {
     const text = '|a    |  b|\n|-----|--:|\n|one  |  1|\n|two  | 22|\n|three|333|\n';
     const { rich } = await mount(text);

@@ -53,10 +53,13 @@ function insertRule({ tr, schema }, dispatch) {
   const { node, to } = tr.selection;
   let at = to;
   if (!node?.isBlock) {
+    const { from, empty } = tr.selection;
     const { $from } = tr.deleteSelection().selection;
+    const left = tr.doc.resolve(tr.mapping.map(from, -1));
     const { parent, parentOffset } = $from;
     if (['paragraph', 'heading'].includes(parent.type.name) && !$from.node(-1).type.spec.tableRole && parentOffset < parent.content.size) tr.split($from.pos);
-    at = $from.depth ? tr.doc.resolve($from.pos).after() : $from.pos;
+    // With all of a block deleted, the caret is in the next one: the rule goes where the block was.
+    at = !empty && !left.depth ? left.pos : $from.depth ? tr.doc.resolve($from.pos).after() : $from.pos;
   }
   const canStand = ($at) => $at.parent.canReplaceWith($at.index(), $at.index(), hr);
   while (!canStand(tr.doc.resolve(at))) at = tr.doc.resolve(at).after();

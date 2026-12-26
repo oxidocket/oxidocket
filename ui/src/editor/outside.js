@@ -82,7 +82,8 @@ function outsideTexts(before, after, from, to, near, boxes = false) {
     return a.text === b.text && String(a.sort) === String(b.sort) && (isIn(lists, a) || a.list === b.list) && (isIn(boxes ? lists : items, a) || (a.checked ?? null) === (b.checked ?? null));
   };
   const say = ({ text, list, checked, sort }) => `${text} ${JSON.stringify({ list, checked, sort })}`;
-  if (near) [above.pop(), below.shift()];
+  // What is taken in from beside comes into the list at the caret, with the rest of its own.
+  if (near) for (const piece of [above.pop(), below.shift()]) if (piece) lists.push(...around(before, piece.from).lists.slice(0, 1));
   if (above.length + below.length > now.length) return 'something is gone';
   const i = above.findIndex((piece, n) => !same(piece, now[n]));
   if (i >= 0) return `above: ${say(above[i])} is now ${say(now[i])}`;
