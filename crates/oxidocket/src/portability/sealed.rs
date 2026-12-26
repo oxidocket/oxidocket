@@ -608,6 +608,7 @@ mod tests {
     /// Every way to get in as someone, and to be let in.
     #[test]
     fn digests_say_how_people_sign_on() {
+        type Change = fn(&mut UserRecord);
         let whole = || -> UserRecord {
             serde_json::from_value(json!({
                 "id": Uuid::from_u128(1), "username": "ada", "display_name": "Ada",
@@ -623,7 +624,6 @@ mod tests {
         };
         let digests = |u: &UserRecord| (person_digest(u), sign_on_digest(&key(1), u));
         let before = digests(&whole());
-        type Change = fn(&mut UserRecord);
         let changes: [(&str, Change); 5] = [
             ("id", |u| u.id = Uuid::from_u128(2)),
             ("email", |u| u.email = Some("m@x.example".into())),
