@@ -29,7 +29,7 @@
   import { flushSync, tick, untrack } from 'svelte';
   import { api } from '../../lib/api.js';
   import { createAnnouncer } from '../../lib/announce.js';
-  import { STILL_UNSAVED, clearBasedDraft, draftFields, keptText, loadBasedDraft, saveBasedDraft } from '../../lib/drafts.js';
+  import { STILL_UNSAVED, clearBasedDraft, clearDraft, draftFields, keptText, loadBasedDraft, loadDraft, saveBasedDraft, saveDraft } from '../../lib/drafts.js';
   import { copyText } from '../../lib/clipboard.js';
   import { fieldsPhrase } from '../../lib/activityText.js';
   import { ISSUE_KEYS, showsIssue } from '../../lib/issueKeys.js';
@@ -315,24 +315,19 @@
 /** Edit the description, once it is known: what is saved replaces it. */
 async function openDesc() {
   if (!canEdit || editingDesc) return;
+  if (!descUnknown) return startDesc();
+  const { key } = issue;
+  startKeeping();
+  let failure;
+  await issueStore.full(key).catch((e) => (failure = e));
+  // Who went on to something else is not brought back here.
+  const waiting = keeping;
+  stopKeeping();
+  if (waiting && !failure && !left && issue?.key === key && !editingDesc) return startDesc();
+  if (typedAhead) saveDraft(key, AHEAD, (loadDraft(key, AHEAD) ?? '') + typedAhead);
+  const kept = typedAhead ? ' What you typed is kept for when you edit it.' : '';
   typedAhead = '';
-  if (descUnknown) {
-    const { key } = issue;
-    stopKeeping();
-    window.addEventListener('keydown', keepTyping, true);
-    try {
-      await issueStore.full(key);
-    } catch (e) {
-      if (!left) failToast(`The description of ${key} didn't load`, e);
-      return;
-    } finally {
-      stopKeeping();
-    }
-    if (left || issue?.key !== key || editingDesc) return;
-  }
-  startDesc();
-  if (typedAhead) descEditor?.insertText(typedAhead);
-  typedAhead = '';
+  if (failure && !left) failToast(`The description of ${key} didn't load.${kept}`, failure);
 }
 
 function startDesc() {
@@ -347,6 +342,10 @@ function startDesc() {
   showTheirs = false;
   // Mount the editor now (it focuses itself), so keys typed next go into it.
   flushSync(() => (editingDesc = true));
+  const typed = (loadDraft(descFor, AHEAD) ?? '') + typedAhead;
+  clearDraft(descFor, AHEAD);
+  typedAhead = '';
+  if (typed) descEditor?.insertText(typed);
 }
 
 /**
@@ -360,7 +359,22 @@ let descClickTimer = 0;
 const DESC_CLICK_MS = 250;
 // Text typed during the delay, replayed into the editor once it opens.
 let typedAhead = '';
+/** The draft of such text, if the editor did not open. */
+const AHEAD = 'description-ahead';
+let keeping = false;
+/** What had the focus then: who moves it means something else with the keys. */
+let focusedBefore = null;
+const takesText = (el) => !!el?.matches('input, textarea, select') || !!el?.isContentEditable;
+function startKeeping() {
+  if (keeping) return clearTimeout(descClickTimer);
+  keeping = true;
+  focusedBefore = document.activeElement;
+  window.addEventListener('keydown', keepTyping, true);
+  window.addEventListener('pointerdown', stopKeeping, true);
+}
 function keepTyping(e) {
+  const at = document.activeElement;
+  if (e.key === 'Tab' || (at !== focusedBefore && takesText(at))) return stopKeeping();
   const text = typedText(e);
   if (text == null) return;
   typedAhead += text;
@@ -369,20 +383,20 @@ function keepTyping(e) {
 }
 function stopKeeping() {
   clearTimeout(descClickTimer);
+  keeping = false;
   window.removeEventListener('keydown', keepTyping, true);
+  window.removeEventListener('pointerdown', stopKeeping, true);
 }
 function onDescClick(e) {
   stopKeeping();
   typedAhead = '';
   if (e.detail > 1 || !canEdit || e.target.closest('a, button, input, textarea, summary, label')) return;
-  window.addEventListener('keydown', keepTyping, true);
+  startKeeping();
   descClickTimer = setTimeout(() => {
-    stopKeeping();
-    if (window.getSelection()?.toString() || editingDesc) return;
+    if (window.getSelection()?.toString() || editingDesc) return stopKeeping();
     if (descUnknown) return openDesc();
+    stopKeeping();
     startDesc();
-    if (typedAhead) descEditor?.insertText(typedAhead);
-    typedAhead = '';
   }, DESC_CLICK_MS);
 }
 $effect(() => () => stopKeeping());

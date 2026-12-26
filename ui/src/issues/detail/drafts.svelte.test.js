@@ -8,7 +8,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished,
 import { modelModals } from '../../components/__fixtures__/modal.js';
 import { fakeLayout } from '../../editor/testing.js';
 import { answerConfirm } from '../../state/confirm.svelte.js';
-import { clearAllDrafts, loadBasedDraft, loadDraft, setDraftOwner } from '../../lib/drafts.js';
+import { clearAllDrafts, draftFields, loadBasedDraft, loadDraft, setDraftOwner } from '../../lib/drafts.js';
 import { issueStore } from '../../state/issues.svelte.js';
 import { contextCommands } from '../../state/registry.svelte.js';
 import { session } from '../../state/session.svelte.js';
@@ -106,6 +106,12 @@ it('keeps a description typed just before leaving, with the version it is based 
 describe('a copy from a list, without the description', () => {
   const later = '2026-01-03T00:00:00Z';
   const editKey = () => contextCommands().find((c) => c.id === 'issue-edit-description').run();
+  /** Press a key. Whether it was taken for the description. */
+  const type = (key, at = document.body) => !at.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+  const settled = async () => {
+    await new Promise((done) => setTimeout(done, 50));
+    flushSync();
+  };
   /** The store gets a short copy; the whole issue comes when `arrive` is called. */
   async function short() {
     await vi.waitFor(() => expect(button('Edit description')).toBeTruthy());
@@ -131,7 +137,7 @@ describe('a copy from a list, without the description', () => {
     editKey();
     flushSync();
     expect(editor('Description')).toBeNull();
-    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'X', bubbles: true, cancelable: true }));
+    expect(type('X')).toBe(true);
     arrive();
     await writer('Description');
     await vi.waitFor(() => expect(editor('Description').textContent).toContain('X'));
@@ -140,12 +146,56 @@ describe('a copy from a list, without the description', () => {
     expect(loadBasedDraft(keys[0], 'description').base).toEqual({ updatedAt: later, text: 'Their text' });
   });
 
+  it('takes nothing that is typed elsewhere, and leaves the focus there', async () => {
+    const { arrive } = await short();
+    editKey();
+    type('X');
+    const other = document.body.appendChild(document.createElement('input'));
+    onTestFinished(() => other.remove());
+    other.focus();
+    expect(type('Y', other)).toBe(false);
+    arrive();
+    await settled();
+    expect(editor('Description')).toBeNull();
+    expect(document.activeElement).toBe(other);
+    // What was meant for the description is there when it is opened.
+    editKey();
+    await writer('Description');
+    await vi.waitFor(() => expect(editor('Description').textContent).toContain('X'));
+    expect(editor('Description').textContent).not.toContain('Y');
+  });
+
+  it.each([['a click', () => document.body.dispatchEvent(new Event('pointerdown', { bubbles: true }))], ['the Tab key', () => type('Tab')]])('stops taking keys after %s', async (_, go) => {
+    await short();
+    editKey();
+    expect(type('X')).toBe(true);
+    go();
+    expect(type('Y')).toBe(false);
+  });
+
+  it('keeps what was typed if the text does not come', async () => {
+    const { fail } = await short();
+    editKey();
+    type('X');
+    fail();
+    await settled();
+    expect(editor('Description')).toBeNull();
+    expect(type('Y')).toBe(false);
+    issueStore.put({ ...issue(keys[0]), description: 'Their text', updated_at: later });
+    flushSync();
+    editKey();
+    await writer('Description');
+    await vi.waitFor(() => expect(editor('Description').textContent).toContain('X'));
+    expect(editor('Description').textContent).toContain('Their text');
+    await leave();
+    expect(draftFields(keys[0])).toEqual(['description']);
+  });
+
   it('does not open if the text does not come', async () => {
     const { fail } = await short();
     editKey();
     fail();
-    await new Promise((done) => setTimeout(done, 50));
-    flushSync();
+    await settled();
     expect(editor('Description')).toBeNull();
     expect(loadBasedDraft(keys[0], 'description')).toBeNull();
   });
