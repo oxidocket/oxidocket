@@ -267,3 +267,24 @@ redis:
   resources:
     requests: {cpu: 50m, memory: 64Mi}
     limits: {memory: 256Mi}
+
+# Previews of office documents (docs/operations.md, "Office previews"). Off by
+# default: the converter opens files that anyone who can attach some may have
+# written, in LibreOffice, which has a long history of security holes.
+converter:
+  # -- Run Gotenberg with LibreOffice next to the server. It gets no way out:
+  # its NetworkPolicy lets only the server reach it, and it nothing. Your
+  # network plugin must enforce policies (Calico, Cilium, ...).
+  enabled: false
+  # -- A converter that you run yourself, e.g. http://gotenberg.tools:3000.
+  # Ignored when converter.enabled. With networkPolicy.egress.restrict, allow
+  # its address in networkPolicy.egress.extra.
+  url: ""
+  # -- Pods, each of which converts one document at a time. With converter.url:
+  # how many documents it gets at once.
+  replicas: 1
+  image: docker.io/gotenberg/gotenberg:9.16.0-libreoffice@sha256:688e1574bc4506aef9d4b9dafbbbbdee33f5e6e8b8684e212559675f67a38467
+  resources:
+    requests: {cpu: 100m, memory: 256Mi}
+    # -- 700 MB for LibreOffice, 512 MiB for its files (in memory), and the rest.
+    limits: {cpu: "2", memory: 1280Mi}

@@ -18,7 +18,7 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 use super::jobs::{JobStats, stats};
 use crate::{
     admin::{
-        doctor::{self, Bootstrap, Check, Facts, Status},
+        doctor::{self, Bootstrap, Check, ConverterState, Facts, Status},
         settings::{self, EffectiveSignup, SignupMode},
     },
     auth::{AdminUser, password},
@@ -96,6 +96,8 @@ pub struct Subsystems {
     pub maintenance_mode: bool,
     pub ui_served: bool,
     pub workers_per_pod: usize,
+    /// `OXIDOCKET_CONVERTER_URL` is set. Whether it works is a health check.
+    pub converter_configured: bool,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -245,6 +247,7 @@ async fn overview(
             maintenance_mode: current.settings.maintenance.enabled,
             ui_served: config.ui_dir.is_some(),
             workers_per_pod: config.workers,
+            converter_configured: config.converter.is_some(),
         },
     }))
 }
@@ -370,6 +373,13 @@ async fn health_checks(
             .map(|(k, why)| format!("{k}: {why}"))
             .collect(),
         email: email::current_state(&state).await?,
+        converter: match &state.config.converter {
+            None => ConverterState::NotConfigured,
+            Some(_) if !current.settings.office_previews_enabled => ConverterState::SwitchedOff,
+            Some(converter) if converter.is_healthy().await => ConverterState::Ready,
+            Some(_) => ConverterState::Unreachable,
+        },
+        unsafe_previews: current.settings.unsafe_previews_enabled,
     };
     let mut checks = doctor::checks(&facts);
     // Worst first; stable within a status.

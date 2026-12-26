@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use attachment_support::{comment, count, id, link, page, upload, wrongly_counted};
 use axum::http::Method;
-use common::{TestApp, TestResponse, own_pool};
+use common::{TestApp, TestResponse, own_pool, rows_read};
 use oxidocket::{
     attachments::{self, By, Owner},
     notifications::{Subject, before_delete},
@@ -590,23 +590,12 @@ async fn a_file_goes_while_a_page_that_names_it_arrives(pool: PgPool) {
     own.close().await;
 }
 
-/// Rows of the files, references and mentions that this session read so far. The
-/// counts can include earlier transactions: compare two of them.
-async fn rows_read(conn: &mut PgConnection) -> i64 {
-    sqlx::query_scalar(
-        "SELECT sum(seq_tup_read + COALESCE(idx_tup_fetch, 0))::bigint FROM pg_stat_xact_user_tables
-          WHERE relname IN ('attachments', 'attachment_refs', 'attachment_mentions')",
-    )
-    .fetch_one(conn)
-    .await
-    .unwrap()
-}
-
 /// What a text costs does not grow with the files and references that others
 /// have: each query finds its rows by an index.
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn nothing_reads_the_files_of_other_texts(pool: PgPool) {
     const OTHERS: i32 = 20_000;
+    const TABLES: [&str; 3] = ["attachments", "attachment_refs", "attachment_mentions"];
     let app = TestApp::new(pool);
     let m = moving(&app).await;
     let (member, project) = (&m.t.member, m.t.id().parse::<Uuid>().unwrap());
@@ -641,11 +630,11 @@ async fn nothing_reads_the_files_of_other_texts(pool: PgPool) {
         ("an edit that removes one", on_issue, ""),
     ] {
         let mut tx = app.db().begin().await.unwrap();
-        let start = rows_read(&mut tx).await;
+        let start = rows_read(&mut tx, &TABLES).await;
         attachments::sync_refs(&mut tx, project, owner, by, &[], text)
             .await
             .unwrap();
-        let read = rows_read(&mut tx).await - start;
+        let read = rows_read(&mut tx, &TABLES).await - start;
         assert!(read < 100, "{what}: {read}");
         if text.is_empty() && owner == new {
             assert_eq!(read, 0, "{what}");
@@ -678,17 +667,17 @@ async fn nothing_reads_the_files_of_other_texts(pool: PgPool) {
         ),
     ] {
         let mut tx = app.db().begin().await.unwrap();
-        let start = rows_read(&mut tx).await;
+        let start = rows_read(&mut tx, &TABLES).await;
         if let Some(subject) = subject {
             before_delete(&mut tx, subject, &[row]).await.unwrap();
         }
         sqlx::query(sql).bind(row).execute(&mut *tx).await.unwrap();
-        let read = rows_read(&mut tx).await - start;
+        let read = rows_read(&mut tx, &TABLES).await - start;
         assert!(read < 100, "{what}: {read}");
     }
     // One file is shared with the issue, and is copied.
     let mut tx = app.db().begin().await.unwrap();
-    let start = rows_read(&mut tx).await;
+    let start = rows_read(&mut tx, &TABLES).await;
     let key = &app.state.config.secret_key;
     let pages = [id(&m.page)];
     let admin = m.t.admin.id;
@@ -696,7 +685,7 @@ async fn nothing_reads_the_files_of_other_texts(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(moved.copied, 1);
-    let read = rows_read(&mut tx).await - start;
+    let read = rows_read(&mut tx, &TABLES).await - start;
     assert!(read < 200, "a move: {read}");
 }
 

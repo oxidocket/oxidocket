@@ -28,6 +28,7 @@ use uuid::Uuid;
 
 use crate::{
     api::body::QueryParams,
+    attachments,
     auth::{
         self, AuthUser,
         authz::{self, ProjectRole},
@@ -50,7 +51,7 @@ const MAX_TOPICS: usize = 100;
 #[into_params(parameter_in = Query)]
 struct StreamParams {
     /// Comma-separated topics: `project:<id>`, `issue:<id>`, `page:<id>`,
-    /// `user:<your id>`, `instance` (instance settings changed: refetch `GET /instance`).
+    /// `attachment:<id>` (its preview: `attachment.preview`), `user:<your id>`, `instance` (instance settings changed: refetch `GET /instance`).
     topics: String,
 }
 
@@ -73,7 +74,9 @@ fn parse_topics(raw: &str) -> ApiResult<Vec<(String, Uuid)>> {
             .then(|| (INSTANCE.to_owned(), Uuid::nil()))
             .or_else(|| {
                 t.split_once(':')
-                    .filter(|(kind, _)| matches!(*kind, "project" | "issue" | "page" | "user"))
+                    .filter(|(kind, _)| {
+                        matches!(*kind, "project" | "issue" | "page" | "attachment" | "user")
+                    })
                     .and_then(|(kind, id)| Some((kind.to_owned(), Uuid::try_parse(id).ok()?)))
             });
         let Some(topic) = parsed else {
@@ -93,7 +96,8 @@ fn parse_topics(raw: &str) -> ApiResult<Vec<(String, Uuid)>> {
 }
 
 /// Can `user` follow this topic? Invisible or unknown resources are 404.
-async fn authorize(db: &PgPool, user: &AuthUser, kind: &str, id: Uuid) -> ApiResult<()> {
+async fn authorize(state: &AppState, user: &AuthUser, kind: &str, id: Uuid) -> ApiResult<()> {
+    let db = &state.db;
     match kind {
         // Public information (`GET /instance`); any signed-in user may follow it.
         INSTANCE => Ok(()),
@@ -109,6 +113,9 @@ async fn authorize(db: &PgPool, user: &AuthUser, kind: &str, id: Uuid) -> ApiRes
                 .await
                 .map(drop)
         }
+        "attachment" => attachments::store::readable(db, &state.config.secret_key, user.id, id)
+            .await
+            .map(drop),
         _ if id == user.id => Ok(()),
         _ => Err(ApiError::not_found("topic")),
     }
@@ -163,31 +170,51 @@ const ACCESS_EVENTS: [&str; 7] = [
     "session.revoked",
 ];
 
+/// Whether `ev` names this field among those that changed.
+fn changed(ev: &Event, field: &str) -> bool {
+    ev.data["fields"]
+        .as_array()
+        .is_some_and(|fields| fields.iter().any(|f| f == field))
+}
+
+/// A text may no longer refer to a file, which ends the access of those who
+/// read the file through it. (Old versions of a page still refer to it.)
+fn may_drop_files(ev: &Event) -> bool {
+    match ev.kind.as_str() {
+        "comment.deleted" | "comment.updated" => true,
+        "issue.updated" => changed(ev, "description"),
+        _ => false,
+    }
+}
+
 /// A page moved to another project, with other members. (Moves in a project
 /// are frequent and change nobody's access.)
 fn left_project(ev: &Event) -> bool {
-    ev.kind == "page.moved"
-        && ev.data["fields"]
-            .as_array()
-            .is_some_and(|fields| fields.iter().any(|f| f == "project"))
+    ev.kind == "page.moved" && changed(ev, "project")
 }
 
-async fn authorize_all(db: &PgPool, user: &AuthUser, topics: &[(String, Uuid)]) -> ApiResult<()> {
+async fn authorize_all(
+    state: &AppState,
+    user: &AuthUser,
+    topics: &[(String, Uuid)],
+) -> ApiResult<()> {
     let active: bool = sqlx::query_scalar("SELECT is_active FROM users WHERE id = $1")
         .bind(user.id)
-        .fetch_optional(db)
+        .fetch_optional(&state.db)
         .await?
         .unwrap_or(false);
     if !active {
         return Err(ApiError::Unauthenticated);
     }
     for (kind, id) in topics {
-        authorize(db, user, kind, *id).await.map_err(|e| match e {
-            ApiError::NotFound(_) => {
-                ApiError::not_found(format!("topic {}", topic_name(kind, *id)))
-            }
-            other => other,
-        })?;
+        authorize(state, user, kind, *id)
+            .await
+            .map_err(|e| match e {
+                ApiError::NotFound(_) => {
+                    ApiError::not_found(format!("topic {}", topic_name(kind, *id)))
+                }
+                other => other,
+            })?;
     }
     Ok(())
 }
@@ -197,7 +224,7 @@ fn sse_event(kind: &str, data: &serde_json::Value) -> SseEvent {
 }
 
 /// The topics of the followed projects, and of the projects that the followed
-/// issues and pages are in.
+/// issues, pages and attachments are in.
 async fn projects_of(db: &PgPool, topics: &[(String, Uuid)]) -> ApiResult<HashSet<String>> {
     let ids_of = |kind: &str| -> Vec<Uuid> {
         let of_kind = topics.iter().filter(|(k, _)| k == kind);
@@ -205,10 +232,12 @@ async fn projects_of(db: &PgPool, topics: &[(String, Uuid)]) -> ApiResult<HashSe
     };
     let found: Vec<Uuid> = sqlx::query_scalar(
         "SELECT project_id FROM issues WHERE id = ANY($1)
-         UNION SELECT project_id FROM pages WHERE id = ANY($2)",
+         UNION SELECT project_id FROM pages WHERE id = ANY($2)
+         UNION SELECT project_id FROM attachments WHERE id = ANY($3)",
     )
     .bind(ids_of("issue"))
     .bind(ids_of("page"))
+    .bind(ids_of("attachment"))
     .fetch_all(db)
     .await?;
     let projects = found.into_iter().chain(ids_of("project"));
@@ -257,8 +286,8 @@ impl Spaces {
 struct Subscription {
     events: Events,
     from: Subscriber,
-    /// `project:<id>` of every followed project and of every followed issue's
-    /// and page's project: their access changes (e.g. going private) re-check at once.
+    /// `project:<id>` of every followed project and of every followed issue's,
+    /// page's and attachment's project: their access changes (e.g. going private) re-check at once.
     /// Followed pages can move to another one: see [`Self::watch`].
     watched_projects: HashSet<String>,
     spaces: Spaces,
@@ -268,7 +297,7 @@ struct Subscription {
     shutdown: Shutdown,
     topics: HashSet<String>,
     parsed: Vec<(String, Uuid)>,
-    db: PgPool,
+    state: AppState,
     user: AuthUser,
     credential: Option<Credential>,
     recheck: tokio::time::Interval,
@@ -279,21 +308,23 @@ impl Subscription {
     /// Could `ev` change what this subscriber may see? (A membership change
     /// of this user anywhere, or an access-relevant change on a followed topic.)
     fn affects_access(&self, ev: &Event) -> bool {
-        if self.spaces.any && ev.kind == crate::admin::settings::UPDATED {
+        let kind = ev.kind.as_str();
+        if self.spaces.any && kind == crate::admin::settings::UPDATED {
             return true;
         }
-        (ACCESS_EVENTS.contains(&ev.kind.as_str()) || left_project(ev))
+        let follows_files = || self.parsed.iter().any(|(kind, _)| kind == "attachment");
+        (ACCESS_EVENTS.contains(&kind) || left_project(ev) || may_drop_files(ev) && follows_files())
             && (self.watched_projects.contains(&ev.topic)
                 || self.topics.contains(&ev.topic)
                 || ev.topic == format!("user:{}", self.user.id)
                 || ev.data["user_id"].as_str() == Some(self.user.id.to_string().as_str()))
     }
 
-    /// Watch the projects that the followed issues and pages are in now. Look
+    /// Watch the projects that the followed issues, pages and files are in now. Look
     /// again after subscribing: a page may have moved on before.
     async fn watch(&mut self) -> ApiResult<()> {
         loop {
-            let now = projects_of(&self.db, &self.parsed).await?;
+            let now = projects_of(&self.state.db, &self.parsed).await?;
             if now == self.watched_projects {
                 return Ok(());
             }
@@ -312,15 +343,15 @@ impl Subscription {
     async fn authorize(&mut self) -> ApiResult<()> {
         self.watch().await?;
         // Before looking at access, so that what ends after that is noticed.
-        self.spaces = Spaces::among(&self.db, self.user.id, &self.watched_projects).await?;
+        self.spaces = Spaces::among(&self.state.db, self.user.id, &self.watched_projects).await?;
         self.access_ends = self.spaces.deadline();
-        authorize_all(&self.db, &self.user, &self.parsed).await
+        authorize_all(&self.state, &self.user, &self.parsed).await
     }
 
     /// Still allowed? Otherwise the `revoked` event that ends the stream.
     async fn still_allowed(&mut self) -> Option<SseEvent> {
         let credential_ok = match &self.credential {
-            Some(c) => c.is_valid(&self.db).await.unwrap_or(false),
+            Some(c) => c.is_valid(&self.state.db).await.unwrap_or(false),
             None => true,
         };
         let result = if credential_ok {
@@ -407,7 +438,7 @@ async fn stream_events(
     let parsed = parse_topics(&params.topics)?;
     // First, as finding out what to watch takes longer for a hidden page than for
     // one that does not exist.
-    authorize_all(&state.db, &user, &parsed).await?;
+    authorize_all(&state, &user, &parsed).await?;
     let topics: HashSet<String> = parsed.iter().map(|(k, id)| topic_name(k, *id)).collect();
     let own = [format!("user:{}", user.id)];
     let mut recheck = tokio::time::interval(RECHECK);
@@ -418,10 +449,10 @@ async fn stream_events(
         shutdown: state.shutdown.clone(),
         watched_projects: HashSet::new(),
         spaces: Spaces::default(),
-        access_ends: Instant::now(),
+        access_ends: Spaces::default().deadline(),
         topics,
         parsed,
-        db: state.db.clone(),
+        state,
         user,
         credential: Credential::from_headers(&headers),
         recheck,
@@ -441,7 +472,20 @@ pub fn router() -> OpenApiRouter<AppState> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_topics;
+    use serde_json::json;
+
+    use super::{Event, may_drop_files, parse_topics};
+
+    #[test]
+    fn only_a_change_of_a_text_can_drop_files() {
+        let event = |kind: &str, fields: &[&str]| {
+            may_drop_files(&Event::new("issue:1", kind, json!({ "fields": fields })))
+        };
+        assert!(event("comment.updated", &[]));
+        assert!(event("issue.updated", &["rank", "description"]));
+        assert!(!event("issue.updated", &["rank", "status"]));
+        assert!(!event("page.updated", &["body"]));
+    }
 
     #[test]
     fn parses_and_validates_topics() {
@@ -450,6 +494,7 @@ mod tests {
         assert_eq!(ok.len(), 2);
         assert!(parse_topics("").is_err());
         assert!(parse_topics("project:nope").is_err());
+        assert!(parse_topics(&format!("attachment:{id}")).is_ok());
         assert!(parse_topics(&format!("board:{id}")).is_err());
         let instance = parse_topics(&format!("instance, project:{id}")).unwrap();
         assert_eq!(instance[0].0, "instance");

@@ -67,7 +67,8 @@ crates/oxidocket/
     email/               outgoing email: email::send, SendGrid and SES clients, SigV4
     invitations.rs       invitations by email: token, send job (admin side: api/admin, accepting: api/auth)
     token_warnings.rs    email before API tokens expire (their maximum lifetime: auth/token_policy.rs)
-    attachments/         files in a project: upload, references, access, cleanup (see Attachments)
+    attachments/         files in a project: upload, references, access, previews, cleanup (see Attachments)
+    converter/           office documents to PDF through Gotenberg: the only place that talks to it
     chunks.rs            sealed 1 MiB chunks of large content (archives, attachments)
     coord/               events (LISTEN/NOTIFY fan-out), jobs (SKIP LOCKED queue), locks
     api/                 one module per feature; api/mod.rs merges their routers
@@ -151,8 +152,8 @@ docs/                    this file, API and admin guides
   5. project rows (by id: `work::lock_project`);
   6. their content: boards and sprints, then tickets, comments and pages;
   7. the files that the content refers to: `attachments` rows (by id), their
-     `attachment_refs`, `attachment_contents` (by id), and `attachment_usage`
-     (by project);
+     `attachment_refs`, `attachment_contents` (by id), their `attachment_previews`
+     (by content), and `attachment_usage` (by project);
   8. `space_names`;
   9. `notification_areas` (by person, project and area);
   10. `notifications` (by id).
@@ -327,7 +328,7 @@ raw text decides, in code too: a reference that is missed loses the file.
   a connection while the client sends or receives. An upload reserves its space
   in the project first, so the quota holds for parallel uploads.
 - The type comes from the first bytes, never from the name or a header. The
-  server never decodes or unpacks a file. Only PNG, JPEG, GIF, WebP and AVIF
+  server unpacks a file only to make its preview (see Previews). Only PNG, JPEG, GIF, WebP and AVIF
   are sent `inline`, and everything has `nosniff` and a `sandbox` policy.
 - File names are personal data: sealed, and never logged or audited. Finding
   and erasing an address does not cover them (see "Known gaps").
@@ -338,10 +339,49 @@ raw text decides, in code too: a reference that is missed loses the file.
   administrators everyone's, without names. Administrators can delete them, but
   not read them.
 
+**Previews** (`attachments::previews`) are always PDF. A PDF is its own preview;
+office documents are converted if there is a converter
+([operations.md](operations.md#office-previews)).
+- `crate::converter` is the seam. Nothing else knows Gotenberg. It takes bytes
+  and gives a PDF or one of six failures. It sends the document under a fixed
+  name, and no name, address or credential. What comes back is untrusted: its
+  size is counted while it arrives, and it must begin like a PDF. The
+  viewer treats it like any other untrusted PDF.
+- **Allow what is known; never look for what is bad.** LibreOffice chooses its
+  importer by the content, so `converter::Document::new` makes a new package from
+  a docx, pptx, odt or odp. It follows the relations from the root through a
+  table of known parts (`ooxml.rs`), or takes a fixed list of members (`odf.rs`),
+  under names and types of its own. XML is parsed and written again (`xml.rs`),
+  so that LibreOffice cannot read it in another way than we did. Only elements
+  in a list may name another part, and only one of the right kind. To support
+  something new, add it to these tables, and a test to `tests/documents.rs`.
+- All other formats cannot be treated so. They are sent as they are, and only if
+  `unsafe_previews_enabled` is on. The detected type decides that
+  (`converter::safety`), before anything is read.
+- This runs in the server itself. So no part or picture is ever held in
+  memory: it goes from the unpacker through the parser into the packer.
+  `zip::Budget` counts what is read, what is written and what has to be kept
+  (`keep`), and the time. Whatever collects something for each element,
+  relation or member must ask it. `tests/converter_memory.rs` measures the peak.
+  The work runs on a blocking thread.
+- A name is looked up once by its namespace. After that only our own prefix is
+  used, also for writing, so a document cannot say one thing to us and another
+  to LibreOffice. `Rules::address` checks each attribute that names something
+  again, as it is written.
+- The rows of `attachment_previews` are the queue, by content: a file and its
+  copies are converted once. `claim` gives out as many as the converter can do,
+  for all pods, and takes the person whose last conversion is longest ago first.
+  A claim has a token and a lease, so a late worker cannot overwrite anything.
+- A document that cannot be converted is a state of its row, not a failed job.
+- The state is asked for with GET, which starts nothing, and conversions with
+  POST. Times are compared by the database, never with the clock of a pod.
+- Previews are derived data: not audited, not in the quota, not in exports.
+
 **Realtime**
 - Server: publish an `Event { topic, kind, data }` with
   `state.events.publish(&mut *tx, &event)`. Topics are `project:<id>`,
-  `issue:<id>`, `page:<id>` and `user:<id>`. Keep `data` small (ids and changed fields);
+  `issue:<id>`, `page:<id>`, `attachment:<id>` (the state of its preview) and
+  `user:<id>`. Keep `data` small (ids and changed fields);
   the UI fetches again what it needs. Issue, comment and page events carry
   `actor_id` (who made the change). Never put the title of a page in one.
 - Someone who gets access to something follows no topic of it yet, so also tell them on

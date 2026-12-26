@@ -204,7 +204,7 @@ async fn providers_arrive_disabled_with_their_risks_named_and_settings_as_a_diff
     .unwrap();
     sqlx::query(
         r#"UPDATE instance_settings SET settings = '{"instance_name": "Acme", "signup": {"mode": "open"},
-               "session_ttl_hours": 2000, "banner": {"message": "Hello **all**", "severity": "info"},
+               "session_ttl_hours": 2000, "unsafe_previews_enabled": true, "banner": {"message": "Hello **all**", "severity": "info"},
                "maintenance": {"enabled": true, "message": "Back soon"}}'"#,
     )
     .execute(a.db())
@@ -249,6 +249,7 @@ async fn providers_arrive_disabled_with_their_risks_named_and_settings_as_a_diff
     for code in [
         "signup_open",
         "long_sessions",
+        "unsafe_previews_on",
         "banner",
         "maintenance_on",
         "replaces_settings",
@@ -313,6 +314,45 @@ async fn providers_arrive_disabled_with_their_risks_named_and_settings_as_a_diff
         .clone();
     assert_eq!(error["field"], "settings.session_ttl_hours", "{error}");
     drop_instance(&pool, b, &db_b).await;
+}
+
+/// Unsafe formats go to the converter only if both switches are on. The dry run
+/// warns exactly if they do after the import and did not before.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn an_import_warns_if_it_starts_previews_of_unsafe_formats(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    let mut files = unpack(&export(&app, &root, "/api/v1/admin/export").await);
+    let mut warned = Vec::new();
+    let switches = [(false, false), (false, true), (true, false), (true, true)];
+    let both = |(office, unsafe_too): (bool, bool)| json!({ "office_previews_enabled": office, "unsafe_previews_enabled": unsafe_too });
+    for before in switches {
+        sqlx::query("UPDATE instance_settings SET settings = settings || $1")
+            .bind(both(before))
+            .execute(app.db())
+            .await
+            .unwrap();
+        for after in switches {
+            let settings = member(&mut files, "instance_settings.ndjson");
+            let mut record: Value = serde_json::from_slice(settings).unwrap();
+            let changed = both(after);
+            for (key, on) in changed.as_object().unwrap() {
+                record["settings"][key] = on.clone();
+            }
+            *settings = format!("{record}\n").into_bytes();
+            rehash(&mut files);
+            let plan = upload(&app, &root, "/api/v1/admin/import", repack(&files)).await;
+            plan.assert_status(201);
+            if codes(&plan.json, "warnings").contains(&"unsafe_previews_on".to_owned()) {
+                warned.push((before, after));
+            }
+        }
+    }
+    let on = (true, true);
+    assert_eq!(
+        warned,
+        switches[..3].iter().map(|b| (*b, on)).collect::<Vec<_>>()
+    );
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]

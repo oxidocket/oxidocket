@@ -55,6 +55,8 @@ fn setting(key: &str) -> &str {
         "personal_spaces_enabled" => "personal spaces",
         "max_attachment_mib" => "largest attachment",
         "max_project_attachments_mib" => "attachment space per project",
+        "office_previews_enabled" => "office previews",
+        "unsafe_previews_enabled" => "previews of spreadsheets and old formats",
         "maintenance" => "maintenance mode",
         other => other,
     }

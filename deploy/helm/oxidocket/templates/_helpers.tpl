@@ -83,6 +83,19 @@ app.kubernetes.io/part-of: oxidocket
 {{- printf "%s-redis" (include "oxidocket.fullname" .) | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
 
+{{- define "oxidocket.converterName" -}}
+{{- printf "%s-converter" (include "oxidocket.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
+{{/* Where the converter is, or "". */}}
+{{- define "oxidocket.converterUrl" -}}
+{{- if .Values.converter.enabled -}}
+{{- printf "http://%s:3000" (include "oxidocket.converterName" .) -}}
+{{- else -}}
+{{- .Values.converter.url -}}
+{{- end -}}
+{{- end -}}
+
 {{/* A value previously stored in the live Secret, or "" (always "" under
      `helm template`). Usage: include "oxidocket.storedValue" (list $ "secret-name" "key") */}}
 {{- define "oxidocket.storedValue" -}}

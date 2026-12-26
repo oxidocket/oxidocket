@@ -40,6 +40,7 @@ Open <http://localhost:8080> and sign on as **admin** with the password
 | Set the first admin password| `OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD='…' podman compose … up -d` (first start only) |
 | Create another administrator| `printf '%s' "$PW" \| podman compose -f deploy/compose.yaml exec -T oxidocket oxidocket create-admin <name>` |
 | Add Redis                   | `OXIDOCKET_REDIS_URL=redis://redis:6379 podman compose -f deploy/compose.yaml --profile redis up -d` |
+| Show office documents       | Read [Office previews](operations.md#office-previews), then `OXIDOCKET_CONVERTER_URL=http://converter:3000 podman compose -f deploy/compose.yaml --profile converter up -d` |
 | See logs                    | `podman compose -f deploy/compose.yaml logs -f oxidocket`               |
 | Stop / delete everything    | `podman compose -f deploy/compose.yaml down` (add `-v` to delete the data) |
 | Run a published image       | `OXIDOCKET_IMAGE=ghcr.io/oxidocket/oxidocket:0.1.0 podman compose -f deploy/compose.yaml up -d` |
@@ -119,7 +120,9 @@ report outdated digests without changing files. Review the result and let CI reb
 update the Containerfile. Its `FROM` lines read the image from `ARG`s, and
 Dependabot cannot update those. Dependabot covers only `compose.yaml` and the GitHub
 Actions. Do not adopt a digest younger than 7 days: the dependency age gate
-refuses it.
+refuses it. The age comes from the SBOM that the build attaches. Gotenberg
+attaches none, so for that image the gate takes the date in its configuration,
+which is only the publisher's word.
 
 **Building from source (developers)**: outside the container you need the
 same libraries; see [Development](../README.md#development). CI installs the
@@ -233,6 +236,10 @@ kubectl -n oxidocket port-forward svc/oxidocket 8080:80
    helm upgrade --install oxidocket deploy/helm/oxidocket -n oxidocket -f oxidocket-values.yaml --wait
    ```
 
+   Upgrade the same way, with your values file. Do not use `--reuse-values`: it
+   leaves out the defaults of new settings (such as `converter`), and the chart
+   then fails. `--reset-then-reuse-values` works.
+
 `deploy/helm/oxidocket/ci/*.yaml` contains complete example values files for
 production, evaluation and an external database with a chart-managed Secret.
 
@@ -251,6 +258,7 @@ production, evaluation and an external database with a chart-managed Secret.
 | ServiceAccount | Has no API access and no mounted token. |
 | ServiceMonitor | Optional, for prometheus-operator. |
 | PostgreSQL / Redis | Optional and evaluation-only. Each is a single pod and is locked down by a NetworkPolicy. |
+| Converter | Optional (`converter.enabled`), for [office previews](operations.md#office-previews). Only the server can reach it, and it can reach nothing. Needs `networkPolicy.enabled` and a network plugin that enforces policies. With `converter.url` instead, the chart runs none. |
 
 **Migrations mode.** `migrations.mode=job` is the default. Use
 `migrations.mode=app` to make every pod migrate on start instead. Concurrent

@@ -209,6 +209,7 @@ impl<'a> Cursor<'a> {
                 '\t' => 4 - col % 4,
                 _ => break,
             };
+            looked(1);
             cols += w;
             col += w;
         }
@@ -271,6 +272,7 @@ enum Container {
 /// Continue `container` on this line: `> ` for a quote, the item's indent
 /// (or a blank line) for a list item.
 fn continues(c: &mut Cursor<'_>, container: Container) -> bool {
+    looked(1);
     match container {
         Container::Quote => {
             let ind = c.indent();
@@ -787,7 +789,28 @@ pub(crate) fn inline<'a>(prose: Prose<'a>, mut each: impl FnMut(Piece<'a>)) {
 
 /// The length of the run of backticks at `i`.
 fn run_at(bytes: &[u8], i: usize) -> usize {
-    bytes[i..].iter().take_while(|b| **b == b'`').count()
+    looked(bytes[i..].iter().take_while(|b| **b == b'`').count())
+}
+
+/// Reading must stay linear in the length of the text. Whatever looks further
+/// than the place it is at says how far, for the tests (`steps`).
+pub(crate) fn looked(far: usize) -> usize {
+    #[cfg(test)]
+    STEPS.set(STEPS.get() + far);
+    far
+}
+
+#[cfg(test)]
+thread_local! {
+    static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How far `read` looks ahead, all together.
+#[cfg(test)]
+pub(crate) fn steps(read: impl FnOnce()) -> usize {
+    STEPS.set(0);
+    read();
+    STEPS.get()
 }
 
 /// What the text of a block has further on, found in one pass each.
@@ -861,7 +884,9 @@ impl<'a> Ahead<'a> {
         let mut at = self.skip_space(i + 1);
         if self.bytes.get(at) == Some(&b'<') {
             let inner = &self.bytes[at + 1..];
-            let end = inner.iter().position(|b| b"<>\n".contains(b))?;
+            let end = inner.iter().position(|b| b"<>\n".contains(b));
+            looked(end.unwrap_or(inner.len()));
+            let end = end?;
             at += 1 + end + 1;
             if inner[end] != b'>' {
                 return None;
@@ -893,7 +918,7 @@ impl<'a> Ahead<'a> {
             if close == b')' && self.bytes[end] == b'(' {
                 return None;
             }
-            end += 1 + usize::from(self.bytes[end] == b'\\');
+            end += looked(1 + usize::from(self.bytes[end] == b'\\'));
         }
         let end = self.skip_space(end + 1);
         (self.bytes.get(end) == Some(&b')')).then_some(end + 1)
@@ -901,13 +926,15 @@ impl<'a> Ahead<'a> {
 
     fn skip_space(&self, i: usize) -> usize {
         let rest = self.bytes.get(i..).unwrap_or_default();
-        i + rest.iter().take_while(|b| b.is_ascii_whitespace()).count()
+        i + looked(rest.iter().take_while(|b| b.is_ascii_whitespace()).count())
     }
 }
 
 /// `<scheme:…>` or `<user@host>`: its length.
 fn autolink(s: &str) -> Option<usize> {
-    let end = 1 + s[1..].find(|c: char| c.is_whitespace() || matches!(c, '<' | '>'))?;
+    let end = s[1..].find(|c: char| c.is_whitespace() || matches!(c, '<' | '>'));
+    looked(end.unwrap_or(s.len()));
+    let end = 1 + end?;
     let inner = &s[1..end];
     if inner.is_empty() || !s[end..].starts_with('>') {
         return None;
@@ -937,6 +964,7 @@ fn bare_url(s: &str) -> Option<usize> {
         .char_indices()
         .find(|(at, c)| c.is_whitespace() || matches!(c, '<' | '[') || s[*at..].starts_with("]("))
         .map_or(s.len(), |(at, _)| at);
+    looked(end);
     let mut url = &s[..end];
     let count = |c| url.matches(c).count();
     let mut extra = count(')').saturating_sub(count('('));
@@ -964,7 +992,9 @@ fn reference_definition(s: &str) -> Option<(usize, usize)> {
         let found = !escaped && b"[]".contains(&b);
         escaped = b == b'\\' && !escaped;
         found
-    })?;
+    });
+    looked(close.unwrap_or(body.len()));
+    let close = close?;
     if !body[close..].starts_with("]:") || body[..close].trim().is_empty() {
         return None;
     }

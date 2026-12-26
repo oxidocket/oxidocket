@@ -151,6 +151,7 @@ fn file_block(line: &str) -> Option<Uuid> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::portability::text::steps;
 
     /// The vectors the UI tests too (ui/src/lib/layoutBlocks.test.js).
     #[test]
@@ -221,6 +222,11 @@ mod tests {
     }
 
     #[test]
+    fn a_link_can_go_nowhere() {
+        assert_eq!(refs("[a](<> \"OXI-1\")"), Refs::default());
+    }
+
+    #[test]
     fn a_blank_line_ends_a_link() {
         assert_eq!(refs("[a\n\nb](/p/k7m2qx9a)"), Refs::default());
         assert_eq!(refs("[a [b] c](/p/k7m2qx9a)").pages.len(), 1);
@@ -231,14 +237,12 @@ mod tests {
     /// Every look ahead must be shared: a page can have 200,000 characters,
     /// and this runs on every save.
     #[test]
-    fn time_grows_with_the_length_and_not_faster() {
-        let best = |text: &str| {
-            let run = || {
-                let start = std::time::Instant::now();
-                refs(text);
-                start.elapsed()
-            };
-            (0..3).map(|_| run()).min().unwrap().as_secs_f64()
+    fn work_grows_with_the_length_and_not_faster() {
+        // Eight times the text: 8 times as far to look, or 64 if it is quadratic.
+        let linear = |name: &str, short: &str, long: &str| {
+            let [few, many] = [short, long].map(|text| steps(|| drop(refs(text))));
+            assert!(many <= few * 9 + 1000, "{name:?}: {few}, then {many}");
+            assert!(many <= long.len() * 70, "{name:?}: {many} steps");
         };
         for unit in [
             "](",
@@ -272,18 +276,13 @@ mod tests {
             "::file[",
         ] {
             let text = |n: usize| unit.repeat(n / unit.len());
-            // Eight times the text: 8 times the work, or 64 if it is quadratic.
-            let (short, long) = (best(&text(20_000)), best(&text(160_000)));
-            assert!(
-                long / short.max(0.0002) < 30.0,
-                "{unit:?}: {short} s, then {long} s"
-            );
+            linear(unit, &text(20_000), &text(160_000));
         }
         // Runs of backticks that all differ, and blank lines in deep lists.
         let runs = |n: usize| (1..n).map(|i| "`".repeat(i) + "a").collect::<String>();
-        assert!(best(&runs(560)) / best(&runs(198)).max(0.0002) < 30.0);
-        let deep = |n: usize| "- ".repeat(n) + &"\n".repeat(n);
-        assert!(best(&deep(80_000)) / best(&deep(10_000)).max(0.0002) < 30.0);
+        linear("runs", &runs(198), &runs(560));
+        let deep = |n: usize| "- ".repeat(n) + "a" + &"\n".repeat(n);
+        linear("deep", &deep(1_000), &deep(8_000));
     }
 
     #[test]

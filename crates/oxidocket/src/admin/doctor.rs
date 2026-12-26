@@ -76,6 +76,16 @@ pub enum Bootstrap {
     Changed,
 }
 
+/// The converter for previews of office documents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConverterState {
+    NotConfigured,
+    /// `office_previews_enabled` is off.
+    SwitchedOff,
+    Unreachable,
+    Ready,
+}
+
 /// Everything the checks look at.
 #[derive(Debug, Clone)]
 #[allow(clippy::struct_excessive_bools)] // independent facts, not a state
@@ -107,6 +117,9 @@ pub struct Facts {
     /// Stored settings that could not be used (`key: reason`).
     pub settings_problems: Vec<String>,
     pub email: EmailState,
+    pub converter: ConverterState,
+    /// `unsafe_previews_enabled`.
+    pub unsafe_previews: bool,
 }
 
 /// Queue waits above these are suspicious / alarming.
@@ -137,6 +150,7 @@ const ADMIN_DOCS: &str = "operations.md#administration";
 const JOBS_DOCS: &str = "operations.md#metrics";
 const UPGRADE_DOCS: &str = "operations.md#upgrading";
 const EMAIL_DOCS: &str = "operations.md#outgoing-email";
+const PREVIEW_DOCS: &str = "operations.md#office-previews";
 const LOCKOUT_DOCS: &str = "operations.md#locked-out-accounts";
 const FIRST_ADMIN_DOCS: &str = "operations.md#the-first-administrator";
 
@@ -473,6 +487,43 @@ fn signup(f: &Facts) -> Check {
     }
 }
 
+/// The converter is optional too.
+fn converter(f: &Facts) -> Check {
+    let (status, title, hint) = match f.converter {
+        ConverterState::NotConfigured => (
+            Status::Ok,
+            "Office previews not set up",
+            "Office documents can be downloaded, but not looked at here. To show them, run the converter and set OXIDOCKET_CONVERTER_URL.",
+        ),
+        ConverterState::SwitchedOff => (
+            Status::Ok,
+            "Office previews turned off",
+            "A converter is configured, but office previews are turned off in the settings.",
+        ),
+        ConverterState::Unreachable => (
+            Status::Warn,
+            "The document converter does not answer",
+            "OXIDOCKET_CONVERTER_URL is set, but its /health does not answer with 200, so office documents have no previews. Check that the converter runs and that the network policy lets this pod reach it.",
+        ),
+        ConverterState::Ready if f.unsafe_previews => (
+            Status::Warn,
+            "Office previews work, unsafe formats included",
+            "Spreadsheets and old formats (.xls, .doc, .ppt, .rtf) go to LibreOffice as they are. It had a hole without a fix when this release was made: a crafted spreadsheet can run code in the converter (GHSA-84jm-m229-j23p). Turn them off unless you trust everyone who can attach files, or run a converter that is fixed.",
+        ),
+        ConverterState::Ready => (
+            Status::Ok,
+            "Office previews work",
+            "The document converter answers. Spreadsheets and old formats are off. LibreOffice still reads the text documents and presentations of everyone who can attach files, cleaned by OxiDocket first, so keep the converter without a way out.",
+        ),
+    };
+    let check = check("converter", status, title, hint, PREVIEW_DOCS);
+    if status == Status::Warn && f.converter == ConverterState::Ready {
+        check.action("Open settings", "/admin/settings#attachments")
+    } else {
+        check
+    }
+}
+
 /// Email is optional, so leaving it out is not a problem.
 fn email(f: &Facts) -> Check {
     let (status, title, hint) = match f.email {
@@ -517,6 +568,7 @@ pub fn checks(f: &Facts) -> Vec<Check> {
         maintenance(f),
         signup(f),
         email(f),
+        converter(f),
     ]
 }
 
@@ -552,6 +604,8 @@ mod tests {
             signup_open_to_anyone: false,
             settings_problems: vec![],
             email: EmailState::Ready,
+            converter: ConverterState::Ready,
+            unsafe_previews: false,
         }
     }
 
@@ -602,6 +656,7 @@ mod tests {
             ("maintenance_mode", "Maintenance mode off"),
             ("signup_policy", "Sign-up restricted"),
             ("email", "Email set up"),
+            ("converter", "Office previews work"),
         ] {
             assert_eq!(seen(&f, id), ok(title), "{id}");
         }
@@ -774,6 +829,36 @@ mod tests {
             bad(Warn, "Anyone can sign up", Some("/admin/settings#signup"))
         );
 
+        for (state, status, title) in [
+            (
+                ConverterState::NotConfigured,
+                Status::Ok,
+                "Office previews not set up",
+            ),
+            (
+                ConverterState::SwitchedOff,
+                Status::Ok,
+                "Office previews turned off",
+            ),
+            (
+                ConverterState::Unreachable,
+                Warn,
+                "The document converter does not answer",
+            ),
+        ] {
+            f.converter = state;
+            assert_eq!(seen(&f, "converter"), bad(status, title, None));
+        }
+        f.converter = ConverterState::Ready;
+        f.unsafe_previews = true;
+        assert_eq!(
+            seen(&f, "converter"),
+            bad(
+                Warn,
+                "Office previews work, unsafe formats included",
+                Some("/admin/settings#attachments")
+            )
+        );
         f.email = EmailState::NotConfigured;
         assert_eq!(seen(&f, "email"), ok("Email not set up"));
         f.email = EmailState::Disabled;

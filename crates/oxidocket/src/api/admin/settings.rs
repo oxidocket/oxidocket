@@ -173,6 +173,10 @@ pub struct SettingsPatch {
     max_attachment_mib: Option<u32>,
     /// 1 to 1048576.
     max_project_attachments_mib: Option<u32>,
+    /// Needs a converter (`OXIDOCKET_CONVERTER_URL`).
+    office_previews_enabled: Option<bool>,
+    /// Read "Office previews" in `docs/operations.md` first.
+    unsafe_previews_enabled: Option<bool>,
     /// What happens to the API tokens over the maximum lifetime. Required when
     /// the maximum gets shorter (or is set for the first time). Without a new
     /// maximum it applies the one in force, e.g. after an earlier `keep`. Not

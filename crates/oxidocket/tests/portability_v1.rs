@@ -14,6 +14,16 @@ use portability_support::{apply_import, archive_fixture, export, unpack, upload}
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
+/// `new` has the values of `old`, and maybe more fields, also inside objects.
+fn has(new: &Value, old: &Value) -> bool {
+    match (new.as_object(), old.as_object()) {
+        (Some(new), Some(old)) => old
+            .iter()
+            .all(|(field, value)| new.get(field).is_some_and(|n| has(n, value))),
+        _ => new == old,
+    }
+}
+
 /// Every record of the first archive is in the second, with the same values;
 /// a later format can only have more fields.
 fn assert_contains(old: &[u8], new: &[u8]) {
@@ -28,9 +38,7 @@ fn assert_contains(old: &[u8], new: &[u8]) {
     for (name, data) in unpack(old).into_iter().skip(1) {
         let there = lines(&new.iter().find(|(n, _)| *n == name).unwrap().1);
         for record in lines(&data) {
-            let kept = there.iter().any(|t| {
-                (record.as_object().unwrap().iter()).all(|(field, value)| &t[field] == value)
-            });
+            let kept = there.iter().any(|t| has(t, &record));
             assert!(kept, "{name}: {record}");
         }
     }

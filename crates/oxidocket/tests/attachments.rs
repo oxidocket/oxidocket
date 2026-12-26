@@ -1204,7 +1204,7 @@ async fn unused_files_are_deleted_after_thirty_days(pool: PgPool) {
             .fetch_one(app.db())
             .await
             .unwrap();
-    assert_eq!(result, json!({ "deleted": 1 }));
+    assert_eq!(result, json!({ "deleted": 1, "previews": 0 }));
     for (file, expected) in [(&old, 404), (&young, 200), (&used, 200), (&lost, 200)] {
         assert_eq!(status(&app, &t.member, file).await, expected);
     }

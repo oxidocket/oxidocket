@@ -25,7 +25,7 @@ import { id, load, publicUser, resetDb, save, userRef } from './db.js';
 
 const SCENARIO_KEY = 'oxidocket.mock.scenario';
 
-/** The open event streams. Only changes of the settings, of tokens and of pages are published. */
+/** The open event streams. Only changes of the settings, of tokens, of pages and of previews are published. */
 const streams = new Set();
 const sse = (event, data) => new TextEncoder().encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
 const publish = (topic, kind, data) => {
@@ -316,6 +316,23 @@ const routes = [
       return new Response(contents.get(file.id), { headers: { 'content-type': file.media_type, etag: `"${file.sha256}"` } });
     },
   },
+  { method: 'GET', path: '/attachments/{id}/preview', tag: 'attachments', op: 'getAttachmentPreview', summary: 'The preview of an attachment: whether there is a PDF to show, and where.', response: 'Preview', handler: ({ db, params }) => preview(db, findAttachment(db, params.id)) },
+  {
+    method: 'POST', path: '/attachments/{id}/preview', tag: 'attachments', op: 'requestAttachmentPreview', summary: 'Ask for the preview of an office document. The mock pretends to convert it.', response: 'Preview',
+    handler: ({ db, params }) => {
+      const file = findAttachment(db, params.id);
+      if (preview(db, file).state === 'available') convert(file, ['waiting', 'converting', 'ready']);
+      return preview(db, file);
+    },
+  },
+  {
+    method: 'GET', path: '/attachments/{id}/preview/content', tag: 'attachments', op: 'getAttachmentPreviewContent', summary: 'The PDF of a converted preview.',
+    handler: ({ db, params }) => {
+      const file = findAttachment(db, params.id);
+      if (preview(db, file).state !== 'ready' || file.media_type === PDF) throw new Problem(404, 'Not Found', 'There is no converted preview of this file.', undefined, { type: 'preview_not_ready' });
+      return new Response(PREVIEW, { headers: { 'content-type': PDF, etag: '"preview"' } });
+    },
+  },
   {
     method: 'DELETE', path: '/attachments/{id}', tag: 'attachments', op: 'deleteAttachment', summary: 'Delete an attachment.', status: 204, query: ['unused_only'],
     handler: ({ db, params }) => {
@@ -355,6 +372,9 @@ const routes = [
       if (action?.action === 'grace' && !(action.days >= 1 && action.days <= 365)) throw invalid({ 'existing_tokens.days': ['must be between 1 and 365'] });
       for (const [key, most] of [['max_attachment_mib', 1024], ['max_project_attachments_mib', 1024 * 1024]]) {
         if (key in patch && !(Number.isInteger(patch[key]) && patch[key] >= 1 && patch[key] <= most)) throw invalid({ [key]: [`must be between 1 and ${most}`] });
+      }
+      for (const key of ['office_previews_enabled', 'unsafe_previews_enabled']) {
+        if (key in patch && typeof patch[key] !== 'boolean') throw invalid({ [key]: ['must be true or false'] });
       }
       const { max_attachment_mib: file, max_project_attachments_mib: space } = { ...settings, ...patch };
       if (file > space) throw invalid('max_attachment_mib' in patch ? { max_attachment_mib: [`must not be more than the space per project (${space})`] } : { max_project_attachments_mib: [`must be at least the size of the largest file (${file})`] });
@@ -478,6 +498,42 @@ function findAttachment(db, key) {
   if (!file) throw notFound();
   return file;
 }
+const PDF = 'application/pdf';
+const OFFICE = { 'word/': 'wordprocessingml.document', 'xl/': 'spreadsheetml.sheet', 'ppt/': 'presentationml.presentation' };
+/** What the pretended converter makes of every document: one page. */
+const PREVIEW = (() => {
+  const text = 'BT /F 24 Tf 72 720 Td (Preview of a document) Tj ET';
+  const objects = [
+    '<</Type/Catalog/Pages 2 0 R>>', '<</Type/Pages/Kids[3 0 R]/Count 1>>',
+    '<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/Contents 4 0 R/Resources<</Font<</F 5 0 R>>>>>>',
+    `<</Length ${text.length}>>stream\n${text}\nendstream`, '<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>',
+  ];
+  let out = '%PDF-1.7\n';
+  const starts = objects.map((object, i) => {
+    const at = out.length;
+    out += `${i + 1} 0 obj${object}endobj\n`;
+    return at;
+  });
+  const list = starts.map((at) => `${String(at).padStart(10, '0')} 00000 n \n`).join('');
+  return new TextEncoder().encode(`${out}xref\n0 6\n0000000000 65535 f \n${list}trailer<</Size 6/Root 1 0 R>>\nstartxref\n${out.length}\n%%EOF\n`);
+})();
+/** The state of each conversion, by file, until the page is reloaded. */
+const conversions = new Map();
+function convert(file, [state, ...later]) {
+  conversions.set(file.id, state);
+  publish(`attachment:${file.id}`, 'attachment.preview', { attachment_id: file.id, state, reason: null });
+  if (later.length) setTimeout(() => convert(file, later), 600);
+}
+function preview(db, file) {
+  const plain = (state) => ({ state, reason: null, content_url: null, size_bytes: null, truncated: false, incomplete: false, retry_at: null });
+  if (file.media_type === PDF) return { ...plain('ready'), content_url: file.content_url, size_bytes: file.size_bytes };
+  const unsafe = /spreadsheet|ole-storage|rtf/.test(file.media_type);
+  if (!unsafe && !file.media_type.includes('openxmlformats')) return plain('none');
+  const { office_previews_enabled: on, unsafe_previews_enabled: all } = db.settings;
+  if (!on || (unsafe && !all)) return plain('no_converter');
+  const state = conversions.get(file.id) ?? 'available';
+  return state === 'ready' ? { ...plain(state), content_url: `${BASE}/attachments/${file.id}/preview/content`, size_bytes: PREVIEW.length } : plain(state);
+}
 function attachmentUsage(db, project) {
   const files = db.attachments.filter((a) => a.project_id === project.id);
   return { files: files.length, bytes: files.reduce((sum, a) => sum + a.size_bytes, 0), max_bytes: db.settings.max_project_attachments_mib * 2 ** 20, max_file_bytes: db.settings.max_attachment_mib * 2 ** 20 };
@@ -489,7 +545,14 @@ function mediaType(bytes) {
   if (head.startsWith('\xFF\xD8\xFF')) return 'image/jpeg';
   if (head.startsWith('GIF8')) return 'image/gif';
   if (/^RIFF.{4}WEBP/s.test(head)) return 'image/webp';
-  if (head.startsWith('%PDF-')) return 'application/pdf';
+  if (head.startsWith('%PDF-')) return PDF;
+  if (head.startsWith('{\\rtf')) return 'application/rtf';
+  if (head.startsWith('\xd0\xcf\x11\xe0')) return 'application/x-ole-storage';
+  if (head.startsWith('PK\x03\x04')) {
+    const text = new TextDecoder('latin1').decode(bytes.slice(0, 2 ** 20));
+    const dir = Object.keys(OFFICE).find((d) => text.includes(d));
+    return dir ? `application/vnd.openxmlformats-officedocument.${OFFICE[dir]}` : 'application/zip';
+  }
   return bytes.includes(0) ? 'application/octet-stream' : 'text/plain';
 }
 
