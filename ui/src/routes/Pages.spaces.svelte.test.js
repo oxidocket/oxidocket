@@ -134,11 +134,16 @@ it('asks now and then, not all the time, when it should be over but is not', asy
 it('counts the hour by the clock of the server', async () => {
   const server = Date.now() - 45 * 60_000;
   noteServerTime(new Date(server).toUTCString(), Date.now());
+  vi.useFakeTimers({ shouldAdvanceTime: true });
   try {
     Object.assign(space, { owner: grace, name: 'grace', my_role: 'viewer', access_expires_at: new Date(server + 30 * 60_000 + 5000).toISOString() });
     open('grace');
     await shows('30 minutes left');
+    // And goes on counting by it.
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    expect(text()).toContain('25 minutes left');
   } finally {
+    vi.useRealTimers();
     noteServerTime(new Date().toUTCString(), Date.now());
   }
 });
