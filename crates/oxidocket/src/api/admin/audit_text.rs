@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use super::jobs::kind_label;
 use crate::{
-    audit::{VIA_FIELD, VIA_MASTER_KEY},
+    audit::{IN_SPACES, VIA_FIELD, VIA_MASTER_KEY},
     users::UserRef,
 };
 
@@ -353,11 +353,11 @@ fn about_instance(c: &Context<'_>) -> Option<String> {
         "job.retry" => format!("retried {job}"),
         "pi.find" => "looked up an email address".into(),
         "pi.erase" => {
-            let n = |k: &str| c.data.get(k).and_then(Value::as_u64).unwrap_or(0);
+            let n = |data: &Value, k: &str| data[k].as_u64().unwrap_or(0);
             format!(
                 "erased an email address ({} stored value(s) in free text, {} invitation(s))",
-                n("erased"),
-                n("invitations")
+                n(c.data, "erased") + n(&c.data[IN_SPACES], "erased"),
+                n(c.data, "invitations")
             )
         }
         "job.cancel" => format!("cancelled {job}"),

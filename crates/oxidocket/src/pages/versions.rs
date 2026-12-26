@@ -6,7 +6,7 @@
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
-use sqlx::PgConnection;
+use sqlx::{PgConnection, PgPool};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -15,6 +15,8 @@ use super::{
     store::{self, Edited, PagePatch, TextFrom},
 };
 use crate::{
+    attachments::listed::HasText,
+    auth::Viewer,
     crypto::SecretKey,
     error::{ApiError, ApiResult},
     pi::{self, Owner},
@@ -37,6 +39,12 @@ pub struct PageVersion {
     pub info: PageVersionInfo,
     /// Markdown, stored raw: clients must render it sanitized.
     pub body: String,
+}
+
+impl HasText for PageVersion {
+    fn text(&self) -> &str {
+        &self.body
+    }
 }
 
 #[derive(sqlx::FromRow)]
@@ -123,6 +131,18 @@ pub async fn list(
     Ok(versions.into_iter().map(|v| v.info).collect())
 }
 
+/// Bytes of the text of a version.
+pub async fn length(db: &PgPool, page_id: Uuid, version: i32) -> sqlx::Result<i32> {
+    let length = sqlx::query_scalar(
+        "SELECT octet_length(body) FROM page_versions WHERE page_id = $1 AND version = $2",
+    )
+    .bind(page_id)
+    .bind(version)
+    .fetch_optional(db)
+    .await?;
+    Ok(length.unwrap_or_default())
+}
+
 pub async fn get(
     conn: &mut PgConnection,
     secret: &SecretKey,
@@ -144,7 +164,7 @@ pub async fn get(
 /// is lost, whatever was written since. The writer holds the project's lock.
 pub async fn restore(
     w: &mut Writer<'_>,
-    user: Uuid,
+    viewer: Viewer,
     page_id: Uuid,
     version: i32,
 ) -> ApiResult<store::Page> {
@@ -158,7 +178,7 @@ pub async fn restore(
         body: Some(old.body),
         slug: None,
     };
-    match store::update(w, user, page_id, patch, TextFrom::Version).await? {
+    match store::update(w, viewer, page_id, patch, TextFrom::Version).await? {
         Edited::Saved(page) | Edited::Stale(page) => Ok(page),
     }
 }

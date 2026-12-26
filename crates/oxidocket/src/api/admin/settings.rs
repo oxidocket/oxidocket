@@ -19,7 +19,7 @@ use crate::{
         self, Banner, EffectiveSignup, Errors, Lock, Maintenance, Settings, Source, Stored, Theme,
         Visibility,
     },
-    api::body::QueryParams,
+    api::body::{JsonBody, QueryParams},
     audit,
     auth::{
         AdminUser,
@@ -240,7 +240,7 @@ async fn update_settings(
     State(state): State<AppState>,
     admin: AdminUser,
     headers: HeaderMap,
-    Json(mut patch): Json<Map<String, Value>>,
+    JsonBody(mut patch): JsonBody<Map<String, Value>>,
 ) -> ApiResult<Response> {
     let expected = expected_version(&headers, &mut patch)?;
     let existing = existing_tokens(&mut patch);

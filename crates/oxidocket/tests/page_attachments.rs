@@ -1136,7 +1136,7 @@ async fn a_moved_page_keeps_its_files_links_and_words(pool: PgPool) {
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn a_personal_space_has_files(pool: PgPool) {
     let app = TestApp::new(pool);
-    let root = app.admin("root").await;
+    let root = app.in_person(&app.admin("root").await).await;
     let (ada, ben, eve) = (
         app.user("ada").await,
         app.user("ben").await,

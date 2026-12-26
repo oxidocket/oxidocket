@@ -270,7 +270,7 @@ async fn refer_to_mentioned(
     let readable: Vec<Uuid> = sqlx::query_scalar(concat!(
         "SELECT a.id FROM attachments a
           WHERE a.project_id = $2 AND a.state = 'ready' AND a.id = ANY($1) AND ",
-        live_ref!("$3")
+        live_ref!("$3", "'in_person'")
     ))
     .bind(named)
     .bind(target)

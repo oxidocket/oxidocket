@@ -3,9 +3,11 @@
 //! MCP grants: what an API key may do on the `/mcp` endpoint.
 //!
 //! A grant is stored on the key (`api_tokens.mcp_grants`) and is independent
-//! of the REST scopes: grants imply nothing on REST, scopes imply nothing on
-//! MCP. A grant is only ever *half* of the permission: the key's owner must
-//! also hold the right in the project, every time (see `crate::mcp`).
+//! of the REST scopes: grants open nothing on REST, scopes open nothing on
+//! MCP. [`Grant::SpacesInclude`] opens nothing by itself: it is how far the whole
+//! key reaches, on both (see `super::Reach`). A grant is only ever *half* of the
+//! permission: the key's owner must also hold the right in the project, every
+//! time (see `crate::mcp`).
 //!
 //! MCP tools reach the data through the ordinary REST handlers, dispatched
 //! in-process, so there is one authorization path. Such a request carries an
@@ -49,16 +51,41 @@ pub enum Grant {
     /// Find users by name or email (fragments of an email: administrators only).
     #[serde(rename = "users.find")]
     UsersFind,
+    /// Search pages.
+    #[serde(rename = "pages.search")]
+    PagesSearch,
+    /// List and read pages.
+    #[serde(rename = "pages.read")]
+    PagesRead,
+    /// Create pages.
+    #[serde(rename = "pages.create")]
+    PagesCreate,
+    /// Edit pages and move them within their project.
+    #[serde(rename = "pages.update")]
+    PagesUpdate,
+    /// Move pages to the trash.
+    #[serde(rename = "pages.delete")]
+    PagesDelete,
+    /// No tool of its own: all that the key may do, on REST as well, also covers
+    /// personal spaces. Without it, a key does not learn that they exist.
+    #[serde(rename = "spaces.include")]
+    SpacesInclude,
 }
 
 impl Grant {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 12] = [
         Self::IssuesSearch,
         Self::IssuesRead,
         Self::IssuesCreate,
         Self::IssuesUpdate,
         Self::IssuesDelete,
         Self::UsersFind,
+        Self::PagesSearch,
+        Self::PagesRead,
+        Self::PagesCreate,
+        Self::PagesUpdate,
+        Self::PagesDelete,
+        Self::SpacesInclude,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -69,7 +96,31 @@ impl Grant {
             Self::IssuesUpdate => "issues.update",
             Self::IssuesDelete => "issues.delete",
             Self::UsersFind => "users.find",
+            Self::PagesSearch => "pages.search",
+            Self::PagesRead => "pages.read",
+            Self::PagesCreate => "pages.create",
+            Self::PagesUpdate => "pages.update",
+            Self::PagesDelete => "pages.delete",
+            Self::SpacesInclude => "spaces.include",
         }
+    }
+
+    /// Opens a tool for pages, which [`Self::SpacesInclude`] can widen.
+    pub const fn is_for_pages(self) -> bool {
+        matches!(
+            self,
+            Self::PagesSearch
+                | Self::PagesRead
+                | Self::PagesCreate
+                | Self::PagesUpdate
+                | Self::PagesDelete
+        )
+    }
+
+    /// Works only along with [`Self::PagesRead`]: what a change returns shows the
+    /// page, and nobody should delete what they cannot read.
+    pub const fn needs_reading(self) -> bool {
+        matches!(self, Self::PagesUpdate | Self::PagesDelete)
     }
 
     pub fn parse(s: &str) -> Option<Self> {
@@ -85,7 +136,10 @@ pub struct Route {
     pub grants: &'static [Grant],
 }
 
-use Grant::{IssuesCreate, IssuesDelete, IssuesRead, IssuesSearch, IssuesUpdate};
+use Grant::{
+    IssuesCreate, IssuesDelete, IssuesRead, IssuesSearch, IssuesUpdate, PagesCreate, PagesDelete,
+    PagesRead, PagesSearch, PagesUpdate,
+};
 
 /// The GET form of the search: a read, so it keeps working in maintenance mode.
 pub const SEARCH_ISSUES: Route = Route {
@@ -137,8 +191,58 @@ pub const DELETE_ISSUE: Route = Route {
     grants: &[IssuesDelete],
 };
 
+/// Pages only. The quick search and the lists of links (backlinks, references)
+/// show tickets as well, so no grant reaches them.
+pub const SEARCH_PAGES: Route = Route {
+    method: Method::GET,
+    template: "/api/v1/search/pages",
+    grants: &[PagesSearch],
+};
+pub const LIST_TOP_PAGES: Route = Route {
+    method: Method::GET,
+    template: "/api/v1/projects/{key}/pages/top",
+    grants: &[PagesRead],
+};
+pub const LIST_CHILD_PAGES: Route = Route {
+    method: Method::GET,
+    template: "/api/v1/pages/{page}/children",
+    grants: &[PagesRead],
+};
+pub const GET_PAGE: Route = Route {
+    method: Method::GET,
+    template: "/api/v1/pages/{page}",
+    grants: &[PagesRead],
+};
+pub const RESOLVE_PAGE: Route = Route {
+    method: Method::GET,
+    template: "/api/v1/pages/resolve",
+    grants: &[PagesRead],
+};
+pub const CREATE_PAGE: Route = Route {
+    method: Method::POST,
+    template: "/api/v1/projects/{key}/pages",
+    grants: &[PagesCreate],
+};
+pub const UPDATE_PAGE: Route = Route {
+    method: Method::PATCH,
+    template: "/api/v1/pages/{page}",
+    grants: &[PagesUpdate],
+};
+/// Within its project: the handler refuses another one to a tool.
+pub const MOVE_PAGE: Route = Route {
+    method: Method::POST,
+    template: "/api/v1/pages/{page}/move",
+    grants: &[PagesUpdate],
+};
+/// To the trash: the handler refuses to delete for good to a tool.
+pub const DELETE_PAGE: Route = Route {
+    method: Method::DELETE,
+    template: "/api/v1/pages/{page}",
+    grants: &[PagesDelete],
+};
+
 /// Every route any grant may reach. Nothing else is reachable with a grant.
-pub const ROUTES: [&Route; 9] = [
+pub const ROUTES: [&Route; 18] = [
     &SEARCH_ISSUES,
     &GET_ISSUE,
     &LIST_COMMENTS,
@@ -148,6 +252,15 @@ pub const ROUTES: [&Route; 9] = [
     &UPDATE_ISSUE,
     &CREATE_COMMENT,
     &DELETE_ISSUE,
+    &SEARCH_PAGES,
+    &LIST_TOP_PAGES,
+    &LIST_CHILD_PAGES,
+    &GET_PAGE,
+    &RESOLVE_PAGE,
+    &CREATE_PAGE,
+    &UPDATE_PAGE,
+    &MOVE_PAGE,
+    &DELETE_PAGE,
 ];
 
 impl Grant {
@@ -234,6 +347,7 @@ mod tests {
     /// Changing it is a security decision, so it must change here too.
     #[test]
     fn the_complete_map_of_what_each_grant_may_reach() {
+        const PAGE: &str = "/api/v1/pages/{page}";
         const ISSUE: &str = "/api/v1/issues/{issue_key}";
         const TYPES: &str = "/api/v1/projects/{key}/issue-types";
         const STATUSES: &str = "/api/v1/projects/{key}/statuses";
@@ -284,6 +398,30 @@ mod tests {
         assert_eq!(reach(Grant::IssuesDelete), want(vec![("DELETE", ISSUE)]));
         // `find_users` never calls REST: the resolver runs in-process.
         assert_eq!(reach(Grant::UsersFind), want(vec![]));
+        assert_eq!(
+            reach(Grant::PagesSearch),
+            want(vec![("GET", "/api/v1/search/pages")])
+        );
+        assert_eq!(
+            reach(Grant::PagesRead),
+            want(vec![
+                ("GET", PAGE),
+                ("GET", "/api/v1/pages/resolve"),
+                ("GET", "/api/v1/pages/{page}/children"),
+                ("GET", "/api/v1/projects/{key}/pages/top")
+            ])
+        );
+        assert_eq!(
+            reach(Grant::PagesCreate),
+            want(vec![("POST", "/api/v1/projects/{key}/pages")])
+        );
+        assert_eq!(
+            reach(Grant::PagesUpdate),
+            want(vec![("PATCH", PAGE), ("POST", "/api/v1/pages/{page}/move")])
+        );
+        assert_eq!(reach(Grant::PagesDelete), want(vec![("DELETE", PAGE)]));
+        // It widens the others and reaches nothing by itself.
+        assert_eq!(reach(Grant::SpacesInclude), want(vec![]));
         // And `permits` agrees with the table for every route and method.
         for r in ROUTES {
             for g in Grant::ALL {

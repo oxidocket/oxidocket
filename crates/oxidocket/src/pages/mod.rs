@@ -42,6 +42,9 @@ use crate::{
 
 /// Characters in a body.
 pub const MAX_BODY: usize = 200_000;
+/// Bytes of a request that writes one: the longest body, every character escaped
+/// as a pair of `\uXXXX`, fits.
+pub const MAX_REQUEST: usize = 3 * 1024 * 1024;
 /// Characters in a title.
 pub const MAX_TITLE: usize = 255;
 /// Levels of a tree: a top-level page is the first.

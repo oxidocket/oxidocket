@@ -197,7 +197,8 @@ pub async fn open(
 ) -> (u16, SseReader, String) {
     let mut req = Request::get(format!("/api/v1/events/stream?topics={topics}"));
     if let Some(u) = user {
-        req = req.header(header::AUTHORIZATION, format!("Bearer {}", u.token));
+        let (name, value) = u.credential();
+        req = req.header(name, value);
     }
     let res = app
         .router

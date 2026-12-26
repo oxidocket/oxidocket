@@ -7,7 +7,7 @@
 
 <p align="center">
   <strong>Open-source, API-first project management, built in Rust.</strong><br>
-  Issues, workflows, boards, sprints and search.
+  Issues, workflows, boards, sprints, pages and search.
 </p>
 
 <p align="center">
@@ -26,8 +26,11 @@
   uses only this public API.
 - **Fast, joyful UI.** It is keyboard-first with live updates, dark by
   default, and a light theme is one click away. The
-  command palette (`Ctrl/⌘-K`) reaches every action, project and issue, and
-  every API endpoint you may call; `?` lists every shortcut.
+  command palette (`Ctrl/⌘-K`) reaches every action, project, issue and page,
+  and every API endpoint you may call; `?` lists every shortcut.
+- **Tickets and documents together.** A project has issues, [pages](docs/pages.md)
+  or both, and they link to each other. Everyone can have a
+  [personal space](docs/personal-spaces.md) for pages of their own.
 - **You own your data.** Export a project or the whole instance to a
   documented, versioned archive ([format](docs/export-format.md)) and import
   it back without loss, on the same instance or another one. Jira imports
@@ -52,6 +55,7 @@ OxiDocket is under active development; nothing is released yet.
 | Projects, workflows, issues, comments, links, history, live updates | ready |
 | Boards, sprints, backlog and reports (soft/hard WIP limits) | ready |
 | Search: OQL with autocomplete, saved filters, quick search | ready |
+| Pages and personal spaces | in progress |
 | Administration: live settings, maintenance mode, audit log, jobs, health checks | ready |
 | Web UI: issues, boards, search, admin console, settings, API explorer | ready |
 | Import and export (projects, whole instance, Jira) | ready |
@@ -99,13 +103,14 @@ manifests: [Kubernetes without Helm](docs/deploy.md#4-kubernetes-without-helm).
 |-------|---------------|
 | [Deploy](docs/deploy.md) | Compose, the container image, the Helm chart, plain manifests and production checklist |
 | [Operate](docs/operations.md) | Every `OXIDOCKET_*` setting, metrics and alerts, scaling, backup and restore, upgrades, troubleshooting |
+| [Pages](docs/pages.md) | Documents in a project: roles, links, versions, trash, limits, turning tickets or pages off |
 | [Personal spaces](docs/personal-spaces.md) | Who can read a private space, names, what administrators can do |
 | [Architecture](docs/ARCHITECTURE.md) | Design principles, layout, conventions and how to contribute code |
 | [Export and import](docs/data-ownership.md) | Export projects or the whole instance, backups, moving to another instance, importing from Jira, sizing |
 | [Archive format](docs/export-format.md) | The `.tar.zst` export archive, file by file, and the import rules |
 | [OQL](docs/oql.md) | The query language for search, saved filters and boards: fields, functions, limits |
 | [Single sign-on](docs/sso.md) | LDAP, OpenID Connect and SAML: configuration, the admin API and the security design |
-| [MCP](docs/mcp.md) | Let an AI agent search and edit issues through `/mcp`: API tokens with grants, client configuration, the tools |
+| [MCP](docs/mcp.md) | Let an AI agent work with issues and pages through `/mcp`: API tokens with grants, client configuration, the tools |
 | API | `GET /api/v1/openapi.json` on any running instance |
 
 ## Development

@@ -76,9 +76,10 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::{
+    auth::password::By,
     config::LoginLimits,
     crypto::SecretKey,
-    error::{ApiResult, Problem},
+    error::{ApiError, ApiResult, Problem},
     users::email,
 };
 
@@ -278,7 +279,29 @@ pub async fn admit(
 }
 
 impl Attempt {
-    /// Success clears this key's failures *from this address bucket* only.
+    /// What came of it. An attempt that the server was too busy to try does not
+    /// count: nothing was guessed, and nobody is locked out for that.
+    pub async fn counted<T>(&self, db: &PgPool, tried: ApiResult<T>) -> ApiResult<T> {
+        if matches!(tried, Err(ApiError::Overloaded)) {
+            sqlx::query("DELETE FROM login_attempts WHERE id = $1")
+                .bind(self.id)
+                .execute(db)
+                .await?;
+        }
+        tried
+    }
+
+    /// Whose turn it is to have a password hashed for this attempt.
+    pub fn by(&self) -> By<'_> {
+        By::Anyone {
+            account: &self.key,
+            address: self.ip.as_deref(),
+        }
+    }
+
+    /// Success clears this key's earlier failures *from this address bucket* only.
+    /// Later attempts may still be running, and count until they are done: whoever
+    /// knows the password must not have any number of them at once.
     /// Failures from other addresses stay counted, so a real user signing on
     /// never resets an attacker's lockout or the account-wide count; those
     /// age out with the window. Signups stay counted: the per-address signup
@@ -287,11 +310,12 @@ impl Attempt {
         if self.kind != Kind::Signup {
             sqlx::query(
                 "DELETE FROM login_attempts
-                  WHERE kind = $1 AND key = $2 AND ip IS NOT DISTINCT FROM $3",
+                  WHERE kind = $1 AND key = $2 AND ip IS NOT DISTINCT FROM $3 AND id <= $4",
             )
             .bind(self.kind.as_str())
             .bind(&self.key)
             .bind(&self.ip)
+            .bind(self.id)
             .execute(db)
             .await?;
         }

@@ -18,7 +18,7 @@
     tick().then(() => here && (fields = draftFields(key).filter(wanted)));
     return () => (here = false);
   });
-  const what = (field) => ({ description: 'Your description', comment: 'Your comment' })[field] ?? 'Your change to a comment';
+  const what = (field) => ({ description: 'Your description', 'description-ahead': 'Your words for the description', comment: 'Your comment' })[field] ?? 'Your change to a comment';
 </script>
 
 {#each fields as field (issueKey + field)}

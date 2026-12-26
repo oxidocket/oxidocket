@@ -2753,12 +2753,13 @@ async fn text_search_uses_the_trigram_indexes_at_scale(pool: PgPool) {
         .expect("count");
     assert_eq!(count, 12_000);
     let member = t.member.id;
-    let visible: Vec<uuid::Uuid> =
-        sqlx::query_scalar("SELECT id FROM projects WHERE project_role_of($1, id) IS NOT NULL")
-            .bind(member)
-            .fetch_all(app.db())
-            .await
-            .expect("visible");
+    let visible: Vec<uuid::Uuid> = sqlx::query_scalar(
+        "SELECT id FROM projects WHERE project_role_of($1, id, 'in_person') IS NOT NULL",
+    )
+    .bind(member)
+    .fetch_all(app.db())
+    .await
+    .expect("visible");
     assert_eq!(visible.len(), 4);
 
     // Quick search.

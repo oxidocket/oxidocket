@@ -376,7 +376,7 @@ impl Out<'_> {
 /// (measured); with 16 an export of a 378 MB project peaks near 115 MB.
 const BATCH: usize = 16;
 /// …or fewer, once they hold this much (a few huge history values).
-const BATCH_BYTES: usize = 8 << 20;
+const BATCH_BYTES: usize = 2 << 20;
 
 /// Stream rows of `sql` (bound to `$1` when `bind` is given) into `out`.
 async fn rows<T, R>(

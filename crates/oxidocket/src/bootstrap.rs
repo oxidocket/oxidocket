@@ -8,7 +8,12 @@ use sqlx::{Connection, PgPool};
 use uuid::Uuid;
 
 use crate::{
-    audit, auth::password, coord::lock, crypto::SecretKey, error::ApiError, state::AppState,
+    audit,
+    auth::password::{self, By},
+    coord::lock,
+    crypto::SecretKey,
+    error::ApiError,
+    state::AppState,
     users::NewUser,
 };
 
@@ -24,7 +29,7 @@ pub async fn ensure_admin(
     if any {
         return Ok(None);
     }
-    let hash = password::hash(password_plain.to_owned()).await?;
+    let hash = password::hash(By::SERVER, password_plain.to_owned()).await?;
     let created = NewUser {
         username: "admin".to_owned(),
         email: None,
@@ -87,7 +92,7 @@ pub async fn create_admin(
 ) -> Result<Uuid, ApiError> {
     let username = username.trim();
     NewUser::validate(username, None, None, Some(password_plain))?;
-    let password_hash = password::hash(password_plain.to_owned()).await?;
+    let password_hash = password::hash(By::SERVER, password_plain.to_owned()).await?;
     let mut tx = db.begin().await?;
     let user = NewUser {
         username: username.to_owned(),

@@ -43,7 +43,7 @@ Writers produce byte-for-byte deterministic tar streams:
 the table below. Every entity file is always present, empty when there are
 no records. The exceptions are `notification_settings.ndjson` and
 `sealed_spaces.ndjson`, which only instance archives contain. The tar stream ends with two zero blocks and is compressed with
-zstd level 12 as one frame.
+zstd level 12 as one frame, with smaller tables than the level has.
 
 **What "deterministic" means here:** exporting the same data produces byte-identical
 *entity files*. The manifest differs only in `created_at`, and the

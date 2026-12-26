@@ -258,7 +258,7 @@ async fn a_backup_brings_spaces_back_and_shows_nothing_of_them(pool: PgPool) {
     assert_eq!(files_of_texts(&b).await, files_of_texts(&a).await);
 
     // Everything is as before, for everyone.
-    let as_b = async |u: &TestUser| b.key_with(u, &[], &[]).await;
+    let as_b = async |u: &TestUser| b.key_with(u, &[], &["spaces.include"]).await;
     let (ada, bob, carol) = (as_b(&w.ada).await, as_b(&w.bob).await, as_b(&w.carol).await);
     let mine = get(&b, &ada, "/me/space").await;
     assert_eq!(mine["name"], "privatename");
@@ -353,7 +353,7 @@ async fn an_import_remembers_which_pages_name_files_elsewhere(pool: PgPool) {
     apply_import(&b, &importer, p["id"].as_str().unwrap(), json!({})).await;
     assert_eq!(files_of_texts(&b).await, before);
 
-    let member = b.key_with(&ada, &[], &[]).await;
+    let member = b.key_with(&ada, &[], &["spaces.include"]).await;
     let path = format!("/pages/{}/move", id(&pages[0]));
     let to = json!({ "project": homes[1].0, "parent_id": null });
     done(&b, &member, Method::POST, &path, to).await;
@@ -374,7 +374,7 @@ async fn another_key_does_not_open_them_and_the_dry_run_says_so(pool: PgPool) {
     let archive = export(&a, &w.root, INSTANCE).await;
     let (b, db_b) = other_instance(&pool, 77).await;
     let importer = b.admin("importer").await;
-    let p = plan(&b, &importer, RESTORE, archive).await;
+    let p = plan(&b, &importer, RESTORE, archive.clone()).await;
     assert_eq!(p["errors"], json!([]), "the rest can be imported");
     let none = [(None, false), (Some("ada"), false), (Some("carol"), false)];
     assert_eq!(spaces_of(&p), none);
@@ -388,10 +388,33 @@ async fn another_key_does_not_open_them_and_the_dry_run_says_so(pool: PgPool) {
     assert!(said.starts_with("3 personal spaces are left out"), "{said}");
     assert!(said.contains("OXIDOCKET_SECRET_KEY") && said.contains("ask their owners"));
     assert!(!said.contains("ada") && !said.contains("carol"), "{said}");
-    let result = apply_import(&b, &importer, p["id"].as_str().unwrap(), json!({})).await;
+    // A token that is not told of it has not seen it, and is not told by a refusal.
+    let id = p["id"].as_str().unwrap();
+    let path = format!("/imports/{id}");
+    let plain = b
+        .key_with(&importer, &["read", "write", "admin"], &[])
+        .await;
+    let seen = get(&b, &plain, &path).await;
+    assert_eq!(codes(&seen["warnings"]), [] as [&str; 0]);
+    let apply = async |by| {
+        let apply = b.post(&format!("/api/v1{path}/apply")).token(by);
+        apply.json(json!({})).send().await
+    };
+    let refused = apply(&importer).await;
+    refused.assert_status(409);
+    let detail = refused.json["detail"].as_str().unwrap();
+    assert!(detail.starts_with("There are new warnings"), "{detail}");
+    assert_eq!(
+        codes(&get(&b, &importer, &path).await["warnings"]),
+        ["space_other_key"]
+    );
+    let result = apply_import(&b, &importer, id, json!({})).await;
     assert_eq!(result["spaces"], 0);
     assert_eq!(count(b.db(), "projects WHERE kind = 'personal'").await, 0);
     assert_eq!(count(b.db(), "projects").await, 1);
+    let own = upload(&b, &plain, RESTORE, archive).await;
+    let its = own.json["id"].as_str().unwrap();
+    apply_import(&b, &plain, its, json!({ "project_key": "NEW" })).await;
     drop_instance(&pool, b, &db_b).await;
 }
 
@@ -440,8 +463,33 @@ async fn an_import_is_no_way_into_a_space(pool: PgPool) {
             r["email"] = json!("mallory2@example.com");
         }
     });
-    let p = plan(&b, &mallory, RESTORE, bob_changed).await;
+    let p = plan(&b, &mallory, RESTORE, bob_changed.clone()).await;
     assert_eq!(codes(&p["errors"]), ["space_damaged"]);
+    // A token without spaces is told that something is wrong, and not that it is about one.
+    let failed = "UPDATE portability_archives SET failure = $1";
+    let failure = json!({ "at": "2026-01-02T03:04:05Z", "job_id": null, "permanent": true,
+        "message": "history.ndjson: zqx", "file": "zqx", "line": 7, "record": "zqx" });
+    sqlx::query(failed)
+        .bind(failure)
+        .execute(b.db())
+        .await
+        .unwrap();
+    let plain = b.key_with(&mallory, &["read", "write", "admin"], &[]).await;
+    let seen = plan(&b, &plain, RESTORE, bob_changed).await;
+    assert_eq!(seen["errors"][0]["code"], "not_shown", "{seen}");
+    assert_eq!(seen["errors"].as_array().unwrap().len(), 1);
+    assert_eq!(seen["ready"], false);
+    let told = seen["errors"].to_string();
+    assert!(!told.contains("space"), "{told}");
+    let path = format!("/imports/{}", p["id"].as_str().unwrap());
+    let seen = done(&b, &plain, Method::GET, &path, Value::Null).await.json;
+    let failure = &seen["last_failure"];
+    assert!(failure["message"].is_string(), "{seen}");
+    assert!(!seen.to_string().contains("zqx"), "{seen}");
+    let seen = done(&b, &mallory, Method::GET, &path, Value::Null)
+        .await
+        .json;
+    assert_eq!(seen["last_failure"]["record"], "zqx");
     // Blocks moved, repeated or left out.
     let edits: [fn(&mut Vec<Value>); 4] = [
         |rows| rows.swap(0, 1),
@@ -471,7 +519,7 @@ async fn an_import_is_no_way_into_a_space(pool: PgPool) {
     assert!(!sees(&b, &mallory, &w.page).await);
     let shared = format!("project_members WHERE project_id = '{}'", w.space);
     assert_eq!(count(b.db(), &shared).await, 1, "with Carol only");
-    let ada_b = b.key_with(&w.ada, &[], &[]).await;
+    let ada_b = b.key_with(&w.ada, &[], &["spaces.include"]).await;
     assert!(sees(&b, &ada_b, &w.page).await);
     drop_instance(&pool, b, &db_b).await;
 
@@ -565,9 +613,9 @@ async fn an_account_from_another_import_gets_no_space(pool: PgPool) {
             assert!(spaces_of(&p).contains(&(Some("ada"), reader)));
             assert!(spaces_of(&p).contains(&(Some("carol"), true)));
             assert_silent(&p.to_string());
-            let theirs = b.key_with(who, &[], &[]).await;
+            let theirs = b.key_with(who, &[], &["spaces.include"]).await;
             assert!(!sees(&b, &theirs, &w.page).await, "{n}");
-            let carol = b.key_with(&w.carol, &[], &[]).await;
+            let carol = b.key_with(&w.carol, &[], &["spaces.include"]).await;
             assert_eq!(sees(&b, &carol, &w.page).await, reader);
             drop_instance(&pool, b, &db_b).await;
         }
@@ -582,7 +630,7 @@ async fn an_account_from_another_import_gets_no_space(pool: PgPool) {
     let left_out = codes(&p["warnings"]).iter().any(|c| c.starts_with("space"));
     assert!(!left_out, "{p}");
     for who in [&w.ada, &w.bob, &w.carol] {
-        let who = b.key_with(who, &[], &[]).await;
+        let who = b.key_with(who, &[], &["spaces.include"]).await;
         assert!(sees(&b, &who, &w.page).await);
     }
     drop_instance(&pool, b, &db_b).await;
@@ -623,7 +671,7 @@ async fn an_account_from_another_import_gets_no_space(pool: PgPool) {
         "{p}"
     );
     apply_import(&a, &w.root, p["id"].as_str().unwrap(), map).await;
-    let ada = a.key_with(&w.ada, &[], &[]).await;
+    let ada = a.key_with(&w.ada, &[], &["spaces.include"]).await;
     assert!(!sees(&a, &ada, &w.page).await);
 }
 
@@ -648,7 +696,7 @@ async fn an_account_imported_after_the_plan_gets_no_space(pool: PgPool) {
     }
     let here = format!("users WHERE id = '{}' AND imported", w.ada.id);
     assert_eq!(count(b.db(), &here).await, 1);
-    let ada = b.key_with(&w.ada, &[], &[]).await;
+    let ada = b.key_with(&w.ada, &[], &["spaces.include"]).await;
     assert!(!sees(&b, &ada, &w.page).await);
     drop_instance(&pool, b, &db_b).await;
 }
@@ -992,7 +1040,7 @@ async fn a_space_with_a_taken_name_is_named_after_its_owner(pool: PgPool) {
     };
     let import = p["id"].as_str().unwrap();
     tokio::join!(apply_import(&b, &importer, import, json!({})), release);
-    let ada = b.key_with(&w.ada, &[], &[]).await;
+    let ada = b.key_with(&w.ada, &[], &["spaces.include"]).await;
     assert_eq!(get(&b, &ada, "/me/space").await["name"], "ada");
     let all = get(&b, &importer, "/admin/spaces").await;
     let names: Vec<&str> = (all["items"].as_array().unwrap().iter())

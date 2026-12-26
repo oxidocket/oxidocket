@@ -235,14 +235,15 @@ async fn export_instance(
 /// everything in it.
 #[utoipa::path(
     post, path = "/me/space/export", tag = TAG, operation_id = "exportMySpace",
-    responses((status = 202, body = JobStarted), (status = 401, body = Problem), (status = 404, body = Problem))
+    responses((status = 202, body = JobStarted), (status = 401, body = Problem), (status = 403, body = Problem, description = "The token does not include personal spaces"), (status = 404, body = Problem))
 )]
 async fn export_my_space(
     State(state): State<AppState>,
     user: AuthUser,
 ) -> ApiResult<(StatusCode, Json<JobStarted>)> {
     let mut conn = state.db.acquire().await?;
-    let space_id = spaces::store::own_id(&mut conn, user.id).await?;
+    spaces::store::ensure_reach(user.viewer())?;
+    let space_id = spaces::store::own_id(&mut conn, user.viewer()).await?;
     drop(conn);
     let req = ExportJob {
         scope: ScopeKind::Space,
@@ -272,7 +273,9 @@ async fn download_export(
     let Some(stored) = store::get(&state.db, id).await?.filter(|a| {
         a.kind == "export" && a.created_by == user.id && a.expires_at > chrono::Utc::now()
     }) else {
-        let pending = jobs::get(&state.db, id).await?.is_some_and(|j| {
+        let job = jobs::get(&state.db, id).await?;
+        let job = job.and_then(|j| j.for_viewer(&state.config.secret_key, Some(user.viewer())));
+        let pending = job.is_some_and(|j| {
             j.kind == EXPORT_JOB
                 && j.created_by == Some(user.id)
                 && matches!(j.status.as_str(), "queued" | "running")
@@ -283,7 +286,8 @@ async fn download_export(
             ApiError::not_found("export")
         });
     };
-    match stored.scope_kind() {
+    let scope = stored.scope_kind();
+    match scope {
         ScopeKind::Project => {
             for project in &stored.project_ids {
                 authz::require_project_role(&state.db, &user, *project, ProjectRole::Admin).await?;
@@ -292,7 +296,7 @@ async fn download_export(
         // Also while spaces are switched off, but not once it is another's.
         ScopeKind::Space => {
             let mut conn = state.db.acquire().await?;
-            let own = spaces::store::own_id(&mut conn, user.id).await.ok();
+            let own = spaces::store::own_id(&mut conn, user.viewer()).await.ok();
             if own.is_none() || own != stored.project_ids.first().copied() {
                 return Err(ApiError::not_found("export"));
             }
@@ -306,6 +310,7 @@ async fn download_export(
             }
         }
     }
+    let room = state.answers.stream(user.id).await?;
     audit::record(
         &state.db,
         audit::Entry {
@@ -314,7 +319,7 @@ async fn download_export(
             target_type: "export",
             target_id: id.to_string(),
             project_id: (stored.project_ids.len() == 1).then(|| stored.project_ids[0]),
-            data: json!({ "bytes": stored.size_bytes, "sha256": stored.sha256 }),
+            data: json!({ "scope": scope.as_str(), "bytes": stored.size_bytes, "sha256": stored.sha256 }),
         },
     )
     .await?;
@@ -348,7 +353,7 @@ async fn download_export(
         HeaderValue::from_str(&format!("attachment; filename=\"{}\"", stored.filename))
             .map_err(anyhow::Error::from)?,
     );
-    Ok(res)
+    Ok(room.keep(res))
 }
 
 // ------------------------------------------------------------------ imports
@@ -543,6 +548,7 @@ async fn store_upload(
     }
     drop(feed);
     let (analysis, sha) = analyzer.await.map_err(|e| ApiError::Internal(e.into()))??;
+    ensure_reach(user, &analysis)?;
     if !all_sent {
         return Err(ApiError::invalid("archive", "the archive ended unexpectedly").into());
     }
@@ -569,7 +575,8 @@ async fn store_upload(
             target_type: "import",
             target_id: id.to_string(),
             project_id: None,
-            data: json!({ "scope": scope.as_str(), "source": source, "bytes": received, "sha256": sha }),
+            // (What it is of, not where it was sent: one of a space comes with projects.)
+            data: json!({ "scope": analysis.manifest.scope.kind.as_str(), "source": source, "bytes": received, "sha256": sha }),
         },
     )
     .await?;
@@ -579,6 +586,7 @@ async fn store_upload(
 
 async fn plan_for(
     state: &AppState,
+    user: &AuthUser,
     stored: &StoredArchive,
     analysis: &Analysis,
     options: &ImportOptions,
@@ -592,8 +600,27 @@ async fn plan_for(
         options,
     )
     .await?;
+    // Only what is shown counts as seen.
+    let plan = as_seen_by(user, plan);
     store::saw_risks(&mut *conn, stored.id, &plan.risks(&state.config.secret_key)).await?;
     Ok(plan)
+}
+
+/// What a token that does not include personal spaces is told of a plan.
+fn as_seen_by(user: &AuthUser, plan: Plan) -> Plan {
+    if spaces::admin::knows_spaces(Some(user.viewer())) {
+        plan
+    } else {
+        plan.without_spaces()
+    }
+}
+
+/// The archive of one personal space is only for those who may know of spaces.
+fn ensure_reach(user: &AuthUser, analysis: &Analysis) -> ApiResult<()> {
+    match analysis.manifest.scope.kind {
+        ScopeKind::Space => spaces::store::ensure_reach(user.viewer()),
+        ScopeKind::Project | ScopeKind::Instance => Ok(()),
+    }
 }
 
 /// Upload an archive of `scope` and return its dry-run plan.
@@ -609,7 +636,7 @@ async fn upload_archive(
     .await?;
     Ok((
         StatusCode::CREATED,
-        Json(plan_for(state, &stored, &analysis, &ImportOptions::default()).await?),
+        Json(plan_for(state, user, &stored, &analysis, &ImportOptions::default()).await?),
     ))
 }
 
@@ -701,7 +728,16 @@ async fn import_jira(
         .await?;
     Ok((
         StatusCode::CREATED,
-        Json(plan_for(&state, &stored, &analysis, &ImportOptions::default()).await?),
+        Json(
+            plan_for(
+                &state,
+                &admin,
+                &stored,
+                &analysis,
+                &ImportOptions::default(),
+            )
+            .await?,
+        ),
     ))
 }
 
@@ -732,6 +768,7 @@ async fn own_upload(
         .ok_or_else(|| ApiError::not_found("import"))?;
     let analysis = staged::stored_analysis(&stored, &state.config.secret_key)?
         .ok_or_else(|| ApiError::not_found("import"))?;
+    ensure_reach(admin, &analysis)?;
     Ok((stored, analysis))
 }
 
@@ -750,7 +787,14 @@ async fn get_import(
 ) -> ApiResult<Json<Plan>> {
     let (stored, analysis) = own_upload(&state, &admin, id).await?;
     Ok(Json(
-        plan_for(&state, &stored, &analysis, &ImportOptions::default()).await?,
+        plan_for(
+            &state,
+            &admin,
+            &stored,
+            &analysis,
+            &ImportOptions::default(),
+        )
+        .await?,
     ))
 }
 
@@ -770,7 +814,9 @@ async fn plan_import(
     JsonBody(options): JsonBody<ImportOptions>,
 ) -> ApiResult<Json<Plan>> {
     let (stored, analysis) = own_upload(&state, &admin, id).await?;
-    Ok(Json(plan_for(&state, &stored, &analysis, &options).await?))
+    Ok(Json(
+        plan_for(&state, &admin, &stored, &analysis, &options).await?,
+    ))
 }
 
 /// Apply an import with options. It runs as a job in one transaction: all of
@@ -813,6 +859,7 @@ async fn apply_import(
         &options,
     )
     .await?;
+    let plan = as_seen_by(&admin, plan);
     if let Some(failure) = plan
         .last_failure
         .as_ref()
@@ -915,13 +962,14 @@ pub fn is_upload(method: &Method, path: &str) -> bool {
 }
 
 pub fn router() -> OpenApiRouter<AppState> {
-    // Uploads stream past the global 10 MiB body limit; `with_upload`
-    // enforces each endpoint's own limit while streaming.
+    // Uploads stream past the global body limit, and are not held in memory;
+    // `with_upload` enforces each endpoint's own limit while streaming.
     let uploads = OpenApiRouter::new()
         .routes(routes!(import_project))
         .routes(routes!(import_jira))
         .routes(routes!(import_instance))
-        .layer(DefaultBodyLimit::disable());
+        .layer(DefaultBodyLimit::disable())
+        .layer(axum::middleware::from_fn(crate::bodies::streamed));
     OpenApiRouter::new()
         .routes(routes!(export_project))
         .routes(routes!(export_projects))

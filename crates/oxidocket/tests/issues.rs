@@ -1167,3 +1167,141 @@ async fn due_dates_must_be_plausible(pool: PgPool) {
     .await
     .assert_status(200);
 }
+
+/// All entries of a list and how many came on each page, as a client reads it
+/// that only looks at `next_cursor`.
+async fn read_all(app: &TestApp, user: &TestUser, path: &str) -> (Vec<Value>, Vec<usize>) {
+    let (mut items, mut pages, mut cursor) = (Vec::new(), Vec::new(), String::new());
+    loop {
+        let res = app
+            .get(&format!("/api/v1{path}{cursor}"))
+            .token(user)
+            .send()
+            .await;
+        res.assert_status(200);
+        // The longest entry that people can make has 800 KB.
+        assert!(res.text().len() < 1_100_000, "{path}: {}", res.text().len());
+        let found = res.json["items"].as_array().expect("a list of items");
+        assert!(!found.is_empty(), "{path}");
+        pages.push(found.len());
+        items.extend(found.iter().cloned());
+        match res.json["next_cursor"].as_str() {
+            Some(next) => cursor = format!("&cursor={next}"),
+            None => return (items, pages),
+        }
+    }
+}
+
+/// A list ends early when its texts get long. Whoever follows the cursor gets
+/// every entry once, also one that is longer than the limit on its own.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn long_lists_end_early_and_lose_nothing(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "LNG").await;
+    // In KB. The limit is 512, which nobody can reach with one description.
+    let sizes: [i32; 10] = [200, 200, 200, 1, 600, 1, 1, 511, 1, 1];
+    for (n, size) in sizes.iter().enumerate() {
+        let new = json!({ "summary": format!("Long {n}"), "labels": ["long"] });
+        let issue = create_issue(&app, &t.member, "LNG", new).await;
+        sqlx::query("UPDATE issues SET description = repeat('x', $2) WHERE id = $1::uuid")
+            .bind(issue["id"].as_str())
+            .bind(size * 1024)
+            .execute(app.db())
+            .await
+            .unwrap();
+    }
+    let filter = json!({ "name": "Long", "oql": "project = LNG ORDER BY key" });
+    let filter = post_json(&app, &t.member, "/api/v1/filters".into(), filter).await;
+    filter.assert_status(201);
+    let filter = filter.json["id"].as_str().unwrap().to_owned();
+    let pages = [2, 2, 1, 2, 2, 1];
+    for path in [
+        "/projects/LNG/issues?order=rank&include=description".to_owned(),
+        "/search/issues?oql=project%20%3D%20LNG%20ORDER%20BY%20key&include=description".into(),
+        format!("/filters/{filter}/issues?include=description"),
+    ] {
+        let (items, seen) = read_all(&app, &t.member, &path).await;
+        let found: Vec<i32> = items
+            .iter()
+            .map(|i| i32::try_from(i["description"].as_str().unwrap().len() / 1024).unwrap())
+            .collect();
+        assert_eq!(found, sizes, "{path}");
+        assert_eq!(seen, pages, "{path}");
+        // A smaller page of one's own choice still counts.
+        let (items, seen) = read_all(&app, &t.member, &format!("{path}&limit=1")).await;
+        assert_eq!((items.len(), seen.len()), (10, 10), "{path}");
+        // Without the texts there is nothing to cut.
+        let short = path.replace("include=description", "include=");
+        let short = short.trim_end_matches("include=").to_owned() + "limit=200";
+        let (items, seen) = read_all(&app, &t.member, &short).await;
+        assert_eq!(seen, [10], "{short}");
+        assert!(items.iter().all(|i| i.get("description").is_none()));
+    }
+
+    // A list without a cursor has no texts. (A change is refused for a description
+    // longer than people can make.)
+    sqlx::query("UPDATE issues SET description = left(description, 100000)")
+        .execute(app.db())
+        .await
+        .unwrap();
+    let all: Vec<String> = (1..=10).map(|n| format!("LNG-{n}")).collect();
+    let changes = json!({ "issues": all, "changes": { "priority": "high" } });
+    let path = "/api/v1/projects/LNG/issues/bulk-update".to_owned();
+    let res = post_json(&app, &t.member, path, changes).await;
+    res.assert_status(200);
+    let updated = res.json.as_array().unwrap();
+    assert_eq!(updated.len(), 10);
+    assert!(updated.iter().all(|i| i.get("description").is_none()));
+
+    // The longest comments, and descriptions whose old and new text together
+    // are longer than the limit.
+    let one = issue(&app, &t.member, "LNG", "Talk").await;
+    let (path, comments) = (format!("/issues/{}", key(&one)), 6);
+    for n in 0..comments {
+        let body = json!({ "body": n.to_string() + &"😀".repeat(49_999) });
+        post_json(&app, &t.member, format!("/api/v1{path}/comments"), body)
+            .await
+            .assert_status(201);
+    }
+    for text in ["😀", "🎉", "😀"] {
+        let body = json!({ "description": text.repeat(100_000) });
+        patch_json(&app, &t.member, format!("/api/v1{path}"), body)
+            .await
+            .assert_status(200);
+    }
+    let (items, seen) = read_all(&app, &t.member, &format!("{path}/comments?limit=200")).await;
+    let numbers: Vec<&str> = items
+        .iter()
+        .map(|c| &c["body"].as_str().unwrap()[..1])
+        .collect();
+    assert_eq!(numbers, ["0", "1", "2", "3", "4", "5"]);
+    assert_eq!(seen, [2, 2, 2]);
+    let (items, seen) = read_all(&app, &t.member, &format!("{path}/activity?limit=200")).await;
+    let ids: std::collections::HashSet<&str> =
+        items.iter().map(|a| a["id"].as_str().unwrap()).collect();
+    assert_eq!((items.len(), ids.len()), (1 + comments + 3, items.len()));
+    // Created with two comments, two, two with nothing to spare, then the first
+    // change (from nothing), and two of twice the length.
+    assert_eq!(seen, [3, 2, 2, 1, 1, 1]);
+    for (change, n) in items.iter().rev().zip([800_000, 800_000, 400_000]) {
+        let len = |side: &str| change[side].as_str().unwrap().len();
+        assert_eq!(len("old") + len("new"), n);
+    }
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_long_list_of_projects_ends_early(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let user = app.user("ada").await;
+    let keys: Vec<String> = (10..40).map(|n| format!("P{n}")).collect();
+    for key in &keys {
+        let new = json!({ "key": key, "name": key, "description": "😀".repeat(10_000) });
+        post_json(&app, &user, "/api/v1/projects".into(), new)
+            .await
+            .assert_status(201);
+    }
+    let (items, seen) = read_all(&app, &user, "/projects?limit=200").await;
+    let found: Vec<&str> = items.iter().map(|p| p["key"].as_str().unwrap()).collect();
+    assert_eq!(found, keys);
+    assert_eq!(seen, [13, 13, 4]);
+}

@@ -1,7 +1,7 @@
 # OxiDocket Architecture
 
 OxiDocket is an API-first project manager (issues, workflows, boards, sprints,
-search), written in Rust (axum + sqlx), with PostgreSQL as its only required
+pages, search), written in Rust (axum + sqlx), with PostgreSQL as its only required
 dependency. It is packaged as one stateless container that scales horizontally
 on Kubernetes. The web UI (Svelte 5, plain JavaScript) uses only the public
 API.
@@ -37,7 +37,7 @@ API.
    scripts. Private projects return 404 to outsiders. Every privileged change
    is written to `audit_log` in the same transaction. Dynamic SQL needs
    `sqlx::AssertSqlSafe` and bound parameters only, never user input in SQL text.
-   Markdown (issue descriptions, comments) is stored and returned raw: every
+   Markdown (issue descriptions, comments, pages) is stored and returned raw: every
    client must render it through a sanitizer, never as trusted HTML.
    Images from other sites reveal a reader's IP address and reading time to
    that site, so the web UI shows them as links unless the user opts in
@@ -61,6 +61,9 @@ crates/oxidocket/
     app.rs               router assembly, middleware, health, static UI, job registry
     config.rs            OXIDOCKET_* env configuration
     error.rs             ApiError -> RFC 9457 problem+json
+    bodies.rs            what request bodies may cost: size, values, places for large ones
+    answers.rs           what long answers may cost: rooms, shares
+    connections.rs       how answers are sent, and limits for who does not read them
     state.rs             AppState { db, config, events, jobs }
     audit.rs             audit::record(tx, Entry { .. })
     auth/                AuthUser/AdminUser extractors, sessions, tokens, passwords, authz
@@ -74,6 +77,9 @@ crates/oxidocket/
     api/                 one module per feature; api/mod.rs merges their routers
     pages/               pages: access, tree, versions, moves, trash and addresses
     spaces/              personal spaces: names, sharing, and what administrators can do
+    text_links.rs        links between issues and pages, found in their texts
+    search/              OQL, quick search, the words of pages, and who may find what
+    notifications/       who is told of what, and the inbox
     mcp/                 the MCP server at /mcp (docs/mcp.md): tools call the REST handlers in-process
   tests/common/mod.rs    TestApp harness (real router + fresh DB per test)
 ui/                      Svelte 5 + Vite SPA (JavaScript), built to ui/dist
@@ -93,8 +99,31 @@ docs/                    this file, API and admin guides
 - Errors: return `ApiError`. Validation errors use
   `ApiError::Validation(field -> messages)` with status 422, which the UI maps
   to inline field errors.
+- Bodies: take JSON with `JsonBody<T>`, which checks its shape and reads it straight into
+  `T`. Never read a body into a `Value` first: small values take about 100 times the memory of
+  their text. The limit is `app::MAX_BODY_BYTES`; a route with longer texts gets a
+  `DefaultBodyLimit::max` of its own. `bodies::limit` counts what the server holds of large
+  bodies. A route that streams its body instead of holding it (archives) says so with two
+  layers, `DefaultBodyLimit::disable()` and `axum::middleware::from_fn(bodies::streamed)`, and
+  enforces a limit itself. A body over 64 KiB is only read for someone who is signed on, so take
+  the caller (`AuthUser`, `AdminUser`) before the body; the route for SAML responses is the
+  exception (`bodies::from_anyone`).
 - Lists: `PageParams` (`?limit&cursor`) and `Page<T>` (`{items, next_cursor}`)
-  from `api::pagination`. Use keyset pagination, never OFFSET.
+  from `api::pagination`. Use keyset pagination, never OFFSET. A list with long texts (over about
+  1,000 characters each) also has a limit in bytes: read it through `first_rows!`, which ends it early,
+  and do not read texts that the answer does not have. Clients go on until `next_cursor` is null,
+  however short a page is.
+- Large answers share memory (`answers`). A handler that reads long texts takes a room first
+  (`state.answers.list` or `.text`), while it holds no database connection, and returns
+  `room.answer(&value)`. A list without a room gets a lower limit in bytes instead of a refusal.
+  A tool that reads long texts (`Tool::reads_texts`) takes one room for all of its calls. An
+  answer that is sent while it is read, in large parts, takes `.stream` and ends with `room.keep`.
+- `connections` counts every request with a caller, and sends every answer: a handler has nothing
+  to do for that. A change has its slot before the handler runs, so `503` means that nothing
+  was changed. A change that waits for the lock of a project for long, or that takes long (many issues,
+  their order), takes `search::guard::acquire_project` before its transaction, through
+  `connections::Slot::after`, so that it has no slot while it waits.
+  See [What a request can keep in memory](#what-a-request-can-keep-in-memory).
 - Partial updates use `PATCH` with every field optional. Use
   `Option<Option<T>>` (with `#[serde(default, deserialize_with = "crate::api::serde_util::double_option")]`)
   only where clearing a value to null is meaningful.
@@ -113,10 +142,22 @@ docs/                    this file, API and admin guides
   so clients can tell (`tests/admin_marker.rs` fails if a handler lacks the
   marker).
 - API keys and MCP: a key may also carry `mcp_grants` (what an agent may do on
-  `/mcp`, see `docs/mcp.md`), independent of its REST scopes. Never add
+  `/mcp`, see `docs/mcp.md`), independent of its REST scopes, but for
+  `spaces.include`, which counts for both. Never add
   business logic to `crate::mcp`: a tool names a route from the table in
   `auth::grants` and the REST handler decides. A key with grants and no scopes
   is stored with the scope `mcp` and is refused on every REST route.
+- Personal spaces and tokens: `auth::Reach` says how far a caller gets into personal spaces:
+  `InPerson` (a session, with an administrator's hour), `Token` (a key with
+  `spaces.include`, without the hour) or `None`. It is set once, where the credential becomes
+  a user. Pass `user.viewer()` (id and reach) to what reads, never the id alone, and
+  bind the reach where SQL asks for a role. What an administrator reads has no role to ask
+  for: use `admin.knows_spaces()`, and say in the answer if something may be missing
+  (`personal_spaces_included`). `tests/token_reach.rs` calls every operation, and fails for a new
+  one that changes something until it is declared there.
+- Do not give a grant a route that shows issues and pages together (backlinks, references,
+  quick search), or one that deletes for good. Results of tools go through
+  `mcp::tool_result`, which marks them as content and shows hidden characters.
 - Project access: `work::access`. `access::project` is for the project itself
   (settings, members, exports), `access::ticket_project` and `access::issue`
   for its tickets, and `pages::access` for its pages. Use `Viewer` for reads, `Member` for edits, and `Admin` for
@@ -274,9 +315,8 @@ address and user agent.
   for an unclassified one.
 
 **Free text** (summaries, descriptions, comments, history values, pages and
-their versions, project
-descriptions, sprint goals, saved filters, board scopes, token names) goes
-through `crate::pi`.
+their versions, project descriptions, sprint goals, saved filters, board
+scopes, token names) goes through `crate::pi`.
 - Write: use `pi::tokenise` (or `tokenise_in_place`, `tokenise_json`, and
   `tokenise_new_batch` for imports).
 - Read: collect every text of a response in a `pi::Batch` and resolve them all
@@ -405,11 +445,12 @@ office documents are converted if there is a converter
   so edits show on every screen. Use `lib/issueList.js` for filtered, live
   issue lists.
 
-**Project access in SQL**: the SQL function `project_role_of(user_id, project_id)`
-(migration 1003) returns `admin`, `member`, `viewer` or NULL. It covers personal
+**Project access in SQL**: the SQL function `project_role_of(user_id, project_id, reach)`
+(migration 1006) returns `admin`, `member`, `viewer` or NULL. It covers personal
 spaces, where administrators have no role of their own: never replace it by a
 check of `is_admin`. It runs for every project in lists and searches, so the rule
-for spaces is in `space_role_of`. `auth::authz` and
+for spaces is in `space_role_of` (the same migration), which also takes the reach of the
+caller (`auth::Reach`; `'none'` for what has nothing to do with spaces). `auth::authz` and
 every query that filters by visibility use it, so the rule lives in one place.
 A query that shows ticket content of several projects uses `ticket_role_of`
 instead (migration 1000): the same role, but NULL while the tickets are off.
@@ -455,7 +496,8 @@ in pages by one author, one entry per project stands for the others
 `@mentions` stay plain Markdown text. The server and UI parsers share
 the test vectors in `crates/oxidocket/tests/fixtures/mentions.json`.
 
-**Pages** (`crate::pages`; the module docs have the details)
+**Pages** (`crate::pages`; the module docs have the details, and [pages.md](pages.md)
+what people see)
 - A page is found by its short id. The slugs in its address are for people and
   change with the title, so never store an address: store the id and build the
   address with `pages::paths`. The server and the UI share the test vectors in
@@ -502,7 +544,8 @@ the test vectors in `crates/oxidocket/tests/fixtures/mentions.json`.
 - Ids and titles are found by a statement of their own. If the one for the texts
   takes too long, the answer has those hits and `pages_incomplete`. Never limit
   a search in another way without saying so in the answer.
-- `guard::page_scope` is `guard::scope` for pages. It counts personal spaces.
+- `guard::page_scope` is `guard::scope` for pages. It counts personal spaces,
+  also those that a token does not reach: then its caller is restricted.
 
 **Personal spaces** (`crate::spaces`; the module docs have the details)
 - An instance export holds them sealed (`portability::sealed`), and an import gives them
@@ -514,7 +557,8 @@ the test vectors in `crates/oxidocket/tests/fixtures/mentions.json`.
   `work::access::project` does not find it, `project_or_space` does. A query that
   lists or counts projects needs `kind = 'team'`.
 - Its `projects.key` is internal. No response, event, log or export may show it:
-  use the id, and the name from `space_names`.
+  use the id, and the name from `space_names`. The page endpoints of a project also take
+  `~name` and `~me` for a space.
 - `space_names` is one namespace for usernames and names of spaces, ignoring
   case. Triggers on `users` keep it for every way an account is written; a
   conflict is a unique violation of `space_names_taken`. To look for a free
@@ -568,6 +612,98 @@ edited once merged. `ruby scripts/spdx.rb --fix` adds missing headers.
 clippy `-D warnings` (pedantic), Rust tests, UI tests and build, and the
 dependency age gate. It must pass before every commit.
 
+
+## What a request can keep in memory
+
+A pod has 512 MiB. These are the ways in which a request makes the server keep memory while
+it runs or waits, or after its handler is done. Whoever adds another one adds a row, and a limit.
+Over a limit the answer is `503`, or `429` where it says so, and nothing was changed.
+
+1. A place is taken only while the server really holds memory or a database connection for it,
+   never while it waits for the client or for someone else.
+2. What people who are not signed on can take is never shared with those who are.
+3. Each limit names who could use it up, and what the others can still do.
+4. A limit that protects less than about 20 MiB is left out: fewer rules are better.
+
+| What is kept | Limit per person | Limit per pod | Where |
+|---|---|---|---|
+| Request with a caller, when all of it is here, until its answer is sent | 64 | 256, and 8 of each person that do not count | `connections::Limits::unfinished`, `always` |
+| Request that is still arriving: up to 64 KiB of its body, about 130 KiB with what reads it | 64 | 64, and 8 of each person that do not count; from those who are unknown by the number of connections | `Limits::arriving`, `bodies::arrive` |
+| Request body beyond 64 KiB, and what is parsed from it | 16 MiB | 48 MiB | `bodies::limit` |
+| Request body of someone unknown | 64 KiB for each request; SAML 256 KiB | SAML: 16 MiB of their own. Others: only by the number of connections | `bodies` |
+| Password that is hashed (19 MiB each) | 1 in the queue. For someone unknown: 2 of an address, and 1 of them for the same account | 3 for people who are not signed on, and 1 for those who are. The others wait for up to 10 seconds, without a slot for changes | `auth::password::By`, `connections::Slot` |
+| Change that is here and runs, with its database connection and the answer it builds | a quarter of those per pod (4) | three quarters of the database connections (15) | `Limits::changes` |
+| Read that waits for a database connection | as unfinished requests | as unfinished requests | |
+| Long answer while it is built (texts, JSON) and until its last byte is sent | 12 MiB | 36 MiB | `answers::Rooms` |
+| List that got no room | 4 of at most 384 KiB | 32 | `Rooms::list` |
+| Long answer of a change until its last byte is sent | 10 MiB, and it counts as one of their changes | 24 MiB; over that it also keeps its slot of all changes, and is cut off after 2 seconds if others need that | `Limits::changed`, `connections::HURRY` |
+| Long answer to someone unknown (UI files, the API description, which all share) | one part of 64 KiB for each connection | by the number of connections | `connections::in_parts` |
+| Compressing such an answer (gzip, about 300 KiB) | | 16; the others are sent uncompressed | `Limits::encoders` |
+| Short answer (up to 64 KiB) that is not read | as unfinished requests | as unfinished requests | `connections` |
+| Compressing an answer (gzip, about 300 KiB) | in the room; a short answer is compressed before it is sent, and keeps nothing of that | the same | `answers::ENCODER`, `connections::Keep` |
+| Answer in the connection | one part of 64 KiB, counted above | the same | `connections::in_parts` |
+| Answer in the system | 64 KiB (Linux: 128 KiB) for each connection | by the number of connections | `connections::listen` |
+| Client that takes nothing | disconnected after 60 seconds | the same | `Limits::stalled` |
+| Client that reads slowly | disconnected after 60 seconds if others need its place | the same | `connections` |
+| Wait for the lock of a project (many issues, their order, moved cards) | 2, without a database connection or a slot for changes, then `429` | one for each project, and a quarter of the database connections | `search::guard::acquire_project`, `connections::Slot` |
+| Search | 2, then `429` | half of the database connections | `search::guard::acquire` |
+| Stream of events: up to 256 events that wait | 32 | 4,096 | `Limits::events`, `coord::events` |
+| Audit export, download of an archive: one batch or part at a time | in a room (3 MiB each) | the same | `Rooms::stream` |
+| Archive that is sent to the server: one chunk of 1 MiB, with a database connection | 1 | a fifth of the database connections, at most 2 | `Limits::uploads` |
+| File that is sent to the server: one chunk of 1 MiB, twice while it is stored | 4, then `429` | 20, then `429` | `Limits::files` |
+| File, or the PDF of a preview, that is sent to a client: pieces of 64 KiB to 1 MiB, larger the faster the client takes them | no more than is left for the others: half for one person, a third each for two, and so on; the next piece waits for its turn | 12 MiB | `pieces` |
+| Chunk of such a file while it is read and opened (1 MiB, twice) | 2 | 4 (8 MiB) | `pieces::READS` |
+| Request for the content of a file, also while it waits for that | 136 | 1,024, and 8 of each person that do not count | `Limits::downloads`, `always` |
+| Jira file, converted in memory | | 1 (`OXIDOCKET_JIRA_MAX_BYTES`) | `JIRA_CONVERSIONS` |
+| Job that a request started | none: jobs wait in the database | `OXIDOCKET_WORKERS`; exports and imports `OXIDOCKET_PORTABILITY_JOBS` | `coord::jobs` |
+| Office document that is converted: the file (25 MiB), its new copy and the PDF (32 MiB) | | 2 jobs, and `OXIDOCKET_CONVERTER_PARALLEL` (1) for all pods | `attachments::previews::run_job` |
+
+Who could use up a limit that all share, and what the others can still do then:
+
+| Limit | Who | The others |
+|---|---|---|
+| Unfinished requests | 5 people with 56 each that they do not read | have 8 at a time each |
+| Requests that arrive | 2 people with 56 each that they never finish | send 8 at a time each |
+| Bodies over 64 KiB | 3 people, for up to 20 seconds each time | save everything up to 64 KiB |
+| Slots for changes | 4 people whose changes really run | wait for up to 5 seconds, and read as always |
+| Answers to changes that nobody reads | 3 people | have their changes made, and get long answers to them if they read these within 2 seconds |
+| Rooms for long answers | 3 people who do not read, until they are cut off after 60 seconds | get shorter lists, and texts up to 64 KiB; save as always |
+| Lists without a room | 8 people | get lists up to 64 KiB |
+| Hashes for people who are not signed on | very many addresses at once: each has 2 in the queue, right or wrong | wait to sign on, for up to 10 seconds, then `503`; whoever is signed on notices nothing |
+| Hashes for people who are signed on | very many people who change passwords at once: each has 1 in the queue | wait to change a password, for up to 10 seconds, then `503`; everything else goes on, and people sign on as always |
+| SAML responses over 64 KiB | anyone | sign on with a smaller response, or in another way |
+| Compressed answers without sign-on | anyone | get the same files uncompressed |
+| Searches | 5 people whose searches really run | wait for up to 1.5 seconds, then `429` |
+| Streams of events | 128 people with 32 each | have no live updates, and everything else |
+| Uploads of archives | 2 administrators | cannot import an archive until one is done |
+| Uploads of files | 5 people with 4 slow ones each | get `429`, and the UI tries again; everything else goes on |
+| Files that are read | a few hundred people who do not read what they asked for. With fewer, something is left for the next one (measured below) | wait for each piece until connections that take more than 5 seconds for theirs are cut off: up to half a minute with 300 such people, in a simulation. Everything else goes on |
+| Requests for files | 8 people with 136 each | open 8 at a time each |
+| Conversion of a Jira file | 1 administrator, also while the file arrives, as it is held in memory | cannot import another Jira file meanwhile |
+
+The server does not limit the number of connections, nor that of requests of people who are not
+signed on: anyone could use such a limit to lock out the others. A connection without a request
+costs a few KiB; one that sends up to about 400 KiB of headers keeps those. The Ingress limits both.
+
+Measured with all of this at once (20 people who fill every share and do not read, 400 strangers who
+do not read the UI files, 60 addresses that sign on, and exports; 1,300 connections): the server
+had about 300 MiB allocated, and 460 to 500 MiB in use with what the allocator keeps (release build on
+macOS, not measured on Linux yet). Someone who took no part had every change saved and every page
+opened within 3 seconds, and people signed on within 4 (files are sent in another way since then, within
+the same 20 MiB). Not in it: a Jira file, which takes several times its size, a document that is
+converted (up to about 85 MiB), and more connections of strangers (about 130 KiB for each that does not
+read a large file). Lower a share, or measure again, when you add a row.
+
+Files, measured for someone else while people read theirs not at all, at 2 KB or at 20 KB in a
+second, again and again (macOS; without them 5 MB take 0.06 seconds in the release build and 0.8 in
+the debug build):
+
+| Who | Picture of 20 KB | File of 5 MB | Debug build |
+|---|---|---|---|
+| 4 people with 28 connections | 0.02 s | 0.5 s | 0.2 s and 9 s |
+| 20 people with 100 connections | 0.02 s | 0.5 s | 1.5 s and 14 s; 112 s if they read at 20 KB in a second |
+
+What takes the time is that a chunk of 1 MiB is opened for each piece of 64 KiB.
 
 ## Personal data in free text (data protection impact)
 
@@ -662,14 +798,18 @@ place. On read, each reference is replaced by its address.
 - **Erasure (right to be forgotten).** `POST /api/v1/admin/pi/find` lists where
   an address is written (the first 500 owners, project and issue key or the
   short id of the page, and the
-  total; never the text, and the lookup itself is audited);
+  total; never the text, and the lookup itself is audited; a token that does not
+  include personal spaces is told so, and nothing of what is in them);
   `POST /api/v1/admin/pi/erase` deletes every stored value of that address by
   blind index. This is crypto-shredding: the encrypted value is deleted, so
   the references that remain read `[removed]`. Both also cover the
   invitations sent to the address (found by `invitations.email_bidx`, in any
   state): `find` counts them and `erase` deletes them, reported as
   `invitations`. Erase returns the counts, is idempotent, and audits the counts
-  and the kind, never the address. For aliases (`match: exact` versus `match: alias`, and `include_aliases`), see
+  and the kind, never the address. Personal spaces are always erased too; what was counted in
+  them is apart in the entry (`audit::IN_SPACES`), and a token that does not include
+  spaces gets neither that nor numbers with them in it.
+  For aliases (`match: exact` versus `match: alias`, and `include_aliases`), see
   "Words attached to an address" under "What is detected". Board views
   include the count of a project's values in their `ETag`, so cached views do
   not outlive an erasure.

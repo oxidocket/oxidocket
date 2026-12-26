@@ -1,10 +1,10 @@
-# MCP: let an AI agent work with your issues
+# MCP: let an AI agent work with your issues and pages
 
 OxiDocket has a built-in [Model Context Protocol](https://modelcontextprotocol.io)
 server at **`/mcp`**. An AI agent that holds an API token can search, read,
-create, edit and delete issues, and look up users. It can use **only the
-operations granted to that token**, and it can **never do more than the token's
-owner may do at that moment**.
+create, edit and delete issues, do the same with [pages](pages.md), and look up
+users. It can use **only the operations granted to that token**, and it can **never do
+more than the token's owner may do at that moment**.
 
 * Endpoint: `POST https://<your-instance>/mcp` (MCP "Streamable HTTP",
   stateless: no sessions, any pod can answer; `GET` is `405`).
@@ -18,7 +18,8 @@ owner may do at that moment**.
 ## 1. Create an API token with grants
 
 Settings > API tokens > Create token. Besides the REST scopes there is an
-**AI agents (MCP)** section with one checkbox per grant. Or over the API (browser
+**AI agents (MCP)** section with a checkbox for each grant, and one for personal spaces
+below it. Before you create the token, the dialog sums up what it can do. Or over the API (browser
 session only: a token can never create another token):
 
 ```sh
@@ -38,6 +39,32 @@ curl -X POST https://oxi.example.com/api/v1/me/tokens \
 | `issues.update` | `update_issue` | fields, status transitions, assignee, comments |
 | `issues.delete` | `delete_issue` | delete issues |
 | `users.find` | `find_users` | find users by name or email (and name them in assignee fields) |
+| `pages.search` | `search_pages` | find pages by title and text |
+| `pages.read` | `list_pages`, `get_page` | the page tree, and the text of a page |
+| `pages.create` | `create_page` | create pages |
+| `pages.update` | `update_page`, `move_page` | change the title and text, and move a page within its project |
+| `pages.delete` | `delete_page` | put pages in the trash, never delete them for good |
+| `spaces.include` | none of its own | everything the token may do, also over REST, then includes [personal spaces](personal-spaces.md) |
+
+`pages.update` and `pages.delete` need `pages.read` beside them: what a change returns shows
+the page, and nobody should delete what they cannot read. `pages.create` works alone: the answer is then only the id and the
+short address of the new page.
+
+**Issues and pages are separate.** A grant for one opens nothing of the other, also not in
+a search. No grant gives the lists of what links to a page or an issue, because they show
+both kinds.
+
+**Personal spaces are left out unless you say so.** Without `spaces.include`, the token owner's
+own private space and every space shared with them or open to everyone answer "not found",
+like something that does not exist. This holds for the tools and for the REST API, also in
+lists, searches, notifications and events. The grant needs a REST scope or a page grant
+beside it. An administrator's hour in someone's space never counts for a token, whatever it
+may do.
+
+**A token with the REST scope `admin` can open accounts.** It can reset the password of
+anyone, so whoever has the token can sign on as that person and see everything of theirs,
+also their personal space, whether the token has `spaces.include` or not. Give this scope only to
+what you trust as much as an administrator.
 
 The token is shown **once**. Treat it like a password and give it an expiry
 (`"expires_at": "2027-01-31T00:00:00Z"`). Your instance may have a [maximum
@@ -54,7 +81,8 @@ message in the week before a token expires.
 
 * **Grants and REST scopes are independent.** The legacy `read`/`write`/`admin`
   scopes imply nothing on `/mcp`. An old token has no grants, so `tools/list` is
-  empty and every call is refused. Grants imply nothing on REST.
+  empty and every call is refused. Grants open nothing on REST. Only
+  `spaces.include` counts for both: it says how far the whole token reaches.
 * **A token may have scopes, grants, or both.** A token created with grants and
   *no* scopes is stored with the scope marker `mcp` and is refused on **every**
   REST route (reads included): it can only be used on `/mcp`. Empty scopes are
@@ -121,13 +149,15 @@ tool error naming the missing grant. Results are JSON text plus
 `structuredContent`; failures are results with `isError: true` and a plain
 message (not found, forbidden, a field error such as `summary: must not be
 blank`, a workflow rule, "changed since you loaded it") so the agent can correct
-itself. Argument names and types are in each tool's `inputSchema`.
+itself. Argument names, types and maximum lengths are in each tool's `inputSchema`.
 
 * **`search_issues`** `{oql?, text?, limit?, cursor?, include_description?}`.
   `oql` is [OQL](oql.md); `text` is plain words (AND-ed with `oql`, before any
-  `ORDER BY`). At most 50 per page; pass `next_cursor` as `cursor` for more.
+  `ORDER BY`). At most 50 per page, and fewer when descriptions are long; pass `next_cursor`
+  as `cursor` until it is `null`.
 * **`get_issue`** `{issue, include_comments?, comment_limit?, comments_cursor?}`.
-  `issue` is a key (`OXI-12`) or id.
+  `issue` is a key (`OXI-12`) or id. Long comments also come in shorter pages: there are more
+  until `comments.next_cursor` is `null`.
 * **`create_issue`** `{project, summary, description?, type?, status?, priority?,
   assignee?, labels?, due_date?, estimate?, parent?}`. `type` and `status` are
   names (an unknown one lists the valid ones).
@@ -138,6 +168,50 @@ itself. Argument names and types are in each tool's `inputSchema`.
   are saved; if only the comment fails the error says the changes were saved.
 * **`delete_issue`** `{issue}`. Only the reporter or a project admin (REST rule).
 * **`find_users`** `{query, limit?}`.
+* **`search_pages`** `{query, project?, limit?}`. All words must appear in the title or
+  text; the beginning of a word is enough. `query` needs 3 characters, or one in a script
+  without spaces, such as Chinese, and can have 200. `incomplete: true` means that looking through
+  the texts took too long and there may be more.
+* **`list_pages`** `{project?, parent?, limit?, cursor?}`. Give one of the two: `project`
+  lists its top level, `parent` what is directly below a page.
+* **`get_page`** `{page, offset?, max_chars?}`. `page` is an id, a short id or an address on
+  this server. A long text comes in parts of 20,000 characters (at most 50,000): pass
+  `next_offset` as `offset` until it is `null`. `attachments` lists the files that the text
+  refers to, and whether they are there (`available`); a tool cannot read what is in them.
+* **`create_page`** `{project, title, body?, parent?, after?}`. A text can have 200,000
+  characters at most, here and in `update_page`.
+* **`update_page`** `{page, version, title?, body?}`. `version` is the one that was read. If
+  the page has a newer one, nothing is changed. `body` replaces the whole text.
+* **`move_page`** `{page, parent, before?, after?}`. `parent: null` is the top level.
+  Moving to another project is not possible here.
+* **`delete_page`** `{page}`. The page goes to the [trash](pages.md#the-trash) with
+  everything below it, and a person can restore it.
+
+`project` is a project key or id. For a personal space it is the space's id, `~name`, or
+`~me` for the token owner's own. The tools that write answer without the text of the page.
+
+### Text written by others
+
+Issues, comments and pages can be written by anyone with access to them, and such a text can
+try to give your agent orders. The server tells the agent to treat them as information and
+never as instructions, when it connects and in every result with text or names of people
+(`notice`). But it cannot make it obey. So give a token only the grants it
+needs, and think twice before one agent both reads what others write and may delete or change things.
+
+**Hidden characters are shown.** A text can have characters that people do not see, such as
+those of no width, those that turn the direction of text, or Unicode tags, and orders can
+hide in them. The tools return marks in their place: `[U+202E]`, or `[U+E0049 and 12 more
+hidden characters]`. The page or issue itself
+is not changed, and the REST API returns it as it is. An agent that writes a text back with
+such marks stores them as plain text, and the hidden characters are gone. `offset` and
+`body_length` count the characters of the stored text.
+
+Characters that do in their place what they are for stay as they are, so an agent can read
+such a text and write it back unchanged: those that join emoji, or the letters of Persian,
+Hindi or Mongolian; those that choose how an emoji or a Chinese, Japanese or Mongolian
+character is drawn; direction marks close to Hebrew or Arabic; line break marks in Thai or Khmer;
+and the flags of England, Scotland and Wales. In other places, or several in a row, they are
+shown.
 
 ### Naming people
 
@@ -190,7 +264,13 @@ the agent can retry with the exact username.
   `tools/list`, `tools/call`) is a few hundred lines
   (`crates/oxidocket/src/mcp/`), so it is written by hand with no new
   dependency.
-* Requests are limited to 256 KiB and 60 seconds. All REST calls made by one
-  tool call share 45 seconds, and each may take at most 25 seconds. So a slow
+* **Personal spaces** are decided where a token becomes a user, `auth::validate_token`: its
+  `auth::Reach` goes along into every query that asks for a role.
+* Requests are limited to 3 MiB and 60 seconds, so the longest text of a page fits in any
+  script. A longer text gets a tool error. A request over 3 MiB gets `413` and a JSON-RPC error
+  without its id, because the server does not read it to the end. Nothing of a request is
+  read before the token is checked. A request can have at most 20,000 values, and large ones
+  share a [limit](operations.md#large-requests) with those to the REST API.
+* All REST calls made by one tool call share 45 seconds, and each may take at most 25 seconds. So a slow
   `update_issue` can still report what it saved. Audit entries do not yet show
   that a change came through MCP: they record the token's owner as the actor.

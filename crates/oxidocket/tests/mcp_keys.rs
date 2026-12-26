@@ -79,6 +79,36 @@ async fn grant_validation(pool: PgPool) {
     .await;
     work_support::assert_invalid(&res, "mcp_grants");
 
+    // To change or delete a page needs reading it.
+    for grant in ["pages.update", "pages.delete"] {
+        let alone = json!({ "name": "x", "mcp_grants": ["pages.create", grant] });
+        let res = create_key(&app, &cookie, alone).await;
+        work_support::assert_invalid(&res, "mcp_grants");
+        assert!(res.text().contains("pages.read"), "{}", res.text());
+        let with = json!({ "name": "x", "mcp_grants": ["pages.read", grant] });
+        create_key(&app, &cookie, with).await.assert_status(201);
+    }
+    let create = json!({ "name": "x", "mcp_grants": ["pages.create"] });
+    create_key(&app, &cookie, create).await.assert_status(201);
+    // However a token is changed, the database does not take one without.
+    let changed = sqlx::query("UPDATE api_tokens SET mcp_grants = '{pages.update}'")
+        .execute(app.db())
+        .await;
+    assert!(changed.unwrap_err().to_string().contains("need_reading"));
+
+    // Personal spaces widen what else a key may do, and are nothing alone.
+    let alone = json!({ "name": "x", "mcp_grants": ["issues.read", "spaces.include"] });
+    work_support::assert_invalid(&create_key(&app, &cookie, alone).await, "mcp_grants");
+    let rest = json!({ "name": "x", "scopes": ["read"], "mcp_grants": ["spaces.include"] });
+    create_key(&app, &cookie, rest).await.assert_status(201);
+    let with = json!({ "name": "x", "mcp_grants": ["spaces.include", "pages.read"] });
+    let res = create_key(&app, &cookie, with).await;
+    res.assert_status(201);
+    assert_eq!(
+        res.json["mcp_grants"],
+        json!(["pages.read", "spaces.include"])
+    );
+
     // `mcp` is not a scope a client can ask for.
     let res = create_key(&app, &cookie, json!({ "name": "x", "scopes": ["mcp"] })).await;
     work_support::assert_invalid(&res, "scopes");
@@ -106,7 +136,13 @@ async fn grant_validation(pool: PgPool) {
             "issues.create",
             "issues.update",
             "issues.delete",
-            "users.find"
+            "users.find",
+            "pages.search",
+            "pages.read",
+            "pages.create",
+            "pages.update",
+            "pages.delete",
+            "spaces.include"
         ])
     );
 }

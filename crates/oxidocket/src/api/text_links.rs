@@ -41,7 +41,7 @@ async fn page_backlinks(
     QueryParams(params): QueryParams<PageParams>,
 ) -> ApiResult<Json<Page<Backlink>>> {
     let mut conn = state.db.acquire().await?;
-    let page = page_access::page(&mut conn, user.id, &page, ProjectRole::Viewer).await?;
+    let page = page_access::page(&mut conn, &user, &page, ProjectRole::Viewer).await?;
     let short_id = sqlx::query_scalar("SELECT short_id FROM pages WHERE id = $1")
         .bind(page.id)
         .fetch_one(&mut *conn)
@@ -49,7 +49,7 @@ async fn page_backlinks(
     let rows = text_links::backlinks(
         &mut conn,
         &state.config.secret_key,
-        user.id,
+        user.viewer(),
         &Target::Page(short_id),
         text_links::From::PagesAndTickets,
         params.after()?,
@@ -81,7 +81,7 @@ async fn issue_pages(
     let rows = text_links::backlinks(
         &mut *state.db.acquire().await?,
         &state.config.secret_key,
-        user.id,
+        user.viewer(),
         &Target::Issue(key, number),
         text_links::From::Pages,
         params.after()?,
@@ -146,7 +146,7 @@ async fn resolve(
         .collect();
     let mut conn = state.db.acquire().await?;
     let key = &state.config.secret_key;
-    let found = text_links::resolve(&mut conn, key, user.id, &issues, &pages).await?;
+    let found = text_links::resolve(&mut conn, key, user.viewer(), &issues, &pages).await?;
     Ok(Json(found))
 }
 

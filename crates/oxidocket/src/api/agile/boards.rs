@@ -28,8 +28,12 @@ use crate::{
         pagination::PageParams,
     },
     auth::{AuthUser, authz::ProjectRole},
+    connections::Slot,
     error::{ApiError, ApiResult, Problem},
-    search::error::{OqlProblem, SearchError},
+    search::{
+        error::{OqlProblem, SearchError},
+        guard,
+    },
     state::AppState,
     work::access,
 };
@@ -451,6 +455,7 @@ fn wip_conflict(v: WipViolation) -> Response {
 async fn move_card(
     State(state): State<AppState>,
     user: AuthUser,
+    slot: Slot,
     Path(id): Path<String>,
     JsonBody(body): JsonBody<MoveCard>,
 ) -> Response {
@@ -465,6 +470,8 @@ async fn move_card(
         .await?;
         // OQL is evaluated before the transaction takes the project lock.
         let (oql, _) = filter::oql_ids(&state.db, state.people(), user.id, &b.board).await?;
+        let turn = guard::acquire_project(&state.db, user.id, b.project.id);
+        let _turn = slot.after(turn).await?;
         let mut tx = state.db.begin().await?;
         let moved = moves::move_card(
             &mut tx,
@@ -500,6 +507,7 @@ async fn move_card(
 async fn rank_cards(
     State(state): State<AppState>,
     user: AuthUser,
+    slot: Slot,
     Path(id): Path<String>,
     JsonBody(body): JsonBody<RankCards>,
 ) -> ApiResult<Json<Vec<RankChange>>> {
@@ -511,6 +519,8 @@ async fn rank_cards(
         ProjectRole::Member,
     )
     .await?;
+    let turn = guard::acquire_project(&state.db, user.id, b.project.id);
+    let _turn = slot.after(turn).await?;
     let mut tx = state.db.begin().await?;
     let board = boards::get(&mut tx, &state.config.secret_key, b.board.id).await?;
     let changes = moves::rank_cards(&mut tx, &state.events, &board, &body).await?;

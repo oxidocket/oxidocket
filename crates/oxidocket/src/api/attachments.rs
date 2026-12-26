@@ -8,7 +8,7 @@ use std::{ops::Range, time::Duration};
 use axum::{
     Json,
     body::{Body, Bytes},
-    extract::{Path, Request, State},
+    extract::{DefaultBodyLimit, Path, Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -34,8 +34,11 @@ use crate::{
     },
     audit,
     auth::{AuthUser, authz::ProjectRole},
-    chunks::Chunker,
+    bodies,
+    chunks::{Chunker, Turns},
+    connections,
     error::{ApiError, ApiResult, Problem},
+    pieces::Sent,
     state::AppState,
     work::access::{self, ProjectKind},
 };
@@ -207,7 +210,7 @@ async fn upload_attachment(
     let id = upload
         .finish(media_type, size, &hex::encode(hash.finalize()))
         .await?;
-    let attachment = store::readable(&state.db, secret, user.id, id).await?;
+    let attachment = store::readable(&state.db, secret, user.viewer(), id).await?;
     Ok((StatusCode::CREATED, Json(attachment)))
 }
 
@@ -280,7 +283,7 @@ async fn get_attachment(
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Attachment>> {
     Ok(Json(
-        store::readable(&state.db, &state.config.secret_key, user.id, id).await?,
+        store::readable(&state.db, &state.config.secret_key, user.viewer(), id).await?,
     ))
 }
 
@@ -311,19 +314,20 @@ async fn attachment_content(
     headers: HeaderMap,
 ) -> ApiResult<Response> {
     let key = &state.config.secret_key;
-    let file = store::readable(&state.db, key, user.id, id).await?;
+    let file = store::readable(&state.db, key, user.viewer(), id).await?;
     let content = Content {
         sha256: &file.sha256,
         size: file.size_bytes.unsigned_abs(),
         media_type: &file.media_type,
         disposition: name::disposition(file.inline, &file.name),
     };
-    content.send(&method, &headers, |range| {
+    content.send(&method, &headers, &state, &user, |range, turns| {
         Body::from_stream(store::stream(
             state.db.clone(),
             key.clone(),
-            file.content_id,
+            &file,
             range,
+            turns,
         ))
     })
 }
@@ -338,12 +342,14 @@ struct Content<'a> {
 
 impl Content<'_> {
     /// Answer a GET or HEAD request, with what it says about a copy it has and
-    /// the range it wants. `body` reads the bytes.
+    /// the range it wants. `body` reads the bytes, each piece in its turn.
     fn send(
         self,
         method: &Method,
         headers: &HeaderMap,
-        body: impl FnOnce(Range<u64>) -> Body,
+        state: &AppState,
+        user: &AuthUser,
+        body: impl FnOnce(Range<u64>, Turns) -> Body,
     ) -> ApiResult<Response> {
         let size = self.size;
         let etag = format!("\"{}\"", self.sha256);
@@ -399,7 +405,14 @@ impl Content<'_> {
             h.insert(header::CONTENT_RANGE, value(&sent)?);
         }
         if *method == Method::GET {
-            *res.body_mut() = body(range);
+            let sent = Sent::default();
+            let turns = Turns {
+                pieces: state.answers.pieces.clone(),
+                person: user.id,
+                sent: sent.clone(),
+            };
+            *res.body_mut() = body(range, turns);
+            connections::sends_file(&mut res, sent);
         }
         Ok(res)
     }
@@ -419,7 +432,7 @@ async fn get_preview(
     user: AuthUser,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Preview>> {
-    let file = store::readable(&state.db, &state.config.secret_key, user.id, id).await?;
+    let file = store::readable(&state.db, &state.config.secret_key, user.viewer(), id).await?;
     Ok(Json(previews::of(&state, &file).await?))
 }
 
@@ -437,7 +450,7 @@ async fn request_preview(
     user: AuthUser,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Preview>> {
-    let file = store::readable(&state.db, &state.config.secret_key, user.id, id).await?;
+    let file = store::readable(&state.db, &state.config.secret_key, user.viewer(), id).await?;
     Ok(Json(previews::request(&state, user.id, &file).await?))
 }
 
@@ -468,7 +481,7 @@ async fn preview_content(
     headers: HeaderMap,
 ) -> ApiResult<Response> {
     let key = &state.config.secret_key;
-    let file = store::readable(&state.db, key, user.id, id).await?;
+    let file = store::readable(&state.db, key, user.viewer(), id).await?;
     let preview = previews::of(&state, &file).await?;
     if preview.state != PreviewState::Ready || file.media_type == media::PDF {
         return Err(ApiError::NotFoundOf(
@@ -483,12 +496,13 @@ async fn preview_content(
         media_type: media::PDF,
         disposition: name::disposition(false, &format!("{}.pdf", file.name)),
     };
-    content.send(&method, &headers, |range| {
+    content.send(&method, &headers, &state, &user, |range, turns| {
         Body::from_stream(previews::stream(
             state.db.clone(),
             key.clone(),
             file.content_id,
             range,
+            turns,
         ))
     })
 }
@@ -517,7 +531,7 @@ async fn delete_attachment(
     Path(id): Path<Uuid>,
     QueryParams(params): QueryParams<DeleteParams>,
 ) -> ApiResult<StatusCode> {
-    let file = store::known(&state.db, user.id, id).await?;
+    let file = store::known(&state.db, user.viewer(), id).await?;
     let project = access::active_project(
         &state.db,
         &user,
@@ -567,6 +581,14 @@ async fn delete_attachment(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Whether this is the content of a file or of its preview.
+pub fn is_download(path: &str) -> bool {
+    path.strip_prefix("/api/v1/attachments/")
+        .and_then(|p| p.strip_suffix("/content"))
+        .map(|p| p.strip_suffix("/preview").unwrap_or(p))
+        .is_some_and(|id| !id.contains('/'))
+}
+
 /// Uploads get the long upload timeout.
 pub fn is_upload(method: &Method, path: &str) -> bool {
     method == Method::POST
@@ -577,8 +599,13 @@ pub fn is_upload(method: &Method, path: &str) -> bool {
 }
 
 pub fn router() -> OpenApiRouter<AppState> {
-    OpenApiRouter::new()
+    // A file is passed on as it arrives; its handler has the limit for its size.
+    let uploads = OpenApiRouter::new()
         .routes(routes!(upload_attachment))
+        .layer(DefaultBodyLimit::disable())
+        .layer(axum::middleware::from_fn(bodies::streamed));
+    OpenApiRouter::new()
+        .merge(uploads)
         .routes(routes!(attachment_usage))
         .routes(routes!(unused_attachments))
         .routes(routes!(get_attachment, delete_attachment))
@@ -602,6 +629,20 @@ mod tests {
         let error = next_piece(&mut body).await.unwrap_err();
         assert_eq!(error.to_string(), "the upload stopped for 30 seconds");
         assert_eq!(started.elapsed().as_secs(), 30);
+    }
+
+    #[test]
+    fn the_content_of_files_and_previews_has_places_of_its_own() {
+        for (path, expected) in [
+            ("1/content", true),
+            ("1/preview/content", true),
+            ("1/preview", false),
+            ("1", false),
+            ("1/other/content", false),
+        ] {
+            let path = format!("/api/v1/attachments/{path}");
+            assert_eq!(is_download(&path), expected, "{path}");
+        }
     }
 
     #[test]

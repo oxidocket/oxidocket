@@ -38,7 +38,7 @@ use super::{
 };
 use crate::{
     admin::settings::{self, Settings},
-    chunks::{CHUNK, ChunkTable},
+    chunks::{CHUNK, ChunkTable, Turns},
     converter::{self, Converter, Document, Failure, Pdf, Safety},
     coord::{
         events::{self, Event},
@@ -303,8 +303,9 @@ pub fn stream(
     key: SecretKey,
     content: Uuid,
     range: std::ops::Range<u64>,
+    turns: Turns,
 ) -> impl futures_util::Stream<Item = sqlx::Result<axum::body::Bytes>> {
-    CHUNKS.stream(db, key, content, range)
+    CHUNKS.stream_in_turns(db, key, content, range, turns)
 }
 
 /// Somebody opened the preview. Written once a day at most.

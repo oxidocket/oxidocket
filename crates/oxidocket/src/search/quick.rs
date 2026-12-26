@@ -24,6 +24,7 @@ use super::{
     prefix_pattern,
 };
 use crate::{
+    auth::Viewer,
     crypto::SecretKey,
     error::ApiResult,
     work::{access::parse_issue_key, issues as work_issues, issues::Issue, issues::like_pattern},
@@ -31,7 +32,7 @@ use crate::{
 
 /// Shortest query that searches text (trigrams need three characters).
 pub const MIN_TEXT_LEN: usize = 3;
-const MAX_QUERY_LEN: usize = 200;
+pub const MAX_QUERY_LEN: usize = 200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -101,7 +102,7 @@ struct Scored {
 pub async fn search(
     db: &PgPool,
     key: &SecretKey,
-    user_id: Uuid,
+    viewer: Viewer,
     q: &str,
     kinds: &[Kind],
     limit: u32,
@@ -117,6 +118,7 @@ pub async fn search(
         return Ok(found);
     }
     let q = found.query.clone();
+    let user_id = viewer.user_id;
     let mut tx = guard::timed(db).await?;
     if kinds.contains(&Kind::Issues) || kinds.contains(&Kind::Projects) {
         let scope = guard::scope(&mut tx, user_id).await?;
@@ -129,7 +131,8 @@ pub async fn search(
     }
     // Last: it may only add restrictions.
     if kinds.contains(&Kind::Pages) {
-        let pages = pages::search(&mut tx, key, user_id, &q, limit).await?;
+        let scope = guard::page_scope(&mut tx, viewer, None).await?;
+        let pages = pages::search(&mut tx, key, user_id, scope, &q, limit).await?;
         (found.pages, found.pages_incomplete) = (pages.hits, pages.incomplete);
     }
     tx.commit().await?;
@@ -262,8 +265,9 @@ async fn issues(
     .await
     .map_err(guard::db_error)?;
     let ids: Vec<Uuid> = scored.iter().map(|s| s.id).collect();
-    let mut by_id: HashMap<Uuid, Issue> = work_issues::get_many(&mut *conn, key, &ids)
+    let mut by_id: HashMap<Uuid, Issue> = work_issues::get_many(&mut *conn, key, &ids, None)
         .await?
+        .rows
         .into_iter()
         .map(|i| (i.id, i))
         .collect();
@@ -271,10 +275,7 @@ async fn issues(
         .into_iter()
         .filter_map(|s| by_id.remove(&s.id).map(|issue| (s, issue)))
         .map(|(s, issue)| IssueHit {
-            issue: Issue {
-                description: None,
-                ..issue
-            },
+            issue,
             matched: match s.matched.as_str() {
                 "key" => Matched::Key,
                 "summary" => Matched::Summary,

@@ -26,6 +26,7 @@ use super::{
 use crate::{
     audit,
     auth::{AdminUser, AuthUser, session},
+    connections::Slot,
     error::{ApiError, ApiResult, Problem},
     spaces,
     state::AppState,
@@ -322,6 +323,7 @@ pub struct UserWithPassword {
 async fn create_user(
     State(state): State<AppState>,
     admin: AdminUser,
+    slot: Slot,
     Json(req): Json<CreateUser>,
 ) -> ApiResult<(StatusCode, Json<UserWithPassword>)> {
     let username = req.username.trim().to_owned();
@@ -332,7 +334,8 @@ async fn create_user(
         req.display_name.as_deref(),
         req.password.as_deref(),
     )?;
-    let password = users::choose_password(req.password).await?;
+    let password = users::choose_password(admin.hashes(), req.password);
+    let password = slot.after(password).await?;
     let mut tx = state.db.begin().await?;
     let user = NewUser {
         username,
@@ -501,6 +504,7 @@ async fn reset_password(
     State(state): State<AppState>,
     admin: AdminUser,
     Path(id): Path<Uuid>,
+    slot: Slot,
     body: Option<Json<ResetPassword>>,
 ) -> ApiResult<Json<ResetPasswordResult>> {
     let req = body.map(|Json(b)| b).unwrap_or_default();
@@ -519,7 +523,8 @@ async fn reset_password(
             target.auth_source
         )));
     }
-    let password = users::choose_password(req.new_password).await?;
+    let password = users::choose_password(admin.hashes(), req.new_password);
+    let password = slot.after(password).await?;
     let must_change = req
         .must_change_password
         .unwrap_or(password.generated.is_some());

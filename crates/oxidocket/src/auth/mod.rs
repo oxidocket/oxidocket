@@ -33,7 +33,8 @@ use axum_extra::extract::CookieJar;
 use serde::Serialize;
 use uuid::Uuid;
 
-use crate::{audit::Actor, error::ApiError, state::AppState};
+use self::grants::Grant;
+use crate::{audit::Actor, connections, error::ApiError, state::AppState};
 
 pub const SESSION_COOKIE: &str = "oxidocket_session";
 pub const CSRF_HEADER: &str = "x-requested-with";
@@ -50,6 +51,74 @@ pub const DISPLAYED_USER_HEADER: &str = "x-oxidocket-user";
 pub enum Credential {
     Session,
     ApiToken,
+    /// A tool of the `/mcp` endpoint, with an API token that has the grant
+    /// for it.
+    Tool,
+}
+
+/// How far a caller reaches into personal spaces (see `space_role_of` in
+/// migration 1006). Set once, where a credential becomes an [`AuthUser`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reach {
+    /// Someone who is signed on. An administrator can also read the spaces
+    /// that they opened for an hour.
+    InPerson,
+    /// A token with `spaces.include`: the spaces its owner can open, but not
+    /// by that hour.
+    Token,
+    /// Any other token: there are no personal spaces for it.
+    None,
+}
+
+impl Reach {
+    /// As the SQL functions take it.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InPerson => "in_person",
+            Self::Token => "token",
+            Self::None => "none",
+        }
+    }
+}
+
+// Written out: a derived type is looked up by its name, which takes each new
+// connection a statement more, and this is bound in nearly every request.
+impl sqlx::Type<sqlx::Postgres> for Reach {
+    fn type_info() -> sqlx::postgres::PgTypeInfo {
+        <str as sqlx::Type<sqlx::Postgres>>::type_info()
+    }
+}
+
+impl sqlx::Encode<'_, sqlx::Postgres> for Reach {
+    fn encode_by_ref(
+        &self,
+        buf: &mut sqlx::postgres::PgArgumentBuffer,
+    ) -> Result<sqlx::encode::IsNull, sqlx::error::BoxDynError> {
+        <&str as sqlx::Encode<'_, sqlx::Postgres>>::encode(self.as_str(), buf)
+    }
+}
+
+/// Who is asking, for all that depends on what they can see.
+#[derive(Debug, Clone, Copy)]
+pub struct Viewer {
+    pub user_id: Uuid,
+    pub reach: Reach,
+}
+
+impl Viewer {
+    /// What this person can see when they are signed on.
+    pub fn in_person(user_id: Uuid) -> Self {
+        Self {
+            user_id,
+            reach: Reach::InPerson,
+        }
+    }
+}
+
+impl From<&AuthUser> for Viewer {
+    fn from(user: &AuthUser) -> Self {
+        user.viewer()
+    }
 }
 
 /// The authenticated caller. Add it as a handler argument to require auth;
@@ -61,12 +130,25 @@ pub struct AuthUser {
     pub display_name: String,
     pub is_admin: bool,
     pub credential: Credential,
+    pub reach: Reach,
     /// Scopes of the API token (empty = full access of the user). Sessions
     /// always have full access.
     pub scopes: Vec<String>,
 }
 
 impl AuthUser {
+    /// An agent acts for the user, not the user in person.
+    pub fn is_tool(&self) -> bool {
+        self.credential == Credential::Tool
+    }
+
+    pub fn viewer(&self) -> Viewer {
+        Viewer {
+            user_id: self.id,
+            reach: self.reach,
+        }
+    }
+
     pub fn require_admin(&self) -> Result<(), ApiError> {
         if self.is_admin {
             Ok(())
@@ -104,7 +186,7 @@ pub struct TokenIdentity {
     /// The owner, as the key's REST scopes see them.
     pub user: AuthUser,
     /// What the key may do on `/mcp` (unknown stored values are dropped).
-    pub grants: Vec<grants::Grant>,
+    pub grants: Vec<Grant>,
     /// The owner must change their password before anything else.
     pub must_change_password: bool,
 }
@@ -162,6 +244,11 @@ pub async fn validate_token(
         return Err(ApiError::Unauthenticated);
     };
     let names = crate::users::open_names(&state.config.secret_key, &row.names);
+    let grants: Vec<Grant> = row
+        .mcp_grants
+        .iter()
+        .filter_map(|g| Grant::parse(g))
+        .collect();
     Ok(TokenIdentity {
         token_id: row.token_id,
         user: AuthUser {
@@ -170,13 +257,14 @@ pub async fn validate_token(
             display_name: names.display_name,
             is_admin: row.is_admin,
             credential: Credential::ApiToken,
+            reach: if grants.contains(&Grant::SpacesInclude) {
+                Reach::Token
+            } else {
+                Reach::None
+            },
             scopes: row.scopes,
         },
-        grants: row
-            .mcp_grants
-            .iter()
-            .filter_map(|g| grants::Grant::parse(g))
-            .collect(),
+        grants,
         must_change_password: row.must_change_password,
     })
 }
@@ -201,6 +289,7 @@ impl TokenIdentity {
             ));
         }
         Ok(AuthUser {
+            credential: Credential::Tool,
             scopes: vec![grants::MCP_ONLY_SCOPE.to_owned()],
             ..self.user
         })
@@ -302,6 +391,7 @@ async fn authenticate(parts: &Parts, state: &AppState) -> Result<Option<AuthUser
         display_name: row.display_name,
         is_admin: row.is_admin,
         credential: Credential::Session,
+        reach: Reach::InPerson,
         scopes: Vec::new(),
     }))
 }
@@ -319,6 +409,7 @@ impl FromRequestParts<AppState> for AuthUser {
         let user = authenticate(parts, state)
             .await?
             .ok_or(ApiError::Unauthenticated)?;
+        connections::admit(&parts.extensions, user.id).await?;
         parts.extensions.insert(user.clone());
         Ok(user)
     }
@@ -336,6 +427,7 @@ impl OptionalFromRequestParts<AppState> for AuthUser {
         }
         let user = authenticate(parts, state).await?;
         if let Some(u) = &user {
+            connections::admit(&parts.extensions, u.id).await?;
             parts.extensions.insert(u.clone());
         }
         Ok(user)
@@ -385,12 +477,26 @@ pub enum AdminUser {
 }
 
 impl AdminUser {
+    /// Whose turn it is when they have a password hashed.
+    pub fn hashes(&self) -> password::By<'static> {
+        match self {
+            Self::User(user) => password::By::Person(user.id),
+            Self::MasterKey => password::By::SERVER,
+        }
+    }
+
     /// Who to record as the author of a change.
     pub fn actor(&self) -> Actor {
         match self {
             Self::User(user) => Actor::User(user.id),
             Self::MasterKey => Actor::MasterKey,
         }
+    }
+
+    /// Whether what this caller reads has personal spaces, and traces of them,
+    /// in it: see `spaces::admin::knows_spaces`.
+    pub fn knows_spaces(&self) -> bool {
+        crate::spaces::admin::knows_spaces(self.user().map(AuthUser::viewer))
     }
 
     /// The administrator's account, if the caller has one.
@@ -410,6 +516,7 @@ impl FromRequestParts<AppState> for AdminUser {
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
         if bearer(&parts.headers).is_some_and(|raw| master_key::is_master_key(state, raw)) {
+            connections::admit(&parts.extensions, Uuid::nil()).await?;
             return Ok(Self::MasterKey);
         }
         let AdminAccount(user) = AdminAccount::from_request_parts(parts, state).await?;

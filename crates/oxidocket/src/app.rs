@@ -6,7 +6,8 @@
 use std::time::Duration;
 
 use axum::{
-    Json, Router,
+    Router,
+    body::Bytes,
     extract::{DefaultBodyLimit, State},
     http::{HeaderName, HeaderValue, StatusCode, header},
     response::IntoResponse,
@@ -21,9 +22,13 @@ use tower_http::{
     trace::TraceLayer,
 };
 
-use crate::{api, coord::jobs::JobRegistry, error::ApiError, state::AppState};
+use crate::{
+    api, bodies, connections::Upload, coord::jobs::JobRegistry, error::ApiError, state::AppState,
+};
 
-pub const MAX_BODY_BYTES: usize = 10 * 1024 * 1024;
+/// Bytes of a request, on routes without a limit of their own: the longest
+/// description of an issue, every character escaped as a pair of `\uXXXX`, fits.
+pub const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 const REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 
 /// Background job handlers, by kind. Features register theirs here.
@@ -69,7 +74,8 @@ pub fn build(state: &AppState) -> Router {
 
 fn assemble(state: &AppState, mcp: Option<crate::mcp::Dispatch>) -> Router {
     let (api_router, openapi) = api::router().split_for_parts();
-    let openapi_json = serde_json::to_value(&openapi).unwrap_or_default();
+    // Shared by all who ask for it.
+    let openapi_json = Bytes::from(serde_json::to_vec(&openapi).unwrap_or_default());
 
     let base = mcp.map_or_else(Router::new, crate::mcp::router);
     let mut app = base
@@ -77,7 +83,9 @@ fn assemble(state: &AppState, mcp: Option<crate::mcp::Dispatch>) -> Router {
         .route("/readyz", get(readyz))
         .route(
             "/api/v1/openapi.json",
-            get(move || async move { Json(openapi_json) }),
+            get(
+                move || async move { ([(header::CONTENT_TYPE, "application/json")], openapi_json) },
+            ),
         )
         .merge(api_router)
         .route("/api", get(api_not_found))
@@ -126,10 +134,15 @@ fn assemble(state: &AppState, mcp: Option<crate::mcp::Dispatch>) -> Router {
             .layer(security_headers)
             .layer(axum::middleware::from_fn(api_cache_control))
             .layer(CompressionLayer::new())
+            .layer(axum::middleware::from_fn(crate::connections::measure))
             // Inside compression, so it reads (and replaces) uncompressed bodies.
             .layer(axum::middleware::from_fn(crate::error::problem_json_errors))
             .layer(axum::middleware::from_fn(request_timeout))
             .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+            .layer(axum::middleware::from_fn_with_state(
+                bodies::Places::default(),
+                bodies::limit,
+            ))
             .layer(axum::middleware::from_fn_with_state(
                 state.clone(),
                 crate::admin::maintenance::guard,
@@ -146,12 +159,10 @@ fn assemble(state: &AppState, mcp: Option<crate::mcp::Dispatch>) -> Router {
 /// which stream large bodies, get `OXIDOCKET_UPLOAD_TIMEOUT_SECS` (default 15
 /// minutes), and an archive that says it is large (`size`) gets more.
 fn time_limit(method: &axum::http::Method, path: &str, size: u64) -> Duration {
-    if api::portability::is_upload(method, path) {
-        crate::portability::archive_timeout(size)
-    } else if api::attachments::is_upload(method, path) {
-        crate::portability::upload_timeout()
-    } else {
-        Duration::from_secs(60)
+    match Upload::of(method, path) {
+        Some(Upload::Archive) => crate::portability::archive_timeout(size),
+        Some(Upload::File) => crate::portability::upload_timeout(),
+        None => Duration::from_secs(60),
     }
 }
 
@@ -253,7 +264,8 @@ async fn readyz(State(state): State<AppState>) -> impl IntoResponse {
 }
 
 /// The path as it may be logged: a username in `/users/{id or username}` is
-/// personal data, so anything there that is not an id becomes `:username`.
+/// personal data, so anything there that is not an id becomes `:username`,
+/// and in `/projects/{key, id or ~name}` what is not a key or an id `:name`.
 /// The address of a page (served to a browser that opens it) holds the titles
 /// of private pages, and that of a personal space also a username.
 fn loggable_path(path: &str) -> std::borrow::Cow<'_, str> {
@@ -265,11 +277,14 @@ fn loggable_path(path: &str) -> std::borrow::Cow<'_, str> {
         .and_then(|rest| rest.split_once("/pages/"))
         && !page.is_empty()
     {
+        let project = if is_key(project) { project } else { ":name" };
         return format!("/projects/{project}/pages/:path").into();
     }
     let named = [
         ("/api/v1/users/", ":username"),
         ("/api/v1/spaces/", ":name"),
+        ("/api/v1/projects/", ":name"),
+        ("/projects/", ":name"),
     ];
     let Some((prefix, mask, rest)) = named
         .iter()
@@ -278,7 +293,9 @@ fn loggable_path(path: &str) -> std::borrow::Cow<'_, str> {
         return path.into();
     };
     let (first, tail) = rest.split_once('/').map_or((rest, ""), |(a, b)| (a, b));
-    if first.is_empty() || first.parse::<uuid::Uuid>().is_ok() {
+    let known =
+        first.parse::<uuid::Uuid>().is_ok() || (prefix.ends_with("/projects/") && is_key(first));
+    if first.is_empty() || known {
         return path.into();
     }
     if tail.is_empty() {
@@ -286,6 +303,13 @@ fn loggable_path(path: &str) -> std::borrow::Cow<'_, str> {
     } else {
         format!("{prefix}{mask}/{tail}").into()
     }
+}
+
+/// Written like a project key, in any case. `~ada` and `%7Eada` are not.
+fn is_key(ident: &str) -> bool {
+    ident
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 /// Request span with the path only: query strings can carry OAuth codes,
@@ -353,6 +377,22 @@ mod tests {
             loggable_path("/api/v1/projects/OXI"),
             "/api/v1/projects/OXI"
         );
+        for (path, logged) in [
+            (
+                "/api/v1/projects/~ada/pages",
+                "/api/v1/projects/:name/pages",
+            ),
+            (
+                "/api/v1/projects/%7Eada/pages/top",
+                "/api/v1/projects/:name/pages/top",
+            ),
+            ("/projects/~ada/pages/plan", "/projects/:name/pages/:path"),
+            ("/projects/~ada", "/projects/:name"),
+        ] {
+            assert_eq!(loggable_path(path), logged);
+        }
+        let path = format!("/api/v1/projects/{id}/pages");
+        assert_eq!(loggable_path(&path), path);
     }
 
     #[test]
