@@ -125,11 +125,13 @@
     void nav.path; // the router clears these on every new path
     if (base) issueUi.contextProject = key ?? '';
     shellPage.title = page?.title ?? '';
-    shellPage.project = meta?.project?.name ?? '';
+    // Nothing to show, but no mistake in the address either.
+    const still = unmade ? 'My space' : status === 'over' && !one ? `${base.space}’s space` : '';
+    shellPage.project = meta?.project?.name ?? still;
     shellPage.projectKey = key ?? '';
     shellPage.space = base?.space ?? '';
     shellPage.view = status === 'ready' ? view : status === 'loading' ? null : 'read';
-    shellPage.missing = ['missing', 'missing-project', 'deleted', 'noaccess'].includes(status) && !unmade;
+    shellPage.missing = ['missing', 'missing-project', 'deleted', 'noaccess', 'over'].includes(status) && !still;
   });
 
   const view = $derived(one ? (query.view === 'history' ? 'history' : query.view === 'edit' && home?.mayWrite && !page?.deleted_at ? 'edit' : 'read') : query.view === 'trash' && home?.mayWrite ? 'trash' : query.view === 'new' && home?.mayWrite ? 'new' : query.view === 'settings' && space && home?.isAdmin ? 'settings' : 'outline');

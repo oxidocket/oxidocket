@@ -11,7 +11,7 @@ vi.mock('../state/live.svelte.js', () => ({ live: { subscribe: () => () => {} },
 
 const { fakeLayout } = await import('../editor/testing.js');
 const { api, ApiError } = await import('../lib/api.js');
-const { crumbsFor } = await import('../shell/crumbs.js');
+const { crumbsFor, documentTitle, titleSettled } = await import('../shell/crumbs.js');
 const { nav, page: shellPage } = await import('../state/nav.svelte.js');
 const { session } = await import('../state/session.svelte.js');
 const { loadSpaces, resetSpaces } = await import('../state/spaces.svelte.js');
@@ -48,6 +48,7 @@ function open(name, query = {}) {
   component = mount(Pages, { target: document.body, props: { params: { space: name }, query } });
 }
 const text = () => (flushSync(), document.body.textContent.replace(/\s+/g, ' '));
+const titled = (t) => vi.waitFor(() => (flushSync(), expect([titleSettled(nav, shellPage), documentTitle(crumbsFor(nav, shellPage))]).toEqual([true, t])));
 const shows = (t) => vi.waitFor(() => expect(text()).toContain(t));
 
 it('is the outline of a project, with whose space it is above', async () => {
@@ -77,6 +78,7 @@ it('invites you to create yours', async () => {
   open('ada');
   await shows('You have no personal space yet');
   expect(document.querySelector('a[href="/u"]').textContent).toContain('Create my space');
+  await titled('My space – Spaces – OxiDocket');
 });
 
 it('tells an administrator that they are reading, for how long, and when it is over', async () => {
@@ -94,5 +96,6 @@ it('says when the hour is over, and where to ask again', async () => {
   await shows('Less than a minute left');
   space = null;
   await vi.waitFor(() => expect(text()).toContain('Your hour in this space is over'), 4000);
+  await titled('grace’s space – Spaces – OxiDocket');
   expect(document.querySelector('a[href="/admin/spaces"]')).toBeTruthy();
 });
