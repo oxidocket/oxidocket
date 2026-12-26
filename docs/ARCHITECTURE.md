@@ -649,8 +649,8 @@ place. On read, each reference is replaced by its address.
       do that, and leaves out one that is too large without a word:
       `ui/vite-pdfjs.js` changes two places in it, and the build fails when
       one of them is gone.
-    - Drawing (`pace.js`): 10,000,000 dashes, 1,000,000 of them in one line
-      (a dash on a curve counts as eight), and a limit for how often the edges
+    - Drawing (`pace.js`): 10,000,000 dashes, 500,000 of them in one line
+      (a dash on a curve counts as eight, and a wide one as more), and a limit for how often the edges
       of one shape cross the page. What does not fit is left out. Only dashes
       finer than a pixel of the screen are drawn as something else: a solid
       line, lighter by what the gaps leave free.

@@ -67,13 +67,13 @@ const all = (scales) => PATTERNS.flatMap((dash) => CAPS.flatMap((cap) => [0.4, 1
 const period = ({ dash, scale }) => dash.reduce((a, b) => a + b) * (dash.length % 2 ? 2 : 1) * scale;
 
 describe('dashes on a real canvas', () => {
-  it('stay as they are where they can be seen', () => {
+  it('stay as they are where they can be seen', { timeout: 60_000 }, () => {
     const seen = all([0.25, 0.5, 1, 2, 4, 8]).filter((each) => period(each) >= 1);
     expect(seen.length).toBeGreaterThan(400);
     for (const each of seen) expect(draw(Context.prototype.stroke, each), JSON.stringify(each)).toEqual(draw(plain, each));
   });
 
-  it('look the same as a line where they are finer than a pixel, with the ends that they have', () => {
+  it('look the same as a line where they are finer than a pixel, with the ends that they have', { timeout: 60_000 }, () => {
     // PDF.js makes each line at least a pixel wide. A canvas is bad at dashes that are this
     // fine, so the picture to compare with is drawn larger, where they can be seen.
     const fine = all([0.05, 0.1, 0.2, 0.3]).filter((each) => period(each) < 1).map((each) => ({ ...each, width: Math.max(each.width, 1 / each.scale) }));

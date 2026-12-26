@@ -21,12 +21,13 @@ const FINEST = 1;
 /** How often the edges of one order may cross the page. WebKit stops for seconds when they are more: it draws an order in one go. */
 const MOST_CROSSINGS = { fill: 2000, clip: 2000, stroke: 40_000 };
 /**
- * Dashes in one line, which nothing can interrupt: WebKit needs up to a second
- * for so many. And on the whole page. A grid of a millimeter has 125,000 dots.
+ * Dashes in one line, which nothing can interrupt: WebKit needs up to half a
+ * second for so many, and may do two before it shows a frame. And on the whole
+ * page. A grid of a millimeter has 125,000 dots.
  */
-const [MOST_IN_LINE, MOST_DASHES] = [1_000_000, 10_000_000];
-/** A dash on a curve takes WebKit as long as so many on a straight line. */
-const CURVED = 8;
+const [MOST_IN_LINE, MOST_DASHES] = [500_000, 10_000_000];
+/** A dash on a curve takes WebKit as long as so many on a straight line. For each `WIDE` pixels of its width, it is one more. */
+const [CURVED, WIDE] = [8, 100];
 
 let most = 32;
 let orders = 0;
@@ -120,9 +121,11 @@ function paintedPart(pattern, period, { lineCap, lineWidth }) {
 /** Stroke a dashed path, or what it looks like. */
 function strokeDashed(context, stroke, args, pattern) {
   const period = pattern.reduce((a, b) => a + b, 0);
-  if (period * scaleOf(context.getTransform()) >= FINEST) {
+  const scale = scaleOf(context.getTransform());
+  if (period * scale >= FINEST) {
     const { length, curved } = args[0] ? sizeOf(args[0]) : { length: context.canvas.width + context.canvas.height, curved: 0 };
-    const more = (length + (CURVED - 1) * curved) / period;
+    const price = 1 + (context.lineWidth * scale) / WIDE;
+    const more = (length * price + curved * (CURVED - 1)) / period;
     if (more > MOST_IN_LINE || dashes + more > MOST_DASHES) return lacks();
     dashes += more;
     orders += more / PER_ORDER;
