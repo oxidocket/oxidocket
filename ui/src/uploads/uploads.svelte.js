@@ -1,0 +1,268 @@
+// SPDX-License-Identifier: MPL-2.0
+
+// Files on their way into a text.
+//
+// A file gets an id of its own at once, and the text names it by that, in an
+// ordinary image or `::file` line. So it can be moved, cut, undone and written
+// around like any other. That text stays inside the editor: `cleanText` makes
+// the one that is saved, with the ids the server gave, and without the files
+// that are not there yet. Undo can bring back an id at any time, so it means
+// the same file as long as the tab is open.
+import { api } from '../lib/api.js';
+import { disposition, newFileId, replaceIds, sizeText, withoutFiles } from '../lib/attachments.js';
+import { errorText } from '../state/issues.svelte.js';
+import { aboutPhoto, kindOfFile, smallerCopy } from './photos.js';
+
+/** The server takes four at a time from one person. One stays free for another tab. */
+const AT_ONCE = 3;
+const TRIES = 6;
+
+/** @typedef {'waiting'|'running'|'done'|'failed'|'canceled'} State */
+
+/** @type {Upload[]} */
+let all = $state.raw([]);
+const listeners = new Set();
+
+/** Be told of every change, outside of Svelte. @returns {() => void} the way to stop */
+export function watchUploads(listener) {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
+export class Upload {
+  /** @type {State} */
+  state = $state('waiting');
+  /** From 0 to 1. */
+  progress = $state(0);
+  /** Why it failed: `{ text, code }`. */
+  problem = $state.raw(null);
+  /** What the server made of it. */
+  attachment = $state.raw(null);
+  /** What to know about a photo (photos.js), until the person has decided. */
+  about = $state.raw(null);
+  file = $state.raw(null);
+  #abort = null;
+  #preview = '';
+
+  /** @param {{ id: string, project: string, file: File, kind: string|null }} what `kind`: of image, if a text can show it */
+  constructor({ id, project, file, kind }) {
+    Object.assign(this, { id, project, file, kind });
+  }
+  get name() {
+    return this.file.name || (this.kind ? `Picture.${this.kind}` : 'File');
+  }
+  get isImage() {
+    return !!this.kind;
+  }
+  get isUnderWay() {
+    return this.state === 'waiting' || this.state === 'running';
+  }
+  /** An address in this tab for the picture. */
+  get preview() {
+    if (!this.kind) return '';
+    return (this.#preview ||= URL.createObjectURL(this.file));
+  }
+
+  #set(state, more = {}) {
+    Object.assign(this, { state, ...more });
+    listeners.forEach((tell) => tell(this));
+  }
+
+  /** Upload it, from the start. */
+  async start() {
+    this.#abort?.abort();
+    const abort = (this.#abort = new AbortController());
+    const { signal } = abort;
+    this.#set('waiting', { progress: 0, problem: null, attachment: null });
+    try {
+      await this.#check();
+      const attachment = await inTurn(signal, () => this.#send(signal));
+      if (signal.aborted) return;
+      if (this.kind && !attachment.inline) throw Object.assign(new Error('The server does not know this picture as an image it can show.'), { code: 'not_an_image' });
+      this.#set('done', { progress: 1, attachment });
+    } catch (e) {
+      if (signal.aborted || e?.name === 'AbortError') return;
+      this.#set('failed', { problem: { code: e?.code ?? e?.problem?.type ?? '', text: whyNot(e, this) } });
+    }
+  }
+
+  /** What needs no upload to know. */
+  async #check() {
+    if (!this.file.size) throw Object.assign(new Error('The file is empty.'), { code: 'empty' });
+    const max = (await usageOf(this.project).catch(() => null))?.max_file_bytes;
+    if (max && this.file.size > max) throw Object.assign(new Error(tooLarge(this, max)), { code: 'payload_too_large' });
+  }
+
+  async #send(signal) {
+    this.#set('running');
+    for (let tries = 1; ; tries++) {
+      try {
+        return await api.upload(`/projects/${encodeURIComponent(this.project)}/attachments`, this.file, {
+          signal,
+          headers: { 'Content-Disposition': disposition(this.name) },
+          onProgress: (progress) => this.#set('running', { progress }),
+        });
+      } catch (e) {
+        // Another tab uploads, too.
+        if (e?.status !== 429 || tries === TRIES) throw e;
+        await pause((e.retryAfter ?? 2) * 1000, signal);
+      }
+    }
+  }
+
+  stop() {
+    this.#abort?.abort();
+    this.#abort = null;
+    if (this.isUnderWay) this.#set('canceled', { progress: 0 });
+  }
+
+  /** Go on with a copy for the screen, without the place it was taken. */
+  async useSmaller() {
+    const before = this.attachment;
+    try {
+      this.file = await smallerCopy(this.file);
+    } catch (e) {
+      this.#set(this.state, { about: { ...this.about, failed: errorText(e) } });
+      return;
+    }
+    URL.revokeObjectURL(this.#preview);
+    this.#preview = '';
+    this.about = null;
+    await this.start();
+    if (before && this.state === 'done') discard(before);
+  }
+  keepAsIs() {
+    this.#set(this.state, { about: null });
+  }
+
+  async lookAt() {
+    const about = this.kind && (await aboutPhoto(this.file, this.kind).catch(() => null));
+    if (about) this.#set(this.state, { about });
+  }
+  forget() {
+    this.stop();
+    URL.revokeObjectURL(this.#preview);
+  }
+}
+
+/** Delete a file of ours that no text uses. If one does by now, it stays. */
+const discard = ({ id }) => api.delete(`/attachments/${id}?unused_only=true`).catch(() => {});
+
+// ---- in turn ----------------------------------------------------------------
+
+let running = 0;
+const queue = [];
+async function inTurn(signal, run) {
+  if (running >= AT_ONCE) {
+    await new Promise((go, stop) => {
+      queue.push(go);
+      signal.addEventListener('abort', () => {
+        const at = queue.indexOf(go);
+        if (at >= 0) queue.splice(at, 1);
+        stop(new DOMException('canceled', 'AbortError'));
+      });
+    });
+  } else running++;
+  try {
+    return await run();
+  } finally {
+    // The place goes to the next one, or becomes free.
+    const next = queue.shift();
+    if (next) next();
+    else running--;
+  }
+}
+const pause = (ms, signal) =>
+  new Promise((done, stop) => {
+    const timer = setTimeout(done, ms);
+    signal.addEventListener('abort', () => (clearTimeout(timer), stop(new DOMException('canceled', 'AbortError'))), { once: true });
+  });
+
+// ---- limits and refusals ------------------------------------------------------
+
+const FRESH = 30_000;
+const usages = new Map();
+/** The space of a project and its limits, not older than a moment. @returns {Promise<{ files: number, bytes: number, max_bytes: number, max_file_bytes: number }>} */
+function usageOf(project) {
+  const known = usages.get(project);
+  if (known && Date.now() - known.at < FRESH) return known.answer;
+  const answer = api.get(`/projects/${encodeURIComponent(project)}/attachments/usage`);
+  usages.set(project, { at: Date.now(), answer });
+  answer.catch(() => usages.delete(project));
+  return answer;
+}
+
+const tooLarge = ({ file }, max) => `It is ${sizeText(file.size)}. A file can be up to ${sizeText(max)} here.`;
+
+/** Why the server would not take a file, and what to do about it. */
+function whyNot(e, upload) {
+  const { status, problem } = e ?? {};
+  if (e?.name === 'NotFoundError' || e?.name === 'NotReadableError') return 'It could not be read. It may be a folder, or it was moved or changed since.';
+  if (problem?.type === 'payload_too_large' || status === 413) {
+    const max = /(\d+) MiB/.exec(problem?.detail ?? '')?.[1];
+    return max ? tooLarge(upload, max * 2 ** 20) : `It is ${sizeText(upload.file.size)}, which is larger than allowed here.`;
+  }
+  if (problem?.type === 'attachment_quota_exceeded') return 'There is no space left for files here. A project admin can free some, or an administrator can raise the limit.';
+  if (problem?.type === 'unused_quota_exceeded') return 'You have too many files here that no text uses. Save your text first, or delete some of them.';
+  if (status === 429) return 'Too many uploads at once. Try again in a moment.';
+  if (status === 403 || status === 404) return 'You can no longer add files here.';
+  return errorText(e);
+}
+
+// ---- the files of a text --------------------------------------------------------
+
+/** The upload that a text in `project` means by `id`. */
+export const uploadOf = (id, project) => all.find((u) => u.id === id && u.project === project) ?? null;
+/** @param {string[]} ids @returns {Upload[]} */
+export const uploadsIn = (ids, project) => ids.map((id) => uploadOf(id, project)).filter(Boolean);
+
+function add(what) {
+  const upload = new Upload(what);
+  all = [...all, upload];
+  upload.start();
+  return upload;
+}
+
+/** Take files for a text in `project`. They start at once. @param {Iterable<File>} files @returns {Promise<Upload[]>} */
+export async function take(files, project) {
+  const kinds = await Promise.all([...files].map(async (file) => ({ file, kind: await kindOfFile(file).catch(() => null) })));
+  return kinds.map(({ file, kind }) => {
+    const upload = add({ id: newFileId(), project, file, kind });
+    upload.lookAt();
+    return upload;
+  });
+}
+
+/**
+ * Files of this tab that a text in another project names now: the text was
+ * pasted there, or its project was changed. They are uploaded again.
+ */
+export function follow(ids, project) {
+  for (const id of ids) {
+    if (uploadOf(id, project) || all.some((u) => u.attachment?.id === id && u.project === project)) continue;
+    const known = all.find((u) => u.id === id || u.attachment?.id === id);
+    if (!known || !project) continue;
+    if (known.isUnderWay) known.stop();
+    add({ id, project, file: known.file, kind: known.kind });
+  }
+}
+
+/** Upload `file` in place of the one that a text calls `id`. */
+export async function replaceFile(id, project, file) {
+  return add({ id, project, file, kind: await kindOfFile(file) });
+}
+
+/** The text to save, from the one in an editor. */
+export function cleanText(text, project) {
+  const mine = all.filter((u) => u.project === project && text.toLowerCase().includes(u.id));
+  if (!mine.length) return text;
+  const without = withoutFiles(text, mine.filter((u) => u.state !== 'done').map((u) => u.id));
+  return replaceIds(without, new Map(mine.filter((u) => u.state === 'done').map((u) => [u.id, u.attachment.id])));
+}
+
+/** Someone else may sign on in this tab: nothing of this person's files stays. */
+export function forgetUploads() {
+  all.forEach((u) => u.forget());
+  all = [];
+  usages.clear();
+}
