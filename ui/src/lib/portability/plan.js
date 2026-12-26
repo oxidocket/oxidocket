@@ -94,7 +94,7 @@ export function groupErrors(errors = [], { except = [] } = {}) {
 }
 
 // What each warning risks if applied without a look.
-const HIGH = new Set(['email_differs', 'provider_review', 'creates_administrators', 'creates_password_logins', 'signup_open', 'matches_admin', 'space_other_key']);
+const HIGH = new Set(['email_differs', 'provider_review', 'creates_administrators', 'creates_password_logins', 'signup_open', 'unsafe_previews_on', 'matches_admin', 'space_other_key']);
 const MEDIUM = new Set(['matched_by_username', 'replaces_settings', 'provider_disabled', 'creates_sso_logins', 'local_login_kept', 'long_sessions', 'maintenance_on', 'tokens_over_maximum', 'banner', 'provider_skipped', 'too_many_attachments', 'space_owner_differs', 'space_account_differs', 'space_owner_has_one', 'space_owner_inactive', 'space_unshared']);
 const LEVELS = [
   { level: 'high', title: 'Review before applying' },
@@ -275,9 +275,10 @@ export const copyName = (name) => `${name} (copy)`;
 /**
  * Options for a dry run or apply. `keys`: archive key → new key (blank:
  * keep); `mapping`: archive user id → local user id or "create" (blank:
- * let the importer decide).
+ * let the importer decide). `seen`: the plan that was reviewed, to apply
+ * nothing else.
  */
-export function optionsFor({ keys = {}, mapping = {}, copies = {} }, projectCount, { retry = false } = {}) {
+export function optionsFor({ keys = {}, mapping = {}, copies = {} }, projectCount, { retry = false, seen = null } = {}) {
   const out = {};
   const renamed = Object.entries(keys)
     .map(([k, v]) => [k, String(v ?? '').trim().toUpperCase()])
@@ -298,6 +299,7 @@ export function optionsFor({ keys = {}, mapping = {}, copies = {} }, projectCoun
   const mapped = Object.entries(mapping).filter(([, v]) => v);
   if (mapped.length) out.user_mapping = Object.fromEntries(mapped);
   if (retry) out.retry = true;
+  if (seen) out.fingerprint = seen.fingerprint;
   return out;
 }
 

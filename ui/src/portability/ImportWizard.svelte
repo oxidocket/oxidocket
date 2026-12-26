@@ -233,7 +233,7 @@
     applying = true;
     applyError = '';
     try {
-      const started = await api.post(`/imports/${plan.id}/apply`, optionsFor(choices, plan.projects.length, { retry }));
+      const started = await api.post(`/imports/${plan.id}/apply`, optionsFor(choices, plan.projects.length, { retry, seen: plan }));
       follow(started.job_id);
       go(`/admin/data/${plan.id}?job=${started.job_id}`, { replace: true });
       focusHeading();

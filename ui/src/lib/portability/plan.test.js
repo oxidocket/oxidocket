@@ -173,6 +173,8 @@ it('shows the settings diff in words, nested settings one field at a time', () =
     expect(optionsFor({ keys: { OXI: 'OXC' }, mapping: {} }, 1)).toEqual({ project_key: 'OXC' });
     expect(optionsFor({ keys: { OXI: 'oxc ', OPS: '' }, mapping: { a1: 'l1', a2: 'create', a3: '' } }, 2)).toEqual({ project_keys: { OXI: 'OXC' }, user_mapping: { a1: 'l1', a2: 'create' } });
     expect(optionsFor({ keys: {}, mapping: {} }, 1, { retry: true })).toEqual({ retry: true });
+    // The plan that was looked at: the server refuses any other.
+    expect(optionsFor({}, 1, { seen: { fingerprint: 'f1' } })).toEqual({ fingerprint: 'f1' });
   });
 
   it('knows when a plan can be applied, and when only a retry would', () => {

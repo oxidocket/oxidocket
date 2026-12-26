@@ -315,6 +315,124 @@ async fn providers_arrive_disabled_with_their_risks_named_and_settings_as_a_diff
     drop_instance(&pool, b, &db_b).await;
 }
 
+async fn set_settings(app: &TestApp, settings: Value) {
+    sqlx::query("UPDATE instance_settings SET settings = $1")
+        .bind(settings)
+        .execute(app.db())
+        .await
+        .unwrap();
+}
+
+/// What an administrator reviewed is what is imported: if the settings changed
+/// since, they look again.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn an_import_is_refused_when_the_settings_changed_since_the_review(pool: PgPool) {
+    const CHANGED: &str = "The settings changed since you looked. Review the import again.";
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    set_settings(&app, json!({ "signup": { "mode": "open" } })).await;
+    let bytes = export(&app, &root, "/api/v1/admin/export").await;
+    let first = upload(&app, &root, "/api/v1/admin/import", bytes).await;
+    first.assert_status(201);
+    let id = first.json["id"].as_str().unwrap();
+    let seen = |plan: &Value| json!({ "fingerprint": plan["fingerprint"] });
+    let apply = async |options: Value| {
+        app.post(&format!("/api/v1/imports/{id}/apply"))
+            .token(&root)
+            .json(options)
+            .send()
+            .await
+    };
+    let look = async || {
+        let plan = app.get(&format!("/api/v1/imports/{id}")).token(&root);
+        plan.send().await.json
+    };
+    assert_eq!(first.json["settings_changes"], json!({}));
+
+    set_settings(&app, json!({})).await;
+    let refused = apply(seen(&first.json)).await;
+    refused.assert_status(409);
+    assert_eq!(refused.json["detail"], CHANGED);
+    let second = look().await;
+    assert_eq!(second["ready"], true, "{second}");
+    assert!(second["settings_changes"]["signup"].is_object(), "{second}");
+
+    // Also while the job waits for its turn.
+    apply(seen(&second)).await.assert_status(202);
+    set_settings(&app, json!({ "instance_name": "New" })).await;
+    run_jobs(&app).await;
+    let third = look().await;
+    assert_eq!(third["last_failure"]["message"], CHANGED, "{third}");
+    assert_eq!(third["applied_at"], Value::Null);
+    assert_eq!(third["ready"], true, "{third}");
+    apply_import(&app, &root, id, seen(&third)).await;
+}
+
+/// A client that does not say what it saw is refused if there is a warning now
+/// that the last dry run did not have.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn an_import_without_a_fingerprint_is_refused_at_a_new_high_risk(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    let mut files = unpack(&export(&app, &root, "/api/v1/admin/export").await);
+    // From an instance without this setting: it stays as it is here.
+    let settings = member(&mut files, "instance_settings.ndjson");
+    let mut record: Value = serde_json::from_slice(settings).unwrap();
+    record["settings"].as_object_mut().unwrap().remove("signup");
+    *settings = format!("{record}\n").into_bytes();
+    rehash(&mut files);
+    let bytes = repack(&files);
+    let review = async || {
+        let plan = upload(&app, &root, "/api/v1/admin/import", bytes.clone()).await;
+        plan.assert_status(201);
+        assert!(!codes(&plan.json, "warnings").contains(&"signup_open".to_owned()));
+        plan.json["id"].as_str().unwrap().to_owned()
+    };
+    // Any other change is no reason.
+    let id = review().await;
+    set_settings(&app, json!({ "instance_name": "New" })).await;
+    apply_import(&app, &root, &id, json!({})).await;
+
+    let id = review().await;
+    set_settings(&app, json!({ "signup": { "mode": "open" } })).await;
+    let refused = app
+        .post(&format!("/api/v1/imports/{id}/apply"))
+        .token(&root)
+        .json(json!({}))
+        .send()
+        .await;
+    refused.assert_status(409);
+    assert_eq!(
+        refused.json["detail"],
+        "There are new warnings since you looked. Review the import again."
+    );
+    let plan = app.get(&format!("/api/v1/imports/{id}")).token(&root);
+    let plan = plan.send().await.json;
+    assert!(codes(&plan, "warnings").contains(&"signup_open".to_owned()));
+    apply_import(&app, &root, &id, json!({})).await;
+}
+
+/// Else nobody could apply what they reviewed.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn the_same_plan_has_the_same_fingerprint(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    let bytes = export(&app, &root, "/api/v1/admin/export").await;
+    let plan = upload(&app, &root, "/api/v1/admin/import", bytes).await;
+    let id = plan.json["id"].as_str().unwrap();
+    let user = plan.json["users"][0]["archive_id"].as_str().unwrap();
+    // A new account for someone whose id is taken here gets a new id each time.
+    let mut found = Vec::new();
+    for _ in 0..2 {
+        let path = format!("/api/v1/imports/{id}/plan");
+        let options = json!({ "user_mapping": { user: "create" } });
+        let plan = app.post(&path).token(&root).json(options).send().await;
+        found.push(plan.json["fingerprint"].clone());
+    }
+    assert!(found[0].is_string());
+    assert_eq!(found[0], found[1]);
+}
+
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn colliding_ids_are_regenerated(pool: PgPool) {
     let a = TestApp::new(pool.clone());

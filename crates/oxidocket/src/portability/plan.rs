@@ -6,7 +6,7 @@
 //! recomputes the plan inside its transaction and refuses to run while it
 //! has errors.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -17,6 +17,7 @@ use uuid::Uuid;
 pub use super::plan_spaces::SpacePlan;
 use super::{
     analysis::{Analysis, Finding, UserSummary},
+    codec::sha256_hex,
     format::{ScopeKind, UserRecord},
     plan_spaces::plan_spaces,
 };
@@ -86,6 +87,11 @@ pub struct ImportOptions {
     #[serde(default, deserialize_with = "crate::api::body::null_as_default")]
     #[schema(nullable)]
     pub retry: bool,
+    /// Only to apply: the `fingerprint` of the plan that was reviewed. If the
+    /// import would do something else by now, it is refused (409). Without it,
+    /// it is refused if there is a new warning of a high risk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
 }
 
 /// A project's name and colour here, instead of the archive's.
@@ -242,9 +248,46 @@ pub struct Plan {
     /// Instance settings the import changes: setting -> `{before, after}`.
     #[schema(value_type = Object)]
     pub settings_changes: serde_json::Map<String, serde_json::Value>,
-    /// Identifies this plan's decisions; an apply that failed with the same
-    /// fingerprint is not retried without `retry: true`.
+    /// Identifies this plan's decisions: send it with the apply, so that
+    /// nothing else is imported than what was reviewed. An apply that failed
+    /// with the same fingerprint is not retried without `retry: true`.
     pub fingerprint: String,
+}
+
+/// Warnings of what nobody should apply without having read it. The review
+/// shows them first (`HIGH` in `ui/src/lib/portability/plan.js`).
+const HIGH_RISKS: [&str; 6] = [
+    "creates_administrators",
+    "creates_password_logins",
+    "provider_review",
+    "signup_open",
+    "space_other_key",
+    "unsafe_previews_on",
+];
+
+impl Plan {
+    /// The high risks that it warns of, each as a hash (they can name people).
+    pub fn risks(&self) -> Vec<String> {
+        let high = |w: &&Finding| HIGH_RISKS.contains(&w.code.as_str());
+        let hash = |w: &Finding| sha256_hex(format!("{} {}", w.code, w.message).as_bytes());
+        self.warnings.iter().filter(high).map(hash).collect()
+    }
+
+    /// Refuse to apply it if `reviewed`, a fingerprint, is that of another one.
+    pub fn check_reviewed(&self, reviewed: &str) -> ApiResult<()> {
+        if self.fingerprint == reviewed {
+            return Ok(());
+        }
+        let settings = |fingerprint: &str| fingerprint.split('-').next().map(str::to_owned);
+        let what = if settings(&self.fingerprint) == settings(reviewed) {
+            "Something"
+        } else {
+            "The settings"
+        };
+        Err(ApiError::conflict(format!(
+            "{what} changed since you looked. Review the import again."
+        )))
+    }
 }
 
 /// What [`apply`](super::apply) needs beyond the plan.
@@ -383,7 +426,14 @@ pub async fn build(
     warnings.splice(0..0, privilege_notices(&privileges));
 
     let failure = upload.failure;
-    let fingerprint = fingerprint(options, &projects, &spaces, &users, &settings_changes);
+    let fingerprint = fingerprint(
+        options,
+        &projects,
+        &spaces,
+        &users,
+        &settings_changes,
+        &res.providers,
+    );
     let blocked_by_failure = failure.as_ref().is_some_and(|f| {
         f.permanent && f.fingerprint.as_deref() == Some(fingerprint.as_str()) && !options.retry
     });
@@ -1032,16 +1082,21 @@ fn plan_details(
     }
 }
 
-/// Instance-wide parts: providers to add, and what their admins must redo.
-/// The plan's fingerprint: a hash of the decisions it would carry out.
+/// The plan's fingerprint: a hash of the settings it would change, and one of
+/// its other decisions.
 fn fingerprint(
     options: &ImportOptions,
     projects: &[ProjectPlan],
     spaces: &[SpacePlan],
     users: &[UserPlan],
     settings: &serde_json::Map<String, serde_json::Value>,
+    providers: &HashSet<Uuid>,
 ) -> String {
-    use sha2::{Digest, Sha256};
+    // An account whose id is taken here gets another one in each plan.
+    let known = |u: &UserPlan| match u.action {
+        UserAction::Match | UserAction::NeedsReview => Some(u.local_id),
+        _ => Some(u.local_id).filter(|id| *id == u.archive_id),
+    };
     let decisions = serde_json::json!({
         "project_key": options.project_key,
         "project_keys": options.project_keys,
@@ -1049,10 +1104,12 @@ fn fingerprint(
         "user_mapping": options.user_mapping,
         "projects": projects.iter().map(|p| (&p.key, p.ids_preserved)).collect::<Vec<_>>(),
         "spaces": spaces.iter().map(|s| (&s.owner, s.imported)).collect::<Vec<_>>(),
-        "users": users.iter().map(|u| (u.archive_id, u.action, u.local_id)).collect::<Vec<_>>(),
-        "settings": settings,
+        "users": users.iter().map(|u| (u.archive_id, u.action, known(u))).collect::<Vec<_>>(),
+        "providers": providers.iter().collect::<BTreeSet<_>>(),
     });
-    hex::encode(Sha256::digest(decisions.to_string()))
+    let hash = |value: String| sha256_hex(value.as_bytes());
+    let settings = serde_json::json!(settings).to_string();
+    format!("{}-{}", hash(settings), hash(decisions.to_string()))
 }
 
 /// The space for attachments. A restored instance gets back what it had, also
@@ -1200,6 +1257,7 @@ async fn plan_settings(
 
 /// Instance-wide parts: providers to add (always disabled, for review), and
 /// what an administrator must check before enabling them.
+/// Instance-wide parts: providers to add, and what their admins must redo.
 async fn plan_instance(
     conn: &mut PgConnection,
     analysis: &Analysis,
@@ -1303,4 +1361,18 @@ async fn plan_instance(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_review_shows_every_high_risk_first() {
+        let ui = include_str!("../../../../ui/src/lib/portability/plan.js");
+        let high = ui.lines().find(|l| l.starts_with("const HIGH = ")).unwrap();
+        for code in HIGH_RISKS {
+            assert!(high.contains(&format!("'{code}'")), "{code}");
+        }
+    }
 }
