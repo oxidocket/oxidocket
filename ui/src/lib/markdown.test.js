@@ -2,7 +2,7 @@
 
 // @vitest-environment jsdom
 import { describe, expect, it } from 'vitest';
-import { capNesting, defuseEmphasis, imagePolicy, isSafeHref, isSafeSrc, renderMarkdown, renderSafely } from './markdown.js';
+import { capNesting, defuseEmphasis, imagePolicy, isSafeHref, safeHref, isSafeSrc, renderMarkdown, renderSafely } from './markdown.js';
 
 const html = (md) => renderMarkdown(md);
 /** Parse output into a fragment so assertions don't depend on serialisation details. */
@@ -45,6 +45,7 @@ describe('renderMarkdown', () => {
     const f = dom(':::table{sort=1}\n| a-b | c |\n|---|---|\n| 2026-01-31 | x y |\n| OXI-12 | a-b c |\n:::');
     expect([...f.querySelectorAll('.md-word')].map((el) => el.textContent)).toEqual(['2026-01-31', 'OXI-12']);
     expect(f.querySelector('th').outerHTML).toBe('<th aria-sort="ascending" class="md-by-text">a-b</th>');
+    for (const type of ['number', 'date']) expect(dom(`:::table{sort=1 type=${type}}\n| a |\n|---|\n| 1 |\n:::`).querySelector('th').className).toBe(`md-by-${type}`);
   });
 
   it('returns an empty string for empty input', () => {
@@ -312,9 +313,19 @@ describe('addresses that say one thing and go elsewhere', () => {
     expect(dom(`[t](${url})`).querySelector('a').getAttribute('href')).toBe(url);
   });
 
+  it.each(['&#x202e;', '&#x2066;', '\u202e', '&#9;&#x202c;'])('judges an address without what is taken out of it: %s', (hidden) => {
+    for (const address of [`/${hidden}/evil.test/2.png`, `${hidden}//evil.test/2.png`, `/${hidden}\\\\evil.test/2.png`, `java${hidden}script:alert(1)`]) {
+      for (const md of [`![x](${address}) [x](${address})`, `![x][r] [x][r]\n\n[r]: ${address}`, `:::figure\n![x](${address})\n:::`]) {
+        for (const render of [dom, remote]) expect([...render(md).querySelectorAll('[src], [href]')].map((el) => el.outerHTML)).toEqual([]);
+      }
+    }
+    expect(dom(`[x](/pro${hidden}jects)`).querySelector('a').getAttribute('href')).toBe('/projects');
+  });
+
   it('writes the address the browser will use', () => {
     // `\` ends the host: this goes to evil.example, and says so.
-    expect(imagePolicy('https:/\t/evil.example\\@good.example/x.png', 'x', false).host).toBe('evil.example');
+    expect(imagePolicy('https:/\t/evil.example\\@good.example/x.png', 'x', false)).toMatchObject({ host: 'evil.example', href: 'https://evil.example/@good.example/x.png' });
+    expect(safeHref('/a\\b?c=\\#\\')).toBe('/a/b?c=\\#\\');
     expect(dom('[a](<https://exa\tmple.com/x>)').querySelector('a').getAttribute('href')).toBe('https://example.com/x');
     for (const ok of ['/projects/A?x=1#y', '#top', 'https://example.com/a@b', 'http://example.com', 'mailto:ada@example.com']) expect(isSafeHref(ok)).toBe(true);
     for (const no of ['x/y', '?a', 'http://example.com/a.png', 'mailto:', '']) expect(isSafeSrc(no)).toBe(false);

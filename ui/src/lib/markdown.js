@@ -7,8 +7,9 @@
 //      rendered as escaped text.
 //   2. Links and images go through a scheme allowlist when rendered.
 //   3. DOMPurify sanitises the result against a strict tag/attribute
-//      allowlist and re-checks every URL on the parsed DOM (where entities
-//      are already decoded).
+//      allowlist. What is left to do is done on its DOM (`finish`), and the
+//      last step checks every address as it stands there. Nothing may change
+//      the HTML after that: `/x/evil.example` without its `x` is another site.
 // Render the output only through components/Markdown.svelte.
 import { Lexer, Marked, Renderer } from 'marked';
 import createDOMPurify from 'dompurify';
@@ -49,12 +50,13 @@ const here = () => globalThis.location ?? { href: 'https://localhost/', origin: 
  * Where a browser would go for `address`, or null if it is not an address we
  * allow: http(s), mailto, a path of ours or a fragment. Decided on the parsed
  * URL, because a browser drops tabs and line ends, trims control characters
- * and reads `\` as `/`: `/<tab>/host` is another site, not a path.
- * @returns {{ url: string, scheme: string, ours: boolean }|null} `url`: the address without what a browser drops
+ * and reads `\` as `/`: `/<tab>/host` is another site, not a path. What we take
+ * out of texts goes first, so it is judged as it will be.
+ * @returns {{ url: string, scheme: string, ours: boolean }|null} `url`: the address without what a browser drops, the only one to use
  */
 function resolveAddress(address) {
   if (typeof address !== 'string') return null;
-  const url = address.replace(/^[\0- ]+|[\0- ]+$/g, '').replace(/[\t\n\r]/g, '');
+  const url = stripBidi(address).replace(/^[\0- ]+|[\0- ]+$/g, '').replace(/[\t\n\r]/g, '');
   if (!/^(?:https?:\/\/[^/\\]|mailto:[^\s]|\/|#)/i.test(url)) return null;
   let to;
   try {
@@ -65,7 +67,9 @@ function resolveAddress(address) {
   // `https://good.example@evil.example` goes to evil.example.
   if (to.username || to.password) return null;
   const ours = to.origin === here().origin;
-  return /^[/#]/.test(url) && !ours ? null : { url, scheme: to.protocol, ours };
+  if (/^[/#]/.test(url) && !ours) return null;
+  // `https://evil.example\@good.example` is a path at evil.example: write it so.
+  return { url: to.protocol === 'mailto:' ? url : url.replace(/^[^?#]*/, (path) => path.replaceAll('\\', '/')), scheme: to.protocol, ours };
 }
 
 /** The address of a link we allow, as the browser reads it, or null. */
@@ -288,33 +292,53 @@ export function renderMarkdown(source, { remoteImages = false, mentions } = {}) 
   allowRemoteImages = remoteImages;
   markEscapes = !!mentions;
   try {
-    const render = mentions ? (src) => withMentions(sanitizeMarkdown(src), mentions) : sanitizeMarkdown;
-    // Again at the end: `&#x202e;` in a text is one of these characters only now.
-    return stripBidi(renderSafely(defuseEmphasis(stripBidi(capNesting(String(source)))), render));
+    return renderSafely(defuseEmphasis(stripBidi(capNesting(String(source)))), (text) => finish(sanitize(text), mentions));
   } finally {
     allowRemoteImages = markEscapes = false;
   }
 }
 
-function sanitizeMarkdown(source) {
+/** @returns {DocumentFragment} */
+function sanitize(source) {
   const raw = toHtml(source.replace(/\r\n?/g, '\n'));
   return purifier().sanitize(raw, {
     ALLOWED_TAGS,
     ALLOWED_ATTR: [...ALLOWED_ATTR, 'target', 'rel', 'loading', 'referrerpolicy'],
     ALLOW_DATA_ATTR: false,
     ALLOW_ARIA_ATTR: false,
+    RETURN_DOM_FRAGMENT: true,
   });
 }
 
 /**
- * Turn resolved `@mentions` in sanitised HTML into chips. `html` is
- * DOMPurify's output; it is parsed into an inert <template> (no scripts run,
- * nothing loads) and the chips are built with createElement/textContent.
+ * The HTML of what DOMPurify let through. All in an inert <template>, where no
+ * scripts run and nothing loads. Mentions of people who are found become chips
+ * (createElement and textContent), and the words lose the characters that turn
+ * text around: `&#x202e;` is one only now.
  */
-function withMentions(html, lookup) {
-  if (!html.includes('@')) return html;
-  const t = globalThis.document.createElement('template');
-  t.innerHTML = html;
-  linkMentions(t.content, lookup);
-  return t.innerHTML;
+function finish(sanitized, mentions) {
+  const holder = globalThis.document.createElement('template');
+  holder.content.append(sanitized);
+  const walker = holder.ownerDocument.createTreeWalker(holder.content, 5 /* NodeFilter.SHOW_ELEMENT | SHOW_TEXT */);
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    if (node.nodeType === 3) {
+      const text = stripBidi(node.data);
+      if (text !== node.data) node.data = text;
+    } else for (const name of ['title', 'alt']) if (node.hasAttribute(name)) node.setAttribute(name, stripBidi(node.getAttribute(name)));
+  }
+  if (mentions) linkMentions(holder.content, mentions);
+  checkAddresses(holder.content);
+  return holder.innerHTML;
+}
+
+/** Always the last step: take away every address that is not, letter by letter, one we allow where it stands. */
+function checkAddresses(dom) {
+  for (const el of dom.querySelectorAll('[href], [src]')) {
+    const href = el.getAttribute('href');
+    if (href !== null && (el.nodeName !== 'A' || safeHref(href) !== href)) el.removeAttribute('href');
+    const src = el.getAttribute('src');
+    if (src === null) continue;
+    const to = el.nodeName === 'IMG' ? safeSrc(src) : null;
+    if (to?.url !== src || !(to.ours || allowRemoteImages)) el.removeAttribute('src');
+  }
 }

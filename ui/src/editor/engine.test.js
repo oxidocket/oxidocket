@@ -374,6 +374,18 @@ describe('tables', () => {
     expect(rich.view.dom.outerHTML).not.toMatch(/[\u202a-\u202e\u2066-\u2069]/);
     expect(rich.view.dom.textContent).toContain('Image: knab (moc.live)');
   });
+
+  it.each(['&#x202e;', 'a [&#x202e;](/a) b', 'a **&#x202e;** b', '# &#x202e;', '| &#x202e; | b |\n|---|---|'])('reads a text with nothing but characters it drops: %s', async (text) => {
+    const said = ['log', 'warn', 'error'].map((name) => vi.spyOn(console, name).mockImplementation(() => {}));
+    try {
+      const { rich } = await mount(text);
+      // The parser reports what it cannot make a node of, and goes on without it.
+      for (const spy of said) expect(spy).not.toHaveBeenCalled();
+      expect(rich.view.dom.textContent.replace(/\s+/g, '')).toBe(text.startsWith('a') ? 'ab' : text.startsWith('|') ? 'b' : '');
+    } finally {
+      for (const spy of said) spy.mockRestore();
+    }
+  });
   it('says in which order readers see a table, also when the header changes', async () => {
     const { rich } = await mount(`:::table{sort=2 dir=desc type=number}\n${TABLE}\n:::`);
     const note = () => rich.view.dom.querySelector('.table-note').textContent;
