@@ -30,8 +30,8 @@ const [MOST_IN_LINE, MOST_DASHES] = [500_000, 10_000_000];
 const [CURVED, WIDE] = [8, 100];
 /** Longer than any page, and still a number when a browser that keeps 32 bits adds some of them. */
 const LONGEST_DASH = 1e30;
-/** Pixels of the canvas: letters that are larger stop WebKit for seconds. A page is some thousand high. */
-const LARGEST_LETTER = 1_000_000;
+/** How many times larger than its font a letter may be drawn: beyond that, WebKit stops for seconds. PDF.js makes fonts 100 pixels high at most. */
+const LARGEST_LETTER = 10_000;
 /** The edge of a letter is about so many times as long as the letter is high. */
 const AROUND = 5;
 /** An order for every so many pieces that a pattern covers the page with. */
@@ -195,7 +195,7 @@ for (const name of ORDERS) {
       }
       cost += corners / PER_ORDER + crossings / 32;
     }
-    if (name.endsWith('Text') && !(heightOf(this) * scaleOf(this.getTransform()) <= LARGEST_LETTER)) return lacks();
+    if (name.endsWith('Text') && !(scaleOf(this.getTransform()) <= LARGEST_LETTER)) return lacks();
     const pattern = name.startsWith('stroke') ? this.getLineDash() : [];
     const period = pattern.reduce((a, b) => a + b, 0);
     if (period) {

@@ -8,7 +8,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
 
 const Context = Object.getPrototypeOf(createCanvas(1, 1).getContext('2d')).constructor;
 /** The canvas as it is, to compare with. */
-const plain = Object.getOwnPropertyDescriptors(Context.prototype).stroke.value;
+const { stroke: plain, strokeText: plainText } = Context.prototype;
 let page;
 beforeAll(async () => {
   page = Object.assign(new EventTarget(), { createImageBitmap: async () => ({}), postMessage: vi.fn() });
@@ -26,7 +26,14 @@ beforeEach(() => {
 });
 
 const SIDE = 96;
-/** How dark each pixel is, from 0 to 1. Three lines, one of them slanted and one curved. Drawn `finer`, and made smaller again. */
+/** How dark each pixel is, from 0 to 1, when a picture that is `finer` is made smaller again. */
+function darkness(context, finer) {
+  const { data } = context.getImageData(0, 0, SIDE * finer, SIDE * finer);
+  const pixels = new Float64Array(SIDE * SIDE);
+  for (let i = 3, at = 0; i < data.length; i += 4, at++) pixels[Math.floor(at / (SIDE * finer * finer)) * SIDE + Math.floor((at % (SIDE * finer)) / finer)] += data[i] / 255 / finer ** 2;
+  return pixels;
+}
+/** Three lines, one of them slanted and one curved. Drawn `finer`, and made smaller again. */
 function draw(stroke, { dash, cap = 'butt', width = 1, phase = 0, scale = 1 }, finer = 1) {
   const context = createCanvas(SIDE * finer, SIDE * finer).getContext('2d');
   context.scale(scale * finer, scale * finer);
@@ -41,10 +48,7 @@ function draw(stroke, { dash, cap = 'butt', width = 1, phase = 0, scale = 1 }, f
   path.moveTo(0, side * 0.9);
   path.bezierCurveTo(side * 0.3, side * 0.6, side * 0.6, side, side, side * 0.8);
   stroke.call(context, path);
-  const { data } = context.getImageData(0, 0, SIDE * finer, SIDE * finer);
-  const pixels = new Float64Array(SIDE * SIDE);
-  for (let i = 3, at = 0; i < data.length; i += 4, at++) pixels[Math.floor(at / (SIDE * finer * finer)) * SIDE + Math.floor((at % (SIDE * finer)) / finer)] += data[i] / 255 / finer ** 2;
-  return pixels;
+  return darkness(context, finer);
 }
 const ink = (pixels) => pixels.reduce((a, b) => a + b, 0);
 /** The most that a square of 8 by 8 pixels differs: what an eye sees from where it reads. */
@@ -95,6 +99,19 @@ describe('dashes on a real canvas', () => {
       const [ours, theirs] = [draw(Context.prototype.stroke, each), draw(plain, each, 12)];
       expect(apart(ours, theirs), JSON.stringify(each)).toBeLessThan(limit(each));
     }
+  });
+
+  it('around letters are as they are, or look the same when they are finer than a pixel', () => {
+    const picture = (order, dash, finer = 1) => {
+      const context = createCanvas(SIDE * finer, SIDE * finer).getContext('2d');
+      context.scale(finer, finer);
+      Object.assign(context, { font: '90px sans-serif', lineWidth: 2 });
+      context.setLineDash(dash);
+      order.call(context, 'S', 15, 80);
+      return darkness(context, finer);
+    };
+    expect(picture(Context.prototype.strokeText, [4, 3])).toEqual(picture(plainText, [4, 3]));
+    expect(apart(picture(Context.prototype.strokeText, [0.4, 0.4]), picture(plainText, [0.4, 0.4], 12))).toBeLessThan(0.04);
   });
 
   it('are not lost when they are only dots', () => {

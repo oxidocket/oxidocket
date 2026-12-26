@@ -650,16 +650,18 @@ place. On read, each reference is replaced by its address.
       `ui/vite-pdfjs.js` changes two places in it, and the build fails when
       one of them is gone.
     - Drawing (`pace.js`): 10,000,000 dashes, 500,000 of them in one line
-      (a dash on a curve counts as eight, and a wide one as more), and a limit
-      for how often the edges of one shape cross the page. What does not fit is
-      left out. Only dashes finer than a pixel of the screen are drawn as
-      something else: a solid line, lighter by what the gaps leave free.
+      (a dash on a curve counts as eight, and a wide one as more; dashes around
+      letters count, too), and a limit for how often the edges of one shape
+      cross the page. What does not fit is left out. Only dashes finer than a
+      pixel of the screen are drawn as something else: a solid line, lighter by
+      what the gaps leave free. After some orders it waits for the browser,
+      sooner when they are expensive, such as a pattern of small tiles.
     - Any number in a PDF can be zero, negative, enormous or infinite, and a
       browser may count up to it. So each is brought into a range in which the
       picture stays the same (where a dashed line begins, the length of a
-      dash), or is left out with the note (letters more than 1,000,000 pixels
-      high), and what cannot be compared with a limit is over it. When you
-      let another number through to the canvas, try 0, 1e38 and infinity in
+      dash), or is left out with the note (letters 10,000 times larger than
+      their font), and what cannot be compared with a limit is over it. When
+      you let another number through to the canvas, try 0, 1e38 and infinity in
       WebKit first.
     - Text (`pdfDocument.js`): 200,000 characters in 20,000 pieces, laid out in
       portions. What is beyond cannot be selected or found by the search.
