@@ -24,6 +24,7 @@
   import Contents from './Contents.svelte';
   import KeptDraft from './KeptDraft.svelte';
   import PageText from './PageText.svelte';
+  import TicketFromText from './TicketFromText.svelte';
   import TrashedNote from './TrashedNote.svelte';
 
   /** @type {{ home: import('./home.svelte.js').Home, open: import('../state/openPage.svelte.js').OpenPage, who: (id: string|null) => string, beside?: boolean }} `beside`: an issue is open beside it, whose shortcuts count */
@@ -187,7 +188,10 @@
     </header>
 
     {#if page.body.trim()}
-      <PageText bind:this={text} bind:headings source={page.body} project={home.project} />
+      <div class="text">
+        <PageText bind:this={text} bind:headings source={page.body} project={home.project} />
+        {#key page.id}<TicketFromText {open} {canEdit} element={() => text?.element()} />{/key}
+      </div>
     {:else}
       <div class="blank">
         <p>This page has no text yet.</p>
@@ -312,6 +316,9 @@
     margin: var(--space-3) 0 0;
     color: var(--text-muted);
     font-size: var(--text-sm);
+  }
+  .text {
+    position: relative;
   }
   .blank {
     display: grid;

@@ -4,8 +4,8 @@
 // `[[`, and issues while a key is typed. Each kind says where it starts, looks
 // up what fits, and writes what was picked as ordinary Markdown.
 import { api } from '../lib/api.js';
+import { linkTo } from '../lib/asMarkdown.js';
 import { mentionAtCaret } from '../lib/mentions.js';
-import { stripBidi } from '../lib/text.js';
 import { titleOf } from '../pages/cards.js';
 import { loadViewed } from '../search/recent.js';
 import { issueStore } from '../state/issues.svelte.js';
@@ -106,11 +106,8 @@ export function sourcesFor(project) {
   return [people(project), pages(viewed), issues(viewed)];
 }
 
-/** `text` with nothing in it that Markdown would read as more than text. */
-const escaped = (text) => text.replace(/[\\`*_[\]<>&~@|!]/g, '\\$&');
-
 /** What was picked, as Markdown. @param {Picked} picked */
-export const markdownOf = ({ text, href }) => (href ? `[${escaped(stripBidi(text))}](${href})` : text);
+export const markdownOf = ({ text, href }) => (href ? linkTo(text, href) : text);
 
 /**
  * Put `markdown` in for what stands before the caret from `start`, with a space

@@ -1,0 +1,102 @@
+// SPDX-License-Identifier: MPL-2.0
+
+// @vitest-environment jsdom
+import { describe, expect, it } from 'vitest';
+import { renderMarkdown } from '../markdown.js';
+import { expectLinear } from '../testing.js';
+import { endOf, linesOf, markdownOf, summaryOf } from '../../pages/selection.js';
+import { insertKeys } from './insertKey.js';
+
+function render(body) {
+  const root = document.body.appendChild(document.createElement('div'));
+  root.innerHTML = renderMarkdown(body);
+  return root;
+}
+/** Select the nth `words` in the page as it reads. */
+function select(root, words, nth = 0) {
+  const nodes = [];
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  let text = '';
+  for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+    nodes.push([n, text.length]);
+    text += n.nodeValue;
+  }
+  let at = -1;
+  for (let i = 0; i <= nth; i++) at = text.indexOf(words, at + 1);
+  if (at < 0) throw new Error(`no ${words}`);
+  const spot = (offset, isEnd) => {
+    const [node, start] = nodes.findLast(([, s]) => (isEnd ? s < offset : s <= offset));
+    return [node, offset - start];
+  };
+  const range = document.createRange();
+  range.setStart(...spot(at, false));
+  range.setEnd(...spot(at + words.length, true));
+  return range;
+}
+const insert = (body, words, nth) => {
+  const root = render(body);
+  return insertKeys(body, endOf(root, select(root, words, nth)), ['OXI-9']);
+};
+
+describe('the key goes after the words you selected', () => {
+  it.each([
+    ['Restart the server. Then wait.', 'Restart the server.', 0, 'Restart the server. OXI-9 Then wait.'],
+    ['Restart the server. Then wait.', 'the server', 0, 'Restart the server OXI-9. Then wait.'],
+    ['Restart the server', 'the serv', 0, 'Restart the server OXI-9'],
+    ['a **bold word** b', 'bold word', 0, 'a **bold word** OXI-9 b'],
+    ['see [the docs](https://x.io/a_b) now', 'the docs', 0, 'see [the docs](https://x.io/a_b) OXI-9 now'],
+    ['see [the docs](https://x.io/a) now', 'see the docs now', 0, 'see [the docs](https://x.io/a) now OXI-9'],
+    ['run `make all` first', 'make all', 0, 'run `make all` OXI-9 first'],
+    ['one two\n\none two\n\none two', 'one two', 1, 'one two\n\none two OXI-9\n\none two'],
+    ['- one\n- two\n', 'one', 0, '- one OXI-9\n- two\n'],
+    ['| a | b |\n|---|---|\n| one | two |', 'two', 0, '| a | b |\n|---|---|\n| one | two OXI-9 |'],
+    ['Größe — naïve café\r\n\r\nend', 'café', 0, 'Größe — naïve café OXI-9\r\n\r\nend'],
+  ])('%j', (body, words, nth, next) => {
+    expect(insert(body, words, nth)).toEqual({ body: next, there: true });
+  });
+  it.each([
+    ['## A heading\n\ntext', 'A heading'],
+    ['```\ncode here\n```\n\ntext', 'code here'],
+  ])('or at the end, where it would be no chip: %j', (body, words) => {
+    expect(insert(body, words)).toEqual({ body: `${body}\n\nOXI-9\n`, there: false });
+  });
+  it('or at the end, when the words are gone', () => {
+    const root = render('some words');
+    const place = endOf(root, select(root, 'words'));
+    expect(insertKeys('All new', place, ['OXI-9', 'OXI-10'])).toEqual({ body: 'All new\n\nOXI-9 OXI-10\n', there: false });
+  });
+  it('takes chips for what was written', () => {
+    const root = render('Fix OXI-4 today');
+    root.querySelector('p').innerHTML = 'Fix <a class="ref ref-issue" data-issue="OXI-4">OXI-4 <span>Rotate today</span></a> today';
+    const range = select(root, 'today', 1);
+    expect(insertKeys('Fix OXI-4 today', endOf(root, range), ['OXI-9']).body).toBe('Fix OXI-4 today OXI-9');
+  });
+  it('in time proportional to the text', async () => {
+    await expectLinear((n) => 'one two three four five\n\n'.repeat(n), (body) => insert(body, 'five', 3), 100);
+  });
+});
+
+describe('what is quoted', () => {
+  const all = (body) => {
+    const root = render(body);
+    const range = document.createRange();
+    range.selectNodeContents(root);
+    return linesOf(range.cloneContents());
+  };
+  it('keeps lists, links and code, and reads as the same text', () => {
+    const body = 'First *line* with `code`\n\n- a [link](https://x.io/a)\n- b\n\n```js\nx = 1\n```';
+    expect(markdownOf(all(body))).toBe('First line with `code`\n\n- a [link](https://x.io/a)\n- b\n\n```\nx = 1\n```');
+  });
+  it.each(['1\\. no list', '\\# no heading', '\\*stars\\* and \\_lines\\_', '\\<b>x\\</b>', '\\@ada', 'a \\| b', '\\- dash', '\\[x](y)', '\\`tick\\`'])('means nothing more than it says: %j', (body) => {
+    const again = render(markdownOf(all(body)));
+    expect(again.textContent.trim()).toBe(render(body).textContent.trim());
+    expect(again.querySelector('ol, ul, h1, em, b, code, a')).toBeNull();
+    expect(markdownOf(all(body))).not.toMatch(/(^|[^\\])@/);
+  });
+  it('is short in the summary', () => {
+    expect(summaryOf(all('First   line\n\nSecond'))).toBe('First line');
+    const long = summaryOf(all('word '.repeat(60)));
+    expect(long.length).toBeLessThanOrEqual(121);
+    expect(long).toMatch(/word…$/);
+  });
+});

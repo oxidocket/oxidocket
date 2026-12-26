@@ -26,7 +26,8 @@ function readLast() {
 }
 
 export const issueUi = $state({
-  /** @type {null | { projectKey?: string, parent?: string, statusId?: string, typeId?: string }} */
+  /** @type {null | { projectKey?: string, parent?: string, statusId?: string, typeId?: string,
+   *   summary?: string, description?: string, oncreated?: (issue: any) => void }} */
   create: null,
   /** The project the current screen shows (set by project and issue screens). */
   contextProject: '',

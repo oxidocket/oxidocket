@@ -153,3 +153,30 @@ it('says nothing in the next one about what was wrong with the first', async () 
   expect(dialog().textContent).not.toContain('is too long');
   expect(toasts.items.at(-1).message).toContain("wasn't created");
 });
+
+it('starts with what it was given, which nobody has to confirm to lose, and tells who asked', async () => {
+  const oncreated = vi.fn();
+  const given = { projectKey: 'OXI', summary: 'From a page', description: '> Words\n\nFrom [Install](/p/k7m2qx9a)\n', oncreated };
+  openCreateIssue(given);
+  await settle();
+  expect(field().value).toBe('From a page');
+  button('Cancel').click();
+  await settle();
+  expect(confirmState.request).toBeNull();
+  expect(dialog()).toBeNull();
+  openCreateIssue(given);
+  await settle();
+  api.post.mockResolvedValueOnce(issue);
+  dialog().querySelector('form').requestSubmit();
+  await settle();
+  expect(api.post.mock.calls[0][1]).toMatchObject({ summary: 'From a page', description: given.description });
+  expect(oncreated).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ key: 'OXI-7' }));
+  // The next one starts empty.
+  openCreateIssue({ projectKey: 'OXI' });
+  await settle();
+  expect(field().value).toBe('');
+  summary('x');
+  button('Cancel').click();
+  await settle();
+  expect(confirmState.request).not.toBeNull();
+});

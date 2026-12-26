@@ -39,6 +39,10 @@
   let projectKey = $state('');
   /** The project the dialog was opened for (the current screen's), if any. */
   let requested = '';
+  /** What it was opened with: nobody typed that. */
+  let given = $state({ summary: '', description: '' });
+  /** Who opened it wants to know of each issue. @type {((issue: any) => void) | undefined} */
+  let oncreated;
   let summary = $state('');
   let description = $state('');
   let typeId = $state(null);
@@ -75,7 +79,9 @@
     requested = req.projectKey ?? '';
     projectKey = pickCreateProject({ requested, last: issueUi.lastProject, creatable });
     ended = '';
-    summary = description = '';
+    given = { summary: req.summary ?? '', description: req.description ?? '' };
+    ({ summary, description } = given);
+    ({ oncreated } = req);
     labels = [];
     parent = req.parent ?? '';
     statusId = req.statusId ?? null;
@@ -108,7 +114,7 @@
   const knownLabels = $derived(open ? issueStore.knownLabels() : []);
 
   /** Typed something? Then closing asks first. */
-  const dirty = $derived(!!(summary.trim() || description.trim()));
+  const dirty = $derived([[summary, given.summary], [description, given.description]].some(([now, was]) => now.trim() && now.trim() !== was.trim()));
 
   $effect(() => watchUnsaved(() => (editor?.flush(), open && dirty)));
 
@@ -131,6 +137,7 @@
     }
     const mine = turn;
     const project = projectKey;
+    const tell = oncreated;
     busy = true;
     errors = {};
     try {
@@ -147,6 +154,7 @@
       };
       const issue = issueStore.put(await api.post(`/projects/${encodeURIComponent(project)}/issues`, body));
       rememberProject(project);
+      tell?.(issue);
       const toOpen = { action: { label: 'Open', run: () => navigate(`/issues/${encodeURIComponent(issue.key)}`) } };
       if (mine !== turn) return void toast.success(`Created ${issue.key}`, toOpen);
       count += 1;

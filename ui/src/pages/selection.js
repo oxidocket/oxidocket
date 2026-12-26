@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: MPL-2.0
+
+// What someone selected in the text of a page: as Markdown to quote, as one
+// line, and where it ends. Chips count as what was written, not as the title
+// and status they show (lib/referenceChips.js).
+import { escapeText, linkTo } from '../lib/asMarkdown.js';
+import { pageInHref } from '../lib/references.js';
+
+const BLOCKS = new Set(['ADDRESS', 'ASIDE', 'BLOCKQUOTE', 'DD', 'DIV', 'DL', 'DT', 'FIGCAPTION', 'FIGURE', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'HR', 'LI', 'OL', 'P', 'PRE', 'SECTION', 'TABLE', 'TBODY', 'THEAD', 'TR', 'UL']);
+/** Not part of the text: icons, and what links a heading to itself. */
+const isExtra = (el) => ['svg', 'BUTTON', 'SELECT', 'INPUT'].includes(el.nodeName) || el.matches('a[href^="#"]');
+
+/** Each paragraph, item or row in `fragment`. @param {Node} fragment @returns {{ md: string, plain: string, item: boolean }[]} */
+export function linesOf(fragment) {
+  const lines = [];
+  let now = { md: '', plain: '', item: false };
+  const end = () => {
+    if (now.plain.trim() || now.md.trim()) lines.push({ ...now, md: now.md.trim(), plain: now.plain.trim() });
+    now = { md: '', plain: '', item: false };
+  };
+  const add = (md, plain) => {
+    now.md += md;
+    now.plain += plain;
+  };
+  const read = (node) => {
+    if (node.nodeType === Node.TEXT_NODE) {
+      const text = node.nodeValue.replace(/\s+/g, ' ');
+      // A mark at the start of a line means more than one in the middle.
+      return add(now.md.trim() ? escapeText(`.${text}`).slice(1) : escapeText(text.trimStart()), text);
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) return node.childNodes.forEach(read);
+    if (isExtra(node)) return;
+    const text = node.textContent;
+    if (node.nodeName === 'PRE') {
+      end();
+      const fence = '`'.repeat(Math.max(3, ...[...text.matchAll(/`+/g)].map((m) => m[0].length + 1)));
+      lines.push({ md: `${fence}\n${text.replace(/\n$/, '')}\n${fence}`, plain: text.trim().split('\n')[0], item: false });
+      return;
+    }
+    if (node.nodeName === 'CODE' && !text.includes('`')) return add(`\`${text}\``, text);
+    if (node.nodeName === 'IMG') return add(escapeText(node.alt), node.alt);
+    if (node.nodeName === 'BR') return add(' ', ' ');
+    if (node.dataset.issue) return add(node.dataset.issue, node.dataset.issue);
+    if (node.nodeName === 'A' && text.trim()) return add(linkTo(text.trim(), pageInHref(node.getAttribute('href')) ? node.getAttribute('href') : node.href), text);
+    const block = BLOCKS.has(node.nodeName);
+    if (block) end();
+    if (node.nodeName === 'LI') now.item = true;
+    node.childNodes.forEach(read);
+    if (block) end();
+    if (['TD', 'TH'].includes(node.nodeName)) add('  ', ' ');
+  };
+  read(fragment);
+  end();
+  return lines;
+}
+
+/** @param {ReturnType<typeof linesOf>} lines */
+export const markdownOf = (lines) => lines.map((l, i) => `${i ? (l.item && lines[i - 1].item ? '\n' : '\n\n') : ''}${l.item ? '- ' : ''}${l.md}`).join('');
+
+const MOST = 120;
+/** The first line, cut between words. @param {ReturnType<typeof linesOf>} lines */
+export function summaryOf(lines) {
+  const line = (lines[0]?.plain ?? '').replace(/\s+/g, ' ');
+  if (line.length <= MOST) return line;
+  const cut = [...line.slice(0, MOST)].join('').replace(/[\uD800-\uDBFF]$/, '');
+  return `${cut.slice(0, Math.max(cut.lastIndexOf(' '), MOST / 2)).trimEnd()}…`;
+}
+
+/**
+ * The text in `root` as it was written, and how far into it `range` ends. What
+ * was written for a link to a page is not known here.
+ * @param {Element} root @param {Range} range @returns {{ text: string, end: number }}
+ */
+export function endOf(root, range) {
+  let text = '';
+  let end = 0;
+  const read = (node) => {
+    if (node.nodeType === Node.TEXT_NODE) {
+      if (node === range.endContainer) end = text.length + range.endOffset;
+      else if (range.comparePoint(node, node.length) <= 0) end = text.length + node.length;
+      text += node.nodeValue;
+      return;
+    }
+    if (isExtra(node)) return;
+    if (node.dataset.issue || node.classList.contains('ref-page')) {
+      text += node.dataset.issue ?? '\0';
+      if (range.comparePoint(node, 0) <= 0) end = text.length;
+      return;
+    }
+    const block = BLOCKS.has(node.nodeName) || ['TD', 'TH', 'BR'].includes(node.nodeName);
+    if (block) text += '\n';
+    node.childNodes.forEach(read);
+    if (block) text += '\n';
+  };
+  root.childNodes.forEach(read);
+  return { text, end };
+}
