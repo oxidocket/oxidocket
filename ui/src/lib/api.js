@@ -192,15 +192,16 @@ async function request(method, path, body, opts = {}) {
 }
 
 /**
- * POST a form with upload progress (fetch cannot report it, so this uses
+ * POST a form or a file with upload progress (fetch cannot report it, so this uses
  * XMLHttpRequest), with the same guard, headers and errors as `request`.
  * @param {string} path
- * @param {FormData} form
- * @param {{ onProgress?: (fraction: number) => void, signal?: AbortSignal }} [opts]
+ * @param {FormData | Blob} form
+ * @param {{ onProgress?: (fraction: number) => void, signal?: AbortSignal, headers?: Record<string, string> }} [opts]
  */
-async function upload(path, form, { onProgress, signal } = {}) {
-  const headers = await prepare('POST', {});
+async function upload(path, form, { onProgress, signal, headers: more } = {}) {
+  const headers = await prepare('POST', { headers: more });
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(new DOMException('The upload was canceled', 'AbortError'));
     const xhr = new XMLHttpRequest();
     xhr.open('POST', BASE + path);
     for (const [k, v] of Object.entries({ 'X-Requested-With': 'oxidocket', Accept: 'application/json', ...headers })) xhr.setRequestHeader(k, v);
