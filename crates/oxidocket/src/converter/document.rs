@@ -183,20 +183,14 @@ fn u32_at(bytes: &[u8], at: usize) -> Option<usize> {
     usize::try_from(u32::from_le_bytes(*bytes.get(at..)?.first_chunk()?)).ok()
 }
 
-/// The members a zip file lists at its end. Strict: whatever another program
-/// could read differently (a second list, something after the list, an
-/// encrypted member, 64-bit sizes) is not a document.
+/// The members a zip file lists at its end. Like LibreOffice this takes the
+/// last list there is, and allows a few bytes after it, which some programs
+/// leave. The list must come right before its end record, and have as many
+/// members as that says. Encrypted members and 64-bit sizes are refused.
 fn members(zip: &[u8]) -> Option<Vec<Member>> {
     const END: &[u8] = b"PK\x05\x06";
     let tail = zip.len().saturating_sub(22 + usize::from(u16::MAX));
-    let mut ends = zip[tail..]
-        .windows(4)
-        .enumerate()
-        .filter(|(_, w)| *w == END);
-    let end = tail + ends.next()?.0;
-    if ends.next().is_some() || end + 22 + usize::from(u16_at(zip, end + 20)?) != zip.len() {
-        return None;
-    }
+    let end = tail + zip[tail..].windows(4).rposition(|w| w == END)?;
     let count = u16_at(zip, end + 10)?;
     let (size, start) = (u32_at(zip, end + 12)?, u32_at(zip, end + 16)?);
     if start.checked_add(size)? != end {

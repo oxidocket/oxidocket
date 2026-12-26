@@ -400,6 +400,13 @@ fn a_document_is_what_its_content_says() {
     )]);
     let mut second_list = docx("");
     second_list.extend(docx(""));
+    let mut a_byte_more = docx("");
+    a_byte_more.push(0);
+    let inner = xlsx("");
+    let with_a_sheet = zip(&[
+        ("[Content_Types].xml", content_types(main).as_bytes(), true),
+        ("word/embeddings/a.xlsx", &inner, false),
+    ]);
     let mut cut = docx("");
     cut.truncate(cut.len() - 30);
     let mut encrypted = docx("");
@@ -431,6 +438,8 @@ fn a_document_is_what_its_content_says() {
         ("both formats", both, None),
         ("a bomb", bomb, None),
         ("two archives", second_list, None),
+        ("a byte after the end", a_byte_more, Some(Text)),
+        ("a sheet inside", with_a_sheet, Some(Text)),
         ("cut off", cut, None),
         ("encrypted member", encrypted, None),
         ("doc", ole(&["WordDocument"]), Some(Text)),
