@@ -12,7 +12,7 @@
 
 use axum::{
     Json,
-    extract::{Path, Query, State},
+    extract::{DefaultBodyLimit, Path, Query, State},
     http::{HeaderMap, StatusCode},
 };
 use axum_extra::extract::CookieJar;
@@ -37,8 +37,9 @@ use crate::{
         password, session, token,
         token_policy::{self, Lifetime},
     },
+    bodies,
     crypto::SecretKey,
-    error::{ApiError, ApiResult, Problem},
+    error::{ApiError, ApiResult, MAX_MESSAGES, Problem},
     pi,
     state::AppState,
     users::{self, FieldErrors, User, UserChanges},
@@ -643,6 +644,7 @@ fn effective_grants(requested: &[String], has_scopes: bool) -> Result<Vec<String
     let unknown: Vec<String> = requested
         .iter()
         .filter(|g| Grant::parse(g).is_none())
+        .take(MAX_MESSAGES)
         .map(|g| {
             format!(
                 "unknown grant {g:?}; use any of {}",
@@ -1267,7 +1269,12 @@ pub fn router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(get_me, update_me))
         .routes(routes!(get_session))
-        .routes(routes!(get_preferences, put_preferences))
+        .merge(
+            OpenApiRouter::new()
+                .routes(routes!(get_preferences, put_preferences))
+                // They are read as a tree of any shape, so not a large one.
+                .layer(DefaultBodyLimit::max(bodies::SMALL)),
+        )
         .routes(routes!(change_password))
         .routes(routes!(list_tokens, create_token, revoke_all_tokens))
         .routes(routes!(get_token_policy))

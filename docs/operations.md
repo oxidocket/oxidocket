@@ -320,7 +320,8 @@ Guidance:
 
 A request to the API can have 2 MiB, one that writes a page or goes to `/mcp` 3 MiB, and its
 JSON at most 20,000 values (400 otherwise). Archives are not held in memory and have [limits of
-their own](#configuration-reference).
+their own](#configuration-reference). An answer about wrong values has at most 20 messages for
+one field.
 
 So that large requests cannot use up the memory of a pod, each pod holds at most 64 MiB of
 them at once, and 16 MiB for one person. The first 64 KiB of each request do not count, so

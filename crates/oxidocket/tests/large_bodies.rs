@@ -66,7 +66,6 @@ async fn many_small_values_are_refused(pool: PgPool) {
     for (method, path) in [
         ("POST", "/api/v1/projects/ENG/pages"),
         ("POST", "/api/v1/projects/ENG/issues"),
-        ("PUT", "/api/v1/me/preferences"),
         ("PATCH", "/api/v1/admin/settings"),
     ] {
         let res = app
@@ -77,6 +76,32 @@ async fn many_small_values_are_refused(pool: PgPool) {
             .await;
         res.assert_status(400);
         assert!(res.text().contains("values"), "{path}: {}", res.text());
+    }
+    // Any tree is fine for preferences, but no large one.
+    app.put("/api/v1/me/preferences")
+        .token(&session)
+        .body("application/json", format!(r#"{{"j":{many}}}"#))
+        .send()
+        .await
+        .assert_status(413);
+    // Many wrong values, but not an answer about each.
+    let wrong = vec!["no label"; 15_000];
+    for (path, field, body) in [
+        (
+            "/api/v1/projects/ENG/issues",
+            "labels",
+            json!({ "summary": "x", "labels": wrong }),
+        ),
+        (
+            "/api/v1/me/tokens",
+            "scopes",
+            json!({ "name": "x", "scopes": wrong }),
+        ),
+    ] {
+        let res = app.post(path).token(&session).json(body).send().await;
+        res.assert_status(422);
+        assert!(res.json["errors"][field].is_array(), "{path}");
+        assert!(res.bytes.len() < 10_000, "{path}: {}", res.bytes.len());
     }
 }
 

@@ -16,6 +16,10 @@ use utoipa::ToSchema;
 
 pub type ApiResult<T> = Result<T, ApiError>;
 
+/// The most messages about one field in an answer. A list can have thousands of
+/// wrong values, and an answer about each would take more memory than the request.
+pub const MAX_MESSAGES: usize = 20;
+
 #[derive(Debug, thiserror::Error)]
 pub enum ApiError {
     #[error("authentication required")]
@@ -162,7 +166,10 @@ impl IntoResponse for ApiError {
             other => Some(other.to_string()),
         };
         let errors = match self {
-            Self::Validation(map) => Some(map),
+            Self::Validation(mut map) => {
+                map.values_mut().for_each(|m| m.truncate(MAX_MESSAGES));
+                Some(map)
+            }
             _ => None,
         };
         let body = Problem {
