@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: MPL-2.0
 
 // What an API key may do on the `/mcp` endpoint (see docs/mcp.md). The ids are
-// the API's closed enum, in its order. Grants are independent of the REST
-// scopes, and a grant never goes beyond what the key's owner may do.
+// the API's closed enum, in its order. A grant opens tools and says nothing about
+// the REST API, but for `spaces.include`: that holds for the whole key. None goes
+// beyond what the key's owner may do.
 
 /** The scope the API reports for a key made only for `/mcp` (no REST access). */
 export const MCP_ONLY = 'mcp';
 
-/** Not a tool: the grants for pages also cover personal spaces. */
+/** Not a tool: with it, all that the key may do also covers personal spaces. */
 export const SPACES = 'spaces.include';
 
 /** @type {{ id: string, label: string, body: string, danger?: boolean }[]} */
@@ -21,33 +22,63 @@ export const MCP_GRANTS = [
   { id: 'pages.search', label: 'Search pages', body: 'Find pages by words in their title or text, in the projects you can see.' },
   { id: 'pages.read', label: 'Read pages', body: 'List pages and read their text.' },
   { id: 'pages.create', label: 'Create pages', body: 'Create pages in projects where you are a member.' },
-  { id: 'pages.update', label: 'Edit pages', body: 'Change the title and text of pages, and move them within their project.' },
-  { id: 'pages.delete', label: 'Move pages to the trash', body: 'Along with the pages below them. They can be restored for 30 days.' },
+  { id: 'pages.update', label: 'Edit pages', body: 'Change the title and text of pages, and move them within their project. Includes reading them.' },
+  { id: 'pages.delete', label: 'Move pages to the trash', body: 'Along with the pages below them. They can be restored for 30 days. Includes reading them.' },
   {
     id: SPACES,
     label: 'Include personal spaces',
-    body: 'What you allow for pages above then also covers your personal space, even if it is private, and the spaces of others that you can open. Without this, an agent cannot see that they exist.',
+    body: 'Your own, even if it is private, and those of others that you can open: whatever you allow above then holds there too, over the REST API and for agents. Without this, the token cannot see that there are any.',
   },
 ];
 
-/** The grants as the screen groups them. */
+/** The one for personal spaces, which the screen shows on its own. */
+export const SPACES_GRANT = MCP_GRANTS.find((g) => g.id === SPACES);
+
+/** The others, as the screen groups them. */
 export const GRANT_GROUPS = [
   { id: 'issues', label: 'Issues' },
   { id: 'pages', label: 'Pages' },
   { id: 'users', label: 'People' },
-].map((group) => ({
-  ...group,
-  grants: MCP_GRANTS.filter((g) => (g.id === SPACES ? 'pages' : g.id.split('.')[0]) === group.id),
-}));
+].map((group) => ({ ...group, grants: MCP_GRANTS.filter((g) => g.id.split('.')[0] === group.id) }));
 
-/** Personal spaces only widen the grants for pages. */
-export function allowsSpaces(grants) {
-  return grants.some((id) => id.startsWith('pages.'));
+const NEED_READING = ['pages.update', 'pages.delete'];
+
+/** Whether `pages.read` comes with what else was chosen. */
+export function needsReading(grants) {
+  return grants.some((id) => NEED_READING.includes(id));
 }
 
-/** `grants`, without personal spaces if there is no grant for pages. */
-export function withSpaces(grants) {
-  return allowsSpaces(grants) ? grants : grants.filter((id) => id !== SPACES);
+/** Personal spaces have pages: is there something that could reach those? */
+export function allowsSpaces(scopes, grants) {
+  return scopes.length > 0 || grants.some((id) => id.startsWith('pages.'));
+}
+
+/** What the server accepts of a choice: with what it needs, without what is of no use. */
+export function settle(scopes, grants) {
+  let all = grants;
+  if (needsReading(all) && !all.includes('pages.read')) all = [...all, 'pages.read'];
+  if (all.includes(SPACES) && !allowsSpaces(scopes, all)) all = all.filter((id) => id !== SPACES);
+  return all;
+}
+
+const REST = {
+  read: 'Read everything that you can, over the REST API',
+  write: 'Read and change everything that you can, over the REST API',
+  admin: 'Read and change everything that you can, and manage this instance, over the REST API',
+};
+
+/** All that a token with this access can do, in one short list. */
+export function accessSummary(scopes, grants) {
+  if (missingAccess(scopes, grants)) return [];
+  const strongest = ['admin', 'write', 'read'].find((s) => scopes.includes(s));
+  const tools = MCP_GRANTS.filter((g) => g.id !== SPACES && grants.includes(g.id)).map((g) => g.label.toLowerCase());
+  return [
+    strongest ? `${REST[strongest]}. An agent that has the token can do this too.` : 'Nothing over the REST API.',
+    tools.length ? `As an agent (MCP): ${tools.join(', ')}.` : 'No tools for agents (MCP).',
+    grants.includes(SPACES)
+      ? 'All of this also in your personal space, and in those of others that you can open.'
+      : 'Nothing in personal spaces, not even in yours.',
+  ];
 }
 
 /** The body of `POST /me/tokens`. */
