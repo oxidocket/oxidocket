@@ -146,6 +146,9 @@ struct SharedFilter {
     #[serde(default)]
     #[param(inline)]
     shared_with: SharedWith,
+    /// Also your own, if you have one (default `false`).
+    #[serde(default)]
+    own: bool,
 }
 
 /// List the personal spaces of others that you can open, newest first.
@@ -163,8 +166,8 @@ async fn list_spaces(
 ) -> ApiResult<Json<Page<Space>>> {
     let search = search(&page, &filter)?;
     let mut conn = state.db.acquire().await?;
-    let with = shared.shared_with;
-    let rows = store::shared(&mut conn, state.people(), user.id, with, search).await?;
+    let (with, own) = (shared.shared_with, shared.own);
+    let rows = store::shared(&mut conn, state.people(), user.id, with, own, search).await?;
     Ok(Json(Page::from_rows(rows, page.limit(), |s| s.id)))
 }
 

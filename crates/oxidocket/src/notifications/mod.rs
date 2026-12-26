@@ -903,8 +903,8 @@ pub async fn mentionable(
            FROM users u JOIN unnest($2::uuid[]) WITH ORDINALITY AS o(oid, ord) ON o.oid = u.id
            JOIN projects p ON p.id = $1
           WHERE u.is_active
-            AND (p.kind = 'team' OR p.visibility = 'internal' OR p.owner_id IN ($5, u.id) OR u.id = $5)
-            AND project_role_of(u.id, $1) IS NOT NULL
+            AND CASE WHEN p.kind = 'team' OR p.visibility = 'internal' OR p.owner_id IN ($5, u.id) OR u.id = $5
+                     THEN project_role_of(u.id, $1) IS NOT NULL ELSE false END
             AND ($3::bytea[] IS NULL OR u.username_bidx = ANY($3))
           ORDER BY o.ord
           LIMIT $4",

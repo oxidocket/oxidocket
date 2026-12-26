@@ -674,6 +674,89 @@ async fn a_name_can_be_checked_first(pool: PgPool) {
     assert_invalid(&wrong, "name");
 }
 
+/// One request for all that a sidebar shows, also when there is no space yet.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_list_can_include_the_own_space(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let w = world(&app).await;
+    let own = space(&app, &w.mem, json!({})).await;
+    let ids = async |by: &TestUser, query: &str| -> Vec<String> {
+        let list = get(&app, by, &format!("/spaces?{query}")).await;
+        list.assert_status(200);
+        let items = list.json["items"].as_array().unwrap();
+        items.iter().map(|s| id(s).to_owned()).collect()
+    };
+    let mine = "shared_with=me&own=true";
+    assert_eq!(ids(&w.mem, mine).await, [id(&own), id(&w.space)]);
+    assert_eq!(ids(&w.mem, "shared_with=me").await, [id(&w.space)]);
+    assert_eq!(ids(&w.ada, mine).await, [id(&w.space)]);
+    assert_eq!(ids(&w.out, mine).await, [""; 0]);
+    // Switched off, one can still read one's own.
+    switch(&app, &w.root, false).await;
+    assert_eq!(ids(&w.mem, mine).await, [id(&own)]);
+}
+
+/// What a person may do in a space takes a query of its own to find out. Lists
+/// ask it only about what may be theirs, not about every space or person there
+/// is: PostgreSQL does not check conditions in the order they are written.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn lists_do_not_ask_about_what_is_hidden(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let w = world(&app).await;
+    sqlx::raw_sql(
+        "CREATE SEQUENCE asked;
+         ALTER FUNCTION project_role_of(uuid, uuid) RENAME TO real_role_of;
+         CREATE FUNCTION project_role_of(p_user uuid, p_project uuid) RETURNS text
+         LANGUAGE plpgsql STABLE AS $$
+         BEGIN
+             PERFORM nextval('asked');
+             RETURN real_role_of(p_user, p_project);
+         END
+         $$;",
+    )
+    .execute(app.db())
+    .await
+    .unwrap();
+    let asked = async || -> i64 {
+        sqlx::query_scalar("SELECT nextval('asked')")
+            .fetch_one(app.db())
+            .await
+            .unwrap()
+    };
+    let mentionable = format!("/projects/{}/mentionable?limit=50", id(&w.space));
+    let count = async || {
+        let mut counts = Vec::new();
+        for (by, path) in [
+            (&w.out, "/spaces"),
+            (&w.out, "/spaces?limit=1"),
+            (&w.out, "/spaces?q=ada"),
+            (&w.out, "/spaces?shared_with=me&own=true"),
+            (&w.mem, "/spaces?shared_with=me"),
+            (&w.vic, &mentionable),
+        ] {
+            let before = asked().await;
+            get(&app, by, path).await.assert_status(200);
+            counts.push((path.to_owned(), asked().await - before - 1));
+        }
+        let before = asked().await;
+        sqlx::query("SELECT spaces_seen_by($1)")
+            .bind(w.mem.id)
+            .execute(app.db())
+            .await
+            .unwrap();
+        counts.push(("spaces_seen_by".into(), asked().await - before - 1));
+        counts
+    };
+    let few = count().await;
+    assert_eq!(few[0].1, 0, "nothing can be hers");
+    assert!(few[4].1 > 0, "the calls are counted");
+    for n in 0..12 {
+        let other = app.user(&format!("other{n}")).await;
+        space(&app, &other, json!({})).await;
+    }
+    assert_eq!(count().await, few);
+}
+
 /// A page that leaves a project for a space is in the log of the project only.
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn the_log_of_a_project_does_not_name_the_space(pool: PgPool) {
@@ -711,6 +794,13 @@ async fn the_log_of_a_project_does_not_name_the_space(pool: PgPool) {
     let pages = json!({ "pages": 1, "other_side": "a personal space" });
     let moved = |way: &str| (format!("page.{way}"), doc.clone(), pages.clone());
     assert_eq!(logged, [moved("move_out"), moved("move_in")]);
+    let read = get(&app, &w.root, "/admin/audit").await.text();
+    for told in [
+        "out of DOC to a personal space",
+        "into DOC from a personal space",
+    ] {
+        assert!(read.contains(told), "{read}");
+    }
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
@@ -794,13 +884,6 @@ async fn a_name_goes_to_one_of_two(pool: PgPool) {
     let app = TestApp::new(own_pool(pool).await);
     let root = app.admin("root1").await;
     let mut people = Vec::new();
-    let read = get(&app, &w.root, "/admin/audit").await.text();
-    for told in [
-        "out of DOC to a personal space",
-        "into DOC from a personal space",
-    ] {
-        assert!(read.contains(told), "{read}");
-    }
     for n in 0..6 {
         people.push(app.user(&format!("u{n}")).await);
     }
@@ -948,6 +1031,9 @@ async fn an_administrator_reads_a_space_for_an_hour(pool: PgPool) {
     for bad in [
         json!({ "reason": " " }),
         json!({ "reason": "x".repeat(501) }),
+        // Nothing is left of these once the addresses are erased.
+        json!({ "reason": "ada@example.com" }),
+        json!({ "reason": "<ada@example.com>, eve@example.com." }),
     ] {
         assert_invalid(&post(&app, &w.root, &path, bad).await, "reason");
     }
@@ -1038,9 +1124,6 @@ async fn a_space_without_its_owner_goes_to_someone_else(pool: PgPool) {
     gone_for(&app, &w.ada, 8.0).await;
     // Meanwhile it can be read.
     patch(&app, &w.mem, &one, edit.clone())
-        // Nothing is left of these once the addresses are erased.
-        json!({ "reason": "ada@example.com" }),
-        json!({ "reason": "<ada@example.com>, eve@example.com." }),
         .await
         .assert_status(403);
     let seen = get(&app, &w.mem, "/spaces/ada").await.json;
@@ -1521,7 +1604,7 @@ async fn hidden_and_missing_spaces_look_the_same(pool: PgPool) {
     let p = page(&app, &w.ada, id(&w.space), SENTINEL).await;
     let missing = Uuid::now_v7().to_string();
     let logs = Logs::default();
-    let _guard = logs.capture();
+    let _guard = logs.capture_statements(app.db()).await;
     let counted = async |by: &TestUser, path: &str| {
         let before = logs.statements();
         let res = get(&app, by, &path.replace(' ', "%20")).await;
@@ -1587,7 +1670,7 @@ async fn hidden_and_missing_spaces_look_the_same(pool: PgPool) {
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn the_internal_key_shows_nowhere(pool: PgPool) {
     let logs = Logs::default();
-    let _guard = logs.capture_statements(app.db()).await;
+    let _guard = logs.capture();
     let app = TestApp::new(own_pool(pool).await);
     let w = world(&app).await;
     let s = &w.space;
@@ -1616,6 +1699,14 @@ async fn the_internal_key_shows_nowhere(pool: PgPool) {
     post(&app, &w.ada, &format!("{one}/restore"), Value::Null)
         .await
         .assert_status(200);
+    // The one entry that would have named a page is of a deletion for good.
+    let second = page(&app, &w.ada, id(s), "Gone").await;
+    let gone = format!("/pages/{}", id(&second));
+    for path in [gone.clone(), format!("{gone}?permanent=true")] {
+        send(&app, &w.ada, Method::DELETE, &path, Value::Null)
+            .await
+            .assert_status(204);
+    }
     ask(&app, &w.root, s).await;
     // A job that names the space, as an export will.
     let payload = json!({ "scope": "project", "project_ids": [id(s)] });
@@ -1687,11 +1778,3 @@ async fn the_internal_key_shows_nowhere(pool: PgPool) {
         "{logged}"
     );
 }
-    // The one entry that would have named a page is of a deletion for good.
-    let second = page(&app, &w.ada, id(s), "Gone").await;
-    let gone = format!("/pages/{}", id(&second));
-    for path in [gone.clone(), format!("{gone}?permanent=true")] {
-        send(&app, &w.ada, Method::DELETE, &path, Value::Null)
-            .await
-            .assert_status(204);
-    }

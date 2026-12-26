@@ -210,8 +210,12 @@ pub enum SharedWith {
 pub(super) enum Listed {
     /// Every space there is.
     All,
-    /// Those of others that this person can open.
-    SharedWith(Uuid, SharedWith),
+    /// Those of others that this person can open, and their own if `own`.
+    SharedWith {
+        user: Uuid,
+        with: SharedWith,
+        own: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -244,34 +248,36 @@ pub(super) async fn page(
         let snapshot = people.snapshot(&mut *conn).await?;
         snapshot.ids_matching_names(&q).into_iter().collect()
     };
-    let (user, with) = match listed {
-        Listed::All => (None, SharedWith::Any),
-        Listed::SharedWith(user, with) => (Some(user), with),
+    let (user, with, own) = match listed {
+        Listed::All => (None, SharedWith::Any, false),
+        Listed::SharedWith { user, with, own } => (Some(user), with, own),
     };
     let wanted = search.limit + 1;
     let batch = if q.is_empty() { wanted } else { NAMES_AT_ONCE };
     let mut after = search.after;
     let mut found = Vec::new();
     loop {
-        // The role is asked for last: only of spaces that may be shared.
+        // The role takes a query of its own. Only CASE makes sure that it is
+        // asked for last, of spaces that may be shared: AND has no order.
         let rows: Vec<(Uuid, Option<Uuid>, Option<Vec<u8>>)> = sqlx::query_as(
             "SELECT p.id, p.owner_id, n.name_ct
                FROM projects p LEFT JOIN space_names n ON n.project_id = p.id
               WHERE p.kind = 'personal' AND ($1::uuid IS NULL OR p.id < $1)
-                AND ($2::uuid IS NULL OR (
+                AND ($2::uuid IS NULL OR ($5 AND p.owner_id = $2) OR (
                         p.owner_id IS DISTINCT FROM $2
-                        AND (EXISTS (SELECT 1 FROM project_members m
+                        AND CASE WHEN EXISTS (SELECT 1 FROM project_members m
                                       WHERE m.project_id = p.id AND m.user_id = $2)
                              OR ($3 AND (p.visibility = 'internal'
                                          OR EXISTS (SELECT 1 FROM space_access a
-                                                     WHERE a.project_id = p.id AND a.user_id = $2))))
-                        AND project_role_of($2, p.id) IS NOT NULL))
+                                                     WHERE a.project_id = p.id AND a.user_id = $2)))
+                            THEN project_role_of($2, p.id) IS NOT NULL ELSE false END))
               ORDER BY p.id DESC LIMIT $4",
         )
         .bind(after)
         .bind(user)
         .bind(with == SharedWith::Any)
         .bind(i64::from(batch))
+        .bind(own)
         .fetch_all(&mut *conn)
         .await?;
         let last = rows.len() < batch as usize;
@@ -303,16 +309,17 @@ pub(super) async fn rows(
         .await?)
 }
 
-/// The spaces of others that the user can open, newest first, at most
+/// The spaces of others that the user can open (and their `own`), newest first, at most
 /// `limit + 1`.
 pub async fn shared(
     conn: &mut PgConnection,
     people: People<'_>,
     user: Uuid,
     with: SharedWith,
+    own: bool,
     search: Search<'_>,
 ) -> ApiResult<Vec<Space>> {
-    let ids = page(conn, people, Listed::SharedWith(user, with), search).await?;
+    let ids = page(conn, people, Listed::SharedWith { user, with, own }, search).await?;
     let rows = rows(conn, Some(user), &ids).await?;
     Ok(rows.into_iter().map(|r| r.open(people.key)).collect())
 }

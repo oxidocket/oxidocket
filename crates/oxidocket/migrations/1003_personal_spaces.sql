@@ -114,15 +114,16 @@ $$;
 -- The spaces a person can open, their own included, found without asking for
 -- their role in all the others.
 CREATE FUNCTION spaces_seen_by(p_user uuid) RETURNS SETOF uuid LANGUAGE sql STABLE AS $$
-    SELECT s.id
-      FROM (SELECT id FROM projects WHERE kind = 'personal' AND owner_id = p_user
-            UNION SELECT id FROM projects WHERE kind = 'personal' AND visibility = 'internal'
-            UNION SELECT p.id FROM project_members m
-                    JOIN projects p ON p.id = m.project_id AND p.kind = 'personal'
-                   WHERE m.user_id = p_user
-            UNION SELECT project_id FROM space_access
-                   WHERE user_id = p_user AND expires_at > statement_timestamp()) s
-     WHERE project_role_of(p_user, s.id) IS NOT NULL
+    -- MATERIALIZED, or the role would be asked for before the rest is known.
+    WITH s AS MATERIALIZED (
+        SELECT id FROM projects WHERE kind = 'personal' AND owner_id = p_user
+        UNION SELECT id FROM projects WHERE kind = 'personal' AND visibility = 'internal'
+        UNION SELECT p.id FROM project_members m
+                JOIN projects p ON p.id = m.project_id AND p.kind = 'personal'
+               WHERE m.user_id = p_user
+        UNION SELECT project_id FROM space_access
+               WHERE user_id = p_user AND expires_at > statement_timestamp())
+    SELECT s.id FROM s WHERE project_role_of(p_user, s.id) IS NOT NULL
 $$;
 
 -- 4. Names ------------------------------------------------------------------
