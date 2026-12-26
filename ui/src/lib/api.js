@@ -153,7 +153,8 @@ async function doFetch(path, init) {
  * @param {string} method
  * @param {string} path  path under /api/v1, with query string
  * @param {any} [body]
- * @param {{ signal?: AbortSignal, headers?: Record<string,string>, auth?: boolean, full?: boolean }} [opts]
+ * @param {{ signal?: AbortSignal, headers?: Record<string,string>, auth?: boolean, full?: boolean, bytes?: boolean }} [opts]
+ *   `bytes: true` resolves to an ArrayBuffer instead of JSON.
  *   `auth: false` marks calls where a 401 is an expected answer (login).
  *   `full: true` resolves to `{ data, etag, headers }` instead of the body
  *   (`{ data: null, notModified: true, etag }` for a 304).
@@ -186,7 +187,7 @@ async function request(method, path, body, opts = {}) {
   const res = await doFetch(path, buildInit(method, body, undefined, { ...opts, headers }));
   // A conditional read (`If-None-Match`) whose answer hasn't changed.
   if (res.status === 304 && opts.full) return { data: null, notModified: true, etag: res.headers.get('etag'), headers: res.headers };
-  const data = await readBody(res);
+  const data = await (opts.bytes && res.ok ? res.arrayBuffer() : readBody(res));
   if (!res.ok) throw failure(res.status, data, res.headers, opts);
   return opts.full ? { data, etag: res.headers.get('etag'), headers: res.headers } : data;
 }
