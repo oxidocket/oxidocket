@@ -75,7 +75,7 @@ vi.mock('./rangeFile.js', async (original) => ({ ...(await original()), openFile
 
 import { GlobalWorkerOptions } from 'pdfjs-dist/legacy/build/pdf.min.mjs';
 import { MAX_PIXELS } from './pageLayout.js';
-import { maxPixels, openPdf } from './pdfDocument.js';
+import { MAX_PAGES, maxPixels, openPdf } from './pdfDocument.js';
 
 const SIZE = { width: 10, height: 20 };
 let leaving;
@@ -140,6 +140,8 @@ describe('what a document may do', () => {
     pdfjs.annotations = Array.from({ length: 1500 }, () => link({ url: 'https://example.com/a' }));
     expect(await (await opened.page(0)).links()).toHaveLength(1000);
   });
+
+  it('shows at most 1,000 pages', () => expect(MAX_PAGES).toBe(1000));
 
   it('gives at most 20,000 pieces of text', async () => {
     pdfjs.text = Array.from({ length: 5 }, () => Array.from({ length: 9000 }, () => ({ str: 'a' })));
