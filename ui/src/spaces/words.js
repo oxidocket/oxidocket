@@ -8,9 +8,10 @@ export const SPACE_VISIBILITY = [
 ];
 export const SPACE_ROLE = { viewer: 'Can read', member: 'Can write', admin: 'Owner' };
 
-/** Who can read your space, in a few words. @param {number} people it is shared with */
+/** Who can read your space, in a few words. @param {number|null} people it is shared with, null if we do not know */
 export function sharedText(space, people) {
   if (space.visibility === 'internal') return 'Everyone signed on can read this';
+  if (people === null) return 'Only you and people you choose can read this';
   if (!people) return 'Only you can read this';
   return `Shared with ${people} ${people === 1 ? 'person' : 'people'}`;
 }

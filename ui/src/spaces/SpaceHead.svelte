@@ -7,7 +7,7 @@
   import { pagesHref } from '../lib/pages/paths.js';
   import { sharedText } from './words.js';
 
-  /** @type {{ home: import('../pages/home.svelte.js').Home, members: any[] }} */
+  /** @type {{ home: import('../pages/home.svelte.js').Home, members: any[]|null }} */
   let { home, members } = $props();
   const space = $derived(home.space);
   const owner = $derived(space.owner);
@@ -17,7 +17,7 @@
 <p class="sub">
   {#if home.isAdmin}
     <Icon name={space.visibility === 'internal' ? 'users' : 'lock'} size={14} />
-    <a href="{pagesHref(home.base, { view: 'settings' })}#people">{sharedText(space, members.length)}</a>
+    <a href="{pagesHref(home.base, { view: 'settings' })}#people">{sharedText(space, members?.length ?? null)}</a>
   {:else}
     {#if owner}<Avatar user={owner} size={20} decorative />{/if}
     <span>{owner ? `Personal space of ${owner.display_name || owner.username}` : 'Personal space of someone who left'}</span>

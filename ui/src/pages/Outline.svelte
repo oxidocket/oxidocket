@@ -67,7 +67,7 @@
 <header class="head">
   {#if project}<ProjectSwatch {project} size={44} />{/if}
   <div class="grow">
-    {#if home.space}<SpaceHead {home} members={meta?.members ?? []} />{:else}
+    {#if home.space}<SpaceHead {home} members={meta?.membersKnown ? meta.members : null} />{:else}
       <h1 tabindex="-1">Pages</h1>
       <p class="sub">{home.name}</p>
     {/if}

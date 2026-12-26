@@ -78,6 +78,9 @@ class SpaceMeta {
   space = $state.raw(null);
   /** Whom it is shared with; only its owner gets to know. */
   members = $state.raw([]);
+  /** Without it, an empty list does not mean that it is shared with nobody. */
+  membersKnown = $state(false);
+  membersFailed = $state(false);
   /** @type {'idle'|'loading'|'ready'|'missing'|'error'} */
   status = $state('idle');
   error = $state('');
@@ -127,13 +130,13 @@ class SpaceMeta {
 
   load({ force = false } = {}) {
     if (this.#loading) return this.#loading;
-    if (this.status === 'ready' && !force) return Promise.resolve();
+    if (this.status === 'ready' && (this.membersKnown || !this.isAdmin) && !force) return Promise.resolve();
     if (this.status !== 'ready') this.status = 'loading';
     this.#loading = this.#fetch()
       .then(async (space) => {
         this.adopt(space);
-        if (this.isAdmin) await this.reloadMembers().catch(() => {});
-        else this.members = [];
+        if (this.isAdmin) await this.reloadMembers().catch(() => (this.membersFailed = !this.membersKnown));
+        else Object.assign(this, { members: [], membersKnown: false });
       })
       .catch((e) => {
         // Signed out or offline for a moment: keep what we have.
@@ -161,6 +164,8 @@ class SpaceMeta {
 
   async reloadMembers() {
     this.members = await api.get(`/projects/${this.space.id}/members`);
+    this.membersKnown = true;
+    this.membersFailed = false;
   }
   reloadProject() {
     return this.load({ force: true });

@@ -89,3 +89,22 @@ it('takes a new or changed space into the list at once', () => {
   expect(spaces.items.map((s) => s.name)).toEqual(['lovelace']);
   expect(spaceMeta('Lovelace').status).toBe('ready');
 });
+
+it('knows whom it is shared with also under a new name, and says when it does not know', async () => {
+  let fails = true;
+  api.get.mockImplementation(async (path) => {
+    if (!path.endsWith('/members')) return space({ name: 'countess' });
+    if (fails) throw new ApiError(500, { status: 500 });
+    return [{ user: bob, role: 'viewer' }];
+  });
+  adoptSpace(space({ name: 'countess' }));
+  const meta = spaceMeta('countess');
+  await meta.load();
+  expect([meta.status, meta.members, meta.membersKnown]).toEqual(['ready', [], false]);
+  fails = false;
+  await meta.load();
+  expect([meta.members.length, meta.membersKnown]).toEqual([1, true]);
+  api.get.mockClear();
+  await meta.load();
+  expect(api.get).not.toHaveBeenCalled();
+});

@@ -129,7 +129,8 @@ async function remove(m) {
     <Button variant="primary" size="sm" icon="plus" disabled={!newUser} loading={busy} onclick={add}>{space ? 'Share' : 'Add member'}</Button>
   </div>
 
-  {#if space && !members.length}<p class="nobody">You share it with nobody yet.</p>{:else}
+  {#if space && meta.membersFailed}<p class="nobody" role="alert">Whom you share it with didn’t load. <Button size="sm" onclick={() => meta.load({ force: true })}>Try again</Button></p>
+  {:else if space && !members.length}{#if meta.membersKnown}<p class="nobody">You share it with nobody yet.</p>{/if}{:else}
   <ul class="list">
     {#each members as m (m.user.id)}
       <li>
