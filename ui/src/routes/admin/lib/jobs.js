@@ -20,6 +20,23 @@ export const canCancel = (job) => (typeof job?.cancellable === 'boolean' ? job.c
 /** A job (or kind stats row) in words: the server's `kind_label`, else the kind. */
 export const jobKind = (j) => j?.label || j?.kind_label || j?.kind || '';
 
+/** Their payload, result and creator are kept from administrators, who may not see every page. */
+const isPrivate = (job) => job.kind === 'notifications.fanout';
+
+/** What to say instead of a payload, or null to show it. */
+export function payloadNote(job) {
+  if (Object.keys(job.payload ?? {}).length) return null;
+  return isPrivate(job) ? 'Not shown, as it says who mentions whom and where, also in pages that administrators cannot open.' : 'This job needs none.';
+}
+
+/** Who started a job, and how often it was tried if that matters: "by Ada, attempt 2 of 5". */
+export function jobOrigin(job) {
+  const by = job.creator ? `by ${job.creator.display_name || job.creator.username}` : isPrivate(job) ? '' : 'System';
+  if (!(job.attempts > 1 || job.status === 'failed')) return by;
+  const tries = `ttempt ${job.attempts} of ${job.max_attempts}`;
+  return by ? `${by}, a${tries}` : `A${tries}`;
+}
+
 /** "in 24 h", "in 5 min", "in 30 s". */
 function soon(ms) {
   const s = Math.max(0, Math.round(ms / 1000));

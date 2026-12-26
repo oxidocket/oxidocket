@@ -12,7 +12,7 @@
   import Hint from './Hint.svelte';
   import { api, ApiError } from '../../../lib/api.js';
   import { formatDateTime, relativeTime } from '../../../lib/format.js';
-  import { canCancel, canRetry, jobKind, jobState, progressPercent } from '../lib/jobs.js';
+  import { canCancel, canRetry, jobKind, jobState, payloadNote, progressPercent } from '../lib/jobs.js';
 
   /** @type {{ id: string|null, initial?: any, onclose: () => void, onaction: (job: any, action: 'retry'|'cancel') => Promise<any> }} */
   let { id, initial = null, onclose, onaction } = $props();
@@ -56,6 +56,7 @@
     <p class="muted">This job didn't load. Close the panel and try again.</p>
   {:else}
     {@const st = jobState(job)}
+    {@const note = payloadNote(job)}
     <div class="state">
       <Lozenge tone={st.tone}>{st.label}</Lozenge>
       {#if st.note}<span class="muted">{st.note}</span>{/if}
@@ -86,7 +87,7 @@
 
     <section class="adm-block" aria-labelledby="jd-payload">
       <h3 id="jd-payload">Payload</h3>
-      <pre class="adm-json">{json(job.payload)}</pre>
+      {#if note}<p class="muted">{note}</p>{:else}<pre class="adm-json">{json(job.payload)}</pre>{/if}
     </section>
 
     {#if job.result != null}
