@@ -61,13 +61,21 @@ CREATE INDEX notification_pages_page_idx ON notification_pages (page_id, mention
 --
 -- So that nothing is left out that can be seen, also when both happen at once:
 -- * Whoever brings an entry into view marks its area in the same transaction:
---   by the triggers below, or with `notifications::expect`. Marking locks the row even if it is
---   marked already. Locks are taken by person, project and area.
+--   by the triggers below, or with `notifications::expect`. Marking locks the
+--   row even if it is marked already.
 -- * Whoever gives access also holds the row of the person, of the project or of
 --   the settings until the end (`FOR NO KEY UPDATE`, as any update does). The
 --   area may be new, in a transaction that is not committed, and not be found.
 -- * Whoever leaves an area out holds all of these first, and only then looks
 --   (`notification_areas_hold`). It never waits: what is locked stays marked.
+--
+-- The order of locks, here as everywhere (docs/ARCHITECTURE.md, Database): the
+-- settings, people, projects by id, their content, the rows of this table by
+-- person, project and area, and then notifications by id. A trigger that marks
+-- the areas of one project has the project locked first, whatever the statement
+-- was. One for a person or the settings locks no project: they may be many, and
+-- nothing after it may wait for one. What only refers to a person or a project
+-- never waits, as nothing locks one of them `FOR UPDATE`.
 CREATE TABLE notification_areas (
     user_id     uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
     project_id  uuid NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
@@ -86,6 +94,11 @@ CREATE INDEX notification_areas_unread_idx ON notification_areas (user_id, updat
 CREATE INDEX notification_areas_left_out_idx ON notification_areas (user_id, project_id, area) WHERE NOT (shown AND unread);
 INSERT INTO notification_areas (user_id, project_id, area, updated_at)
 SELECT user_id, project_id, area, max(updated_at) FROM notifications GROUP BY 1, 2, 3;
+
+-- As every index over people: only then does a change of the owner not lock the
+-- project `FOR UPDATE`, which would make every reference to it wait.
+DROP INDEX projects_space_owner_key;
+CREATE UNIQUE INDEX projects_space_owner_key ON projects (owner_id) WHERE owner_id IS NOT NULL;
 
 -- Whether a person can open an area of a project: the one place that decides it
 -- for notifications. It is about the person, not about how they ask. A token may
@@ -175,7 +188,8 @@ DECLARE
     v_held_areas text[];
 BEGIN
     IF TG_TABLE_NAME = 'users' THEN
-        -- Nobody can leave out more: this holds the person's row, and below the settings.
+        -- Nobody can leave out more: this holds the person's row, and below that
+        -- of the settings.
         PERFORM 1 FROM notification_areas WHERE user_id = NEW.id AND NOT (shown AND unread)
           ORDER BY project_id, area FOR UPDATE;
         UPDATE notification_areas SET shown = true, unread = true
@@ -197,8 +211,8 @@ BEGIN
         v_project := NEW.project_id;
         v_user := NEW.user_id;
     END IF;
-    -- An update of the project holds it already.
-    IF TG_TABLE_NAME <> 'projects' AND TG_OP <> 'DELETE' THEN
+    -- An update of the project holds it already, and so should everyone else.
+    IF TG_TABLE_NAME <> 'projects' THEN
         PERFORM 1 FROM projects WHERE id = v_project FOR NO KEY UPDATE;
     END IF;
     SELECT array_agg(user_id), array_agg(area), array_agg(project_id) INTO v_users, v_areas, v_projects

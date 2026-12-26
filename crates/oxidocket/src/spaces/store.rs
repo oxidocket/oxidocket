@@ -354,7 +354,7 @@ pub async fn create(w: &mut Writer<'_>, user: Uuid, new: NewSpace) -> ApiResult<
         "INSERT INTO projects (id, kind, key, name, owner_id, created_by, visibility,
                                tickets_enabled, pages_enabled)
          VALUES ($1, 'personal', $2, $3, $4, $4, $5, false, true)
-         ON CONFLICT (owner_id) DO NOTHING",
+         ON CONFLICT (owner_id) WHERE owner_id IS NOT NULL DO NOTHING",
     )
     .bind(id)
     .bind(format!("~{}", Uuid::new_v4().simple()))
