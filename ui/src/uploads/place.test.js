@@ -449,6 +449,17 @@ describe('what cameras write in their own ways', () => {
     const [place] = await look(jpeg(...flirSegments(data, 150).reverse()));
     expect(place).toBe('removed');
   });
+  it('FLIR: with no checksum for what is empty now, and the others as they were', async () => {
+    const entry = (data, n) => data.slice(64 + 32 * n, 96 + 32 * n);
+    // Bytes 28 to 31 of an entry.
+    const data = flirData(flirPlace);
+    const n = [0, 1].find((i) => entry(data, i).startsWith('\0\x2b'));
+    const sealed = [0, 1].reduce((d, i) => d.slice(0, 92 + 32 * i) + '\x12\x34\x56\x78' + d.slice(96 + 32 * i), data);
+    const [place, after] = await look(jpeg(...flirSegments(sealed)));
+    expect(place).toBe('removed');
+    const left = after.slice(after.indexOf('FFF\0'));
+    expect([0, 1].map((i) => entry(left, i).slice(28))).toEqual([0, 1].map((i) => (i === n ? '\0\0\0\0' : '\x12\x34\x56\x78')));
+  });
   it('FLIR: asked about when the records cannot be read', async () => {
     expect((await look(jpeg(...flirSegments(flirData(flirPlace).slice(0, 200)))))[0]).toBe('unsure');
     expect((await look(jpeg(...flirSegments(`FFF\0${'\0'.repeat(200)}`))))[0]).toBe('unsure');
@@ -467,6 +478,14 @@ describe('what cameras write in their own ways', () => {
   it('a Samsung phone: the country of its network, behind the photo', async () => {
     const [place, after] = await look(jpeg() + samsungEnd('262'));
     expect([place, after?.includes('MCC_Data000'), after?.endsWith('SEFT')]).toEqual(['removed', true, true]);
+  });
+  it('that also in a HEIC, where it has a box, and asked about where nobody looks for it', async () => {
+    const heic = box('ftyp', 'heic') + box('mdat', 'picture');
+    const [place, after] = await look(heic + box('sefd', samsungEnd('262')), 'heic');
+    expect([place, after?.includes('MCC_Data000'), after?.includes('262')]).toEqual(['removed', true, false]);
+    expect((await look(heic + box('sefd', samsungEnd('000')), 'heic'))[0]).toBe('none');
+    const inPng = (code) => String.fromCharCode(...png()) + samsungEnd(code);
+    expect([(await look(inPng('262'), 'png'))[0], (await look(inPng('000'), 'png'))[0]]).toEqual(['unsure', 'none']);
   });
   it('IPTC behind a photo, where some programs put it, is asked about', async () => {
     expect((await look(`${jpeg()}\x1c\x02\x5a\0\x0aQuillhaven`))[0]).toBe('unsure');
