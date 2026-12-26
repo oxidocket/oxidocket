@@ -318,6 +318,62 @@ describe('a document that takes too long', () => {
     expect(await drawn()).toBe(false);
   });
 
+  it('draws a page again later when it is costly and another one has the permit', async () => {
+    await open();
+    const other = await drawPage();
+    const elsewhere = await openPdf('/api/v1/b', { signal: leaving.signal, onproblem });
+    const painter = pdfjs.workers.at(-1);
+    const asked = () => painter.asked.filter((m) => m.drawing).map((m) => [m.drawing, m.permit]);
+    const drawing = (await elsewhere.page(0)).draw(SIZE, () => 0, leaving.signal);
+    await settle();
+    const first = pdfjs.renders.at(-1);
+    expect(asked()).toEqual([[1, false]]);
+    // An answer about an earlier page is too late.
+    painter.say({ costly: 0 });
+    expect(first.task.cancel).not.toHaveBeenCalled();
+    first.task.frame();
+    painter.say({ costly: 1 });
+    await settle();
+    expect(first.task.cancel).toHaveBeenCalled();
+    expect(first.params.canvas.width).toBe(0);
+    expect(asked()).toHaveLength(1);
+    other.task.finish();
+    await other.drawing;
+    await settle();
+    expect(asked()).toEqual([[1, false], [2, true]]);
+    const again = pdfjs.renders.at(-1);
+    again.task.finish();
+    expect(await drawing).toEqual({ canvas: again.params.canvas, complete: true });
+  });
+
+  it('lets others go first when it takes long without the permit', async () => {
+    await open();
+    const holder = await drawPage();
+    const pages = [];
+    for (let i = 0; i < 2; i++) {
+      const document = await openPdf('/api/v1/b', { signal: leaving.signal, onproblem });
+      pages.push({ page: await document.page(0) });
+      pages[i].drawing = pages[i].page.draw(SIZE, () => i, leaving.signal);
+      await settle();
+      if (!i) {
+        // Nobody waits.
+        await vi.advanceTimersByTimeAsync(4000);
+        expect(pdfjs.renders).toHaveLength(2);
+      }
+    }
+    const slow = pdfjs.renders.at(-1);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(slow.task.cancel).toHaveBeenCalled();
+    expect(pdfjs.renders).toHaveLength(3);
+    pdfjs.renders.at(-1).task.finish();
+    await pages[1].drawing;
+    expect(holder.task.cancel).not.toHaveBeenCalled();
+    holder.task.finish();
+    await settle();
+    pdfjs.renders.at(-1).task.finish();
+    expect((await pages[0].drawing).complete).toBe(true);
+  });
+
   it('says so for a page of which there is nothing', async () => {
     await open();
     const { drawing, params } = await drawPage();

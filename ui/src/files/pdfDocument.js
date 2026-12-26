@@ -14,7 +14,7 @@
 // This module is large. Import it only dynamically, when a preview is in view.
 import { AnnotationMode, getDocument, GlobalWorkerOptions, PDFDataRangeTransport, PDFWorker, RenderingCancelledException, TextLayer, VerbosityLevel } from 'pdfjs-dist/legacy/build/pdf.min.mjs';
 import { safeHref } from '../lib/markdown.js';
-import { createDrawQueue } from './drawQueue.js';
+import { COSTLY, createDrawQueue } from './drawQueue.js';
 import { joinText } from './findText.js';
 import { MAX_PIXELS } from './pageLayout.js';
 import { createPatience } from './patience.js';
@@ -38,6 +38,8 @@ const PORTION = { chars: 4000, pieces: 200 };
 const PATIENCE = 30_000;
 /** How long a worker may take to answer after something was stopped. */
 const ANSWER = 5000;
+/** How long a page may draw without the permit to be costly, while others wait. */
+const BRIEF = 3000;
 /** PDF.js counts in points, 72 to an inch, and CSS in pixels, 96 to an inch. */
 const PIXELS_PER_POINT = 96 / 72;
 
@@ -108,6 +110,7 @@ export async function openPdf(url, { signal, onproblem }) {
   });
   painter.addEventListener('message', ({ data }) => {
     if (data?.lacks !== undefined && data.lacks === current?.number) current.lacks = true;
+    if (data?.costly !== undefined && data.costly === current?.number) current.giveUp();
   });
   let drawings = 0;
   let started = false;
@@ -247,14 +250,18 @@ export async function openPdf(url, { signal, onproblem }) {
         draw: (canvasSize, distance, signal) =>
           enqueue(
             distance,
-            () => {
+            (permit, crowded) => {
               const number = ++drawings;
-              painter.postMessage({ drawing: number });
+              painter.postMessage({ drawing: number, permit });
               const drawing = draw(page, canvasSize, signal);
-              const mine = (current = { number, lacks: false });
+              const mine = (current = { number, lacks: false, giveUp: drawing.giveUp });
+              const look = permit ? null : setInterval(() => crowded() && drawing.giveUp(), BRIEF);
               return patiently(drawing.done, drawing.stop)
                 .then(({ canvas, complete }) => ({ canvas, complete: complete && !mine.lacks && !lacking.has(index) }))
-                .finally(() => (current = null));
+                .finally(() => {
+                  clearInterval(look);
+                  current = null;
+                });
             },
             signal,
             pdf,
@@ -310,7 +317,7 @@ function sizeOf(page) {
   return { width: Math.max(1, width), height: Math.max(1, height) };
 }
 
-/** Draw a page. `stop` ends it, with what is there by then. */
+/** Draw a page. `stop` ends it, with what is there by then. `giveUp` ends it with nothing: it will be drawn again. */
 function draw(page, { width, height }, signal) {
   const canvas = document.createElement('canvas');
   canvas.width = width;
@@ -327,6 +334,7 @@ function draw(page, { width, height }, signal) {
   Canvases.drawings.set(canvas, drawing);
   let begun = false;
   let stopped = false;
+  let givenUp = false;
   drawing.onFrame = () => (begun = true);
   const cancel = () => drawing.cancel();
   signal.addEventListener('abort', cancel, { once: true });
@@ -334,9 +342,10 @@ function draw(page, { width, height }, signal) {
     .then(
       () => ({ canvas, complete: true }),
       (e) => {
-        if (stopped && begun && !signal.aborted) return { canvas, complete: false };
+        if (stopped && begun && !givenUp && !signal.aborted) return { canvas, complete: false };
         empty(canvas);
         if (signal.aborted) throw signal.reason;
+        if (givenUp) throw COSTLY;
         throw stopped || e instanceof RenderingCancelledException ? new FileProblem('slow') : e;
       },
     )
@@ -345,6 +354,10 @@ function draw(page, { width, height }, signal) {
     done,
     stop() {
       stopped = true;
+      cancel();
+    },
+    giveUp() {
+      givenUp = true;
       cancel();
     },
   };

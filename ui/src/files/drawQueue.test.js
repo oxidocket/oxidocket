@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { expect, it } from 'vitest';
-import { createDrawQueue } from './drawQueue.js';
+import { COSTLY, createDrawQueue } from './drawQueue.js';
 
 /** Jobs that end when told to, and the order in which they began. */
 function setup(atOnce) {
@@ -80,4 +80,40 @@ it('drops a page that left before its turn', async () => {
   ends.here.resolve();
   await settle();
   expect(began).toEqual(['here']);
+});
+
+it('draws one costly page at a time, and others meanwhile', async () => {
+  const enqueue = createDrawQueue(() => 2);
+  const began = [];
+  const ends = {};
+  const add = (name, distance, signal = new AbortController().signal) =>
+    enqueue(() => distance, (permit, crowded) => (began.push([name, permit, crowded()]), new Promise((resolve, reject) => (ends[name] = { resolve, reject }))), signal, name);
+  const leaving = new AbortController();
+  const first = add('hog 1', 0);
+  const second = add('hog 2', 1);
+  const gone = add('hog 3', 2, leaving.signal);
+  add('honest', 3);
+  await settle();
+  expect(began).toEqual([['hog 1', true, true], ['hog 2', false, true]]);
+  ends['hog 2'].reject(COSTLY);
+  await settle();
+  ends['hog 3'].reject(COSTLY);
+  await settle();
+  expect(began.slice(2)).toEqual([['hog 3', false, true], ['honest', false, true]]);
+  // One that left while it waited again is gone.
+  leaving.abort();
+  await expect(gone).rejects.toMatchObject({ name: 'AbortError' });
+  ends.honest.resolve();
+  await settle();
+  expect(began).toHaveLength(4);
+  // A new one does not get the permit before the one that waits for it.
+  add('new', 0);
+  await settle();
+  expect(began.at(-1)).toEqual(['new', false, true]);
+  ends['hog 1'].resolve('drawn');
+  expect(await first).toBe('drawn');
+  await settle();
+  expect(began.at(-1)).toEqual(['hog 2', true, false]);
+  ends['hog 2'].resolve('drawn, too');
+  expect(await second).toBe('drawn, too');
 });

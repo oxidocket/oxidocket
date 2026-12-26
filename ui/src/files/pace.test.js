@@ -55,7 +55,7 @@ it('does not get far ahead of slow drawing', () => {
   // It finds out with the first ones, and then waits after every few.
   expect(most).toBe(32);
   most = 0;
-  for (let i = 0; i < 1000; i++) context.drawImage();
+  for (let i = 0; i < 1000; i++) context.drawImage({ width: 9, height: 9 });
   expect(most * cost).toBeLessThanOrEqual(40);
 });
 
@@ -100,7 +100,7 @@ it('draws dashes that nobody can see as the line they look like', () => {
   Object.assign(context, { lineWidth: 0, lineCap: 'butt' });
   // Others stay as they are, however many.
   context.setLineDash([0.25, 0.25]);
-  context.stroke(line(2e5));
+  context.stroke(line(1.6e5));
   expect(strokes.slice(1)).toEqual([[[0.25, 0.25], 0.8, 0]]);
 });
 
@@ -115,7 +115,7 @@ it('leaves out dashed lines when the page has too many, and begins anew with the
   const context = large();
   begin(7);
   context.setLineDash([1, 1]);
-  const path = line(8.2e5);
+  const path = line(5.5e5);
   for (let i = 0; i < 24; i++) context.stroke(path);
   expect(page.postMessage).not.toHaveBeenCalled();
   for (let i = 0; i < 5; i++) context.stroke(path);
@@ -150,25 +150,25 @@ it('leaves out a line with more dashes than can be drawn in one go: fewer on cur
     context.stroke(path);
     return strokes.length > before;
   };
-  expect([drawn(line(9.5e5)), drawn(line(1.05e6))]).toEqual([true, false]);
+  expect([drawn(line(6.6e5)), drawn(line(6.7e5))]).toEqual([true, false]);
   // All parts of a curve count, and eight times.
-  expect(drawn(curve('bezierCurveTo', 3.5e4, 0, 7e4, 0, 1.05e5, 0))).toBe(true);
-  expect(drawn(curve('bezierCurveTo', 4.5e4, 0, 9e4, 0, 1.35e5, 0))).toBe(false);
-  expect(drawn(curve('quadraticCurveTo', 6e4, 0, 1.35e5, 0))).toBe(false);
+  expect(drawn(curve('bezierCurveTo', 2.7e4, 0, 5.4e4, 0, 8.2e4, 0))).toBe(true);
+  expect(drawn(curve('bezierCurveTo', 2.8e4, 0, 5.6e4, 0, 8.5e4, 0))).toBe(false);
+  expect(drawn(curve('quadraticCurveTo', 4e4, 0, 8.5e4, 0))).toBe(false);
   // A quarter of a circle, 1.57 of its radius long, and not 1.77 as its points are apart.
   const quarter = (r) => curve('bezierCurveTo', 0.5523 * r, 0, r, 0.4477 * r, r, r);
-  expect([drawn(quarter(7.7e4)), drawn(quarter(8.3e4))]).toEqual([true, false]);
+  expect([drawn(quarter(5.1e4)), drawn(quarter(5.5e4))]).toEqual([true, false]);
   // Also when it is a part of another, made larger.
-  expect([drawn(joined(line(9.5e5))), drawn(joined(line(1.05e6)))]).toEqual([true, false]);
-  expect(drawn(joined(line(5.5e5), { a: 0, b: 2, c: -2, d: 0 }))).toBe(false);
-  expect(drawn(joined(line(5.5e5), { a: 1, b: 0, c: 0, d: 2 }))).toBe(false);
-  expect(drawn(joined(curve('quadraticCurveTo', 6e4, 0, 1.35e5, 0)))).toBe(false);
+  expect([drawn(joined(line(6.6e5))), drawn(joined(line(6.7e5)))]).toEqual([true, false]);
+  expect(drawn(joined(line(3.5e5), { a: 0, b: 2, c: -2, d: 0 }))).toBe(false);
+  expect(drawn(joined(line(3.5e5), { a: 1, b: 0, c: 0, d: 2 }))).toBe(false);
+  expect(drawn(joined(curve('quadraticCurveTo', 4e4, 0, 8.5e4, 0)))).toBe(false);
   // And the wider, the fewer. Two pixels for one: this one is 300 wide, and a dash costs as much as four.
   context.lineWidth = 150;
-  expect([drawn(line(2.45e5)), drawn(line(2.55e5))]).toEqual([true, false]);
+  expect([drawn(line(1.65e5)), drawn(line(1.68e5))]).toEqual([true, false]);
   context.lineWidth = 0;
   // Without a path of its own, it is the last one of the canvas. It has no size, so it is about a page.
-  context.canvas.width = 1.05e6;
+  context.canvas.width = 6.7e5;
   expect(drawn()).toBe(false);
 });
 
@@ -176,53 +176,143 @@ it('waits after a line with many dashes, and one that crosses the page often', (
   const context = large();
   const reads = vi.spyOn(context, 'getImageData');
   context.setLineDash([1, 1]);
-  context.stroke(line(2 * 256 * 20));
+  // 2,500 dashes take 1.9 ms, and it waits after 4.
+  context.stroke(line(5000));
   expect(reads).not.toHaveBeenCalled();
-  context.stroke(line(2 * 256 * 20));
+  context.stroke(line(5000));
+  context.stroke(line(5000));
   expect(reads).toHaveBeenCalledTimes(1);
   context.setLineDash([]);
-  // It was quick, so the next wait is after twice as much: 64, for which it crosses 2,048 times.
-  context.stroke(line(1.3e6, 1000));
+  // It was quick, so the next wait is after 8 ms. This crosses the page a thousand times.
+  context.stroke(line(7.07e5, 1000));
   expect(reads).toHaveBeenCalledTimes(1);
-  context.stroke(line(1.3e6, 1000));
+  context.stroke(line(7.07e5, 1000));
   expect(reads).toHaveBeenCalledTimes(2);
 });
 
-it('leaves out what crosses the page too often, and all that such a frame should hold', () => {
-  const canvas = new OffscreenCanvas();
-  canvas.width = canvas.height = 1000;
-  const { context } = canvas;
-  begin(1);
+it('knows what makes an order costly', () => {
+  const context = large();
+  /** Whether so much of it, and a little more, is drawn. */
+  const fits = (name, make, n) =>
+    [n, 1.1 * n].map((each) => {
+      begin(1);
+      const before = strokes.length;
+      context[name](make(Math.round(each)));
+      return strokes.length > before;
+    });
   // Two pixels for one, and a page is 1414 across.
-  context.fill(line(1.5e6, 1000));
+  const across = (n) => line(707 * n, n);
+  const bent = (n) => {
+    const path = new Path2D();
+    for (let i = 0; i < n; i++) path.bezierCurveTo(...(i % 2 ? [200, 0, 100, 0, 0, 0] : [100, 0, 200, 0, 300, 0]));
+    return path;
+  };
+  // Lines that cross the page, more so when they are wide or curved.
+  expect(fits('stroke', across, 51_000)).toEqual([true, false]);
+  expect(fits('stroke', bent, 47_000)).toEqual([true, false]);
+  context.lineWidth = 150;
+  expect(fits('stroke', across, 26_000)).toEqual([true, false]);
+  // Areas: twice as many edges cost four times as much.
+  for (const name of ['fill', 'clip']) {
+    expect(fits(name, across, 2380)).toEqual([true, false]);
+    expect(fits(name, bent, 3250)).toEqual([true, false]);
+  }
+  // Corners alone.
+  const dust = (n) => line(1, n);
+  context.lineWidth = 0;
+  expect(fits('stroke', dust, 950_000)).toEqual([true, false]);
+  expect(fits('fill', dust, 2_950_000)).toEqual([true, false]);
+  const boxes = (n) => {
+    const path = new Path2D();
+    for (let i = 0; i < n; i++) path.rect(0, 0, 0, 0);
+    return path;
+  };
+  expect(fits('stroke', boxes, 240_000)).toEqual([true, false]);
+  // A pattern with many lengths has as many dashes.
+  context.setLineDash(Array(100).fill(1));
+  expect(fits('stroke', line, 6.4e5)).toEqual([true, false]);
+  context.setLineDash([...Array(99).fill(0.001), 1]);
+  expect(fits('stroke', line, 7000)).toEqual([true, false]);
+  context.setLineDash(Array(1000).fill(1));
+  context.stroke(line(1));
+  const { length } = strokes;
+  context.setLineDash(Array(1002).fill(1));
+  context.stroke(line(1));
+  expect(strokes).toHaveLength(length);
+});
+
+it('gives up a costly page without the permit, before it draws what is costly', () => {
+  const context = large();
+  const ask = (drawing, permit) => page.dispatchEvent(new MessageEvent('message', { data: { drawing, permit } }));
+  const path = line(1.6e5);
+  context.setLineDash([1, 1]);
+  ask(1, false);
+  // 80,000 dashes: 60 ms, and 100 are cheap.
+  context.stroke(path);
+  expect(page.postMessage).not.toHaveBeenCalled();
+  for (let i = 0; i < 3; i++) context.stroke(path);
+  context.fillText('a', 0, 0);
+  expect(strokes).toHaveLength(1);
+  expect(page.postMessage.mock.calls).toEqual([[{ costly: 1 }]]);
+  ask(2, true);
+  for (let i = 0; i < 3; i++) context.stroke(path);
+  expect(strokes).toHaveLength(4);
+  expect(page.postMessage).toHaveBeenCalledTimes(1);
+  // Also for images, patterns and clips that need a mask.
+  for (const order of [
+    () => context.drawImage({ width: 12_000, height: 12_000 }),
+    () => (context.createPattern({ width: 1, height: 1 }, 'repeat'), context.createPattern({ width: 1, height: 1 }, 'repeat')),
+    () => { for (let i = 0; i < 130; i++) context.clip(line(1, 7)); },
+  ]) {
+    page.postMessage.mockClear();
+    ask(3, false);
+    order();
+    expect(page.postMessage.mock.calls).toEqual([[{ costly: 3 }]]);
+  }
+  page.postMessage.mockClear();
+  ask(4, false);
+  for (let i = 0; i < 1000; i++) (context.clip(line(1, 5)), context.fillText('a', 0, 0));
+  expect(page.postMessage).not.toHaveBeenCalled();
+});
+
+it('does not wait more often because another page is slow', () => {
+  const context = large();
+  cost = 100;
+  page.dispatchEvent(new MessageEvent('message', { data: { drawing: 1, permit: false } }));
+  const reads = vi.spyOn(context, 'getImageData');
+  for (let i = 0; i < 4000; i++) context.fillText('a', 0, 0);
+  expect(reads.mock.calls.length).toBeLessThan(8);
+});
+
+it('leaves out what crosses the page too often, and all that such a frame should hold', () => {
+  const context = large();
+  const often = line(3e6, 5000);
+  begin(1);
+  context.fill(often);
   expect(page.postMessage.mock.calls).toEqual([[{ lacks: 1 }]]);
   expect(strokes).toHaveLength(0);
-  context.fill(line(1.3e6, 1000));
-  context.stroke(line(1.5e6, 1000));
-  context.stroke(line(6e7, 20_000));
-  expect(strokes).toHaveLength(2);
   // A single shape does not cross it often, however large it is.
   begin(4);
   const box = new Path2D();
   box.rect(-1e38, -1e38, 2e38, 2e38);
   for (const name of ['clip', 'fill', 'stroke']) context[name](box);
-  expect(strokes).toHaveLength(5);
+  expect(strokes).toHaveLength(3);
   begin(2);
-  context.clip(line(1.5e6, 1000));
+  context.clip(often);
   context.fill(line(1));
-  expect(strokes).toHaveLength(5);
+  expect(strokes).toHaveLength(3);
   expect(page.postMessage).toHaveBeenLastCalledWith({ lacks: 2 });
   // The next page begins anew.
   begin(3);
   context.fill(line(1));
-  expect(strokes).toHaveLength(6);
+  expect(strokes).toHaveLength(4);
 });
 
 it('counts a path with many corners as many orders, also when it is part of another', () => {
   const { context } = new OffscreenCanvas();
   const reads = vi.spyOn(context, 'getImageData');
   const outer = new Path2D();
-  outer.addPath(line(100, 20_000));
+  outer.addPath(line(100, 60_000));
   context.fill(line(100, 100));
   expect(reads).not.toHaveBeenCalled();
   context.fill(outer);
@@ -242,7 +332,6 @@ it('begins a dashed line at most one period in: a browser may count all dashes b
   expect(begun([1, 1], 1.5)).toBe(1.5);
   expect(begun([1, 1], 2)).toBe(0);
   expect(begun([2, 2], 1e38, 'strokeText')).toBeLessThan(4);
-  expect(begun([2, 2], 1e38, 'strokeRect')).toBeLessThan(4);
   // A canvas may hold a number in fewer bits, in which this one is too large.
   expect(begun([1, 1], Infinity)).toBe(0);
   expect(begun([1, 1], -Infinity)).toBe(0);
@@ -257,13 +346,13 @@ it('counts the line that closes a path, and goes on from where the path began', 
     for (let i = 0; i < n; i++) (path.lineTo(1e4, 0), path.closePath());
     return path;
   };
-  context.stroke(loops(49));
+  context.stroke(loops(33));
   expect(strokes).toHaveLength(1);
-  context.stroke(loops(51));
+  context.stroke(loops(34));
   expect(strokes).toHaveLength(1);
   // A rectangle is four lines, and what comes after it begins at its corner.
   const box = new Path2D();
-  box.rect(0, 0, 2.4e5, 2.4e5);
+  box.rect(0, 0, 1.6e5, 1.6e5);
   context.stroke(box);
   expect(strokes).toHaveLength(2);
   box.lineTo(5e4, 0);
@@ -342,7 +431,7 @@ it('counts the dashes around letters, too', () => {
   const context = large();
   context.getTransform = () => ({ a: 1000, b: 0, c: 0, d: 1000 });
   // The edge of a letter is about five times as long as the letter is high, and curved.
-  context.setLineDash([0.005, 0.005]);
+  context.setLineDash([0.0075, 0.0075]);
   context.strokeText('a', 0, 0);
   expect(strokes).toHaveLength(1);
   context.strokeText('ab', 0, 0);

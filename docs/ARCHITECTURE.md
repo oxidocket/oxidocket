@@ -637,6 +637,10 @@ place. On read, each reference is replaced by its address.
   - The worker waits for the browser to finish drawing before it goes on
     (`pace.js`). Without that, WebKit can freeze the page for 15 seconds.
   - At most two pages are drawn at once in all documents, and one on a phone.
+    Only one of them may be costly (`drawQueue.js`): two slow each other and
+    the whole tab down much more than twice. The other one gives up its place
+    when it turns out to be costly, and is drawn again later, so a plain page
+    does not wait until all costly ones are done.
     At most four documents are open, two on a phone; those out of view make
     room (`openDocuments.js`). At most 8 pages of a document exist at a time
     and at most 1000 are shown.
@@ -649,13 +653,13 @@ place. On read, each reference is replaced by its address.
       do that, and leaves out one that is too large without a word:
       `ui/vite-pdfjs.js` changes two places in it, and the build fails when
       one of them is gone.
-    - Drawing (`pace.js`): 10,000,000 dashes, 500,000 of them in one line
-      (a dash on a curve counts as eight, and a wide one as more; dashes around
-      letters count, too), and a limit for how often the edges of one shape
-      cross the page. What does not fit is left out. Only dashes finer than a
-      pixel of the screen are drawn as something else: a solid line, lighter by
-      what the gaps leave free. After some orders it waits for the browser,
-      sooner when they are expensive, such as a pattern of small tiles.
+    - Drawing (`pace.js`): each order has a price, the microseconds that it
+      takes WebKit. One order may cost 250 ms, since nothing can interrupt it,
+      and all dashed lines of a page 5 seconds. What does not fit is left out.
+      A page without the permit may cost 100 ms. After some milliseconds the
+      worker waits for the browser. Only dashes finer than a pixel of the
+      screen are drawn as something else: a solid line, lighter by what the
+      gaps leave free.
     - Any number in a PDF can be zero, negative, enormous or infinite, and a
       browser may count up to it. So each is brought into a range in which the
       picture stays the same (where a dashed line begins, the length of a

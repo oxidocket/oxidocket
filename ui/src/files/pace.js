@@ -8,34 +8,55 @@
 // of the drawing: after some orders it reads a pixel, which waits until they
 // are done.
 //
-// A dashed line costs as much as it has dashes. Dashes finer than a pixel are
-// drawn as the solid line that they look like. All others are drawn as they
-// are, or left out when there are too many, and the page says so.
-const ORDERS = ['stroke', 'fill', 'fillRect', 'strokeRect', 'fillText', 'strokeText', 'drawImage', 'putImageData', 'clip'];
+// Dashes finer than a pixel are drawn as the solid line that they look like.
+// All others are drawn as they are, or left out when there are too many, and
+// the page says so.
+const ORDERS = ['stroke', 'fill', 'fillRect', 'fillText', 'strokeText', 'drawImage', 'putImageData', 'clip'];
 /** Milliseconds: a wait is to be shorter than `LONG`, and is worth it from `SHORT` on. */
 const [SHORT, LONG] = [5, 40];
-/** An order for every so many corners of a path, and dashes. */
-const PER_ORDER = 256;
+/**
+ * What an order costs WebKit, in microseconds, by everything that it is given.
+ * Measured on a Mac; docs/ARCHITECTURE.md has the table and how to repeat it.
+ * What is not here costs the same whatever its numbers are, or is limited.
+ */
+const PRICE = {
+  /** A corner of a path. */
+  corner: { stroke: 0.25, fill: 0.08, clip: 0.08 },
+  /** Each time that a line crosses the page, and how much more when it is curved. For each `wide` pixels of its width, a stroke costs that again. */
+  crossing: 4.5,
+  bent: 1.6,
+  wide: 300,
+  /** The same for an area that is filled or clips: each edge costs as much more as there are others. */
+  edge: 0.0425,
+  round: 0.7,
+  /** A pixel of the page, for a clip that is no box: the browser makes a mask of it. */
+  mask: 0.0008,
+  /** A dash and its gap. On a curve it costs as much as `dashBent` of them, and for each `dashWide` pixels of its width as one more. */
+  dash: 0.75,
+  dashBent: 8,
+  dashWide: 100,
+  /** A pixel of an image, and a piece that a pattern covers the page with. */
+  pixel: 0.0008,
+  tile: 0.07,
+};
+/** Corners of a box, with the way to its first one and back. */
+const BOX = 6;
+/** So much counts as another order that is waited for. */
+const AN_ORDER = 128;
+/** The most for one order, which nothing can interrupt, and for all dashed lines of a page. A grid of a millimeter has 125,000 dots. */
+const [MOST_AT_ONCE, MOST_DASHED] = [250_000, 5_000_000];
+/** A page that costs more needs the permit: `drawQueue.js`. */
+const CHEAP = 100_000;
 /** Pixels of the canvas: a dash and its gap together, below which nobody sees them. */
 const FINEST = 1;
-/** How often the edges of one order may cross the page. WebKit stops for seconds when they are more: it draws an order in one go. */
-const MOST_CROSSINGS = { fill: 2000, clip: 2000, stroke: 40_000 };
-/**
- * Dashes in one line, which nothing can interrupt: WebKit needs up to half a
- * second for so many, and may do two before it shows a frame. And on the whole
- * page. A grid of a millimeter has 125,000 dots.
- */
-const [MOST_IN_LINE, MOST_DASHES] = [500_000, 10_000_000];
-/** A dash on a curve takes WebKit as long as so many on a straight line. For each `WIDE` pixels of its width, it is one more. */
-const [CURVED, WIDE] = [8, 100];
 /** Longer than any page, and still a number when a browser that keeps 32 bits adds some of them. */
 const LONGEST_DASH = 1e30;
+/** Lengths in the pattern of a line. Drawing programs know patterns of about a dozen. */
+const MOST_ENTRIES = 1000;
 /** How many times larger than its font a letter may be drawn: beyond that, WebKit stops for seconds. PDF.js makes fonts 100 pixels high at most. */
 const LARGEST_LETTER = 10_000;
 /** The edge of a letter is about so many times as long as the letter is high. */
 const AROUND = 5;
-/** An order for every so many pieces that a pattern covers the page with. */
-const TILES_PER_ORDER = 16_384;
 
 let most = 32;
 let orders = 0;
@@ -47,24 +68,38 @@ function catchUp(context) {
   const began = performance.now();
   context.getImageData(0, 0, 1, 1);
   const took = performance.now() - began;
-  if (took > LONG) most = Math.max(1, most >> 1);
-  else if (took < SHORT) most = Math.min(4096, most * 2);
+  // Without the permit, a page is cheap. What takes long then is the page of someone else, and each further wait would be another turn behind it.
+  if (took > LONG && permit) most = Math.max(1, most >> 1);
+  else if (took < SHORT || !permit) most = Math.min(4096, most * 2);
 }
 
 // ---- the budget of the page ------------------------------------------------
-/** The page tells which drawing begins; `lacks` answers with that. */
+/** The page tells which drawing begins, and whether it may be costly; `lacks` and `costly` answer with that. */
 let drawing = null;
-let dashes = 0;
+let permit = true;
+let spent = 0;
+let dashed = 0;
 let over = false;
 let said = false;
 function lacks() {
   if (!said) self.postMessage({ lacks: drawing });
   said = true;
 }
+/** Take `price` from the budget. False: there is none left, and the page is drawn again later. */
+function pay(price) {
+  spent += price;
+  if (!permit && spent > CHEAP) {
+    over = true;
+    self.postMessage({ costly: drawing });
+    return false;
+  }
+  orders += price / AN_ORDER;
+  return true;
+}
 self.addEventListener('message', ({ data }) => {
   if (data?.drawing === undefined) return;
-  drawing = data.drawing;
-  dashes = 0;
+  ({ drawing, permit = true } = data);
+  spent = dashed = 0;
   over = said = false;
 });
 
@@ -160,12 +195,13 @@ function strokeDashed(context, stroke, args, pattern, period) {
   const scale = scaleOf(context.getTransform());
   if (period * scale >= FINEST) {
     const { length, curved } = lengthOf(context, args);
-    const price = 1 + (context.lineWidth * scale) / WIDE;
-    const more = (length * price + curved * (CURVED - 1)) / period;
-    if (!(more <= MOST_IN_LINE && dashes + more <= MOST_DASHES)) return lacks();
-    dashes += more;
-    orders += more / PER_ORDER;
-    return stroke.apply(context, args);
+    const wider = 1 + (context.lineWidth * scale) / PRICE.dashWide;
+    const dashes = ((length * wider + curved * (PRICE.dashBent - 1)) / period) * (pattern.length / 2);
+    const price = dashes * PRICE.dash;
+    if (!(price <= MOST_AT_ONCE && dashed + price <= MOST_DASHED)) return lacks();
+    dashed += price;
+    if (pay(price)) stroke.apply(context, args);
+    return;
   }
   const { globalAlpha } = context;
   context.setLineDash([]);
@@ -181,32 +217,38 @@ for (const name of ORDERS) {
   const order = context[name];
   context[name] = function (...args) {
     if (over) return;
-    let cost = 1;
-    const path = args[0] instanceof Path2D ? args[0] : null;
-    if (path && MOST_CROSSINGS[name]) {
-      const { corners, length } = sizeOf(path);
+    let price = 0;
+    const [what] = args;
+    if (what instanceof Path2D && PRICE.corner[name]) {
+      const { corners, length, curved } = sizeOf(what);
+      const scale = scaleOf(this.getTransform());
       // However long a line is, it crosses the page once, and a curve at most three times.
-      const crossings = Math.min(3 * corners, (length * scaleOf(this.getTransform())) / Math.hypot(this.canvas.width, this.canvas.height));
-      if (!(crossings <= MOST_CROSSINGS[name])) {
+      const crossings = Math.min(3 * corners, (length * scale) / Math.hypot(this.canvas.width, this.canvas.height));
+      const bent = curved / length || 0;
+      price = corners * PRICE.corner[name];
+      if (name === 'stroke') price += crossings * PRICE.crossing * (1 + bent * PRICE.bent) * (1 + (this.lineWidth * scale) / PRICE.wide);
+      else price += (crossings * (1 + bent * PRICE.round)) ** 2 * PRICE.edge;
+      if (name === 'clip' && corners > BOX) price += this.canvas.width * this.canvas.height * PRICE.mask;
+      if (!(price <= MOST_AT_ONCE)) {
         lacks();
         // Without its frame, the rest would cover the page.
         if (name === 'clip') over = true;
         return;
       }
-      cost += corners / PER_ORDER + crossings / 32;
-    }
+    } else if (name === 'drawImage') price += what.width * what.height * PRICE.pixel;
     if (name.endsWith('Text') && !(scaleOf(this.getTransform()) <= LARGEST_LETTER)) return lacks();
     const pattern = name.startsWith('stroke') ? this.getLineDash() : [];
+    if (pattern.length > MOST_ENTRIES) return lacks();
     const period = pattern.reduce((a, b) => a + b, 0);
     if (period) {
       // WebKit counts the dashes before the beginning one by one, for seconds when there are billions.
       const phase = this.lineDashOffset % period || 0;
       this.lineDashOffset = phase < 0 ? phase + period : phase;
     }
-    if (period && name !== 'strokeRect') strokeDashed(this, order, args, pattern, period);
+    if (!pay(price)) return;
+    if (period) strokeDashed(this, order, args, pattern, period);
     else order.apply(this, args);
-    orders += cost;
-    if (orders >= most) catchUp(this);
+    if (++orders >= most) catchUp(this);
   };
 }
 
@@ -216,7 +258,7 @@ context.setLineDash = function (pattern) {
 };
 context.createPattern = function (tile, repeat) {
   // PDF.js makes one for each order that it is for.
-  if (repeat === 'repeat') orders += (this.canvas.width * this.canvas.height) / Math.max(1, tile.width * tile.height) / TILES_PER_ORDER;
+  if (repeat === 'repeat') pay(((this.canvas.width * this.canvas.height) / Math.max(1, tile.width * tile.height)) * PRICE.tile);
   return createPattern.call(this, tile, repeat);
 };
 
