@@ -141,7 +141,7 @@ docs/                    this file, API and admin guides
 - **Lock order.** A transaction that locks several of these takes them in this
   order: the settings row; people (the person it changes and, if it needs them,
   the active administrators, in one statement by id: `guards::lock_admins`);
-  that person's sessions; `api_tokens`
+  that person's sessions (by id); `api_tokens`
   rows (by id). A new row that refers to a token locks it too, so insert several
   in the order of the token ids.
 - Lock people with `FOR NO KEY UPDATE`, never `FOR UPDATE`. `FOR UPDATE` also

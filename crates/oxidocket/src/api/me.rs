@@ -515,7 +515,8 @@ async fn change_password(
     let mut tx = state.db.begin().await?;
     swap_password(&mut tx, &user, &jar, &stored, new_hash, proven).await?;
     let sessions_revoked = sqlx::query(
-        "DELETE FROM sessions WHERE user_id = $1 AND ($2::bytea IS NULL OR token_hash <> $2)",
+        "DELETE FROM sessions WHERE id IN (SELECT id FROM sessions
+          WHERE user_id = $1 AND ($2::bytea IS NULL OR token_hash <> $2) ORDER BY id FOR UPDATE)",
     )
     .bind(user.id)
     .bind(keep)

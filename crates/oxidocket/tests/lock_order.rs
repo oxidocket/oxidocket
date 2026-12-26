@@ -594,16 +594,26 @@ async fn two_tokens(app: &TestApp, user: &TestUser) -> (Uuid, Uuid) {
 /// While `work` waits for the token with the lower id, it must not hold the
 /// other one.
 async fn assert_by_id<T>(app: &TestApp, user: &TestUser, work: impl AsyncFnOnce() -> T) -> T {
-    let (low, high) = two_tokens(app, user).await;
+    let two = two_tokens(app, user).await;
+    assert_in_order(app, TOKEN, two, work).await
+}
+
+/// The same for the rows that `sql` finds.
+async fn assert_in_order<T>(
+    app: &TestApp,
+    sql: &str,
+    (low, high): (Uuid, Uuid),
+    work: impl AsyncFnOnce() -> T,
+) -> T {
     let mut tx = app.db().begin().await.unwrap();
-    assert!(lock(&mut tx, TOKEN, low).await);
+    assert!(lock(&mut tx, sql, low).await);
     let (done, free) = tokio::join!(work(), async {
         app.someone_waits_for_a_lock().await;
-        let free = lock(&mut tx, TOKEN, high).await;
+        let free = lock(&mut tx, sql, high).await;
         tx.rollback().await.unwrap();
         free
     });
-    assert!(free, "it locked the token with the higher id first");
+    assert!(free, "it locked the higher id first");
     done
 }
 
@@ -661,6 +671,65 @@ async fn all_tokens_are_revoked_in_the_order_of_ids(pool: PgPool) {
     })
     .await;
     res.assert_status(204);
+    app.db().close().await;
+}
+
+/// Signing out everywhere, a new password, and the clean-up of old sessions.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn sessions_are_deleted_in_the_order_of_ids(pool: PgPool) {
+    const SESSION: &str = "SELECT 1 FROM sessions WHERE id = $1 FOR UPDATE";
+    const THEIRS: &str = "SELECT id FROM sessions WHERE user_id = $1 ORDER BY id";
+    let app = TestApp::new(own_pool(pool).await);
+    let by = app.admin("by").await;
+    for (what, left) in [("all", 0), ("password", 1), ("expired", 0)] {
+        let mia = app.user(&format!("mia-{what}")).await;
+        app.session(&mia).await;
+        app.session(&mia).await;
+        let theirs = async || -> Vec<Uuid> {
+            let ids = sqlx::query_scalar(THEIRS).bind(mia.id);
+            ids.fetch_all(app.db()).await.unwrap()
+        };
+        let ids = theirs().await;
+        // The one with the lower id is stored last, so any other order starts
+        // with the other one.
+        let low = Uuid::from_u128(ids[0].as_u128() >> 64);
+        sqlx::query("UPDATE sessions SET id = $2 WHERE id = $1")
+            .bind(ids[0])
+            .bind(low)
+            .execute(app.db())
+            .await
+            .unwrap();
+        let password = if what == "password" {
+            Some(Act::ChangePassword.request(&app, &mia, &by).await)
+        } else {
+            None
+        };
+        if what == "expired" {
+            sqlx::query("UPDATE sessions SET expires_at = now() - interval '1 hour'")
+                .execute(app.db())
+                .await
+                .unwrap();
+        }
+        assert_in_order(&app, SESSION, (low, ids[1]), async || {
+            if let Some(password) = password {
+                password.send().await.assert_status(204);
+            } else if what == "all" {
+                let done = oxidocket::auth::session::destroy_all_for_user(app.db(), mia.id).await;
+                assert_eq!(done.unwrap(), 2);
+            } else {
+                let pod = oxidocket::bootstrap::spawn_housekeeping_every(
+                    app.state.clone(),
+                    Duration::from_secs(3600),
+                );
+                while !theirs().await.is_empty() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                pod.abort();
+            }
+        })
+        .await;
+        assert_eq!(theirs().await.len(), left, "{what}");
+    }
     app.db().close().await;
 }
 
