@@ -623,8 +623,9 @@ place. On read, each reference is replaced by its address.
   - At most two pages are drawn at once in all documents, and one on a phone.
     At most four documents are open, two on a phone; those out of view make
     room (`openDocuments.js`). At most 8 pages of a document exist at a time
-    and at most 1000 are shown. Canvases, images, pieces of text and links
-    have limits too. Each limit has a test that fails without it.
+    and at most 1000 are shown. Canvases, images, orders to draw, pieces of
+    text and links have limits too. PDF.js has no limit for the orders, so
+    ours counts them in its messages: check that after an update of PDF.js. Each limit has a test that fails without it.
   - A converted preview can lack things that the file shows, such as charts.
     The server knows (`incomplete`), and the viewer says so above the pages.
   - The file is loaded in parts (`Range`), through `lib/api.js`.

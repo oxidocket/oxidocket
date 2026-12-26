@@ -229,6 +229,24 @@ describe('a document that takes too long', () => {
     expect(onproblem).not.toHaveBeenCalled();
   });
 
+  it('stops a page with more than a million orders, which would fill the memory of the tab', async () => {
+    await open();
+    const orders = (n) => pdfjs.workers[0].say({ stream: 4, chunk: { fnArray: { length: n }, argsArray: [], length: n } });
+    const first = await drawPage();
+    first.task.frame();
+    orders(900_000);
+    first.task.finish();
+    expect((await first.drawing).complete).toBe(true);
+    // Each page has its own.
+    const second = await drawPage();
+    second.task.frame();
+    orders(900_000);
+    expect(second.task.cancel).not.toHaveBeenCalled();
+    orders(200_000);
+    expect((await second.drawing).complete).toBe(false);
+    expect(onproblem).not.toHaveBeenCalled();
+  });
+
   it('says so for a page of which there is nothing', async () => {
     await open();
     const { drawing, params } = await drawPage();

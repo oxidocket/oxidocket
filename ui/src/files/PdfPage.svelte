@@ -100,7 +100,7 @@
 
 <div class="leaf" class:drawn role="group" aria-label="Page {index + 1} of {count}" bind:this={paper} style:width="{size.width}px" style:height="{size.height}px">
   {#if failed && !drawn}<p class="failed">{failed} Download the file to see it.</p>{/if}
-  {#if !complete}<p class="partly">This page is not complete: it takes too long to draw. Download the file to see all of it.</p>{/if}
+  {#if !complete}<p class="partly">This page is not complete: there is too much to draw. Download the file to see all of it.</p>{/if}
   <!-- svelte-ignore a11y_no_static_element_interactions (only for selecting text with a pointer) -->
   <div class="text" class:selecting onpointerdown={() => (selecting = true)} style:--total-scale-factor={page ? (size.width / page.size.width) * page.unit : 1}>
     <div bind:this={layer}></div>

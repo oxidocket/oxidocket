@@ -29,6 +29,8 @@ const MAX_IMAGE = { phone: 2 ** 25, desktop: 2 ** 27 };
 /** Pieces of text on a page that can be selected, and links that can be followed. */
 const MAX_PIECES = 20_000;
 const MAX_LINKS = 1000;
+/** Orders to draw something on a page. PDF.js keeps them all in the page, and some millions end the tab. */
+const MAX_ORDERS = 1_000_000;
 /** How long PDF.js may work on one thing, not counting the time it waits for the server. */
 const PATIENCE = 30_000;
 /** How long a worker may take to answer after something was stopped. */
@@ -94,6 +96,17 @@ export async function openPdf(url, { signal, onproblem }) {
     each.addEventListener('message', patience.check);
     each.addEventListener('error', () => broken.reject(new FileProblem(started ? 'damaged' : 'code')));
   }
+  /** The pages that are being drawn, and how many orders came since they began. */
+  const drawings = new Map();
+  reader.addEventListener('message', ({ data }) => {
+    // PDF.js has no limit of its own: this is its message with a part of the list.
+    const more = data?.chunk?.fnArray?.length;
+    if (!more) return;
+    for (const [drawing, orders] of drawings) {
+      drawings.set(drawing, orders + more);
+      if (orders + more > MAX_ORDERS && drawings.delete(drawing)) drawing.stop();
+    }
+  });
   let started = false;
   let closed = false;
   let task;
@@ -232,7 +245,8 @@ export async function openPdf(url, { signal, onproblem }) {
             distance,
             () => {
               const drawing = draw(page, canvasSize, signal);
-              return patiently(drawing.done, drawing.stop);
+              drawings.set(drawing, 0);
+              return patiently(drawing.done, drawing.stop).finally(() => drawings.delete(drawing));
             },
             signal,
           ),
