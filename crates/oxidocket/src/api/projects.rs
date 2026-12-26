@@ -206,7 +206,7 @@ async fn share(
     state: &AppState,
     conn: &mut PgConnection,
     project: &ProjectAccess,
-    actor: Uuid,
+    actor: Viewer,
     person: Uuid,
     role: Option<ProjectRole>,
 ) -> ApiResult<()> {
@@ -237,7 +237,15 @@ async fn add_member(
 ) -> ApiResult<(StatusCode, Json<Member>)> {
     let p = access::project_or_space(&state.db, &user, &key, ProjectRole::Admin).await?;
     let mut tx = state.db.begin().await?;
-    share(&state, &mut tx, &p, user.id, body.user_id, Some(body.role)).await?;
+    share(
+        &state,
+        &mut tx,
+        &p,
+        user.viewer(),
+        body.user_id,
+        Some(body.role),
+    )
+    .await?;
     let m = members::add(
         &mut tx,
         &state.events,
@@ -267,7 +275,7 @@ async fn update_member(
 ) -> ApiResult<Json<Member>> {
     let p = access::project_or_space(&state.db, &user, &key, ProjectRole::Admin).await?;
     let mut tx = state.db.begin().await?;
-    share(&state, &mut tx, &p, user.id, user_id, Some(body.role)).await?;
+    share(&state, &mut tx, &p, user.viewer(), user_id, Some(body.role)).await?;
     let m = members::change_role(
         &mut tx,
         &state.events,
@@ -301,7 +309,7 @@ async fn remove_member(
     };
     let p = access::project_or_space(&state.db, &user, &key, min).await?;
     let mut tx = state.db.begin().await?;
-    share(&state, &mut tx, &p, user.id, user_id, None).await?;
+    share(&state, &mut tx, &p, user.viewer(), user_id, None).await?;
     members::remove(
         &mut tx,
         &state.events,

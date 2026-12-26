@@ -11,11 +11,13 @@ ALTER TABLE api_tokens
                             'pages.update', 'pages.delete', 'spaces.include']::text[]
     );
 
--- The rule for personal spaces (1003), which can now be asked without the hour
--- that an administrator has in a space they opened: that is for the person, not
--- for the tools that act for them.
-DROP FUNCTION space_role_of(uuid, uuid);
-CREATE FUNCTION space_role_of(p_user uuid, p_space uuid, p_in_person boolean DEFAULT true)
+-- How far a caller reaches into personal spaces. Someone who is signed on is
+-- there 'in_person'. A token acts for them: as 'token' if it includes personal
+-- spaces, else as 'none', and then there are none for it. Only in person does an
+-- administrator have the hour in a space that they opened. There is no default,
+-- so a query cannot forget to say who asks; for what someone may see at all,
+-- such as whom to notify, it is 'in_person'.
+CREATE FUNCTION space_role_of(p_user uuid, p_space uuid, p_reach text)
 RETURNS text LANGUAGE plpgsql STABLE AS $$
 DECLARE
     role text;
@@ -24,7 +26,7 @@ BEGIN
            WHEN p.owner_id = u.id THEN
                 CASE WHEN personal_spaces_on() THEN 'admin' ELSE 'viewer' END
            WHEN NOT personal_spaces_on() THEN NULL
-           WHEN p_in_person AND u.is_admin AND EXISTS (
+           WHEN p_reach = 'in_person' AND u.is_admin AND EXISTS (
                 SELECT 1 FROM space_access a
                  WHERE a.user_id = u.id AND a.project_id = p.id
                    AND a.expires_at > statement_timestamp()) THEN 'viewer'
@@ -36,7 +38,59 @@ BEGIN
       FROM projects p
       JOIN users u ON u.id = p_user AND u.is_active
  LEFT JOIN project_members m ON m.project_id = p.id AND m.user_id = p_user
-     WHERE p.id = p_space AND p.kind = 'personal';
+     WHERE p.id = p_space AND p.kind = 'personal' AND p_reach IN ('in_person', 'token');
     RETURN role;
 END
 $$;
+
+CREATE FUNCTION project_role_of(p_user uuid, p_project uuid, p_reach text)
+RETURNS text LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    role text;
+BEGIN
+    SELECT CASE
+           WHEN p.kind = 'personal' THEN space_role_of(p_user, p_project, p_reach)
+           WHEN u.is_admin THEN 'admin'
+           ELSE COALESCE(m.role, CASE WHEN p.visibility = 'internal' THEN 'viewer' END)
+           END
+      INTO role
+      FROM projects p
+      JOIN users u ON u.id = p_user AND u.is_active
+ LEFT JOIN project_members m ON m.project_id = p.id AND m.user_id = p_user
+     WHERE p.id = p_project;
+    RETURN role;
+END
+$$;
+
+CREATE FUNCTION page_role_of(p_user uuid, p_project uuid, p_reach text) RETURNS text
+LANGUAGE sql STABLE AS $$
+    SELECT project_role_of(p_user, p.id, p_reach)
+      FROM projects p
+     WHERE p.id = p_project AND p.pages_enabled
+$$;
+
+-- Personal spaces have no tickets.
+CREATE OR REPLACE FUNCTION ticket_role_of(p_user uuid, p_project uuid) RETURNS text
+LANGUAGE sql STABLE AS $$
+    SELECT project_role_of(p_user, p.id, 'none')
+      FROM projects p
+     WHERE p.id = p_project AND p.tickets_enabled
+$$;
+
+CREATE FUNCTION spaces_seen_by(p_user uuid, p_reach text) RETURNS SETOF uuid LANGUAGE sql STABLE AS $$
+    -- MATERIALIZED, or the role would be asked for before the rest is known.
+    WITH s AS MATERIALIZED (
+        SELECT id FROM projects WHERE kind = 'personal' AND owner_id = p_user
+        UNION SELECT id FROM projects WHERE kind = 'personal' AND visibility = 'internal'
+        UNION SELECT p.id FROM project_members m
+                JOIN projects p ON p.id = m.project_id AND p.kind = 'personal'
+               WHERE m.user_id = p_user
+        UNION SELECT project_id FROM space_access
+               WHERE user_id = p_user AND expires_at > statement_timestamp())
+    SELECT s.id FROM s WHERE project_role_of(p_user, s.id, p_reach) IS NOT NULL
+$$;
+
+DROP FUNCTION spaces_seen_by(uuid);
+DROP FUNCTION page_role_of(uuid, uuid);
+DROP FUNCTION project_role_of(uuid, uuid);
+DROP FUNCTION space_role_of(uuid, uuid);

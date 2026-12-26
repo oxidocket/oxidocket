@@ -58,7 +58,7 @@ use uuid::Uuid;
 
 use super::error::SearchResult;
 use crate::{
-    auth::{AuthUser, Credential},
+    auth::Viewer,
     error::{ApiError, ApiResult},
 };
 
@@ -250,7 +250,7 @@ impl Scope {
 pub async fn scope(conn: &mut PgConnection, user: Uuid) -> ApiResult<Scope> {
     let (projects, all_projects, all): (Vec<Uuid>, Vec<Uuid>, i64) = sqlx::query_as(
         "SELECT COALESCE(array_agg(p.id) FILTER (WHERE ticket_role_of($1, p.id) IS NOT NULL), '{}'),
-                COALESCE(array_agg(p.id) FILTER (WHERE project_role_of($1, p.id) IS NOT NULL), '{}'),
+                COALESCE(array_agg(p.id) FILTER (WHERE project_role_of($1, p.id, 'none') IS NOT NULL), '{}'),
                 count(*)
            FROM projects p WHERE p.kind = 'team'",
     )
@@ -291,19 +291,20 @@ pub struct Readable {
     pub restricted: bool,
 }
 
-/// The projects and personal spaces whose content `user` can read.
-pub async fn readable(conn: &mut PgConnection, user: Uuid) -> sqlx::Result<Readable> {
+/// The projects and personal spaces whose content `viewer` can read.
+pub async fn readable(conn: &mut PgConnection, viewer: Viewer) -> sqlx::Result<Readable> {
     let (tickets, pages, restricted) = sqlx::query_as(
         "WITH team AS (
-             SELECT id, tickets_enabled, pages_enabled, project_role_of($1, id) IS NOT NULL AS seen
+             SELECT id, tickets_enabled, pages_enabled, project_role_of($1, id, $2) IS NOT NULL AS seen
                FROM projects WHERE kind = 'team'),
-              spaces AS MATERIALIZED (SELECT id FROM spaces_seen_by($1) AS id)
+              spaces AS MATERIALIZED (SELECT id FROM spaces_seen_by($1, $2) AS id)
          SELECT ARRAY(SELECT id FROM team WHERE seen AND tickets_enabled),
                 ARRAY(SELECT id FROM team WHERE seen AND pages_enabled UNION ALL SELECT id FROM spaces),
                 EXISTS (SELECT 1 FROM team WHERE NOT seen)
                 OR (SELECT count(*) FROM spaces) < (SELECT count(*) FROM projects WHERE kind = 'personal')",
     )
-    .bind(user)
+    .bind(viewer.user_id)
+    .bind(viewer.reach)
     .fetch_one(conn)
     .await?;
     Ok(Readable {
@@ -314,49 +315,25 @@ pub async fn readable(conn: &mut PgConnection, user: Uuid) -> sqlx::Result<Reada
 }
 
 /// As [`scope`], for a search of pages: `projects` are those whose pages the
-/// caller can see, personal spaces included. After the tickets, if both are
-/// searched: it can only add restrictions.
-pub async fn page_scope(conn: &mut PgConnection, user: Uuid) -> ApiResult<Scope> {
-    let readable = readable(conn, user).await?;
+/// caller can see, personal spaces included. `only` narrows it to one of them.
+/// After the tickets, if both are searched: it can only add restrictions.
+pub async fn page_scope(
+    conn: &mut PgConnection,
+    viewer: Viewer,
+    only: Option<Uuid>,
+) -> ApiResult<Scope> {
+    let mut readable = readable(conn, viewer).await?;
     if readable.restricted {
         restrict(conn).await?;
+    }
+    if let Some(only) = only {
+        readable.pages.retain(|id| *id == only);
     }
     Ok(Scope {
         all_projects: Vec::new(),
         projects: readable.pages,
         restricted: readable.restricted,
     })
-}
-
-/// As [`page_scope`], for a caller who may be a tool: what is hidden from it is
-/// hidden here too (see `pages::access`, which has the same rule for one page).
-/// `only` narrows the search to one project, which the caller can see.
-pub async fn page_scope_of(
-    conn: &mut PgConnection,
-    user: &AuthUser,
-    only: Option<Uuid>,
-) -> ApiResult<Scope> {
-    let mut scope = page_scope(conn, user.id).await?;
-    if let Credential::Tool { spaces } = user.credential {
-        let hidden: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT id FROM projects WHERE id = ANY($1) AND kind = 'personal'
-                AND NOT ($3 AND space_role_of($2, id, false) IS NOT NULL)",
-        )
-        .bind(&scope.projects)
-        .bind(user.id)
-        .bind(spaces)
-        .fetch_all(&mut *conn)
-        .await?;
-        if !hidden.is_empty() {
-            scope.projects.retain(|id| !hidden.contains(id));
-            scope.restricted = true;
-            restrict(conn).await?;
-        }
-    }
-    if let Some(only) = only {
-        scope.projects.retain(|id| *id == only);
-    }
-    Ok(scope)
 }
 
 /// Whether a statement was cancelled because it took too long.

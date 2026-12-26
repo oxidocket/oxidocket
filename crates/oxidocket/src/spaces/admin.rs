@@ -16,7 +16,7 @@ use super::{
 };
 use crate::{
     audit::{self, Actor},
-    auth::authz::ProjectRole,
+    auth::{Reach, Viewer, authz::ProjectRole},
     crypto::SecretKey,
     error::{ApiError, ApiResult},
     notifications,
@@ -69,14 +69,23 @@ impl AdminSpace {
     }
 }
 
+/// Whether spaces exist for this administrator (`None`: the master key). For a
+/// token that does not include them, there are none here either.
+fn knows_spaces(viewer: Option<Viewer>) -> bool {
+    viewer.is_none_or(|v| v.reach != Reach::None)
+}
+
 /// Every space, for `viewer` (`None`: the master key), newest first, at most
 /// `limit + 1`.
 pub async fn list(
     conn: &mut PgConnection,
     people: People<'_>,
-    viewer: Option<Uuid>,
+    viewer: Option<Viewer>,
     search: Search<'_>,
 ) -> ApiResult<Vec<AdminSpace>> {
+    if !knows_spaces(viewer) {
+        return Ok(Vec::new());
+    }
     let ids = store::page(conn, people, Listed::All, search).await?;
     let rows = store::rows(conn, viewer, &ids).await?;
     Ok(rows
@@ -88,15 +97,18 @@ pub async fn list(
 async fn get(
     conn: &mut PgConnection,
     key: &SecretKey,
-    viewer: Option<Uuid>,
+    viewer: Option<Viewer>,
     id: Uuid,
 ) -> ApiResult<AdminSpace> {
-    let row: Option<Row> = sqlx::query_as(select!("p.id = $2"))
-        .bind(viewer)
+    let row: Option<Row> = sqlx::query_as(select!("p.id = $3"))
+        .bind(viewer.map(|v| v.user_id))
+        .bind(viewer.map(|v| v.reach))
         .bind(id)
         .fetch_optional(&mut *conn)
         .await?;
-    row.map(|r| AdminSpace::of(r, key)).ok_or_else(not_found)
+    row.filter(|_| knows_spaces(viewer))
+        .map(|r| AdminSpace::of(r, key))
+        .ok_or_else(not_found)
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -113,10 +125,15 @@ pub(crate) fn reason_owner(access: Uuid) -> Owner {
 /// Let an administrator read a space for an hour, and tell its owner.
 pub async fn open(
     w: &mut Writer<'_>,
-    admin: Uuid,
+    admin: Viewer,
     id: Uuid,
     request: &AccessRequest,
 ) -> ApiResult<Space> {
+    if admin.reach != Reach::InPerson {
+        return Err(ApiError::forbidden(
+            "only an administrator who is signed on can open a personal space, not a token",
+        ));
+    }
     let mut errors = FieldErrors::default();
     let reason = errors.text("reason", &request.reason, 1, MAX_REASON);
     // Erasing the addresses in it must not leave the owner without a reason.
@@ -144,7 +161,7 @@ pub async fn open(
     )
     .bind(access)
     .bind(id)
-    .bind(admin)
+    .bind(admin.user_id)
     .bind(&stored)
     .bind(ACCESS_MINUTES)
     .fetch_one(&mut *w.conn)
@@ -153,9 +170,10 @@ pub async fn open(
     // The copy in the log outlives an erasure, so it carries no address.
     let reason = pi::redact(&reason);
     let data = audit::seal_fields(w.secret, data, &[("reason", Some(&reason))]);
-    w.audit(Actor::User(admin), "space.open", id, data).await?;
+    w.audit(Actor::User(admin.user_id), "space.open", id, data)
+        .await?;
     if let Some(owner) = space.owner {
-        notifications::space_opened(w.conn, w.events, owner.id, admin, id, access).await?;
+        notifications::space_opened(w.conn, w.events, owner.id, admin.user_id, id, access).await?;
     }
     store::get(w.conn, w.secret, admin, id).await
 }
@@ -190,11 +208,11 @@ pub struct NewOwner {
 pub async fn reassign(
     w: &mut Writer<'_>,
     actor: Actor,
+    viewer: Option<Viewer>,
     id: Uuid,
     new_owner: Uuid,
 ) -> ApiResult<AdminSpace> {
     ensure_on(w.conn).await?;
-    let viewer = actor.user_id();
     let before = get(w.conn, w.secret, viewer, id).await?;
     let old_owner = before.owner.as_ref().map(|o| o.id);
     // Neither of the two is activated or deactivated meanwhile.
@@ -241,7 +259,8 @@ pub async fn reassign(
         rename_after(w, id, new_owner).await?;
     }
     if let Some(old_owner) = old_owner {
-        notifications::space_reassigned(w.conn, w.events, old_owner, viewer, id).await?;
+        notifications::space_reassigned(w.conn, w.events, old_owner, viewer.map(|v| v.user_id), id)
+            .await?;
     }
     w.announce(id, &["owner"]).await?;
     w.tell_all(id).await?;

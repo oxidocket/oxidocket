@@ -37,7 +37,7 @@ use crate::{
         shutdown::Shutdown,
     },
     error::{ApiError, ApiResult, Problem},
-    pages,
+    notifications, pages,
     state::AppState,
     work::access,
 };
@@ -334,6 +334,25 @@ impl Subscription {
         })
     }
 
+    /// The message for `ev`, a followed topic's, as far as it is for this
+    /// credential (see [`notifications::event_for`]).
+    async fn message(&self, ev: Event) -> Option<SseEvent> {
+        let seen = if ev.topic == format!("user:{}", self.user.id) {
+            let found = async {
+                let mut conn = self.db.acquire().await?;
+                notifications::event_for(&mut conn, self.user.viewer(), ev).await
+            };
+            match found.await {
+                Ok(seen) => seen,
+                // Whether they may know of it is not known, so they look again.
+                Err(_) => return Some(sse_event("resync", &json!({ "missed": 1 }))),
+            }
+        } else {
+            Some(ev)
+        };
+        seen.map(|ev| sse_event(&ev.kind, &serde_json::to_value(&ev).unwrap_or_default()))
+    }
+
     async fn next(mut self) -> Option<(Result<SseEvent, Infallible>, Self)> {
         if self.done {
             return None;
@@ -344,43 +363,43 @@ impl Subscription {
         }
         loop {
             tokio::select! {
-                () = self.shutdown.triggered() => {
-                    self.done = true;
-                    return Some((Ok(sse_event("shutdown", &json!({}))), self));
-                }
-                msg = self.from.rx.recv() => match msg {
-                    Ok(ev) => {
-                        if self.affects_access(&ev)
-                            && let Some(revoked) = self.still_allowed().await
-                        {
-                            return Some((Ok(revoked), self));
-                        }
-                        if self.topics.contains(&ev.topic) {
-                            let data = serde_json::to_value(&ev).unwrap_or_default();
-                            return Some((Ok(sse_event(&ev.kind, &data)), self));
-                        }
-                    }
-                    Err(RecvError::Lagged(missed)) => {
-                        // One of them may have been about access.
-                        if let Some(revoked) = self.still_allowed().await {
-                            return Some((Ok(revoked), self));
-                        }
-                        let data = json!({ "missed": missed });
-                        return Some((Ok(sse_event("resync", &data)), self));
-                    }
-                    Err(RecvError::Closed) => return None,
-                },
-                _ = self.recheck.tick() => {
-                    if let Some(revoked) = self.still_allowed().await {
-                        return Some((Ok(revoked), self));
-                    }
-                }
-                () = tokio::time::sleep_until(self.access_ends) => {
-                    if let Some(revoked) = self.still_allowed().await {
-                        return Some((Ok(revoked), self));
-                    }
-                }
-            }
+                           () = self.shutdown.triggered() => {
+                               self.done = true;
+                               return Some((Ok(sse_event("shutdown", &json!({}))), self));
+                           }
+                           msg = self.from.rx.recv() => match msg {
+                               Ok(ev) => {
+                                   if self.affects_access(&ev)
+                                       && let Some(revoked) = self.still_allowed().await
+                                   {
+                                       return Some((Ok(revoked), self));
+                                   }
+                                   if self.topics.contains(&ev.topic)
+                                       && let Some(message) = self.message(ev).await {
+            return Some((Ok(message), self));
+                                   }
+                               }
+                               Err(RecvError::Lagged(missed)) => {
+                                   // One of them may have been about access.
+                                   if let Some(revoked) = self.still_allowed().await {
+                                       return Some((Ok(revoked), self));
+                                   }
+                                   let data = json!({ "missed": missed });
+                                   return Some((Ok(sse_event("resync", &data)), self));
+                               }
+                               Err(RecvError::Closed) => return None,
+                           },
+                           _ = self.recheck.tick() => {
+                               if let Some(revoked) = self.still_allowed().await {
+                                   return Some((Ok(revoked), self));
+                               }
+                           }
+                           () = tokio::time::sleep_until(self.access_ends) => {
+                               if let Some(revoked) = self.still_allowed().await {
+                                   return Some((Ok(revoked), self));
+                               }
+                           }
+                       }
         }
     }
 }

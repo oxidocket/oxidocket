@@ -245,7 +245,7 @@ macro_rules! due {
         "g.trash_root_id = g.id
          AND g.deleted_at < statement_timestamp() - make_interval(days => $1)
          AND p.pages_enabled AND NOT p.is_archived
-         AND (p.kind = 'team' OR project_role_of(p.owner_id, p.id) = 'admin')"
+         AND (p.kind = 'team' OR project_role_of(p.owner_id, p.id, 'in_person') = 'admin')"
     };
 }
 

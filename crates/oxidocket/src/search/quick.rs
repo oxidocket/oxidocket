@@ -24,6 +24,7 @@ use super::{
     prefix_pattern,
 };
 use crate::{
+    auth::Viewer,
     crypto::SecretKey,
     error::ApiResult,
     work::{access::parse_issue_key, issues as work_issues, issues::Issue, issues::like_pattern},
@@ -101,7 +102,7 @@ struct Scored {
 pub async fn search(
     db: &PgPool,
     key: &SecretKey,
-    user_id: Uuid,
+    viewer: Viewer,
     q: &str,
     kinds: &[Kind],
     limit: u32,
@@ -117,6 +118,7 @@ pub async fn search(
         return Ok(found);
     }
     let q = found.query.clone();
+    let user_id = viewer.user_id;
     let mut tx = guard::timed(db).await?;
     if kinds.contains(&Kind::Issues) || kinds.contains(&Kind::Projects) {
         let scope = guard::scope(&mut tx, user_id).await?;
@@ -129,7 +131,7 @@ pub async fn search(
     }
     // Last: it may only add restrictions.
     if kinds.contains(&Kind::Pages) {
-        let scope = guard::page_scope(&mut tx, user_id).await?;
+        let scope = guard::page_scope(&mut tx, viewer, None).await?;
         let pages = pages::search(&mut tx, key, user_id, scope, &q, limit).await?;
         (found.pages, found.pages_incomplete) = (pages.hits, pages.incomplete);
     }

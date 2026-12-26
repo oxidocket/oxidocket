@@ -144,7 +144,7 @@ async fn create_page(
     )
     .await?;
     let id = store::create(&mut writer(&state, &mut tx, &user), p.id, body).await?;
-    let page = store::get(&mut tx, &state.config.secret_key, user.id, id).await?;
+    let page = store::get(&mut tx, &state.config.secret_key, user.viewer(), id).await?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(page)))
 }
@@ -163,7 +163,7 @@ async fn get_page(
 ) -> ApiResult<Json<Page>> {
     let mut conn = state.db.acquire().await?;
     let p = access::page(&mut conn, &user, &page, ProjectRole::Viewer).await?;
-    let page = store::get(&mut conn, &state.config.secret_key, user.id, p.id).await?;
+    let page = store::get(&mut conn, &state.config.secret_key, user.viewer(), p.id).await?;
     Ok(Json(page))
 }
 
@@ -190,7 +190,7 @@ async fn resolve_page(
 ) -> ApiResult<Json<Page>> {
     let mut conn = state.db.acquire().await?;
     let p = access::resolve(&mut conn, &state.config.secret_key, &user, &params.path).await?;
-    let page = store::get(&mut conn, &state.config.secret_key, user.id, p.id).await?;
+    let page = store::get(&mut conn, &state.config.secret_key, user.viewer(), p.id).await?;
     Ok(Json(page))
 }
 
@@ -222,7 +222,7 @@ async fn update_page(
     p.ensure_live()?;
     let edited = store::update(
         &mut writer(&state, &mut tx, &user),
-        user.id,
+        user.viewer(),
         p.id,
         body,
         Tell::Mentioned,
@@ -279,7 +279,7 @@ async fn move_page(
         None => p.project.clone(),
     };
     moves::move_page(&mut writer(&state, &mut tx, &user), &p, &target, &to).await?;
-    let page = store::get(&mut tx, &state.config.secret_key, user.id, p.id).await?;
+    let page = store::get(&mut tx, &state.config.secret_key, user.viewer(), p.id).await?;
     tx.commit().await?;
     Ok(Json(page))
 }
@@ -387,7 +387,7 @@ async fn restore_page(
 ) -> ApiResult<Json<Page>> {
     let (mut tx, p) = access::begin(&state.db, &user, &page, ProjectRole::Member, None).await?;
     trash::restore(&mut writer(&state, &mut tx, &user), &p).await?;
-    let page = store::get(&mut tx, &state.config.secret_key, user.id, p.id).await?;
+    let page = store::get(&mut tx, &state.config.secret_key, user.viewer(), p.id).await?;
     tx.commit().await?;
     Ok(Json(page))
 }
@@ -444,8 +444,13 @@ async fn restore_version(
 ) -> ApiResult<Json<Page>> {
     let (mut tx, p) = access::begin(&state.db, &user, &page, ProjectRole::Member, None).await?;
     p.ensure_live()?;
-    let page =
-        versions::restore(&mut writer(&state, &mut tx, &user), user.id, p.id, version).await?;
+    let page = versions::restore(
+        &mut writer(&state, &mut tx, &user),
+        user.viewer(),
+        p.id,
+        version,
+    )
+    .await?;
     tx.commit().await?;
     Ok(Json(page))
 }

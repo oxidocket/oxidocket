@@ -11,6 +11,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::{
+    auth::Viewer,
     crypto::SecretKey,
     error::ApiResult,
     pages::cards::{self, PageCard},
@@ -100,10 +101,10 @@ pub struct Recent {
     pub order: Vec<Uuid>,
 }
 
-/// The issues and pages `user` viewed recently, at most `limit` of each.
-pub async fn list(db: &PgPool, key: &SecretKey, user: Uuid, limit: i64) -> ApiResult<Recent> {
+/// The issues and pages `viewer` viewed recently, at most `limit` of each.
+pub async fn list(db: &PgPool, key: &SecretKey, viewer: Viewer, limit: i64) -> ApiResult<Recent> {
     let mut conn = db.acquire().await?;
-    let viewed: Vec<(bool, Uuid)> = sqlx::query_as(
+    let found: Vec<(bool, Uuid)> = sqlx::query_as(
         "SELECT is_page, id FROM (
              (SELECT false AS is_page, r.issue_id AS id, r.viewed_at
                 FROM recent_issues r JOIN issues i ON i.id = r.issue_id
@@ -113,16 +114,17 @@ pub async fn list(db: &PgPool, key: &SecretKey, user: Uuid, limit: i64) -> ApiRe
              (SELECT true, r.page_id, r.viewed_at
                 FROM recent_pages r JOIN pages g ON g.id = r.page_id
                WHERE r.user_id = $1 AND g.deleted_at IS NULL
-                 AND page_role_of($1, g.project_id) IS NOT NULL
+                 AND page_role_of($1, g.project_id, $3) IS NOT NULL
                ORDER BY r.viewed_at DESC, r.page_id LIMIT $2)) x
           ORDER BY viewed_at DESC, id",
     )
-    .bind(user)
+    .bind(viewer.user_id)
     .bind(limit)
+    .bind(viewer.reach)
     .fetch_all(&mut *conn)
     .await?;
     let ids = |pages: bool| -> Vec<Uuid> {
-        let kind = viewed.iter().filter(|(is_page, _)| *is_page == pages);
+        let kind = found.iter().filter(|(is_page, _)| *is_page == pages);
         kind.map(|(_, id)| *id).collect()
     };
     let page_ids = ids(true);
@@ -130,6 +132,6 @@ pub async fn list(db: &PgPool, key: &SecretKey, user: Uuid, limit: i64) -> ApiRe
     Ok(Recent {
         items: work_issues::get_many(&mut conn, key, &ids(false)).await?,
         pages: page_ids.iter().filter_map(|id| cards.remove(id)).collect(),
-        order: viewed.into_iter().map(|(_, id)| id).collect(),
+        order: found.into_iter().map(|(_, id)| id).collect(),
     })
 }

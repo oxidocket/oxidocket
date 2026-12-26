@@ -14,7 +14,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::{
-    auth::{AuthUser, authz::ProjectRole},
+    auth::{AuthUser, Viewer, authz::ProjectRole},
     crypto::SecretKey,
     error::{ApiError, ApiResult},
     spaces,
@@ -93,17 +93,18 @@ pub struct IssueAccess {
     pub project: ProjectAccess,
 }
 
-/// SQL: the columns of [`ProjectAccess`], from `projects p`, for the user `$1`.
+/// SQL: the columns of [`ProjectAccess`], from `projects p`, for the user `$1`
+/// who reaches `$2` (a [`Viewer`]).
 macro_rules! project_access_columns {
     () => {
         "p.id, p.kind, CASE p.kind WHEN 'team' THEN p.key ELSE '' END AS key,
          p.is_archived, p.tickets_enabled, p.pages_enabled,
-         project_role_of($1, p.id) AS role"
+         project_role_of($1, p.id, $2) AS role"
     };
 }
 pub(crate) use project_access_columns;
 
-/// A project with the role of user `$1`, if they can see it.
+/// A project with the role of the viewer `$1`, `$2`, if they can see it.
 macro_rules! select {
     ($where:literal) => {
         concat!(
@@ -121,20 +122,22 @@ macro_rules! select {
 /// by its UUID only; for all but pages and sharing use [`project`].
 pub async fn find_project(
     db: impl sqlx::PgExecutor<'_>,
-    user_id: Uuid,
+    viewer: Viewer,
     ident: &str,
 ) -> ApiResult<Option<ProjectAccess>> {
     Ok(match Uuid::try_parse(ident) {
         Ok(id) => {
-            sqlx::query_as(select!("p.id = $2"))
-                .bind(user_id)
+            sqlx::query_as(select!("p.id = $3"))
+                .bind(viewer.user_id)
+                .bind(viewer.reach)
                 .bind(id)
                 .fetch_optional(db)
                 .await?
         }
         Err(_) => {
-            sqlx::query_as(select!("p.key = $2 AND p.kind = 'team'"))
-                .bind(user_id)
+            sqlx::query_as(select!("p.key = $3 AND p.kind = 'team'"))
+                .bind(viewer.user_id)
+                .bind(viewer.reach)
                 .bind(ident.to_ascii_uppercase())
                 .fetch_optional(db)
                 .await?
@@ -148,13 +151,14 @@ pub async fn find_project(
 pub async fn find_space(
     db: impl sqlx::PgExecutor<'_>,
     secret: &SecretKey,
-    user_id: Uuid,
+    viewer: Viewer,
     name: &str,
 ) -> ApiResult<Option<ProjectAccess>> {
     Ok(sqlx::query_as(select!(
-        "p.id = (SELECT project_id FROM space_names WHERE name_bidx = $2)"
+        "p.id = (SELECT project_id FROM space_names WHERE name_bidx = $3)"
     ))
-    .bind(user_id)
+    .bind(viewer.user_id)
+    .bind(viewer.reach)
     .bind(username_index(secret, name).as_slice())
     .fetch_optional(db)
     .await?)
@@ -163,10 +167,11 @@ pub async fn find_space(
 /// The personal space of a user, if they have one.
 pub async fn find_own_space(
     db: impl sqlx::PgExecutor<'_>,
-    user_id: Uuid,
+    viewer: Viewer,
 ) -> ApiResult<Option<ProjectAccess>> {
     Ok(sqlx::query_as(select!("p.owner_id = $1"))
-        .bind(user_id)
+        .bind(viewer.user_id)
+        .bind(viewer.reach)
         .fetch_optional(db)
         .await?)
 }
@@ -200,7 +205,7 @@ async fn find(
     min: ProjectRole,
     wanted: impl Fn(&ProjectAccess) -> bool,
 ) -> ApiResult<ProjectAccess> {
-    let p = find_project(db, user.id, ident)
+    let p = find_project(db, user.viewer(), ident)
         .await?
         .filter(wanted)
         .ok_or_else(|| ApiError::not_found("project"))?;
@@ -299,7 +304,7 @@ pub async fn issue(
 ) -> ApiResult<IssueAccess> {
     let not_found = || ApiError::not_found("issue");
     let row = lookup_issue(db, ident).await?.ok_or_else(not_found)?;
-    let project = find_project(db, user.id, &row.project_id.to_string())
+    let project = find_project(db, user.viewer(), &row.project_id.to_string())
         .await?
         .ok_or_else(not_found)?;
     project.ensure_tickets()?;

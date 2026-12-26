@@ -15,6 +15,7 @@ use super::{
     store::{self, Edited, PagePatch, Tell},
 };
 use crate::{
+    auth::Viewer,
     crypto::SecretKey,
     error::{ApiError, ApiResult},
     pi::{self, Owner},
@@ -144,7 +145,7 @@ pub async fn get(
 /// is lost, whatever was written since. The writer holds the project's lock.
 pub async fn restore(
     w: &mut Writer<'_>,
-    user: Uuid,
+    viewer: Viewer,
     page_id: Uuid,
     version: i32,
 ) -> ApiResult<store::Page> {
@@ -158,7 +159,7 @@ pub async fn restore(
         body: Some(old.body),
         slug: None,
     };
-    match store::update(w, user, page_id, patch, Tell::Nobody).await? {
+    match store::update(w, viewer, page_id, patch, Tell::Nobody).await? {
         Edited::Saved(page) | Edited::Stale(page) => Ok(page),
     }
 }

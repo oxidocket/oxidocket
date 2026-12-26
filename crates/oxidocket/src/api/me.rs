@@ -1276,6 +1276,7 @@ mod tests {
             display_name: "U".into(),
             is_admin,
             credential,
+            reach: crate::auth::Reach::InPerson,
             scopes: scopes.iter().map(|s| (*s).to_owned()).collect(),
         }
     }

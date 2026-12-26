@@ -17,7 +17,7 @@ use super::{
     tree,
 };
 use crate::{
-    auth::authz::ProjectRole,
+    auth::{Viewer, authz::ProjectRole},
     crypto::SecretKey,
     error::{ApiError, ApiResult},
     notifications,
@@ -170,11 +170,11 @@ pub(super) async fn ancestors(
     Ok(out)
 }
 
-/// A page as `user` sees it. Access is the caller's to check.
+/// A page as `viewer` sees it. Access is the caller's to check.
 pub async fn get(
     conn: &mut PgConnection,
     secret: &SecretKey,
-    user: Uuid,
+    viewer: Viewer,
     id: Uuid,
 ) -> ApiResult<Page> {
     let mut r: Row = sqlx::query_as(concat!(
@@ -184,7 +184,7 @@ pub async fn get(
         user_ref_columns!("c", "creator"),
         ", ",
         user_ref_columns!("e", "editor"),
-        ", g.created_at, g.updated_at, g.deleted_at, project_role_of($2, p.id) AS my_role
+        ", g.created_at, g.updated_at, g.deleted_at, project_role_of($2, p.id, $3) AS my_role
            FROM pages g
            JOIN projects p ON p.id = g.project_id
       LEFT JOIN space_names n ON n.project_id = p.id
@@ -193,7 +193,8 @@ pub async fn get(
           WHERE g.id = $1"
     ))
     .bind(id)
-    .bind(user)
+    .bind(viewer.user_id)
+    .bind(viewer.reach)
     .fetch_optional(&mut *conn)
     .await?
     .ok_or_else(|| ApiError::not_found("page"))?;
@@ -510,7 +511,7 @@ pub enum Tell {
 /// nothing makes no version.
 pub async fn update(
     w: &mut Writer<'_>,
-    user: Uuid,
+    viewer: Viewer,
     page_id: Uuid,
     patch: PagePatch,
     tell: Tell,
@@ -533,7 +534,7 @@ pub async fn update(
     });
     errors.finish()?;
 
-    let current = get(w.conn, w.secret, user, page_id).await?;
+    let current = get(w.conn, w.secret, viewer, page_id).await?;
     if patch.version != current.version {
         return Ok(Edited::Stale(current));
     }
@@ -593,7 +594,7 @@ pub async fn update(
     let data = json!({ "version": version, "fields": fields });
     w.publish(current.project.id, page_id, "page.updated", data)
         .await?;
-    get(w.conn, w.secret, user, page_id)
+    get(w.conn, w.secret, viewer, page_id)
         .await
         .map(Edited::Saved)
 }

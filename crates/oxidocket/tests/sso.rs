@@ -1432,7 +1432,7 @@ async fn a_first_login_finds_its_name_taken_by_a_space(pool: PgPool) {
         secret: &key,
     };
     let new = serde_json::from_value(json!({ "name": "finn" })).unwrap();
-    oxidocket::spaces::store::create(&mut writer, zed.id, new)
+    oxidocket::spaces::store::create(&mut writer, oxidocket::auth::Viewer::in_person(zed.id), new)
         .await
         .unwrap();
     let commit = async {

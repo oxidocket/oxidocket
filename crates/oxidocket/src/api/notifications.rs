@@ -50,7 +50,7 @@ async fn list_notifications(
     let rows = notifications::list(
         &mut *state.db.acquire().await?,
         &state.config.secret_key,
-        user.id,
+        user.viewer(),
         filter.unread,
         after,
         page.limit(),
@@ -76,7 +76,7 @@ async fn unread_count(
     user: AuthUser,
 ) -> ApiResult<Json<UnreadNotificationCount>> {
     Ok(Json(UnreadNotificationCount {
-        unread: notifications::unread_count(&state.db, user.id).await?,
+        unread: notifications::unread_count(&state.db, user.viewer()).await?,
     }))
 }
 
@@ -115,8 +115,9 @@ async fn mark_read(
         _ => return Err(ApiError::invalid("ids", "give either ids or all: true")),
     };
     let mut tx = state.db.begin().await?;
-    let marked = notifications::mark_read(&mut tx, &state.events, user.id, ids.as_deref()).await?;
-    let unread = notifications::unread_count(&mut *tx, user.id).await?;
+    let marked =
+        notifications::mark_read(&mut tx, &state.events, user.viewer(), ids.as_deref()).await?;
+    let unread = notifications::unread_count(&mut *tx, user.viewer()).await?;
     tx.commit().await?;
     Ok(Json(MarkedRead { marked, unread }))
 }

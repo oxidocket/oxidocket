@@ -10,6 +10,8 @@ use sqlx::PgConnection;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+pub use crate::auth::Viewer;
+
 use super::{FieldErrors, issue_types, publish_project, statuses};
 use crate::{
     audit,
@@ -120,7 +122,7 @@ macro_rules! select {
                         ",
             crate::user_ref_columns!("l", "lead"),
             ",
-                        project_role_of($1, p.id) AS my_role
+                        project_role_of($1, p.id, 'none') AS my_role
                    FROM projects p
               LEFT JOIN users l ON l.id = p.lead_id
                   WHERE p.kind = 'team'
@@ -128,18 +130,6 @@ macro_rules! select {
             $rest
         )
     };
-}
-
-/// Who is asking: used to compute `my_role` and visibility.
-#[derive(Debug, Clone, Copy)]
-pub struct Viewer {
-    pub user_id: Uuid,
-}
-
-impl From<&crate::auth::AuthUser> for Viewer {
-    fn from(u: &crate::auth::AuthUser) -> Self {
-        Self { user_id: u.id }
-    }
 }
 
 fn description_owner(id: Uuid) -> Owner {

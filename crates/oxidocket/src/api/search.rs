@@ -324,9 +324,13 @@ async fn quick_search(
     }
     let limit = q.limit.unwrap_or(10).clamp(1, 50);
     let kinds = kinds(q.kinds.as_deref())?;
-    let (db, user_id, key) = (state.db.clone(), user.id, state.config.secret_key.clone());
+    let (db, viewer, key) = (
+        state.db.clone(),
+        user.viewer(),
+        state.config.secret_key.clone(),
+    );
     let found = guard::run(&state.db, user.id, Class::Interactive, async move {
-        Ok(quick::search(&db, &key, user_id, &q.q, &kinds, limit).await?)
+        Ok(quick::search(&db, &key, viewer, &q.q, &kinds, limit).await?)
     })
     .await?;
     Ok(Json(found))
@@ -388,7 +392,7 @@ async fn search_pages(
             }
             None => None,
         };
-        let scope = guard::page_scope_of(&mut tx, &user, only).await?;
+        let scope = guard::page_scope(&mut tx, user.viewer(), only).await?;
         let found = pages::search(&mut tx, secret, user.id, scope, &q, limit).await?;
         tx.commit().await?;
         Ok(found)
@@ -661,7 +665,7 @@ async fn recent_issues(
     let limit = q.limit.unwrap_or(10).clamp(1, 20);
     let key = &state.config.secret_key;
     Ok(Json(
-        recent::list(&state.db, key, user.id, i64::from(limit)).await?,
+        recent::list(&state.db, key, user.viewer(), i64::from(limit)).await?,
     ))
 }
 

@@ -60,6 +60,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::{
+    auth::{Reach, Viewer},
     coord::{
         events::{Event, Events},
         jobs::{self, Job},
@@ -72,9 +73,10 @@ use crate::{
     work::issues::Issue,
 };
 
-/// SQL: the reader of the notification `$n` can still see what it is about.
+/// SQL: the reader of the notification `$n`, who reaches `$reach` (see
+/// [`Reach`](crate::auth::Reach)), can still see what it is about.
 macro_rules! visible {
-    ($n:literal) => {
+    ($n:literal, $reach:literal) => {
         concat!(
             "CASE WHEN ",
             $n,
@@ -92,8 +94,12 @@ macro_rules! visible {
             ".page_id AND g.deleted_at IS NULL
                                                AND page_role_of(",
             $n,
-            ".user_id, g.project_id) IS NOT NULL)
+            ".user_id, g.project_id, ",
+            $reach,
+            ") IS NOT NULL)
                   ELSE ",
+            $reach,
+            " <> 'none' AND ",
             $n,
             ".reasons && ARRAY['space_opened', 'space_reassigned'] END"
         )
@@ -111,13 +117,13 @@ macro_rules! folded_together {
 /// SQL: notification `n` is an entry of its reader's inbox: visible, and no
 /// newer one stands for it.
 macro_rules! listed {
-    () => {
+    ($reach:literal) => {
         concat!(
-            visible!("n"),
+            visible!("n", $reach),
             " AND NOT (n.folded AND EXISTS (SELECT 1 FROM notifications m WHERE ",
             folded_together!(),
             " AND (m.updated_at, m.id) > (n.updated_at, n.id) AND ",
-            visible!("m"),
+            visible!("m", $reach),
             "))"
         )
     };
@@ -471,7 +477,7 @@ async fn page_news(
         "SELECT u.id, (SELECT count(*) FROM notifications n
                         WHERE n.user_id = u.id AND n.actor_id = $3 AND n.page_id <> $2
                           AND n.read_at IS NULL AND NOT n.folded AND ",
-        visible!("n"),
+        visible!("n", "'in_person'"),
         ") >= $5
            FROM unnest($1::uuid[]) AS u(id)
           WHERE NOT EXISTS (SELECT 1 FROM notifications n
@@ -521,7 +527,7 @@ async fn fan_out(conn: &mut PgConnection, events: &Events, a: &Activity) -> ApiR
                 COALESCE(s.commented, true), COALESCE(s.updated, true), COALESCE(s.resolved, true)
            FROM users u LEFT JOIN notification_settings s ON s.user_id = u.id
           WHERE u.id = ANY($1) AND u.is_active
-            AND CASE WHEN $3 THEN page_role_of(u.id, $2) ELSE ticket_role_of(u.id, $2) END IS NOT NULL
+            AND CASE WHEN $3 THEN page_role_of(u.id, $2, 'in_person') ELSE ticket_role_of(u.id, $2) END IS NOT NULL
           ORDER BY u.id",
     )
     .bind(&ids)
@@ -576,7 +582,7 @@ async fn fan_out(conn: &mut PgConnection, events: &Events, a: &Activity) -> ApiR
         "SELECT n.user_id, count(*) FROM notifications n
           WHERE n.user_id = ANY($1) AND n.read_at IS NULL
             AND ",
-        listed!(),
+        listed!("'in_person'"),
         " GROUP BY n.user_id"
     ))
     .bind(&users)
@@ -707,7 +713,7 @@ async fn about_space(
     .bind(reason.as_str())
     .execute(&mut *conn)
     .await?;
-    let unread = unread_count(&mut *conn, person).await?;
+    let unread = unread_count(&mut *conn, Viewer::in_person(person)).await?;
     let data = json!({ "id": id, "space_id": space, "unread": unread });
     let event = Event::new(format!("user:{person}"), "notification.created", data);
     events.publish(&mut *conn, &event).await?;
@@ -873,11 +879,11 @@ impl Row {
 /// Keyset cursor: `(updated_at, id)` of the last entry.
 pub type Cursor = (DateTime<Utc>, Uuid);
 
-/// `user_id`'s notifications, newest first, at most `limit + 1` rows.
+/// `viewer`'s notifications, newest first, at most `limit + 1` rows.
 pub async fn list(
     conn: &mut PgConnection,
     key: &SecretKey,
-    user_id: Uuid,
+    viewer: Viewer,
     unread_only: bool,
     after: Option<Cursor>,
     limit: u32,
@@ -898,21 +904,22 @@ pub async fn list(
       LEFT JOIN users a ON a.id = n.actor_id
           WHERE n.user_id = $1
             AND ",
-        listed!(),
+        listed!("$6"),
         " AND (NOT $2 OR n.read_at IS NULL)
             AND ($3::timestamptz IS NULL OR (n.updated_at, n.id) < ($3, $4))
           ORDER BY n.updated_at DESC, n.id DESC
           LIMIT $5"
     ))
-    .bind(user_id)
+    .bind(viewer.user_id)
     .bind(unread_only)
     .bind(after_at)
     .bind(after_id)
     .bind(i64::from(limit) + 1)
+    .bind(viewer.reach)
     .fetch_all(&mut *conn)
     .await?;
     let folded: Vec<Uuid> = rows.iter().filter(|r| r.folded).map(|r| r.id).collect();
-    let more = more_pages(conn, &folded).await?;
+    let more = more_pages(conn, viewer.reach, &folded).await?;
     let pages = rows.iter().filter_map(|r| r.page_id);
     let pages: Vec<Uuid> = pages.chain(more.iter().map(|m| m.1)).collect();
     let pages = cards::of(conn, key, &pages).await?;
@@ -945,6 +952,7 @@ pub async fn list(
 /// page, how many there are)`, newest first.
 async fn more_pages(
     conn: &mut PgConnection,
+    reach: Reach,
     entries: &[Uuid],
 ) -> sqlx::Result<Vec<(Uuid, Uuid, i64)>> {
     if entries.is_empty() {
@@ -958,35 +966,37 @@ async fn more_pages(
                  WHERE ",
         folded_together!(),
         " AND (m.updated_at, m.id) < (n.updated_at, n.id) AND ",
-        visible!("m"),
+        visible!("m", "$3"),
         "        ORDER BY m.updated_at DESC, m.id DESC LIMIT $2) x
           WHERE n.id = ANY($1)
           ORDER BY n.id, x.updated_at DESC, x.id DESC"
     ))
     .bind(entries)
     .bind(MAX_MORE)
+    .bind(reach)
     .fetch_all(conn)
     .await
 }
 
-/// Unread notifications `user_id` can still see.
-pub async fn unread_count<'e>(db: impl PgExecutor<'e>, user_id: Uuid) -> sqlx::Result<i64> {
+/// Unread notifications `viewer` can still see.
+pub async fn unread_count<'e>(db: impl PgExecutor<'e>, viewer: Viewer) -> sqlx::Result<i64> {
     sqlx::query_scalar(concat!(
         "SELECT count(*) FROM notifications n
           WHERE n.user_id = $1 AND n.read_at IS NULL AND ",
-        listed!()
+        listed!("$2")
     ))
-    .bind(user_id)
+    .bind(viewer.user_id)
+    .bind(viewer.reach)
     .fetch_one(db)
     .await
 }
 
-/// Mark some (`Some(ids)`) or all of `user_id`'s visible notifications read,
+/// Mark some (`Some(ids)`) or all of `viewer`'s visible notifications read,
 /// with those that they stand for, and tell their other tabs. Returns how many changed.
 pub async fn mark_read(
     conn: &mut PgConnection,
     events: &Events,
-    user_id: Uuid,
+    viewer: Viewer,
     ids: Option<&[Uuid]>,
 ) -> ApiResult<u64> {
     let marked = sqlx::query(concat!(
@@ -997,23 +1007,81 @@ pub async fn mark_read(
         folded_together!(),
         " AND (m.updated_at, m.id) > (n.updated_at, n.id)))
             AND ",
-        visible!("n")
+        visible!("n", "$3")
     ))
-    .bind(user_id)
+    .bind(viewer.user_id)
     .bind(ids)
+    .bind(viewer.reach)
     .execute(&mut *conn)
     .await?
     .rows_affected();
     if marked > 0 {
-        let unread = unread_count(&mut *conn, user_id).await?;
+        // For their open tabs, where they are signed on.
+        let person = viewer.user_id;
+        let unread = unread_count(&mut *conn, Viewer::in_person(person)).await?;
         let event = Event::new(
-            format!("user:{user_id}"),
+            format!("user:{person}"),
             "notifications.read",
             json!({ "ids": ids, "unread": unread }),
         );
         events.publish(&mut *conn, &event).await?;
     }
     Ok(marked)
+}
+
+/// An event of someone's own topic as `viewer` may learn of it: `None` if it
+/// is about what a token does not reach. Events are written for the person, in
+/// their open tabs, and so are the counts in them.
+pub async fn event_for(
+    conn: &mut PgConnection,
+    viewer: Viewer,
+    mut event: Event,
+) -> sqlx::Result<Option<Event>> {
+    match (event.kind.as_str(), viewer.reach) {
+        (_, Reach::InPerson) => return Ok(Some(event)),
+        ("space.updated", Reach::None) => return Ok(None),
+        ("notification.created", _) => {
+            let id: Option<Uuid> = event.data["id"].as_str().and_then(|id| id.parse().ok());
+            if visible_ids(conn, viewer, id.as_slice()).await?.is_empty() {
+                return Ok(None);
+            }
+        }
+        ("notifications.read", _) => {
+            // `null`: all of them.
+            if let Some(ids) = event.data["ids"].as_array() {
+                let ids: Vec<Uuid> = ids
+                    .iter()
+                    .filter_map(|id| id.as_str()?.parse().ok())
+                    .collect();
+                let ids = visible_ids(conn, viewer, &ids).await?;
+                if ids.is_empty() {
+                    return Ok(None);
+                }
+                event.data["ids"] = json!(ids);
+            }
+        }
+        _ => return Ok(Some(event)),
+    }
+    event.data["unread"] = json!(unread_count(conn, viewer).await?);
+    Ok(Some(event))
+}
+
+/// Those of `ids` that are notifications of `viewer` that they can see.
+async fn visible_ids(
+    conn: &mut PgConnection,
+    viewer: Viewer,
+    ids: &[Uuid],
+) -> sqlx::Result<Vec<Uuid>> {
+    sqlx::query_scalar(concat!(
+        "SELECT n.id FROM notifications n WHERE n.user_id = $1 AND n.id = ANY($2) AND ",
+        visible!("n", "$3"),
+        " ORDER BY n.id"
+    ))
+    .bind(viewer.user_id)
+    .bind(ids)
+    .bind(viewer.reach)
+    .fetch_all(conn)
+    .await
 }
 
 // ----------------------------------------------------------------- settings
@@ -1138,7 +1206,7 @@ pub async fn mentionable(
            JOIN projects p ON p.id = $1
           WHERE u.is_active
             AND CASE WHEN p.kind = 'team' OR p.visibility = 'internal' OR p.owner_id IN ($5, u.id) OR u.id = $5
-                     THEN project_role_of(u.id, $1) IS NOT NULL ELSE false END
+                     THEN project_role_of(u.id, $1, 'in_person') IS NOT NULL ELSE false END
             AND ($3::bytea[] IS NULL OR u.username_bidx = ANY($3))
           ORDER BY o.ord
           LIMIT $4",

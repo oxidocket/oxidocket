@@ -22,6 +22,7 @@ fn viewer(user: &TestUser, is_admin: bool) -> AuthUser {
         display_name: user.username.clone(),
         is_admin,
         credential: Credential::ApiToken,
+        reach: oxidocket::auth::Reach::InPerson,
         scopes: Vec::new(),
     }
 }
