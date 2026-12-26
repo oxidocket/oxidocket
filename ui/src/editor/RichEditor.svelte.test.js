@@ -118,6 +118,60 @@ describe('RichEditor', () => {
     expect(open.mock.calls).toEqual([[`${location.origin}/p/k7m2qx9a`, '_blank', 'noopener,noreferrer']]);
   });
 
+  describe('what stands at a place in the text follows it', () => {
+    /** Everything in the text is now `top` pixels down. */
+    const moveTo = (top) => {
+      const rect = () => new DOMRect(0, top, 100, 20);
+      for (const el of document.querySelectorAll('.md-file, .ProseMirror p')) el.getBoundingClientRect = rect;
+      vi.spyOn(Range.prototype, 'getClientRects').mockImplementation(() => [rect()]);
+    };
+    const topOf = (selector) => parseFloat(document.querySelector(selector).style.top);
+    beforeEach(() => vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(() => new DOMRect(0, 0, 800, 600)));
+    afterEach(() => vi.restoreAllMocks());
+
+    it.each(['scroll', 'load'])('the controls of a file, on %s', async (type) => {
+      show('::file[r.pdf]{ref=0197f0a2-0000-4abc-8def-000000000001}');
+      const text = await ready();
+      // The bar of the editor ends where the text starts.
+      document.querySelector('.editor [role=toolbar]').parentElement.getBoundingClientRect = () => new DOMRect(0, 0, 800, 0);
+      moveTo(300);
+      mounted.app.focus();
+      await vi.waitFor(() => expect(document.querySelector('.block-bar')).not.toBeNull());
+      const before = topOf('.block-bar');
+      moveTo(200);
+      (type === 'load' ? text.querySelector('.md-file') : document.querySelector('.rich')).dispatchEvent(new Event(type));
+      flushSync();
+      expect(topOf('.block-bar')).toBe(before - 100);
+    });
+
+    it('the suggestions come once a composition has ended', async () => {
+      show('Hi', { project: 'OXI' });
+      const text = await ready();
+      mounted.app.focus();
+      text.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+      mounted.app.insertText(' @gr');
+      await pause(60);
+      expect(document.querySelector('.suggest')).toBeNull();
+      text.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
+      await vi.waitFor(() => expect(document.querySelector('.suggest')).not.toBeNull());
+    });
+
+    it('the suggestions, on scroll', async () => {
+      show('Hi', { project: 'OXI' });
+      await ready();
+      moveTo(300);
+      mounted.app.focus();
+      mounted.app.insertText(' @gr');
+      await vi.waitFor(() => expect(document.querySelector('.suggest')).not.toBeNull());
+      const place = () => /top: ([\d.]+)px/.exec(document.querySelector('.suggest').getAttribute('style'))[1];
+      const before = Number(place());
+      moveTo(200);
+      document.querySelector('.rich').dispatchEvent(new Event('scroll'));
+      flushSync();
+      expect(Number(place())).toBe(before - 100);
+    });
+  });
+
   it('takes a new value from outside, and does not write it back', async () => {
     const at = show('One');
     await ready();

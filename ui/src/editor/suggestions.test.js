@@ -228,6 +228,7 @@ describe('what is written', () => {
     ['hi @ad', '@ada', 'hi @ada ', 8],
     ['Thanks @ad|?', '@ada', 'Thanks @ada?', 11],
     ['Ping @ad| now', '@ada', 'Ping @ada now', 10],
+    ['Ping @ad|, please', '@ada', 'Ping @ada, please', 9],
   ])('%j with a space after it where one is missing', (text, put, value, caret) => {
     const [before, after = ''] = text.split('|');
     expect(putIn(before + after, before.indexOf('@'), before.length, put)).toEqual({ value, caret });
