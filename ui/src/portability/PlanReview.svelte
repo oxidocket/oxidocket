@@ -11,7 +11,7 @@
   import PersonChoice from './PersonChoice.svelte';
   import ColorSwatches from '../components/ColorSwatches.svelte';
   import { formatCount, formatDateTime } from '../lib/format.js';
-  import { copyName, countRows, decisions, emailWarnings, groupErrors, groupWarnings, idsText, matchedByText, plainMessage, settingsRows, userSummary } from '../lib/portability/plan.js';
+  import { copyName, countRows, decisions, emailWarnings, groupErrors, groupWarnings, idsText, matchedByText, plainMessage, settingsRows, spacesText, userSummary } from '../lib/portability/plan.js';
 
   /**
    * @type {{ plan: any, base?: any, choices: { keys: Record<string,string>, mapping: Record<string,string> },
@@ -29,6 +29,7 @@
   const warns = $derived(groupWarnings([...emailWarnings(todo.matched), ...(plan.warnings ?? [])]));
   const settings = $derived(settingsRows(plan.settings_changes));
   const people = $derived(userSummary(plan.users));
+  const spaces = $derived(spacesText(plan.spaces));
   const errorCount = $derived(plan.errors?.length ?? 0);
 
   let keyTimer = 0;
@@ -67,7 +68,7 @@
 <div class="review" aria-busy={checking}>
   <header class="summary">
     <div>
-      <p class="kind">{plan.scope === 'instance' ? 'Whole instance' : plan.source.startsWith('jira') ? 'Jira project' : 'Project archive'} · {source}</p>
+      <p class="kind">{plan.scope === 'instance' ? 'Whole instance' : plan.scope === 'space' ? 'Personal space' : plan.source.startsWith('jira') ? 'Jira project' : 'Project archive'} · {source}</p>
       <p class="meta">
         Written {formatDateTime(plan.archive_created_at)}{plan.source === 'oxidocket' ? ` by OxiDocket ${plan.oxidocket_version}, format ${plan.format_version}` : ''} ·
         upload kept until {formatDateTime(plan.expires_at)}
@@ -97,7 +98,7 @@
     <section aria-labelledby="pr-projects">
       <h5 id="pr-projects">Projects</h5>
       <table class="projects">
-        <thead><tr><th scope="col">In the archive</th><th scope="col">Imported as</th><th scope="col" class="num">Issues</th><th scope="col">Issue keys</th></tr></thead>
+        <thead><tr><th scope="col">In the archive</th><th scope="col">Imported as</th><th scope="col" class="num">Issues</th><th scope="col" class="num">Pages</th><th scope="col">Issue keys</th></tr></thead>
         <tbody>
           {#each todo.keys as k, i (k.archiveKey)}
             {@const p = plan.projects[i]}
@@ -127,6 +128,7 @@
                 {/if}
               </td>
               <td class="num">{formatCount(p.issues)}</td>
+              <td class="num">{formatCount(p.pages ?? 0)}</td>
               <td>{idsText(p.ids_preserved)}</td>
             </tr>
           {/each}
@@ -244,6 +246,7 @@
         <div><dt>{c.label}</dt><dd>{formatCount(c.count)}</dd></div>
       {/each}
     </dl>
+    {#if spaces}<p class="muted">{spaces}</p>{/if}
     {#if people.length}
       <ul class="who">
         {#each people as p (p.action)}

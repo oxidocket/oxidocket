@@ -238,7 +238,7 @@
 
           <section class="panel card" aria-labelledby="export-h" id="export">
             <h2 id="export-h" tabindex="-1">Export</h2>
-            <p class="lede">Download everything in {meta.project.key} as an archive, also what is turned off: issues, comments, history, boards and sprints, and the people they mention. It is an open format you can read with standard tools or import into another OxiDocket.</p>
+            <p class="lede">Download everything in {meta.project.key} as an archive, also what is turned off: issues, comments, history, boards and sprints, pages with all their versions, the files in them, and the people they mention. It is an open format you can read with standard tools or import into another OxiDocket.</p>
             <ExportPanel
               storageKey="project-{meta.project.id}"
               options={session.user?.is_admin ? [{ id: 'include_emails', label: 'Include email addresses', hint: 'Helps match people to existing accounts when importing elsewhere.', sensitive: true }] : []}
