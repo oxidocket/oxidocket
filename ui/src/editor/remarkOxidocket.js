@@ -120,9 +120,9 @@ function startsEmpty({ type, children }) {
   return type === 'code';
 }
 
-/** What needs a blank line after a paragraph: a list that starts with an empty item or not with 1, and anything after HTML; and a table after a list, whose last text would take it in. */
+/** What needs a blank line after a paragraph: a list that starts with an empty item or not with 1, and anything after HTML; and a table after a list or quote, whose last text would take it in. */
 function blankLineBefore(left, right) {
-  if (left.type === 'list' && right.type === 'table') return 1;
+  if (['list', 'blockquote'].includes(left.type) && right.type === 'table') return 1;
   if (left.type !== 'paragraph') return undefined;
   const late = ['list', 'blockquote'].includes(right.type) && (startsEmpty(right) || (right.ordered && (right.start ?? 1) !== 1));
   return late || left.children[0]?.type === 'html' || /^</.test(left.children[0]?.value) ? 1 : undefined;
