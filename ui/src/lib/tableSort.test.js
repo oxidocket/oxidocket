@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { expectLinear } from './testing.js';
-import { kindOf, sortOrder } from './tableSort.js';
+import { columnValues, kindOf, sortOrder } from './tableSort.js';
 
 /** The column as its reader sees it after a click: sorted by the kind that is found. */
 const sorted = (texts, dir = 'asc') => sortOrder(texts, { dir, type: kindOf(texts) }).map((i) => texts[i]);
@@ -38,6 +38,16 @@ const ORDERS = {
     ['٣', '١٢', '١٠٠'],
     ['５', '１２'],
     ['1998', '2005', '2026'],
+    ['99 €', '350 €', '1.234 €', '2.500 €', '12.000 €'],
+    ['EUR 99', 'EUR 1.234', 'EUR 12.000'],
+    ['7', '99', '350', '1.234', '12.000'],
+    ['0.750', '1.234', '99', '350'],
+    ['1.234', '2.5', '99'],
+    ['1.234', '99', '5000'],
+    ['1.234', '2.500', '12.000'],
+    ['1.250 KWD', '99 KWD'],
+    ['20K', '900M', '1.5G', '10G', '2T'],
+    ['3.2', '3.25', '3.5', '3.75'],
   ],
   date: [
     ['2025-12-31', '2026-01-02', '2026-10-01'],
@@ -69,6 +79,8 @@ const ORDERS = {
     ['OXI-9', 'OXI-12', 'OXI-100', 'WEB-1'],
     ['1.9', '1.10', '1.11'],
     ['1.9.3', '1.10.0', '1.10.2', '2.0'],
+    ['3.8', '3.9', '3.11', '3.12'],
+    ['1.9', '1.11', '2.0', '2.1'],
     ['v1.2', 'v1.10', 'v2.0-beta'],
     ['9:05', '12:45', '23:10'],
     ['10A', '10B', '10C', '12A'],
@@ -102,6 +114,14 @@ describe('mixed columns', () => {
     expect(kindOf(['', '—'])).toBe('text');
     expect(kindOf([])).toBe('text');
   });
+  it('takes `tbd` and `tba` for nothing', () => {
+    expect(sorted(['TBD', '7', 'tba', '4'])).toEqual(['4', '7', 'TBD', 'tba']);
+    expect(kindOf(['TBD', 'tba', '7'])).toBe('number');
+  });
+  it('knows the end of each month, and which way a time zone goes', () => {
+    expect(sortOrder(['2026-02-31', '2026-03-01'], { dir: 'asc', type: 'date' })).toEqual([1, 0]);
+    expect(sorted(['2026-03-01T10:00:00-02:00', '2026-03-01T11:00:00Z'])).toEqual(['2026-03-01T11:00:00Z', '2026-03-01T10:00:00-02:00']);
+  });
   it('takes an impossible day for no date', () => {
     expect(sortOrder(['2026-02-30', '2026-02-03'], { dir: 'asc', type: 'date' })).toEqual([1, 0]);
   });
@@ -111,6 +131,33 @@ describe('mixed columns', () => {
   it('keeps the order of equal cells either way', () => {
     expect(sortOrder(['b', 'a', 'B', 'A'], { dir: 'asc', type: 'text' })).toEqual([1, 3, 0, 2]);
     expect(sortOrder(['b', 'a', 'B', 'A'], { dir: 'desc', type: 'text' })).toEqual([0, 2, 1, 3]);
+  });
+});
+
+describe('a comparison', () => {
+  const than = (texts, operand) => columnValues(texts, 'number', operand);
+  it('reads what is compared as the column is written, and never the other way round', () => {
+    expect(than(['1.234 €', '99 €'], '1.000').at(-1)).toBe(1000);
+    expect(than(['1.234', '2.500'], '99').slice(0, 2)).toEqual([1.234, 2.5]);
+    expect(than(['1.234', '2.500'], '1,5')).toEqual([1234, 2500, 1.5]);
+    expect(than(['1.234,50 €', '2 €'], '1.5').slice(0, 2)).toEqual([1234.5, 2]);
+  });
+});
+
+describe('the language of the reader', () => {
+  const words = ['Zebra', 'Örn', 'Ärlig', 'Bo'];
+  it('has no part in the author’s order', () => {
+    expect(sorted(words)).toEqual(['Ärlig', 'Bo', 'Örn', 'Zebra']);
+  });
+  it('decides the order that readers ask for', () => {
+    const { Collator } = Intl;
+    vi.stubGlobal('Intl', { ...Intl, Collator: function (language, options) { return new Collator(language ?? 'sv', options); } });
+    try {
+      expect(sortOrder(words, { dir: 'asc', type: 'text', own: true }).map((i) => words[i])).toEqual(['Bo', 'Zebra', 'Ärlig', 'Örn']);
+      expect(sorted(words)).toEqual(['Ärlig', 'Bo', 'Örn', 'Zebra']);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
 

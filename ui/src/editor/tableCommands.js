@@ -145,6 +145,14 @@ export function readersOrder(state) {
   return { name: columnName(table, left), kind: isBy ? type : kindOf(cellsOf(table).slice(1).map((row) => textOf(row.child(left)))), dir: isBy ? dir : null, written: sort === null };
 }
 
+/** Take the values of the column that readers get the table sorted by for `type`: what is found in them can be wrong. */
+export const readAs = (type) => (state, dispatch) => {
+  if (!readersOrder(state)?.dir) return false;
+  const $table = state.doc.resolve(selectedRect(state).tableStart - 1);
+  dispatch?.(state.tr.setNodeMarkup($table.before(), null, { ...$table.parent.attrs, type }));
+  return true;
+};
+
 /** Save an order for readers by the column with the caret, or (`null`) let them see the rows as they are written. The rows stay where they are. */
 export const orderForReaders = (dir) => (state, dispatch) => {
   const order = readersOrder(state);

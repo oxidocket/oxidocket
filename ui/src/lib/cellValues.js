@@ -37,6 +37,8 @@ const FAMILIES = [
   { m: 1, mm: 1e-3, cm: 1e-2, km: 1e3 },
   { g: 1, mg: 1e-3, kg: 1e3, t: 1e6 },
   { l: 1, ml: 1e-3, cl: 1e-2 },
+  // Sizes as disks and logs have them.
+  { b: 1, k: 1e3, m: 1e6, g: 1e9, t: 1e12, p: 1e15, ki: 2 ** 10, mi: 2 ** 20, gi: 2 ** 30, ti: 2 ** 40, pi: 2 ** 50 },
   { hz: 1, khz: 1e3, mhz: 1e6, ghz: 1e9 },
 ];
 const TIME = FAMILIES[1];
@@ -44,9 +46,12 @@ const TIME = FAMILIES[1];
 const CURRENCY = String.raw`(?:[A-Za-z]{0,3}\p{Sc}|[A-Z]{3}(?![A-Za-z-])|kr\.?|Rs\.?)`;
 const DIGITS = String.raw`\d(?:[\d.,'’ ]*\d)?|[.,]\d+`;
 const NUMBER = new RegExp(String.raw`^[~≈<>≤≥±#]?=? ?(\()? ?([-+–]?) ?(?:${CURRENCY})? ?([-+–]?)(${DIGITS})(?:e([-+]?\d{1,3}))? ?([\p{L}%‰°\p{Sc}][\p{L}°²³/.]{0,14})?(\))?$`, 'u');
+/** An amount of money, and one in a currency that is written with three decimals. */
+const MONEY = /\p{Sc}|(?<!\p{L})(?:[A-Z]{3}|kr|Rs)(?!\p{L})/u;
+const IN_MILLS = /(?<!\p{L})(?:BHD|IQD|JOD|KWD|LYD|OMR|TND)(?!\p{L})/u;
 const DURATION = /^(?:\d+(?:[.,]\d+)? ?[a-z]+\.?,? ?){2,}$/i;
 
-/** One cell as `{ digits, scale, unit, bare }`, or null. `bare`: nothing but the number. */
+/** One cell as `{ digits, scale, unit, bare, money, mills }`, or null. `bare`: nothing but the number. */
 function numberIn(text) {
   if (!text || text.length > LONGEST || !/\d/.test(text)) return null;
   if (DURATION.test(text)) {
@@ -58,11 +63,11 @@ function numberIn(text) {
   if (!m || !!m[1] !== !!m[7]) return null;
   const [, bracket, before, after, digits, power, unit = ''] = m;
   const negative = bracket || /[-–]/.test(before + after);
-  return { digits, scale: (negative ? -1 : 1) * 10 ** Number(power ?? 0), bare: /^[\d.]+$/.test(text), unit: /\p{Sc}/u.test(unit) || /^[A-Z]{3}$/.test(unit) ? '' : unit.toLowerCase().replace(/\.$/, '') };
+  return { digits, scale: (negative ? -1 : 1) * 10 ** Number(power ?? 0), bare: /^[\d.]+$/.test(text), money: MONEY.test(text), mills: IN_MILLS.test(text), unit: /\p{Sc}/u.test(unit) || /^[A-Z]{3}$/.test(unit) ? '' : unit.toLowerCase().replace(/\.$/, '') };
 }
 
-/** Which of `.` and `,` is the decimal mark in these numbers: what can only be read one way decides. */
-function decimalMark(numbers) {
+/** What the numbers that can only be read one way say: above 0 for a decimal point, below 0 for a comma. */
+function votesFor(numbers) {
   let votes = 0;
   for (const { digits } of numbers) {
     const [point, comma] = [digits.lastIndexOf('.'), digits.lastIndexOf(',')];
@@ -77,6 +82,28 @@ function decimalMark(numbers) {
     }
     votes += (digits[last] === '.') === isDecimal ? 1 : -1;
   }
+  return votes;
+}
+
+/**
+ * Whether the points in `1.234` and `12.000` divide thousands, where nothing
+ * decides by itself. They do in amounts of money, which have two decimals or
+ * none (but for a few currencies), and beside whole numbers that are all below 1,000 (`99`, `350`): with
+ * decimals, those would be written `99.000`.
+ */
+function pointsGroup(numbers) {
+  if (!numbers.some(({ digits }) => digits.includes('.')) || numbers.some(({ digits, mills }) => mills || /[^\d.]/.test(digits))) return false;
+  const whole = numbers.filter(({ digits }) => !digits.includes('.'));
+  return numbers.some(({ money }) => money) || (whole.length > 0 && whole.every(({ digits }) => digits.length <= 3));
+}
+
+/**
+ * Which of `.` and `,` is the decimal mark in a column. The column decides if
+ * it can, then what it is compared with (`asked`). If all is open, `1.234` has
+ * decimals and `1,234` is a thousand.
+ */
+function decimalMark(numbers, asked) {
+  const votes = votesFor(numbers) || (pointsGroup(numbers) ? -1 : votesFor(asked));
   return votes < 0 ? ',' : '.';
 }
 
@@ -90,22 +117,37 @@ function valueOf(digits, mark) {
   return Number(`${whole.replace(/\D/g, '') || 0}.${rest || 0}`);
 }
 
-/** A column where `1.10` comes after `1.9`: nobody pads one decimal and not the other. */
+/**
+ * A column where `1.10` comes after `1.9`: nobody pads one decimal and not the
+ * other, and `3.8`, `3.9`, `3.11` count on past the 9.
+ */
 function looksLikeVersions(found) {
-  const decimals = found.filter((cell) => cell.bare).map(({ digits }) => /^\d+\.(\d+)$/.exec(digits)?.[1]).filter(Boolean);
-  const shortest = decimals.reduce((least, d) => Math.min(least, d.length), Infinity);
-  return decimals.some((d) => d.endsWith('0') && d.length > shortest);
+  const numbers = found.filter((cell) => cell.bare).map(({ digits }) => /^(\d+)\.(\d+)$/.exec(digits)).filter(Boolean);
+  const shortest = numbers.reduce((least, [, , d]) => Math.min(least, d.length), Infinity);
+  if (numbers.some(([, , d]) => d.endsWith('0') && d.length > shortest)) return true;
+  /** By the number before the point: the last with one digit after it, and the first with two. */
+  const ends = new Map();
+  for (const [, whole, d] of numbers) {
+    const end = ends.get(whole) ?? { one: -Infinity, two: Infinity };
+    ends.set(whole, end);
+    if (d.length === 1) end.one = Math.max(end.one, Number(d));
+    else end.two = Math.min(end.two, d.length === 2 ? Number(d) : -Infinity);
+  }
+  const both = [...ends.values()].filter(({ one, two }) => one >= 0 && two < Infinity);
+  return both.length > 0 && both.every(({ one, two }) => two > one && two - one <= 3);
 }
 
 /**
  * The numbers in a column's texts, or null where there is none. With `loose`,
- * the first number of a text that is more than one (`about 5 of 9`).
+ * the first number of a text that is more than one (`about 5 of 9`). `asked`:
+ * texts to compare the column with, read as it is; their numbers come last.
  * `fits`: whether this reads as a column of numbers.
  */
-export function readNumbers(texts, loose = false) {
+export function readNumbers(column, loose = false, asked = []) {
+  const texts = [...column, ...asked];
   const cells = texts.map((text) => numberIn(text));
   const found = cells.filter(Boolean);
-  const mark = decimalMark(found);
+  const mark = decimalMark(cells.slice(0, column.length).filter(Boolean), cells.slice(column.length).filter(Boolean));
   const units = [...new Set(found.map(({ unit }) => unit))];
   const named = units.filter(Boolean);
   const family = units.length > 1 ? FAMILIES.find((f) => (named.length === 1 && f !== FAMILIES[0] ? false : named.every((unit) => Object.hasOwn(f, unit)))) : null;

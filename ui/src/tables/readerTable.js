@@ -151,7 +151,7 @@ export class ReaderTable {
       if (counts.size > FEW) return null;
     }
     const values = [...counts.keys()];
-    return sortOrder(values, { dir: 'asc', type: kind }).map((n) => ({ value: values[n], count: counts.get(values[n]) }));
+    return sortOrder(values, { dir: 'asc', type: kind, own: true }).map((n) => ({ value: values[n], count: counts.get(values[n]) }));
   }
 
   /** The order that is shown. */
@@ -204,7 +204,7 @@ export class ReaderTable {
     if ('values' in filter) return (row) => filter.values.includes(texts[row]);
     const [, sign, operand] = /^\s*(<=|>=|[<>≤≥])\s*(\S.*)$/.exec(filter.text) ?? [];
     if (sign && kind !== 'text') {
-      const values = columnValues([...texts, operand], kind);
+      const values = columnValues(texts, kind, operand);
       const limit = values.pop();
       if (limit !== null) return (row) => values[row] !== null && COMPARE[sign](values[row], limit);
     }
@@ -216,7 +216,7 @@ export class ReaderTable {
     this.#hold(this.isFiltered);
     const { sort } = this.choice;
     const tests = Object.entries(this.choice.filters).map(([column, filter]) => this.#test(Number(column), filter));
-    const order = sort ? sortOrder(this.column(sort.column).texts, { dir: sort.dir, type: this.column(sort.column).kind }) : this.rows.map((_, i) => i);
+    const order = sort ? sortOrder(this.column(sort.column).texts, { dir: sort.dir, type: this.column(sort.column).kind, own: true }) : this.rows.map((_, i) => i);
     const rows = document.createDocumentFragment();
     this.shown = 0;
     for (const i of order) {
