@@ -450,7 +450,7 @@ the test vectors in `crates/oxidocket/tests/fixtures/mentions.json`.
   part of a sentence in Chinese, Japanese and other scripts without spaces.
 - The words are in `page_words`, written by `pages::store::save_text` and
   nowhere else; they hold nothing of an email address, and of Markdown only what
-  a reader sees (`search::seen`), from which the excerpt is cut too: file names and the
+  a reader sees (`search::seen`), from which the excerpt is cut too (plain text: nobody reads it as Markdown again): file names and the
   words of links, no addresses and no marks. There is no index on
   them: its lists would hold hidden pages.
 - Ids and titles are found by a statement of their own. If the one for the texts

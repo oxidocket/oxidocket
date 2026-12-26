@@ -43,6 +43,7 @@ use crate::{
         paths, store,
     },
     pi::{self, reference},
+    portability::blocking,
     work::issues::like_pattern,
 };
 
@@ -65,8 +66,8 @@ pub enum PageMatched {
 pub struct PageHit {
     pub page: PageCard,
     pub matched: PageMatched,
-    /// The text around the match in the body: Markdown on one line, cut
-    /// anywhere, so show it as plain text. `null` when the title matched or
+    /// What a reader sees around the match in the body, on one line. It is
+    /// plain text, not Markdown: show it as it is. `null` when the title matched or
     /// the page is found by an address only.
     pub snippet: Option<String>,
     /// Higher is better; only meaningful within one response.
@@ -311,8 +312,10 @@ pub async fn keep_words(
     page: Uuid,
     title: &str,
     body: &str,
-) -> sqlx::Result<()> {
-    let mut parts = words::of(&[title, &seen(body)]).into_iter();
+) -> ApiResult<()> {
+    let (title, body) = (title.to_owned(), body.to_owned());
+    let parts = blocking(move || Ok(words::of(&[&title, &seen(&body)]))).await?;
+    let mut parts = parts.into_iter();
     sqlx::query(
         "INSERT INTO page_words (page_id, words) VALUES ($1, array_to_tsvector($2))
          ON CONFLICT (page_id) DO UPDATE SET words = EXCLUDED.words, more = '{}'",
@@ -355,10 +358,14 @@ async fn snippets(
     .bind(SNIPPET_BYTES)
     .fetch_all(&mut *conn)
     .await?;
-    let mut cut: Vec<(Uuid, String)> = bodies
-        .into_iter()
-        .filter_map(|(id, body)| Some((id, excerpt(&body, words)?)))
-        .collect();
+    let words = words.clone();
+    let mut cut: Vec<(Uuid, String)> = blocking(move || {
+        let cut = bodies
+            .into_iter()
+            .filter_map(|(id, body)| Some((id, excerpt(&body, &words)?)));
+        Ok(cut.collect())
+    })
+    .await?;
     let mut batch = pi::Batch::new();
     for (id, text) in &mut cut {
         batch.text(store::owner(*id, "body"), text);
@@ -368,8 +375,8 @@ async fn snippets(
 }
 
 /// Part of what a reader sees of a stored `body`, around the first of the
-/// `words` that is in it, on one line. Never part of a reference to a personal value: it would not be
-/// recognized as one.
+/// `words` that is in it, on one line. Never part of a reference to a personal
+/// value: it would not be recognized as one.
 fn excerpt(body: &str, words: &words::Query) -> Option<String> {
     let body = &seen(body);
     let at = words.find(body)?;

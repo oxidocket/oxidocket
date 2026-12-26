@@ -251,7 +251,7 @@ pub fn io_err(e: std::io::Error) -> ApiError {
     }
 }
 
-/// Run CPU-bound codec work on a blocking thread, off the async runtime.
+/// Run CPU-bound work on a blocking thread, off the async runtime.
 pub async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> ApiResult<T> + Send + 'static,
 ) -> ApiResult<T> {
