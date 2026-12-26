@@ -101,7 +101,7 @@ const ruleRule = $inputRule(
     new InputRule(/^(?:---|___\s|\*\*\*\s)$/, ({ tr, schema, doc }, _, start, end) => {
       const { hr, paragraph } = schema.nodes;
       const goesOn = end < doc.resolve(start).end();
-      tr.replaceWith(start - 1, goesOn ? end : end + 1, goesOn ? hr.create() : [hr.create(), paragraph.create()]);
+      tr.replaceWith(start - 1, end, goesOn ? hr.create() : [hr.create(), paragraph.create()]);
       return tr.setSelection(Selection.near(tr.doc.resolve(start)));
     }),
 );
@@ -241,8 +241,11 @@ export async function mountRich({ root, value, attributes, remoteImages, lookup,
       clipboardTextParser: (text, $context, plain) => (plain ? undefined : markdownSlice(text)),
       clipboardTextSerializer: (slice) => {
         const { schema } = engine.view.state;
-        if (slice.content.childCount === 1 && slice.content.firstChild.inlineContent && slice.openStart) {
-          return engine.ctx.get(serializerCtx)(schema.node('doc', null, [schema.node('paragraph', null, slice.content.firstChild.content)])).trimEnd();
+        // From inside one text: that, without the cell or item it is in.
+        let { content, openStart } = slice;
+        for (; openStart > 1 && content.childCount === 1 && !content.firstChild.inlineContent; openStart--) content = content.firstChild.content;
+        if (openStart && content.childCount === 1 && content.firstChild.inlineContent) {
+          return engine.ctx.get(serializerCtx)(schema.node('doc', null, [schema.node('paragraph', null, content.firstChild.content)])).trimEnd();
         }
         const doc = schema.topNodeType.createAndFill(null, slice.content);
         return doc ? engine.ctx.get(serializerCtx)(doc).trimEnd() : slice.content.textBetween(0, slice.content.size, '\n\n');

@@ -152,6 +152,13 @@ it.each([['one', 'a header'], ['d', 'a cell']])('puts the word %j copied from in
   }
 });
 
+it.each([['one', '| one two | b |\n|---|---|\n| c | d |'], ['c', '| one two | b |\n|---|---|\n| c | d |'], ['one', '- one two'], ['one', '> one two'], ['one', 'one two']])('gives other programs the word %j from %j as it is', (word, markdown) => {
+  caretAfter(markdown, word);
+  const { view } = rich;
+  const { to } = view.state.selection;
+  expect(view.serializeForClipboard(view.state.doc.slice(to - word.length, to, true)).text).toBe(word);
+});
+
 it.each(PASTES)('makes a table of %s copied from %s', (_, __, copy, rows) => {
   const data = copy();
   rich.setMarkdown('');

@@ -101,7 +101,7 @@ function gridOf(table) {
 function squared(table) {
   const rows = gridOf(table);
   const width = Math.max(1, ...rows.map((row) => row.length));
-  const plain = rows.every((row) => row.length === width && row.every((cell, x) => cell && cell.attrs.rowspan === 1 && cell.attrs.alignment === rows[0][x]?.attrs.alignment));
+  const plain = rows.every((row) => row.length === width && row.every((cell, x) => cell && cell.attrs.alignment === rows[0][x]?.attrs.alignment));
   if (plain && rows.length > 1) return null;
   const { table_header: head, table_cell: body, table_row: bodyRow } = table.type.schema.nodes;
   if (rows.length === 1) rows.push([]);
