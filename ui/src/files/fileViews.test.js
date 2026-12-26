@@ -90,6 +90,8 @@ describe('files in a text', () => {
     expect(box.querySelector('.md-shown')).not.toBeNull();
     expect(box.querySelector('.download').getAttribute('href')).toBe(CONTENT);
     expect(box.querySelector('.cut').textContent).toContain('ends after 3 pages');
+    // The styles of a page would give paragraphs and lists the margins of its text.
+    expect(box.querySelectorAll('.viewer :is(p, ul, ol, pre, blockquote, table):not(.visually-hidden)')).toHaveLength(0);
     const incomplete = box.querySelector('.incomplete');
     expect(incomplete.textContent).toContain('This preview lacks something, such as a chart or a form field.');
     // Before the pages, for the eye and for a screen reader.

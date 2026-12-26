@@ -775,7 +775,8 @@ place. On read, each reference is replaced by its address.
   and status. In headings and table cells a key or an address has nothing beside it, as they
   are linked and sorted by it. Quotes and copies
   (`links/copying.js`) are what was written, and pasting (`editor/pastedHtml.js`) takes out
-  what chips show, so nothing of it is ever saved.
+  what chips show and what is added to files (`ADDED_TO_FILES`), so nothing of it is ever
+  saved.
 - A click on a link in an editor puts the caret there (`lib/router.js`). ⌘/Ctrl+click and
   “Open in a new tab” in the link panel follow it, and the tooltip says so.
 - Text that goes to other readers names them first: `openCreateIssue({ from })` lets the
@@ -885,8 +886,12 @@ place. On read, each reference is replaced by its address.
   plain link for each file; `fileViews.svelte.js` adds the size and the
   preview to it, in the reading view and in the editor. Whatever fails, that
   link stays, with a short message. Only `preview.js` knows the preview
-  endpoints. A document someone reads stays open when the text around it is
-  drawn again.
+  endpoints. After `revoked` it asks once, and never subscribes to that file
+  again; while a preview is still being made it asks every few seconds. A
+  document someone reads stays open when the text around it is drawn again.
+  In the editor, a file has its preview once its upload has arrived. The
+  viewer has no paragraphs, lists or tables: they would get the margins of the
+  text.
 - **PDFs are drawn by PDF.js** (`files/pdfDocument.js`), which is loaded when a
   preview comes near the view; import it only dynamically. A document is
   untrusted, also one that our converter made:
