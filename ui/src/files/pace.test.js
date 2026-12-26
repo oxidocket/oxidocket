@@ -217,6 +217,13 @@ it('knows what makes an order costly', () => {
     expect(fits(name, across, 2380)).toEqual([true, false]);
     expect(fits(name, bent, 3250)).toEqual([true, false]);
   }
+  // On a canvas twice as large, a line that crosses it costs more.
+  const { width, height } = context.canvas;
+  [context.canvas.width, context.canvas.height, context.lineWidth] = [3692, 0, 0];
+  const farther = (n) => line(1846 * n, n);
+  expect(fits('stroke', farther, 26_000)).toEqual([true, false]);
+  expect(fits('fill', farther, 1690)).toEqual([true, false]);
+  [context.canvas.width, context.canvas.height] = [width, height];
   // Corners alone.
   const dust = (n) => line(1, n);
   context.lineWidth = 0;
@@ -231,6 +238,9 @@ it('knows what makes an order costly', () => {
   // A pattern with many lengths has as many dashes.
   context.setLineDash(Array(100).fill(1));
   expect(fits('stroke', line, 6.4e5)).toEqual([true, false]);
+  // The dashes and the line itself have one limit together.
+  context.setLineDash([1, 1]);
+  expect(fits('stroke', (n) => line(n, 600_000), 250_000)).toEqual([true, false]);
   context.setLineDash([...Array(99).fill(0.001), 1]);
   expect(fits('stroke', line, 7000)).toEqual([true, false]);
   context.setLineDash(Array(1000).fill(1));
@@ -263,6 +273,7 @@ it('gives up a costly page without the permit, before it draws what is costly', 
     () => context.drawImage({ width: 12_000, height: 12_000 }),
     () => (context.createPattern({ width: 1, height: 1 }, 'repeat'), context.createPattern({ width: 1, height: 1 }, 'repeat')),
     () => { for (let i = 0; i < 130; i++) context.clip(line(1, 7)); },
+    () => { for (let i = 0; i < 2100; i++) context.clip(line(1, 4)); },
   ]) {
     page.postMessage.mockClear();
     ask(3, false);

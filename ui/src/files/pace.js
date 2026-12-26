@@ -29,7 +29,8 @@ const PRICE = {
   /** The same for an area that is filled or clips: each edge costs as much more as there are others. */
   edge: 0.0425,
   round: 0.7,
-  /** A pixel of the page, for a clip that is no box: the browser makes a mask of it. */
+  /** Any clip, and a pixel of the page for one that has more corners than a box: the browser makes a mask of it. */
+  clip: 50,
   mask: 0.0008,
   /** A dash and its gap. On a curve it costs as much as `dashBent` of them, and for each `dashWide` pixels of its width as one more. */
   dash: 0.75,
@@ -39,6 +40,8 @@ const PRICE = {
   pixel: 0.0008,
   tile: 0.07,
 };
+/** Pixels from corner to corner of the canvas on which this was measured. On a larger one, all that crosses it costs more. */
+const ACROSS = 1846;
 /** Corners of a box, with the way to its first one and back. */
 const BOX = 6;
 /** So much counts as another order that is waited for. */
@@ -190,15 +193,15 @@ function lengthOf(context, [what]) {
   return what ? sizeOf(what) : { length: context.canvas.width + context.canvas.height, curved: 0 };
 }
 
-/** Stroke a dashed path or letters, or what it looks like. */
-function strokeDashed(context, stroke, args, pattern, period) {
+/** Stroke a dashed path or letters, or what it looks like. `solid`: what it costs without the dashes. */
+function strokeDashed(context, stroke, args, pattern, period, solid) {
   const scale = scaleOf(context.getTransform());
   if (period * scale >= FINEST) {
     const { length, curved } = lengthOf(context, args);
     const wider = 1 + (context.lineWidth * scale) / PRICE.dashWide;
     const dashes = ((length * wider + curved * (PRICE.dashBent - 1)) / period) * (pattern.length / 2);
     const price = dashes * PRICE.dash;
-    if (!(price <= MOST_AT_ONCE && dashed + price <= MOST_DASHED)) return lacks();
+    if (!(solid + price <= MOST_AT_ONCE && dashed + price <= MOST_DASHED)) return lacks();
     dashed += price;
     if (pay(price)) stroke.apply(context, args);
     return;
@@ -223,12 +226,14 @@ for (const name of ORDERS) {
       const { corners, length, curved } = sizeOf(what);
       const scale = scaleOf(this.getTransform());
       // However long a line is, it crosses the page once, and a curve at most three times.
-      const crossings = Math.min(3 * corners, (length * scale) / Math.hypot(this.canvas.width, this.canvas.height));
+      const across = Math.hypot(this.canvas.width, this.canvas.height);
+      const crossings = Math.min(3 * corners, (length * scale) / across);
+      const larger = Math.max(1, across / ACROSS);
       const bent = curved / length || 0;
       price = corners * PRICE.corner[name];
-      if (name === 'stroke') price += crossings * PRICE.crossing * (1 + bent * PRICE.bent) * (1 + (this.lineWidth * scale) / PRICE.wide);
-      else price += (crossings * (1 + bent * PRICE.round)) ** 2 * PRICE.edge;
-      if (name === 'clip' && corners > BOX) price += this.canvas.width * this.canvas.height * PRICE.mask;
+      if (name === 'stroke') price += crossings * PRICE.crossing * larger * (1 + bent * PRICE.bent) * (1 + (this.lineWidth * scale) / PRICE.wide);
+      else price += (crossings * (1 + bent * PRICE.round)) ** 2 * PRICE.edge * larger;
+      if (name === 'clip') price += PRICE.clip + (corners > BOX ? this.canvas.width * this.canvas.height * PRICE.mask : 0);
       if (!(price <= MOST_AT_ONCE)) {
         lacks();
         // Without its frame, the rest would cover the page.
@@ -246,7 +251,7 @@ for (const name of ORDERS) {
       this.lineDashOffset = phase < 0 ? phase + period : phase;
     }
     if (!pay(price)) return;
-    if (period) strokeDashed(this, order, args, pattern, period);
+    if (period) strokeDashed(this, order, args, pattern, period, price);
     else order.apply(this, args);
     if (++orders >= most) catchUp(this);
   };

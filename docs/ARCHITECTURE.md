@@ -659,7 +659,37 @@ place. On read, each reference is replaced by its address.
       A page without the permit may cost 100 ms. After some milliseconds the
       worker waits for the browser. Only dashes finer than a pixel of the
       screen are drawn as something else: a solid line, lighter by what the
-      gaps leave free.
+      gaps leave free. The prices were measured in WebKit on a Mac, on a canvas
+      of 1130 by 1460 pixels, with one input large and the others small:
+
+      | Input | Price in `pace.js` | Example | Priced | Measured |
+      | --- | --- | --- | --- | --- |
+      | corners of a stroke | 0.25 µs each | 100,000 | 31 ms | 31 ms |
+      | lines across the page | 4.5 µs each | 25,000 | 134 ms | 130 ms |
+      | the same, curved | 2.6 times | 13,000 | 159 ms | 163 ms |
+      | the same, wide | once more per 300 pixels | 100 points | 203 ms | 183 ms |
+      | corners of an area | 0.08 µs each | 100,000 boxes | 101 ms | 42 ms |
+      | edges of an area or a clip | 0.0425 µs times their number squared | 1,240 | 65 ms | 66 ms |
+      | the same, curved | 1.7 times as many | 650 curves | 52 ms | 55 ms |
+      | a clip with more corners than a box | 0.0008 µs per pixel of the page | 20 curves | 1.4 ms | 1.1 ms |
+      | dashes on lines | 0.75 µs each, once more per 100 pixels of width | 280,000 | 212 ms | 205 ms |
+      | dashes on curves | 8 times | 27,000 | 161 ms | 166 ms |
+      | lengths in the pattern | half as many dashes for each period; none above 1,000 | 1,000 | 212 ms | 125 ms |
+      | tiles of a pattern | 0.07 µs each | 410,000 | 29 ms | 34 ms |
+      | pixels of an image | 0.0008 µs each | 16 megapixels | 13 ms | 15 ms |
+
+      On a larger canvas, lines and edges that cross it cost more, in
+      proportion to its diagonal: 2.2 to 2.8 times as much was measured on 16.8
+      megapixels, and 3.2 times is charged. Each clip is charged 50 µs more
+      than was measured for one, because 100,000 of them inside each other in
+      two documents stopped the frames for 1.4 seconds.
+
+      Letters, single lines and boxes, gradients, groups and blending took
+      less than 0.1 ms each, a group with transparency 1 ms, and a soft mask
+      0.3 ms, so they have no price. Beside one, two or three documents with
+      20 of the most expensive orders, no frame took longer than 1.1 seconds,
+      and a plain document showed its first page after 3.3 seconds at most.
+      To measure again, add up how long `getImageData` takes in `catchUp`.
     - Any number in a PDF can be zero, negative, enormous or infinite, and a
       browser may count up to it. So each is brought into a range in which the
       picture stays the same (where a dashed line begins, the length of a
