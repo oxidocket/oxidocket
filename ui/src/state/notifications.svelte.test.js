@@ -87,6 +87,7 @@ describe('the badge', () => {
   it('asks nothing more for someone who left', async () => {
     api.post.mockResolvedValue({ marked: 4, unread: null });
     await markAllRead();
+    await markAllRead();
     forgetPerson();
     await pass(5000);
     expect(api.get).not.toHaveBeenCalled();

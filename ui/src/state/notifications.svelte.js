@@ -138,6 +138,7 @@ export async function markRead(ids) {
     const { unread } = await api.post('/notifications/read', ids === null ? { all: true } : { ids });
     settle(unread ?? notifications.unread);
     // `null`: they are marked, but counting took too long.
+    clearTimeout(later);
     if (unread === null) later = setTimeout(refreshUnread, PAUSE);
   } catch (e) {
     notifications.items = before;
