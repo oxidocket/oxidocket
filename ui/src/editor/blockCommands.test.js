@@ -218,7 +218,7 @@ describe('a file on its way', () => {
   function uploads(state) {
     const upload = { id: A, file: {}, name: 'a.png', isImage: true, preview: 'blob:x', state, progress: 0.4, get isUnderWay() { return ['waiting', 'running'].includes(this.state); }, stop: vi.fn(), start: vi.fn() };
     const listeners = new Set();
-    return { upload, listeners, files: { get: (id) => (id === A ? upload : null), watch: (l) => (listeners.add(l), () => listeners.delete(l)), onalt: vi.fn() }, tell: () => listeners.forEach((l) => l(upload)) };
+    return { upload, listeners, files: { get: (id) => (id === A ? upload : null), now: (address) => address, watch: (l) => (listeners.add(l), () => listeners.delete(l)), onalt: vi.fn() }, tell: () => listeners.forEach((l) => l(upload)) };
   }
   it('shows the picture and how far it is, with a way to stop and to try again', async () => {
     const { upload, files, tell, listeners } = uploads('running');

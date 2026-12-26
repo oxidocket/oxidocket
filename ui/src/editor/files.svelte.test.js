@@ -193,12 +193,16 @@ describe.each(['rich', 'source'])('%s', (mode) => {
     expect(onsave.mock.calls[0][0].trim()).toBe('Hello');
   });
 
-  it('takes a text from outside, and what is on its way stays when a page moves', async () => {
+  it('keeps what is written and on its way when a page moves, and never saves an old id again', async () => {
     const { at, field } = await open(mode, `Hello\n\n${IMG(50)}`);
     send('paste', field(), { files: [png()] });
     await settled();
-    at.set(at.value.replace(id(50), id(60)));
+    const typed = field();
+    at.app.insertText('typed just now');
+    at.app.moveFiles(new Map([[id(50), id(60)]]));
     await settled();
+    expect(field()).toBe(typed);
+    expect(at.value).toContain('typed just now');
     at.move('NEW');
     await settled();
     // Sent again to the new project.
@@ -209,6 +213,12 @@ describe.each(['rich', 'source'])('%s', (mode) => {
     expect(at.value).toContain(IMG(60));
     expect(at.value).toContain(IMG(2));
     expect(at.value).not.toContain(id(50));
+    // Moved once more, and the file that was new a moment ago with it.
+    at.app.moveFiles(new Map([[id(60), id(61)], [id(2), id(3)]]));
+    await settled();
+    expect(at.value).toContain(IMG(61));
+    expect(at.value).toContain(IMG(3));
+    expect(sent).toHaveLength(2);
     at.set('');
     await settled();
     at.app.flush();

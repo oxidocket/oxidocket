@@ -17,7 +17,7 @@
   import PausedNote from '../components/PausedNote.svelte';
   import Markdown from '../issues/Markdown.svelte';
   import { isHeavy } from '../lib/denseText.js';
-  import { fileIds, renamedFiles, withoutFiles } from '../lib/attachments.js';
+  import { fileIds, replaceIds, withoutFiles } from '../lib/attachments.js';
   import { mentionNames } from '../lib/mentions.js';
   import { typedText } from '../lib/typeahead.js';
   import { writesPaused } from '../state/instance.svelte.js';
@@ -29,7 +29,7 @@
   import { holdsFiles, pastedFiles, takePictures } from '../uploads/fromClipboard.js';
   import { askAbout, bringHere, strangersIn } from '../uploads/strangers.svelte.js';
   import UploadList from '../uploads/UploadList.svelte';
-  import { cleanText, follow, take, takeKnown, uploadOf, uploadsIn, watchUploads, withRealIds } from '../uploads/uploads.svelte.js';
+  import { cleanText, follow, take, takeKnown, uploadOf, uploadedAs, uploadsIn, watchUploads, withRealIds } from '../uploads/uploads.svelte.js';
   import BlockBar from './BlockBar.svelte';
   import FieldPanel from './FieldPanel.svelte';
   import LinkPanel from './LinkPanel.svelte';
@@ -149,15 +149,27 @@
     text = written;
     publish();
   }
+  /** The ids of files that a move of the page changed, by those the text has. Undo can bring one back at any time. */
+  let moved = $state.raw(/** @type {Map<string, string>} */ (new Map()));
+  const clean = (text, project) => replaceIds(cleanText(text, project), moved);
+  /** The page moved, and its files have other ids now. What is being written, the caret and the undo steps stay. @param {Map<string, string>} ids */
+  export function moveFiles(ids) {
+    flush();
+    const next = new Map([...ids, ...uploadedAs(ids)]);
+    for (const [id, now] of moved) next.set(id, ids.get(now) ?? now);
+    for (const id of ids.values()) known.add(id);
+    moved = next;
+    publish();
+  }
   function publish() {
-    const clean = cleanText(text, home);
-    if (clean === sent) return;
-    value = sent = clean;
-    ondraft?.(clean);
+    const now = clean(text, home);
+    if (now === sent) return;
+    value = sent = now;
+    ondraft?.(now);
   }
   // A file has arrived, or will not.
   $effect(() => {
-    void cleanText(text, project);
+    void clean(text, project);
     untrack(() => value === sent && publish());
   });
   // Another text from outside: a draft, or an empty field after posting.
@@ -165,9 +177,7 @@
     if (value !== sent) untrack(takeOver);
   });
   function takeOver() {
-    // A page that moved, with its files: what is on its way here stays.
-    text = renamedFiles(sent, value, withRealIds(text, project)) ?? value;
-    sent = value;
+    text = sent = value;
     for (const id of fileIds(value)) known.add(id);
     clearTimeout(timer);
     timer = null;
@@ -277,10 +287,11 @@
   const isBusy = $derived(coming.some((u) => u.isUnderWay));
   // What was saved with the text is known to be fine; the rest may come from anywhere.
   const known = new Set(untrack(() => ids));
-  const strangers = $derived(strangersIn(ids, project));
+  const there = $derived(ids.filter((id) => !moved.has(id)));
+  const strangers = $derived(strangersIn(there, project));
   $effect(() => {
-    follow(ids, project);
-    askAbout(ids.filter((id) => !known.has(id)), project);
+    follow(there, project);
+    askAbout(there.filter((id) => !known.has(id)), project);
   });
   // The draft is kept without them, so leaving would lose them.
   $effect(() => {
@@ -292,7 +303,8 @@
     get: (id) => uploadOf(id, project),
     watch: watchUploads,
     onalt: () => ask('alt'),
-    outside: (copied) => withRealIds(copied, project),
+    now: (address) => replaceIds(address, moved),
+    outside: (copied) => replaceIds(withRealIds(copied, project), moved),
     ofData(html) {
       if (!project) return html;
       const took = takePictures(html, (file, kind) => takeKnown(file, kind, project).id);

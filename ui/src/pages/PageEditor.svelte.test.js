@@ -96,6 +96,27 @@ describe('saving', () => {
   });
 });
 
+it('goes on when the page moves to another project, where its files have other ids', async () => {
+  const [a, b] = ['1', '2'].map((n) => `0197f0a2-${n.repeat(4)}-4abc-8def-0123456789ab`);
+  const text = (id) => `Old text\n\n![x](/api/v1/attachments/${id}/content)`;
+  opened.page = page({ body: text(a) });
+  edit();
+  await writeText('new words ');
+  // Within the pause before the editor hands its text over.
+  const surface = document.activeElement;
+  opened.page = page({ version: 2, body: text(b) });
+  flushSync();
+  expect(document.activeElement).toBe(surface);
+  expect(surface.textContent).toContain('new words');
+  api.patch.mockResolvedValue(page({ version: 3 }));
+  cmdEnter();
+  await vi.waitFor(() => expect(api.patch).toHaveBeenCalled());
+  const [, sent] = api.patch.mock.calls[0];
+  expect(sent.body).toContain('new words');
+  expect(sent.body).toContain(b);
+  expect(sent.body).not.toContain(a);
+});
+
 /** A server that answers when told to. */
 function slow(call) {
   let answer;

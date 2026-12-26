@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 import { describe, expect, it } from 'vitest';
-import { contentUrl, disposition, fileIds, newFileId, renamedFiles, replaceIds, sizeText, withoutFiles } from './attachments.js';
+import { contentUrl, disposition, fileIds, movedFiles, newFileId, replaceIds, sizeText, withoutFiles } from './attachments.js';
 import { expectLinear } from './testing.js';
 
 const A = '0197f0a2-1111-4abc-8def-0123456789ab';
@@ -53,17 +53,17 @@ describe('withoutFiles', () => {
   });
 });
 
-describe('renamedFiles', () => {
-  const moved = (now, mine) => renamedFiles(`a ![x](${url(A)}) b`, now, mine);
-  it('gives a draft the ids that a move gave the text', () => {
-    expect(moved(`a ![x](${url(B)}) b`, `new words ![x](${url(A)})`)).toBe(`new words ![x](${url(B)})`);
+describe('movedFiles', () => {
+  const moved = (now) => movedFiles(`a ![x](${url(A)}) b`, now);
+  it('knows the ids that a move gave the files', () => {
+    expect(moved(`a ![x](${url(B)}) b`)).toEqual(new Map([[A, B]]));
   });
   it('is null when more than the ids changed, or nothing did', () => {
-    expect(moved(`a ![x](${url(B)}) c`, 'm')).toBe(null);
-    expect(moved(`a ![x](${url(A)}) b`, 'm')).toBe(null);
+    expect(moved(`a ![x](${url(B)}) c`)).toBe(null);
+    expect(moved(`a ![x](${url(A)}) b`)).toBe(null);
   });
   it('is null when one file became two', () => {
-    expect(renamedFiles(`${url(A)} ${url(A)}`, `${url(A)} ${url(B)}`, 'm')).toBe(null);
+    expect(movedFiles(`${url(A)} ${url(A)}`, `${url(A)} ${url(B)}`)).toBe(null);
   });
 });
 

@@ -81,11 +81,11 @@ export function withoutFiles(text, ids) {
 }
 
 /**
- * Your draft of a text whose files got other ids when its page moved to
- * another project, with those ids. Null when that is not all that changed
- * between `base` and `now`: then people have to look at it.
+ * The new ids of the files of a page that moved to another project, by the old
+ * ones. Null when that is not all that changed between `base` and `now`: then
+ * people have to look at it.
  */
-export function renamedFiles(base, now, draft) {
+export function movedFiles(base, now) {
   const [before, after] = [base, now].map((text) => [...text.matchAll(NAMED)].map((m) => m[2].toLowerCase()));
   const shape = (text) => text.replace(NAMED, '$1');
   if (base === now || shape(base) !== shape(now)) return null;
@@ -94,7 +94,7 @@ export function renamedFiles(base, now, draft) {
     if (ids.has(id) && ids.get(id) !== after[i]) return null;
     ids.set(id, after[i]);
   }
-  return replaceIds(draft, ids);
+  return ids;
 }
 
 /** A file's name for the header of its upload (RFC 8187). */

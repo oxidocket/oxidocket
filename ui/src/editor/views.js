@@ -86,7 +86,7 @@ const block = (draw) => (node, view, getPos) => {
 
 /**
  * @param {{ remoteImages: () => boolean, node: (name: string) => any, files?: Files }} options `node`: the schema plugin of a node
- * @typedef {{ get: (id: string|null) => any, watch: (listener: (upload: any) => void) => () => void, onalt: () => void }} Files the uploads of this text
+ * @typedef {{ get: (id: string|null) => any, now: (address: string) => string, watch: (listener: (upload: any) => void) => () => void, onalt: () => void }} Files the uploads of this text
  */
 export function nodeViews({ remoteImages, node, files }) {
   /** Fill `box` with `show(upload)` and the state of the upload, now and whenever that changes. */
@@ -108,7 +108,7 @@ export function nodeViews({ remoteImages, node, files }) {
   /** Fill `box` with a picture; without words for those who cannot see it, it asks for them. */
   const picture = (box, attrs, view, getPos) =>
     follow(box, fileIdIn(attrs.src), (upload) => {
-      const img = imageDom(upload ? { ...attrs, shown: upload.preview } : attrs, remoteImages());
+      const img = imageDom({ ...attrs, src: files?.now(attrs.src) ?? attrs.src, shown: upload?.preview }, remoteImages());
       if (attrs.alt || !files || img.tagName !== 'IMG') return [img];
       const ask = el('button', 'no-alt', 'Add alt text');
       ask.type = 'button';

@@ -12,7 +12,7 @@
   import PausedNote from '../components/PausedNote.svelte';
   import RichEditor from '../editor/RichEditor.svelte';
   import { api } from '../lib/api.js';
-  import { renamedFiles } from '../lib/attachments.js';
+  import { movedFiles, replaceIds } from '../lib/attachments.js';
   import { STILL_UNSAVED } from '../lib/drafts.js';
   import { clearPageDraft, loadPageDraft, newPageKey, savePageDraft } from '../lib/pages/drafts.js';
   import { baseFrom, changedFields, clashes, rebase, savePage } from '../lib/pages/edit.js';
@@ -72,10 +72,13 @@
   });
   // Moved to another project: its files have other ids there, and nothing else is new in the text.
   $effect(() => {
-    const mine = theirs && untrack(() => renamedFiles(base.body, theirs.body, body));
-    if (typeof mine !== 'string') return;
-    base = { ...base, body: theirs.body };
-    body = mine;
+    const ids = theirs && movedFiles(base.body, theirs.body);
+    if (!ids) return;
+    untrack(() => {
+      editor?.moveFiles(ids);
+      base = { ...base, body: theirs.body };
+      body = replaceIds(body, ids);
+    });
   });
   const place = $derived(atTop ? null : (parent ?? (after?.parent_id ? home.store.tree.byId.get(after.parent_id) : null)));
 

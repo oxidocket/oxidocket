@@ -267,6 +267,9 @@ export async function replaceFile(id, project, file) {
 /** Text with the ids that the server gave, for use outside of its editor (the clipboard). */
 export const withRealIds = (text, project) => all.filter((u) => u.project === project && u.state === 'done').reduce((t, u) => t.replaceAll(u.id, u.attachment.id), text);
 
+/** What a text may call the files that the server knows by `ids`, and what they are called now. @param {Map<string, string>} ids @returns {[string, string][]} */
+export const uploadedAs = (ids) => all.filter((u) => ids.has(u.attachment?.id)).map((u) => [u.id, ids.get(u.attachment.id)]);
+
 /** The text to save, from the one in an editor. */
 export function cleanText(text, project) {
   const mine = all.filter((u) => u.project === project && text.toLowerCase().includes(u.id));
