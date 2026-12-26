@@ -841,7 +841,7 @@ mod tests {
             stalled: STALLED,
             until: None,
         };
-        let sending = tokio::spawn(async move { client.write_all(&[b'x'; 300_000]).await });
+        let sending = tokio::spawn(async move { client.write_all(&vec![b'x'; 300_000]).await });
         let (mut all, mut buffer) = (0, vec![0; 500_000]);
         loop {
             let read = connection.read(&mut buffer).await.unwrap();

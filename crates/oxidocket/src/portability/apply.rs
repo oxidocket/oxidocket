@@ -169,6 +169,11 @@ pub async fn apply(
     }
     let analysis: Analysis = super::staged::stored_analysis(&stored, &state.config.secret_key)?
         .ok_or_else(|| ApiError::conflict("the upload was not analyzed; upload it again"))?;
+    // First in the lock order, and written last (`Writer::finish`). What the plan
+    // compares stays as it is from here on.
+    if analysis.manifest.scope.kind == ScopeKind::Instance {
+        settings::load(&mut *tx, Lock::Update).await?;
+    }
     let mut upload = Upload::of(&stored);
     upload.failure = None;
     let (plan, res) = plan::build(
@@ -191,9 +196,8 @@ pub async fn apply(
         .into());
     }
 
-    // First in the lock order, and written last (`Writer::finish`).
-    if plan.scope == ScopeKind::Instance {
-        settings::load(&mut *tx, Lock::Update).await?;
+    if let Some(reviewed) = &options.fingerprint {
+        plan.check_reviewed(reviewed)?;
     }
     let (tx_records, mut rx) = tokio::sync::mpsc::channel::<InFlight>(64);
     let source = store::ChunkReader::new(

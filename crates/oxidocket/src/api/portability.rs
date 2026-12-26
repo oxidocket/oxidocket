@@ -600,7 +600,10 @@ async fn plan_for(
         options,
     )
     .await?;
-    Ok(as_seen_by(user, plan))
+    // Only what is shown counts as seen.
+    let plan = as_seen_by(user, plan);
+    store::saw_risks(&mut *conn, stored.id, &plan.risks(&state.config.secret_key)).await?;
+    Ok(plan)
 }
 
 /// What a token that does not include personal spaces is told of a plan.
@@ -817,8 +820,9 @@ async fn plan_import(
 }
 
 /// Apply an import with options. It runs as a job in one transaction: all of
-/// it is imported, or nothing. Refused (422) while the plan has errors;
-/// retrying after a failed apply is allowed.
+/// it is imported, or nothing. Refused (422) while the plan has errors, and
+/// (409) if it is not the reviewed one any more: send its `fingerprint`.
+/// Retrying after a failed apply is allowed.
 #[utoipa::path(
     post, path = "/imports/{id}/apply", tag = TAG, operation_id = "applyImport",
     params(("id" = Uuid, Path, description = "Import id")),
@@ -830,7 +834,7 @@ async fn apply_import(
     State(state): State<AppState>,
     admin: AdminAccount,
     Path(id): Path<Uuid>,
-    JsonBody(options): JsonBody<ImportOptions>,
+    JsonBody(mut options): JsonBody<ImportOptions>,
 ) -> ApiResult<(StatusCode, Json<JobStarted>)> {
     let (_, analysis) = own_upload(&state, &admin, id).await?;
     let mut tx = state.db.begin().await?;
@@ -875,6 +879,17 @@ async fn apply_import(
             .into(),
         ));
     }
+    if let Some(reviewed) = &options.fingerprint {
+        plan.check_reviewed(reviewed)?;
+    } else if (plan.risks(&state.config.secret_key).iter())
+        .any(|risk| !stored.seen_risks.contains(risk))
+    {
+        return Err(ApiError::conflict(
+            "There are new warnings since you looked. Review the import again.",
+        ));
+    }
+    // The settings can change until the job has its turn: it checks again.
+    options.fingerprint = Some(plan.fingerprint.clone());
     let payload = serde_json::to_value(ImportJob {
         fingerprint: Some(plan.fingerprint.clone()),
         import_id: id,

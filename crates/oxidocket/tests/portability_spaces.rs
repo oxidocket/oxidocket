@@ -374,7 +374,7 @@ async fn another_key_does_not_open_them_and_the_dry_run_says_so(pool: PgPool) {
     let archive = export(&a, &w.root, INSTANCE).await;
     let (b, db_b) = other_instance(&pool, 77).await;
     let importer = b.admin("importer").await;
-    let p = plan(&b, &importer, RESTORE, archive).await;
+    let p = plan(&b, &importer, RESTORE, archive.clone()).await;
     assert_eq!(p["errors"], json!([]), "the rest can be imported");
     let none = [(None, false), (Some("ada"), false), (Some("carol"), false)];
     assert_eq!(spaces_of(&p), none);
@@ -388,10 +388,33 @@ async fn another_key_does_not_open_them_and_the_dry_run_says_so(pool: PgPool) {
     assert!(said.starts_with("3 personal spaces are left out"), "{said}");
     assert!(said.contains("OXIDOCKET_SECRET_KEY") && said.contains("ask their owners"));
     assert!(!said.contains("ada") && !said.contains("carol"), "{said}");
-    let result = apply_import(&b, &importer, p["id"].as_str().unwrap(), json!({})).await;
+    // A token that is not told of it has not seen it, and is not told by a refusal.
+    let id = p["id"].as_str().unwrap();
+    let path = format!("/imports/{id}");
+    let plain = b
+        .key_with(&importer, &["read", "write", "admin"], &[])
+        .await;
+    let seen = get(&b, &plain, &path).await;
+    assert_eq!(codes(&seen["warnings"]), [] as [&str; 0]);
+    let apply = async |by| {
+        let apply = b.post(&format!("/api/v1{path}/apply")).token(by);
+        apply.json(json!({})).send().await
+    };
+    let refused = apply(&importer).await;
+    refused.assert_status(409);
+    let detail = refused.json["detail"].as_str().unwrap();
+    assert!(detail.starts_with("There are new warnings"), "{detail}");
+    assert_eq!(
+        codes(&get(&b, &importer, &path).await["warnings"]),
+        ["space_other_key"]
+    );
+    let result = apply_import(&b, &importer, id, json!({})).await;
     assert_eq!(result["spaces"], 0);
     assert_eq!(count(b.db(), "projects WHERE kind = 'personal'").await, 0);
     assert_eq!(count(b.db(), "projects").await, 1);
+    let own = upload(&b, &plain, RESTORE, archive).await;
+    let its = own.json["id"].as_str().unwrap();
+    apply_import(&b, &plain, its, json!({ "project_key": "NEW" })).await;
     drop_instance(&pool, b, &db_b).await;
 }
 

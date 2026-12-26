@@ -275,9 +275,10 @@ export const copyName = (name) => `${name} (copy)`;
 /**
  * Options for a dry run or apply. `keys`: archive key → new key (blank:
  * keep); `mapping`: archive user id → local user id or "create" (blank:
- * let the importer decide).
+ * let the importer decide). `seen`: the plan that was reviewed, to apply
+ * nothing else.
  */
-export function optionsFor({ keys = {}, mapping = {}, copies = {} }, projectCount, { retry = false } = {}) {
+export function optionsFor({ keys = {}, mapping = {}, copies = {} }, projectCount, { retry = false, seen = null } = {}) {
   const out = {};
   const renamed = Object.entries(keys)
     .map(([k, v]) => [k, String(v ?? '').trim().toUpperCase()])
@@ -298,6 +299,7 @@ export function optionsFor({ keys = {}, mapping = {}, copies = {} }, projectCoun
   const mapped = Object.entries(mapping).filter(([, v]) => v);
   if (mapped.length) out.user_mapping = Object.fromEntries(mapped);
   if (retry) out.retry = true;
+  if (seen) out.fingerprint = seen.fingerprint;
   return out;
 }
 
