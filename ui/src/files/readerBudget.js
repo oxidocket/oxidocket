@@ -119,13 +119,14 @@ export function limitPages(port, limits = LIMITS) {
   const pages = new Map();
   const streams = new Map();
   const fresh = (index) => ({ index, orders: 0, pathBytes: 0, pixels: 0, ended: false, lacks: false });
-  // Images that several pages use, or a font.
-  const shared = fresh(null);
+  // It pays for what has no page in its message: images of several pages, or of a font.
+  let latest = fresh(null);
 
   port.addEventListener('message', ({ data }) => {
     if (data?.action === 'GetDocRequest') turns.limit(data.data.evaluatorOptions?.maxImageSize);
     if (data?.action !== 'GetOperatorList') return;
     const page = fresh(data.data.pageIndex);
+    latest = page;
     pages.set(data.data.pageProxyId, page);
     streams.set(data.streamId, page);
   });
@@ -156,10 +157,14 @@ export function limitPages(port, limits = LIMITS) {
       }
     } else if ((action === 'obj' || action === 'commonobj') && data.at(-2) === 'Image') {
       turns.done(data[0]);
-      const page = action === 'obj' ? (pages.get(data[1]) ?? shared) : shared;
+      const page = action === 'obj' ? (pages.get(data[1]) ?? latest) : latest;
       if (!data.at(-1)) return send(message);
       const image = shrink(data.at(-1), roomFor(page.pixels));
-      if (!pays(page, 'pixels', image.width * image.height)) return send({ ...message, data: data.with(-1, null) });
+      // Without an image of several pages, the others would lack it and not know.
+      // PDF.js has few of them: ten, or 50 MB. A font can have any number.
+      const needed = action === 'commonobj' && !data[0].includes('_type3_');
+      if (needed) page.pixels += image.width * image.height;
+      else if (!pays(page, 'pixels', image.width * image.height)) return send({ ...message, data: data.with(-1, null) });
       return send({ ...message, data: data.with(-1, image) }, [image.bitmap ?? image.data.buffer]);
     }
     return send(message, transfer);

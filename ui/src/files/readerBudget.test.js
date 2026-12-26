@@ -19,14 +19,16 @@ function connection() {
   });
   return ends;
 }
-/** A PDF of pages with these contents, and an image `/I`. */
-function pdf(contents, [width, height] = [2, 2]) {
+/** A PDF of pages with these contents, and an image `/I`: one for all pages, or one for every `each` pages. */
+function pdf(contents, [width, height, each = contents.length] = [2, 2]) {
+  const images = Math.ceil(contents.length / each);
+  const first = 3 + images;
   const stream = (dict, data) => `<<${dict}/Length ${data.length}>>stream\n${data}\nendstream`;
   const objects = [
     '<</Type/Catalog/Pages 2 0 R>>',
-    `<</Type/Pages/Count ${contents.length}/Kids[${contents.map((_, i) => `${4 + 2 * i} 0 R`).join(' ')}]>>`,
-    stream(`/Type/XObject/Subtype/Image/Width ${width}/Height ${height}/ColorSpace/DeviceRGB/BitsPerComponent 8`, 'x'.repeat(width * height * 3)),
-    ...contents.flatMap((c, i) => [`<</Type/Page/Parent 2 0 R/MediaBox[0 0 100 100]/Contents ${5 + 2 * i} 0 R/Resources<</XObject<</I 3 0 R>>>>>>`, stream('', c)]),
+    `<</Type/Pages/Count ${contents.length}/Kids[${contents.map((_, i) => `${first + 2 * i} 0 R`).join(' ')}]>>`,
+    ...Array.from({ length: images }, () => stream(`/Type/XObject/Subtype/Image/Width ${width}/Height ${height}/ColorSpace/DeviceRGB/BitsPerComponent 8`, 'x'.repeat(width * height * 3))),
+    ...contents.flatMap((c, i) => [`<</Type/Page/Parent 2 0 R/MediaBox[0 0 100 100]/Contents ${first + 1 + 2 * i} 0 R/Resources<</XObject<</I ${3 + Math.floor(i / each)} 0 R>>>>>>`, stream('', c)]),
   ];
   return new TextEncoder().encode(`%PDF-1.7\n${objects.map((o, i) => `${i + 1} 0 obj\n${o}\nendobj\n`).join('')}trailer<</Root 1 0 R/Size ${objects.length + 1}>>\n%%EOF`);
 }
@@ -70,6 +72,17 @@ describe('with the real PDF.js', () => {
     const images = sent().filter((m) => m.action === 'obj');
     expect(images).toHaveLength(1);
     expect(images[0].data).toEqual([expect.any(String), expect.anything(), 'Image', null]);
+  });
+
+  it('charges an image that pages share to the page being read, and never leaves it out', async () => {
+    // Slides with a picture on two of them each: 400 pixels each.
+    const { doc, lacks, sent } = await open(Array(20).fill('10 0 0 10 0 0 cm /I Do'), { pixels: 300 }, [20, 20, 2]);
+    for (let n = 1; n <= 20; n++) await (await doc.getPage(n)).getOperatorList();
+    const shared = sent().filter((m) => m.action === 'commonobj' && m.data[1] === 'Image');
+    expect(shared).toHaveLength(10);
+    expect(shared.every((m) => m.data[2]?.width === 20)).toBe(true);
+    // The first page of each two still has it for itself, and that one is too much here.
+    expect(lacks()).toEqual([0, 2, 4, 6, 8, 10, 12, 14, 16, 18]);
   });
 
   it('lets each image wait for its turn', async () => {
