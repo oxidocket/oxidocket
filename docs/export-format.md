@@ -156,7 +156,8 @@ Field notes:
 - **attachments:** the files that a text of the project refers to: a
   description, a comment or any version of a page. Files that no text uses are
   left out. `sha256` and `size_bytes` are those of the whole file. The media type
-  is not in the archive, because an import finds it from the bytes again.
+  is not in the archive, because an import finds it from the bytes again. Nor are
+  previews: they are made again when somebody looks at the file.
 - **attachment_data:** the bytes of the files, in pieces of at most 1 MiB (every
   piece but the last has exactly that), in standard base64 with padding. `seq`
   counts from 0 without gaps. Copies of a file have the same `content_id`, and
