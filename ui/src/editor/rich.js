@@ -43,7 +43,7 @@ import { cleanPasted } from './pastedHtml.js';
 import { addColumnAfter, deleteColumn, deleteRow, deleteTable, orderForReaders, readAs, readersOrder } from './tableCommands.js';
 import { referenceChips } from './references.svelte.js';
 import { viewedNode } from './schema.js';
-import { nodeViews } from './views.js';
+import { nodeViews, showCell } from './views.js';
 
 /**
  * A rule at the caret and a line to type on after it; after the table or
@@ -284,6 +284,8 @@ export async function mountRich({ root, value, attributes, remoteImages, lookup,
         }
         return pasteWhole(view, slice);
       },
+      // The editor goes on from there: it scrolls to the caret.
+      handleScrollToSelection: (view) => (showCell(view), false),
       handleClick: (_, __, e) => {
         const link = (e.metaKey || e.ctrlKey) && e.target.closest?.('a[href], .bare-link');
         // A bare address is no link here, but readers get one.

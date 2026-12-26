@@ -107,6 +107,14 @@ it('says how to open every link, and opens it', async () => {
   expect(root.querySelector('a').querySelector('[title]').title).toBe('Read *this*\nCtrl+click to open');
   expect(said('bold')).toBe('Mine\nInstall guide (Operations)\nCtrl+click to open');
   expect([...root.querySelectorAll('.bare-link')].map((n) => n.dataset.address)).toEqual(['https://b.example', 'www.c.example', 'ada@d.example']);
+  const { view } = open.at(-1);
+  const click = (target, keys) => view.someProp('handleClick', (f) => f(view, 1, { target, ...keys })) ?? false;
+  const bare = [...root.querySelectorAll('.bare-link')];
+  expect(bare.map((n) => click(n, {}))).toEqual([false, false, false]);
+  expect(opened).not.toHaveBeenCalled();
+  expect([click(bare[0], { metaKey: true }), click(bare[1], { ctrlKey: true }), click(bare[2], { metaKey: true })]).toEqual([true, true, true]);
+  click(root.querySelector('a').firstChild, { ctrlKey: true });
+  expect(opened.mock.calls.map(([to]) => to)).toEqual(['https://b.example/', 'https://www.c.example/', 'mailto:ada@d.example', 'https://a.example/']);
   opened.mockRestore();
 });
 it('sees no issue in an address, as readers', async () => {

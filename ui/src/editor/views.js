@@ -55,6 +55,18 @@ const block = (draw) => (node) => {
   };
 };
 
+/** Bring the whole cell of the caret into the box of its table, if it fits: its text can be selected, and the caret is only the end of that. */
+export function showCell(view) {
+  const { node } = view.domAtPos(view.state.selection.head);
+  const cell = (node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement)?.closest('td, th');
+  const box = cell?.closest('.tableWrapper');
+  if (!box) return;
+  const [at, room] = [cell, box].map((n) => n.getBoundingClientRect());
+  if (at.width > room.width) return;
+  if (at.left < room.left) box.scrollLeft -= room.left - at.left;
+  else if (at.right > room.right) box.scrollLeft += at.right - room.right;
+}
+
 /** @param {{ remoteImages: () => boolean, node: (name: string) => any }} options `node`: the schema plugin of a node */
 export function nodeViews({ remoteImages, node }) {
   const views = {
