@@ -75,11 +75,12 @@ it('a field in the place of another has its text, caret, focus and height, and f
   area.style.height = '90px';
   area.focus();
   area.setSelectionRange(9, 11);
+  area.scrollTop = 40;
   const take = succeed(area, 'more');
   const next = document.createElement('textarea');
   area.replaceWith(next);
   take(next);
-  expect([next.value, next.selectionStart, next.selectionEnd, next.style.height]).toEqual(['more', 2, 4, '90px']);
+  expect([next.value, next.selectionStart, next.selectionEnd, next.style.height, next.scrollTop]).toEqual(['more', 2, 4, '90px', 40]);
   expect(document.activeElement).toBe(next);
   other.focus();
   const later = document.body.appendChild(document.createElement('textarea'));

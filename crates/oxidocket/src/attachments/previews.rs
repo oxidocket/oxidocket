@@ -159,10 +159,10 @@ struct Allowed {
 
 impl Allowed {
     fn new(converter: Option<&Converter>, settings: &Settings) -> Self {
-        let any = converter.is_some() && settings.office_previews_enabled;
+        let there = converter.is_some();
         Self {
-            any,
-            all: any && settings.unsafe_previews_enabled,
+            any: there && settings.office_previews_enabled,
+            all: there && settings.unsafe_previews(),
         }
     }
 

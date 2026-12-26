@@ -18,8 +18,10 @@
   import Markdown from '../issues/Markdown.svelte';
   import { isHeavy } from '../lib/denseText.js';
   import { fileIds, replaceIds, withoutFiles } from '../lib/attachments.js';
+  import { holdPlace } from '../lib/keepPlace.js';
   import { mentionNames } from '../lib/mentions.js';
   import { typedText } from '../lib/typeahead.js';
+  import { difference, movedBy } from '../lib/typeInto.js';
   import { writesPaused } from '../state/instance.svelte.js';
   import { mentionResolver, requestMentions } from '../state/mentions.svelte.js';
   import { guardUnsaved, watchFiles, watchUnsaved } from '../state/leaveGuard.js';
@@ -136,6 +138,7 @@
   }
   /** Bring `value` up to date with the rich surface. */
   export function flush() {
+    if (waiting && !composing) return release();
     // Typed while the rich surface is still loading.
     if (typedAhead && !rich) {
       const typed = typedAhead;
@@ -168,6 +171,7 @@
     publish();
   }
   function publish() {
+    if (waiting) return;
     const now = clean(text, home);
     if (now === sent) return;
     value = sent = now;
@@ -182,7 +186,33 @@
   $effect(() => {
     if (value !== sent) untrack(takeOver);
   });
+  /** A word is being composed. Its end would not find the text that it began in. */
+  let composing = false;
+  /** Another text came meanwhile, and waits for the end of the word: what was here then. @type {{ was: string } | null} */
+  let waiting = null;
+  /** Take the text that waited, with what was composed since. */
+  function release() {
+    const { was } = waiting;
+    rich?.settle();
+    const written = rich ? rich.getMarkdown() : text;
+    waiting = null;
+    const mine = difference(was, written);
+    const theirs = difference(was, value);
+    value = value.slice(0, movedBy(theirs, mine.start)) + written.slice(mine.start, mine.until) + value.slice(movedBy(theirs, mine.end));
+    begin();
+    ondraft?.(value);
+  }
+  function composed() {
+    composing = false;
+    // The browser tells ProseMirror a little later.
+    if (waiting) setTimeout(flush, 60);
+  }
+  const caretTop = () => (rich ?? source)?.caretRect()?.top;
+
   function takeOver() {
+    if (composing) return void (waiting ??= { was: rich ? rich.getMarkdown() : text });
+    // Where you write stays where it is on the screen.
+    if (within && editor) tick().then(holdPlace(editor, caretTop));
     text = sent = value;
     for (const id of fileIds(value)) known.add(id);
     clearTimeout(timer);
@@ -266,6 +296,7 @@
   }
 
   function unload() {
+    composing = false;
     flush();
     typedAhead = pendingAction = '';
     clearTimeout(timer);
@@ -370,7 +401,7 @@
   /** Take `value` as a new text, even if it reads the same: undo brings nothing back from before. */
   export function begin() {
     takeOver();
-    source?.begin();
+    if (!waiting) source?.begin();
   }
   /** The text was sent: go on with `rest`, and with the files that were added since. */
   export async function goOn(rest) {
@@ -675,8 +706,10 @@
   role="group"
   aria-label={label}
   style:--rows={minRows}
+  oncompositionstart={() => (composing = true)}
+  oncompositionend={composed}
   onfocusin={() => ((within = true), mode === RICH && phase === 'idle' && load())}
-  onfocusout={(e) => !editor.contains(e.relatedTarget) && (within = false)}
+  onfocusout={(e) => !editor.contains(e.relatedTarget) && ((within = false), composed())}
   onpastecapture={onpaste}
   ondragovercapture={ondragover}
   ondropcapture={ondrop}

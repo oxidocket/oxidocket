@@ -8,7 +8,7 @@
 // never read as HTML. What is not resolved stays, or becomes again, exactly
 // what was written, and `asWritten` gives that for a copy.
 import { icons } from '../components/icons.js';
-import { findIssueKeys, isAddressOf, pageInHref } from './references.js';
+import { fileInHref, findIssueKeys, isAddressOf, pageInHref } from './references.js';
 import { cleanTitle } from './text.js';
 
 /** Longer titles are cut; the whole one is in the tooltip. */
@@ -148,6 +148,57 @@ class PageLink {
   }
 }
 
+/** Stands for an image whose file is not there. @param {string} alt */
+export function goneImage(alt) {
+  const box = el('span', 'gone image-chip', `Image: ${alt || 'untitled'} (not available)`);
+  box.dataset.gone = alt;
+  return box;
+}
+/** What the card of a file says when that is not there. */
+export const goneNote = (words = 'Not available') => el('span', 'gone-note', words);
+
+/** An image or a link of a file. Without the file there is nothing to press, and its name stays. */
+class FileSpot {
+  #now;
+  #was = false;
+  constructor(node, id) {
+    this.node = node;
+    this.#now = node;
+    this.id = id;
+    /** It did not load, whatever the server says. */
+    this.failed = false;
+  }
+  show({ gone }) {
+    const is = this.failed || gone(this.id);
+    if (is === this.#was) return null;
+    this.#was = is;
+    return () => {
+      const { node } = this;
+      const hadFocus = document.activeElement === node;
+      let next;
+      if (node.nodeName === 'IMG') {
+        // A copy is loaded again.
+        if (!is) this.node = node.cloneNode();
+        next = is ? goneImage(node.alt) : this.node;
+      } else if (is) {
+        const card = !!node.closest('.md-file');
+        next = el('span', 'gone', ...node.childNodes, ...(card ? [] : [' ']), goneNote(card ? undefined : '(not available)'));
+        // For its preview, when it comes back.
+        next.dataset.file = this.id;
+      } else {
+        this.#now.querySelector(':scope > .gone-note').remove();
+        node.replaceChildren(...this.#now.childNodes);
+        next = node;
+      }
+      this.#now.replaceWith(next);
+      this.#now = next;
+      if (!is || !hadFocus) return;
+      next.tabIndex = -1;
+      next.focus({ preventScroll: true });
+    };
+  }
+}
+
 /**
  * Turn the chips in a copy of a rendered text back into what was written: keys,
  * and links with their own words, address and tooltip. The copy can come from
@@ -171,20 +222,34 @@ export function asWritten(copy) {
     for (const name of ['class', 'title', 'data-page', 'data-written', 'data-title']) a.removeAttribute(name);
     if (title) a.title = title;
   }
+  for (const box of /** @type {NodeListOf<HTMLElement>} */ (copy.querySelectorAll('.gone'))) {
+    box.querySelector(':scope > .gone-note')?.remove();
+    // The space before the note.
+    if (box.lastChild?.nodeValue === ' ') box.lastChild.remove();
+    box.replaceWith(...(box.dataset.gone === undefined ? box.childNodes : [box.dataset.gone]));
+  }
   return copy;
 }
 
 /**
  * What in `root` can become a chip.
  * @param {Element} root
- * @returns {{ issues: Set<string>, pages: Set<string>, show: (lookup: { issue: (key: string) => any, page: (id: string) => any, place: (card: any) => string }) => (() => void) | null }}
- *   `issues`, `pages`: what to look up. `show` gives what brings the document
+ * @returns {{ issues: Set<string>, pages: Set<string>, files: Set<string>, failed: (image: EventTarget | null) => boolean, show: (lookup: { issue: (key: string) => any, page: (id: string) => any, place: (card: any) => string, gone: (file: string) => boolean }) => (() => void) | null }}
+ *   `issues`, `pages`: what to look up; `files`: those it names. `failed`: an image did not load; whether it is one of ours. `show` gives what brings the document
  *   up to date, or null if it is.
  */
 export function chipsIn(root) {
   const issues = new Set();
   const pages = new Set();
+  const files = new Set();
   const spots = [];
+  // Images before the links that they are in.
+  for (const node of [...root.querySelectorAll('img[src]'), ...root.querySelectorAll('a[href]')]) {
+    const id = fileInHref(node.getAttribute(node.nodeName === 'IMG' ? 'src' : 'href'));
+    if (!id) continue;
+    files.add(id);
+    spots.push(new FileSpot(node, id));
+  }
   for (const a of root.querySelectorAll('a[href]')) {
     const id = pageInHref(a.getAttribute('href'));
     if (!id) continue;
@@ -202,6 +267,12 @@ export function chipsIn(root) {
   return {
     issues,
     pages,
+    files,
+    failed(image) {
+      const spot = spots.find((s) => s instanceof FileSpot && s.node === image);
+      if (spot) spot.failed = true;
+      return !!spot;
+    },
     show(lookup) {
       const changes = spots.map((spot) => spot.show(lookup)).filter(Boolean);
       return changes.length ? () => changes.forEach((change) => change()) : null;

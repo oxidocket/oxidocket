@@ -13,7 +13,9 @@ import { contentUrl, fileIdIn } from '../lib/attachments.js';
 import { extensionOf, visibleName } from '../lib/fileNames.js';
 import { imagePolicy } from '../lib/markdown.js';
 import { showFile } from '../files/fileViews.svelte.js';
+import { goneImage, goneNote } from '../lib/referenceChips.js';
 import { orderInWords } from '../lib/tableSort.js';
+import { isGone, watchFile } from '../state/references.svelte.js';
 import { columnName } from './tableCommands.js';
 
 const el = (tag, className = '', text = '') => {
@@ -24,7 +26,8 @@ const el = (tag, className = '', text = '') => {
 };
 
 /** What stands for an image: the image, or its name when it is not to be loaded. */
-function imageDom({ src, alt, shown }, remoteImages) {
+function imageDom({ src, alt, shown }, remoteImages, gone) {
+  if (gone) return goneImage(alt);
   // `shown`: the picture as it is in this tab, before the server has it.
   const show = shown ? { src: shown } : imagePolicy(src, alt, remoteImages);
   if (!show?.src) {
@@ -39,7 +42,7 @@ function imageDom({ src, alt, shown }, remoteImages) {
   img.referrerPolicy = 'no-referrer';
   img.alt = alt;
   img.draggable = false;
-  img.onerror = () => img.replaceWith(el('span', 'image-chip', `Image: ${alt || 'untitled'} (not available)`));
+  img.onerror = () => img.replaceWith(goneImage(alt));
   img.src = show.src;
   return img;
 }
@@ -104,26 +107,33 @@ export function showCell(view) {
  * @typedef {{ get: (id: string|null) => any, now: (address: string) => string, watch: (listener: (upload: any) => void) => () => void, onalt: () => void }} Files the uploads of this text
  */
 export function nodeViews({ remoteImages, node, files }) {
-  /** Fill `box` with `show(upload)` and the state of the upload, now and whenever that changes. */
+  /** The id of a file since its page moved. */
+  const idNow = (id) => fileIdIn(files?.now(contentUrl(id)) ?? contentUrl(id));
+  /** Fill `box` with `show(upload, gone)` and the state of the upload, now and whenever that changes. `gone`: the file is not there for you. */
   function follow(box, id, show) {
     let shown;
     let drawn = null;
     const draw = () => {
       const upload = files?.get(id) ?? null;
       const isBusy = !!upload && upload.state !== 'done';
-      if (upload === shown?.upload && upload?.file === shown?.file && isBusy === !!drawn) return drawn?.refresh();
-      shown = { upload, file: upload?.file };
+      const gone = !upload && isGone(idNow(id));
+      if (upload === shown?.upload && upload?.file === shown?.file && isBusy === !!drawn && gone === shown?.gone) return drawn?.refresh();
+      shown = { upload, file: upload?.file, gone };
       drawn = isBusy ? uploadState(upload) : null;
-      box.replaceChildren(...show(upload), ...(drawn ? [drawn.state] : []));
+      box.replaceChildren(...show(upload, gone), ...(drawn ? [drawn.state] : []));
       box.classList.toggle('uploading', isBusy);
     };
     draw();
-    return id ? files?.watch((upload) => upload.id === id && draw()) : undefined;
+    if (!id) return;
+    const stop = files?.watch((upload) => upload.id === id && draw());
+    // The server knows nothing of what is on its way from here.
+    const forget = shown.upload ? null : watchFile(idNow(id), draw);
+    return () => (stop?.(), forget?.());
   }
   /** Fill `box` with a picture; without words for those who cannot see it, it asks for them. */
   const picture = (box, attrs, view, getPos) =>
-    follow(box, fileIdIn(attrs.src), (upload) => {
-      const img = imageDom({ ...attrs, src: files?.now(attrs.src) ?? attrs.src, shown: upload?.preview }, remoteImages());
+    follow(box, fileIdIn(attrs.src), (upload, gone) => {
+      const img = imageDom({ ...attrs, src: files?.now(attrs.src) ?? attrs.src, shown: upload?.preview }, remoteImages(), gone);
       if (attrs.alt || !files || img.tagName !== 'IMG') return [img];
       const ask = el('button', 'no-alt', 'Add alt text');
       ask.type = 'button';
@@ -158,11 +168,11 @@ export function nodeViews({ remoteImages, node, files }) {
       dom.append(card);
       // Its size and preview, once the server has it.
       let shown = null;
-      const stop = follow(card, attrs.ref, (upload) => {
+      const stop = follow(card, attrs.ref, (upload, gone) => {
         shown?.destroy();
-        const id = upload ? upload.state === 'done' && upload.attachment.id : fileIdIn(files?.now(contentUrl(attrs.ref)) ?? contentUrl(attrs.ref));
+        const id = upload ? upload.state === 'done' && upload.attachment.id : !gone && idNow(attrs.ref);
         shown = id ? showFile(dom, { card, id, label: attrs.label, preview: attrs.view === 'preview' }) : null;
-        return [el('span', 'md-file-type', extensionOf(attrs.label)), el('span', 'md-file-name', visibleName(attrs.label))];
+        return [el('span', 'md-file-type', extensionOf(attrs.label)), el('span', 'md-file-name', visibleName(attrs.label)), ...(gone ? [goneNote()] : [])];
       });
       // What happens in the viewer, selecting its text too, is not editing.
       const inViewer = (target) => dom !== target && !card.contains(target);

@@ -2,7 +2,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { serverNow } from './clock.js';
-import { api, ApiError, onUnauthorized, onBeforeWrite, onIdentityChanged, onMaintenance, retryPhrase, setDisplayedUser, setInstanceName, itemsOf } from './api.js';
+import { api, ApiError, onAnswer, onUnauthorized, onBeforeWrite, onIdentityChanged, onMaintenance, retryPhrase, setDisplayedUser, setInstanceName, itemsOf } from './api.js';
 
 function respond(status, body, type = 'application/json') {
   const text = body === undefined ? '' : typeof body === 'string' ? body : JSON.stringify(body);
@@ -30,6 +30,19 @@ it('learns the time of the server from every answer', async () => {
   };
   expect(await at(Date.now() - 45 * 60_000)).toBeLessThan(3000);
   expect(await at(Date.now())).toBeLessThan(3000);
+});
+
+it('hands every successful answer on, and no error or file', async () => {
+  const heard = vi.fn();
+  onAnswer(heard);
+  fetchMock.mockImplementation(async () => respond(200, { id: 'p' }));
+  await api.get('/pages/p');
+  await api.patch('/pages/p', {});
+  await api.get('/attachments/a/content', { blob: true });
+  fetchMock.mockImplementation(async () => respond(404, { type: 'not_found' }));
+  await api.get('/pages/q').catch(() => {});
+  expect(heard.mock.calls).toEqual([[{ id: 'p' }], [{ id: 'p' }]]);
+  onAnswer(null);
 });
 
 describe('displayed user', () => {

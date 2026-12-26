@@ -677,7 +677,7 @@
           <span class="track" aria-hidden="true"></span>
           Also show spreadsheets and old Office files
         </label>
-        <p class="legend-hint" id="unsafe-note">Excel and OpenDocument spreadsheets, and .doc, .ppt, .xls and .rtf. Off because OxiDocket cannot make these files safe first, and LibreOffice has a known security hole without a fix: a crafted spreadsheet can take over the converter. Turn this on only if you trust everyone who can attach files.</p>
+        <p class="legend-hint" id="unsafe-note">{#if !form.office_previews_enabled}<strong>{form.unsafe_previews_enabled ? 'On, but has' : 'Has'} no effect while documents and presentations are off.</strong>{' '}{/if}Excel and OpenDocument spreadsheets, and .doc, .ppt, .xls and .rtf. Off because OxiDocket cannot make these files safe first, and LibreOffice has a known security hole without a fix: a crafted spreadsheet can take over the converter. Turn this on only if you trust everyone who can attach files.</p>
         {@render fieldError('unsafe_previews_enabled')}
       </div>
     </section>

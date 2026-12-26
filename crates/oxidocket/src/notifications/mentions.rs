@@ -14,7 +14,7 @@ use crate::portability::text::{Block, Piece, blocks, inline};
 pub fn usernames(markdown: &str) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     blocks(markdown, |block| match block {
-        Block::Code(_) => {}
+        Block::Code(_) | Block::Marks(_) => {}
         Block::Prose(prose) | Block::Fence(prose) => inline(prose, |piece| {
             if let Piece::Prose(text) = piece {
                 scan(text, &mut out);

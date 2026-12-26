@@ -569,6 +569,11 @@ impl Settings {
         }
     }
 
+    /// Unsafe formats have previews: only if office documents have them at all.
+    pub fn unsafe_previews(&self) -> bool {
+        self.office_previews_enabled && self.unsafe_previews_enabled
+    }
+
     /// The largest file people can attach, in bytes.
     pub fn max_attachment_bytes(&self) -> u64 {
         u64::from(self.max_attachment_mib) << 20

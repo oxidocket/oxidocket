@@ -288,7 +288,7 @@
   line-height: 1.45;
   text-align: center;
 }
-.markdown .md-file > a {
+.markdown .md-file > :is(a, .gone) {
   display: flex;
   align-items: center;
   gap: var(--space-3);
@@ -299,6 +299,46 @@
   color: var(--text);
   text-decoration: none;
   transition: border-color var(--dur-1) var(--ease-out);
+}
+/* A file that is not there: the same place, and nothing to press. */
+.markdown .gone {
+  color: var(--text-muted);
+}
+.markdown .gone:focus {
+  outline: none;
+}
+.gone-note {
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+}
+/* An image in a link says it already. */
+.markdown .gone > .image-chip[data-gone] + .gone-note {
+  display: none;
+}
+.markdown :is(.md-file .gone, .md-file-card) .gone-note {
+  flex: none;
+  margin-inline-start: auto;
+}
+.markdown .md-file :is(.gone, :has(> .gone-note)) .md-file-type {
+  background: var(--surface-3);
+  color: var(--text-muted);
+}
+/* What stands for an image that is not shown. */
+.markdown .image-chip {
+  display: inline-block;
+  max-width: 100%;
+  padding: 1px var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  background: var(--surface-2);
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+}
+.markdown .md-figure .image-chip {
+  display: grid;
+  place-items: center;
+  min-height: 96px;
+  text-align: center;
 }
 .markdown .md-file > a:hover {
   border-color: var(--border-strong);

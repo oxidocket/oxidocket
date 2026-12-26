@@ -119,7 +119,7 @@ export function spacesText(spaces = []) {
 
 const isPlain = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const show = (v) => (v == null || (Array.isArray(v) && !v.length) ? 'none' : typeof v === 'string' ? v : Array.isArray(v) ? v.join(', ') : JSON.stringify(v));
-const RISKY_SETTINGS = /^(banner|signup|maintenance|session_ttl_hours|max_token_lifetime_days|unsafe_previews_enabled)/;
+const RISKY_SETTINGS = /^(banner|signup|maintenance|session_ttl_hours|max_token_lifetime_days|office_previews_enabled|unsafe_previews_enabled)/;
 
 /** The instance settings an import changes, as before → after rows (nested settings flattened). */
 export function settingsRows(changes = {}) {

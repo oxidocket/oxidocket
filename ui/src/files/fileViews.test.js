@@ -17,10 +17,12 @@ vi.mock('./pdfDocument.js', () => ({
 vi.mock('./preview.js', () => ({ followPreview: vi.fn() }));
 
 import { api, ApiError } from '../lib/api.js';
+import { chipsIn } from '../lib/referenceChips.js';
 import { renderMarkdown } from '../lib/markdown.js';
 import { fileViews } from './fileViews.svelte.js';
 import { followPreview } from './preview.js';
 import { FileProblem } from './rangeFile.js';
+import { isGone, noteFiles } from '../state/references.svelte.js';
 
 const ID = '0197a1b2-0000-7000-8000-000000000001';
 const CONTENT = `/api/v1/attachments/${ID}/content`;
@@ -55,7 +57,9 @@ beforeEach(() => {
   box = document.body.appendChild(document.createElement('div'));
   views = fileViews();
 });
+const isThere = (available) => noteFiles({ attachments: [{ id: ID, available }] });
 afterEach(() => {
+  isThere(true);
   views.destroy();
   box.remove();
   vi.restoreAllMocks();
@@ -169,17 +173,55 @@ describe('files in a text', () => {
     expect(names()).toEqual(['Pages of report.pdf']);
   });
 
-  it('takes the link away from a file that is gone, also when it goes while open', async () => {
-    api.get.mockRejectedValue(new ApiError(404, {}));
-    await write(block('a.zip', 'card'));
-    expect(card().hasAttribute('href')).toBe(false);
-    api.get.mockResolvedValue({ size_bytes: 1 });
-    await write(block());
-    await show({ kind: 'ready', url: CONTENT });
-    doc.opened[0].onproblem(new FileProblem('gone'));
-    await settle();
-    expect(card().hasAttribute('href')).toBe(false);
-    expect(note()).toContain('deleted');
+  describe('that is not there', () => {
+    /** As links/showReferences.svelte.js does it: the card says so. */
+    const chips = () => chipsIn(box).show({ issue: () => null, page: () => null, place: () => '', gone: isGone })?.();
+    const said = () => box.textContent.match(/Not available|deleted/g);
+
+    it('tells the card, which says so once', async () => {
+      api.get.mockRejectedValue(new ApiError(404, {}));
+      await write(block('a.zip', 'card'));
+      expect(isGone(ID)).toBe(true);
+      chips();
+      expect(said()).toEqual(['Not available']);
+    });
+    it.each([
+      ['its preview', async () => show({ kind: 'gone' })],
+      ['its document', async () => {
+        await show({ kind: 'ready', url: CONTENT });
+        doc.opened[0].onproblem(new FileProblem('gone'));
+        await settle();
+      }],
+    ])('goes with %s', async (_, go) => {
+      await write(block());
+      expect(isGone(ID)).toBe(false);
+      await go();
+      expect(isGone(ID)).toBe(true);
+      expect(box.querySelector('.frame')).toBeNull();
+      expect(box.querySelector('.md-file-size')).toBeNull();
+      chips();
+      expect(said()).toEqual(['Not available']);
+      expect(note()).toBe('');
+    });
+    it('is not asked for, and shows its preview when it comes back', async () => {
+      isThere(false);
+      box.innerHTML = renderMarkdown(block());
+      const text = chipsIn(box);
+      const bring = () => text.show({ issue: () => null, page: () => null, place: () => '', gone: isGone })?.();
+      bring();
+      views.update(box);
+      await settle();
+      expect(api.get).not.toHaveBeenCalled();
+      expect(followPreview).not.toHaveBeenCalled();
+      expect(box.querySelector('.frame')).toBeNull();
+      isThere(true);
+      await settle();
+      bring();
+      expect(followPreview).toHaveBeenCalledOnce();
+      expect(box.querySelector('.frame')).not.toBeNull();
+      expect(card().getAttribute('href')).toBe(CONTENT);
+      expect(card().querySelector('.md-file-size').textContent).toBe('50 KB');
+    });
   });
 
   it('does not leave the page with Backspace, which some browsers do outside of a field', async () => {

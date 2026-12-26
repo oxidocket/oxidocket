@@ -12,6 +12,23 @@ export function scrollerOf(el) {
 }
 
 /**
+ * For something you write in that is about to be replaced: returns what puts
+ * it back to its height on the screen. If you had scrolled away from it, the
+ * page stays where it is.
+ * @param {Element} el what stays in the page around it @param {() => number | undefined} topOf where the caret is
+ */
+export function holdPlace(el, topOf) {
+  const scroller = scrollerOf(el);
+  const { scrollTop } = scroller;
+  const top = topOf();
+  const isSeen = top >= 0 && top <= innerHeight;
+  return () => {
+    const by = isSeen ? topOf() - top : scrollTop - scroller.scrollTop;
+    if (by) scroller.scrollBy({ top: by, behavior: 'instant' });
+  };
+}
+
+/**
  * Change `root` with the reader's place in it, or below it, kept.
  * @param {Element} root @param {() => void} change
  */

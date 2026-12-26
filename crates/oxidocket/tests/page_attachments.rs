@@ -1002,3 +1002,39 @@ async fn a_personal_space_has_files(pool: PgPool) {
         0
     );
 }
+
+/// A page is found by what a reader sees of its files and links, and the
+/// excerpt shows no more than that.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn the_search_shows_files_and_links_as_a_reader_sees_them(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "SEE").await;
+    let hidden = team(&app, "SEH").await;
+    let path = "/api/v1/projects/SEH/attachments?name=payroll.pdf";
+    let secret = app.post(path).token(&hidden.member);
+    let secret = id(&secret.body("", "%PDF-1.7 a").send().await.json);
+    page(&app, &hidden.member, "SEH", &Value::Null, &link(secret)).await;
+    let body = format!(
+        "Start\n\n::file[plan.pdf]{{ref={secret}}}\n\n\
+         :::figure{{align=right width=50}}\n![](/api/v1/attachments/{secret}/content)\nCaption\n:::\n\n\
+         See [the report](https://example.com/turbine), https://example.org/pump."
+    );
+    page(&app, &t.member, "SEE", &Value::Null, &body).await;
+
+    let found = async |q: &str| {
+        let path = format!("/search?kinds=pages&q={q}");
+        let res = done(&app, &t.viewer, Method::GET, &path, Value::Null).await;
+        let hits = res.json["pages"].as_array().unwrap().iter();
+        hits.map(|h| h["snippet"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let all = "Start plan.pdf Caption See the report, https://example.org/pump.";
+    for q in ["plan", "plan.pdf", "caption", "report", "pump"] {
+        assert_eq!(found(q).await, [all], "{q}");
+    }
+    // Marks, an address behind a link, and the name of a file that the text
+    // does not say.
+    for q in ["figure", "align", "turbine", "attachments", "payroll"] {
+        assert_eq!(found(q).await, [""; 0], "{q}");
+    }
+}

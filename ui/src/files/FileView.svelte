@@ -10,6 +10,7 @@
   import Spinner from '../components/Spinner.svelte';
   import { api, BASE } from '../lib/api.js';
   import { extensionOf } from '../lib/fileNames.js';
+  import { fileLost, isGone } from '../state/references.svelte.js';
   import { formatBytes } from '../routes/admin/lib/text.js';
   import { nameApart } from './names.js';
   import { places } from './openDocuments.js';
@@ -50,22 +51,22 @@
 
   // ---- the card ---------------------------------------------------------
   let size = $state(null);
-  let gone = $state(false);
+  // The card says so, whoever finds out: lib/referenceChips.js, editor/views.js.
+  const gone = $derived(isGone(id));
   $effect(() => {
     if (!near || size !== null || gone) return;
     api.get(`/attachments/${id}`).then(
       (file) => (size = file.size_bytes),
-      (e) => e.status === 404 && (gone = true),
+      (e) => e.status === 404 && fileLost(id),
     );
   });
   $effect(() => {
-    if (size === null && !gone) return;
+    if (size === null || gone) return;
     const detail = document.createElement('span');
     detail.className = 'md-file-size';
-    detail.textContent = gone ? 'Not available' : formatBytes(size);
-    card.querySelector('.md-file-name')?.append(detail);
-    // The link would only lead to an error.
-    if (gone) card.removeAttribute('href');
+    detail.textContent = formatBytes(size);
+    // Not in `card`: that is another one once the file came back.
+    host.querySelector('.md-file-name')?.append(detail);
     return () => detail.remove();
   });
 
@@ -79,7 +80,7 @@
     if (preview && near && !gone) return followPreview(id, (next) => (shown = next));
   });
   $effect(() => {
-    if (shown?.kind === 'gone') gone = true;
+    if (shown?.kind === 'gone') fileLost(id);
   });
 
   const PROBLEMS = {
@@ -164,7 +165,7 @@
     const failed = ({ reason }) => {
       if (signal.aborted) return;
       doc = null;
-      if (reason === 'gone') gone = true;
+      if (reason === 'gone') fileLost(id);
       else problem = reason;
     };
     try {
@@ -181,10 +182,10 @@
   // A PDF has a preview, so its room is there from the start. The others get it when theirs is ready.
   const framed = $derived(preview && !gone && !problem && (shown ? shown.kind === 'ready' : extensionOf(label) === 'PDF'));
   const note = $derived.by(() => {
-    if (!preview || framed) return '';
-    return gone ? 'This file was deleted, or you can no longer read it.' : problem ? PROBLEMS[problem] : (shown?.note ?? '');
+    if (!preview || framed || gone) return '';
+    return problem ? PROBLEMS[problem] : (shown?.note ?? '');
   });
-  const retry = $derived(!gone && (['offline', 'changed', 'code', 'slow', 'refused', 'signedOut', 'maintenance'].includes(problem) || !!shown?.again));
+  const retry = $derived(['offline', 'changed', 'code', 'slow', 'refused', 'signedOut', 'maintenance'].includes(problem) || !!shown?.again);
   $effect(() => {
     const block = host;
     block.classList.toggle('md-shown', framed);

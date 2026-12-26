@@ -2,7 +2,7 @@
 
 // @vitest-environment jsdom
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { keepPlace } from './keepPlace.js';
+import { holdPlace, keepPlace } from './keepPlace.js';
 
 let root;
 let heights;
@@ -32,4 +32,23 @@ it.each([
   scrollTop = at;
   keepPlace(root, () => (heights[which] += 20));
   expect(scrollTop).toBe(at + moves);
+});
+
+it.each([
+  ['stays at its height on the screen', 300, 850, 1000, 1550],
+  ['is left where it is, if you had scrolled away', -80, 470, 550, 1000],
+])('what you write in, replaced: %s', (_, before, after, jumped, then) => {
+  const [panel, field] = [document.createElement('div'), document.createElement('p')];
+  document.body.append(panel);
+  panel.append(field);
+  panel.style.overflowY = 'auto';
+  Object.defineProperties(panel, { scrollHeight: { value: 5000 }, clientHeight: { value: 500 } });
+  panel.scrollBy = /** @type {any} */ (({ top }) => (panel.scrollTop += top));
+  panel.scrollTop = 1000;
+  let top = before;
+  const back = holdPlace(field, () => top);
+  top = after;
+  panel.scrollTop = jumped;
+  back();
+  expect(panel.scrollTop).toBe(then);
 });

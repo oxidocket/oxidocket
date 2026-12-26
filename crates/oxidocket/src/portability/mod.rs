@@ -30,6 +30,7 @@ pub mod codec;
 pub mod export;
 pub mod format;
 pub mod jira;
+pub(crate) mod look;
 pub mod oql;
 pub mod plan;
 mod plan_spaces;
@@ -251,7 +252,7 @@ pub fn io_err(e: std::io::Error) -> ApiError {
     }
 }
 
-/// Run CPU-bound codec work on a blocking thread, off the async runtime.
+/// Run CPU-bound work on a blocking thread, off the async runtime.
 pub async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> ApiResult<T> + Send + 'static,
 ) -> ApiResult<T> {

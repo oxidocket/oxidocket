@@ -15,7 +15,11 @@
 //! and link reference definitions stay as written, except where one leads to a
 //! page. Link text is prose.
 
-use std::{collections::HashMap, hash::BuildHasher};
+use std::{cell::Cell, collections::HashMap, hash::BuildHasher};
+
+#[cfg(test)]
+pub(crate) use super::look::steps;
+use super::look::{Chars, Look, looked};
 
 /// What a link to a page starts with, before its short id.
 pub(crate) const PAGE_PATH: &str = "/p/";
@@ -24,7 +28,7 @@ pub(crate) const PAGE_PATH: &str = "/p/";
 /// case-insensitive) and writing `new` as given. A `.` that ends a sentence
 /// (`ask @bob.`) does not belong to the name.
 pub fn rewrite_mentions(text: &str, pairs: &[(String, String)]) -> String {
-    if pairs.is_empty() || !text.contains('@') {
+    if pairs.is_empty() || !text.has('@') {
         return text.to_owned();
     }
     let names: HashMap<String, &str> = pairs
@@ -49,12 +53,16 @@ pub fn rekey_references(text: &str, renamed: &[(String, String)]) -> String {
 
 /// Links to `/p/<old short id>` lead to the page's new one.
 pub fn relink_pages<S: BuildHasher>(text: &str, renamed: &HashMap<String, String, S>) -> String {
-    if renamed.is_empty() || !text.contains(PAGE_PATH) {
+    if renamed.is_empty() || !text.has_text(PAGE_PATH) {
         return text.to_owned();
     }
     rewrite_pieces(text, |piece, out| match piece {
         Piece::Target(target) => page_target(target, renamed, out),
-        Piece::Prose(text) | Piece::Label(text) | Piece::Code(text) | Piece::Link(text) => {
+        Piece::Prose(text)
+        | Piece::Label(text)
+        | Piece::Name(text)
+        | Piece::Code(text)
+        | Piece::Link(text) => {
             out.push_str(text);
         }
     })
@@ -68,8 +76,8 @@ fn page_target<S: BuildHasher>(
 ) {
     let path = target_path(target);
     let new = path.strip_prefix(PAGE_PATH).and_then(|rest| {
-        let end = rest.find(['?', '#']).unwrap_or(rest.len());
-        Some((renamed.get(&rest[..end])?, end))
+        let id = rest.until(['?', '#']);
+        Some((renamed.get(id)?, id.len()))
     });
     let Some((new, end)) = new else {
         return out.push_str(target);
@@ -86,12 +94,11 @@ pub(crate) fn target_path(target: &str) -> &str {
     let target = target
         .strip_prefix('(')
         .unwrap_or(target)
-        .trim_start_matches(|c: char| c.is_whitespace() || c == '>');
+        .skip(|c: char| c.is_whitespace() || c == '>');
     match target.strip_prefix('<') {
-        Some(rest) => rest.split('>').next(),
-        None => target.split(|c: char| c.is_whitespace() || c == ')').next(),
+        Some(rest) => rest.until('>'),
+        None => target.until(|c: char| c.is_whitespace() || c == ')'),
     }
-    .unwrap_or_default()
 }
 
 fn username_char(c: char) -> bool {
@@ -106,13 +113,13 @@ fn key_char(c: char) -> bool {
 fn mentions(prose: &str, names: &HashMap<String, &str>, out: &mut String) {
     let mut rest = prose;
     let mut before: Option<char> = None;
-    while let Some(at) = rest.find('@') {
+    while let Some(at) = rest.to('@') {
         out.push_str(&rest[..at]);
         let prev = rest[..at].chars().next_back().or(before);
         let tail = &rest[at + 1..];
-        let run = tail.len() - tail.trim_start_matches(username_char).len();
+        let run = tail.run(username_char);
         // A trailing `.` ends the sentence, not the name.
-        let name = tail[..run].trim_end_matches('.');
+        let name = tail[..run].drop_end('.');
         let found = names
             .get(&name.to_lowercase())
             .filter(|_| !name.is_empty() && prev.is_none_or(|c| !username_char(c)));
@@ -129,7 +136,7 @@ fn mentions(prose: &str, names: &HashMap<String, &str>, out: &mut String) {
 fn issue_keys(prose: &str, keys: &HashMap<&str, &str>, out: &mut String) {
     let mut copied = 0;
     for (from, key) in issue_key_words(prose) {
-        let project = key.split_once('-').map_or(key, |(project, _)| project);
+        let project = key.until('-');
         if let Some(new) = keys.get(project) {
             out.push_str(&prose[copied..from]);
             out.push_str(new);
@@ -153,11 +160,11 @@ pub(crate) fn issue_key_words(prose: &str) -> impl Iterator<Item = (usize, &str)
             }
             // A word starts here (the character before is not a key character).
             let from = i;
-            let word = rest.len() - rest.trim_start_matches(key_char).len();
+            let word = rest.run(key_char);
             let after = &rest[word..];
             let digits = after
                 .strip_prefix('-')
-                .map_or(0, |d| d.bytes().take_while(u8::is_ascii_digit).count());
+                .map_or(0, |d| d.run(|c: char| c.is_ascii_digit()));
             let whole = digits > 0
                 && after[1 + digits..]
                     .chars()
@@ -176,10 +183,7 @@ pub(crate) fn issue_key_words(prose: &str) -> impl Iterator<Item = (usize, &str)
 /// and in bytes, for a line starting at column 0.
 fn indent(line: &str) -> (usize, usize) {
     let c = Cursor::new(line);
-    (
-        c.indent(),
-        line.len() - line.trim_start_matches([' ', '\t']).len(),
-    )
+    (c.indent(), line.run([' ', '\t']))
 }
 
 /// A position in a line, in columns: tabs advance to the next multiple of
@@ -209,6 +213,7 @@ impl<'a> Cursor<'a> {
                 '\t' => 4 - col % 4,
                 _ => break,
             };
+            looked(1);
             cols += w;
             col += w;
         }
@@ -248,11 +253,11 @@ impl<'a> Cursor<'a> {
 
     /// The text after the whitespace ahead.
     fn body(&self) -> &'a str {
-        self.rest.trim_start_matches([' ', '\t'])
+        self.rest.skip([' ', '\t'])
     }
 
     fn blank(&self) -> bool {
-        self.rest.trim().is_empty()
+        self.rest.blank()
     }
 }
 
@@ -319,7 +324,7 @@ fn opens(c: &mut Cursor<'_>, in_paragraph: bool) -> Option<Container> {
     let marker = if after.rest.starts_with(['-', '+', '*']) {
         1
     } else {
-        let digits = after.rest.bytes().take_while(u8::is_ascii_digit).count();
+        let digits = after.rest.run(|c: char| c.is_ascii_digit());
         if !(1..=9).contains(&digits) || !after.rest[digits..].starts_with(['.', ')']) {
             return None;
         }
@@ -351,20 +356,26 @@ struct Fence {
     depth: usize,
 }
 
+impl Fence {
+    fn closes(&self, rel: usize, body: &str) -> bool {
+        rel <= 3 && body.run(self.mark) >= self.len && body.skip(self.mark).blank()
+    }
+}
+
 /// A fence opening `body`: three or more backticks or tildes. A backtick
 /// fence's info string cannot contain a backtick (CommonMark): such a line
 /// is prose.
 fn fence_open(body: &str) -> Option<(char, usize)> {
     ['`', '~']
         .into_iter()
-        .map(|c| (c, body.chars().take_while(|x| *x == c).count()))
-        .find(|(c, n)| *n >= 3 && !(*c == '`' && body[*n..].contains('`')))
+        .map(|c| (c, body.run(c)))
+        .find_map(|(c, n)| (n >= 3 && !(c == '`' && body[n..].has('`'))).then_some((c, n)))
 }
 
 /// Apply `f` to the prose of a Markdown text (see the module docs).
 fn outside_code(text: &str, f: impl Fn(&str, &mut String)) -> String {
     rewrite_pieces(text, |piece, out| match piece {
-        Piece::Prose(text) | Piece::Label(text) => f(text, out),
+        Piece::Prose(text) | Piece::Label(text) | Piece::Name(text) => f(text, out),
         Piece::Code(text) | Piece::Link(text) | Piece::Target(text) => out.push_str(text),
     })
 }
@@ -373,7 +384,7 @@ fn outside_code(text: &str, f: impl Fn(&str, &mut String)) -> String {
 fn rewrite_pieces(text: &str, f: impl Fn(Piece<'_>, &mut String)) -> String {
     let mut out = String::with_capacity(text.len());
     blocks(text, |block| match block {
-        Block::Code(raw) => out.push_str(raw),
+        Block::Code(raw) | Block::Marks(raw) => out.push_str(raw),
         Block::Prose(prose) | Block::Fence(prose) => inline(prose, |piece| f(piece, &mut out)),
     });
     out
@@ -382,10 +393,13 @@ fn rewrite_pieces(text: &str, f: impl Fn(Piece<'_>, &mut String)) -> String {
 /// A stretch of Markdown that inline syntax does not reach out of.
 #[derive(Clone, Copy)]
 pub(crate) enum Block<'a> {
-    /// A line of a code block (its fences included), or the marks around
-    /// prose: `> `, `- `, the `|` between table cells.
+    /// A line of a code block, without the marks before it.
     Code(&'a str),
-    /// A paragraph, a heading or a table cell.
+    /// What is no text: the marks around it (`> `, `- `, `## `, the `|` between
+    /// table cells), the fences of a code block, blank lines, the line under a
+    /// heading or the head of a table, lines between blocks.
+    Marks(&'a str),
+    /// A paragraph, or the words of a heading or a table cell.
     Prose(Prose<'a>),
     /// A line outside any container that starts with `::`, as our layout
     /// blocks do.
@@ -397,7 +411,9 @@ pub(crate) enum Block<'a> {
 pub(crate) struct Prose<'a> {
     pub text: &'a str,
     /// It has so many delimiters that the UI shows them as they are.
-    dense: bool,
+    pub dense: bool,
+    /// It is a paragraph, which can start with link definitions.
+    pub paragraph: bool,
 }
 
 /// A line of a paragraph: where it starts, where its text starts after the
@@ -425,8 +441,11 @@ pub(crate) fn blocks<'a>(text: &'a str, mut each: impl FnMut(Block<'a>)) {
     for (n, line) in text.split_inclusive('\n').enumerate() {
         let start = end;
         end += line.len();
-        let mut c = Cursor::new(line.trim_end_matches(['\n', '\r']));
-        let matched = stack.iter().take_while(|k| continues(&mut c, **k)).count();
+        let mut c = Cursor::new(line.drop_end(['\n', '\r']));
+        let mut matched = 0;
+        while stack.get(matched).is_some_and(|k| continues(&mut c, *k)) {
+            matched += looked(1);
+        }
         let mut finish = |paragraph: &mut Vec<Line>| {
             let dense = n > 0 && dense[n - 1];
             paragraph_blocks(text, &std::mem::take(paragraph), dense, &mut each);
@@ -462,24 +481,24 @@ pub(crate) fn blocks<'a>(text: &'a str, mut each: impl FnMut(Block<'a>)) {
         let here = || Prose {
             text: line,
             dense: dense[n],
+            paragraph: true,
         };
         if let Some(fc) = &fence {
-            if rel <= 3
-                && body.chars().take_while(|x| *x == fc.mark).count() >= fc.len
-                && body.trim_matches(fc.mark).trim().is_empty()
-            {
+            if fc.closes(rel, body) {
                 fence = None;
+                each(Block::Marks(line));
+            } else {
+                code_line(line, &c, &mut each);
             }
-            each(Block::Code(line));
         } else if c.blank() {
             finish(&mut paragraph);
-            each(Block::Code(line));
+            each(Block::Marks(line));
         } else if rel >= 4 && paragraph.is_empty() && !lazy {
-            each(if unsure {
-                Block::Prose(here())
+            if unsure {
+                each(Block::Prose(here()));
             } else {
-                Block::Code(line)
-            });
+                code_line(line, &c, &mut each);
+            }
         } else if let Some((mark, len)) = fence_open(body).filter(|_| rel <= 3) {
             finish(&mut paragraph);
             fence = Some(Fence {
@@ -488,32 +507,40 @@ pub(crate) fn blocks<'a>(text: &'a str, mut each: impl FnMut(Block<'a>)) {
                 depth: stack.len(),
             });
             unsure = false;
-            each(Block::Code(line));
+            each(Block::Marks(line));
         } else if rel <= 3 && stack.is_empty() && body.starts_with("::") {
             finish(&mut paragraph);
             unsure = true;
             each(Block::Fence(here()));
         } else {
             unsure = false;
-            let at = end - line.len() + (line.trim_end_matches(['\n', '\r']).len() - body.len());
-            let alone = !underline && is_rule(&c) || (rel <= 3 && is_heading(body));
-            if alone {
-                finish(&mut paragraph);
-            }
-            let above = paragraph.last().map(|l| &text[l.body..l.end]);
-            table = above.is_some_and(|above| table || starts_table(above, body));
-            paragraph.push(Line {
+            let row = Line {
                 start,
-                body: at,
+                body: start + line.drop_end(['\n', '\r']).len() - body.len(),
                 end,
-            });
-            if alone || underline {
-                paragraph_blocks(text, &std::mem::take(&mut paragraph), dense[n], &mut each);
+            };
+            if underline || is_rule(&c) {
+                finish(&mut paragraph);
+                each(Block::Marks(line));
+            } else if rel <= 3 && is_heading(body) {
+                finish(&mut paragraph);
+                heading(text, &row, dense[n], &mut each);
+            } else {
+                let above = paragraph.last().map(|l| &text[l.body..l.end]);
+                table = above.is_some_and(|above| table || starts_table(above, body));
+                paragraph.push(row);
             }
         }
     }
     let dense = dense.last().copied().unwrap_or_default();
     paragraph_blocks(text, &paragraph, dense, &mut each);
+}
+
+/// A line of code, read up to `c`: the marks before it, and the code.
+fn code_line<'a>(line: &'a str, c: &Cursor<'a>, each: &mut impl FnMut(Block<'a>)) {
+    let (marks, code) = line.split_at(line.drop_end(['\n', '\r']).len() - c.rest.len());
+    each(Block::Marks(marks));
+    each(Block::Code(code));
 }
 
 /// Whether a line without the marks of a paragraph's containers starts
@@ -530,26 +557,47 @@ fn starts_block(mut c: Cursor<'_>) -> bool {
 
 /// `# Heading`.
 fn is_heading(body: &str) -> bool {
-    let level = body.bytes().take_while(|b| *b == b'#').count();
+    let level = body.run('#');
     (1..=6).contains(&level) && body[level..].chars().next().is_none_or(char::is_whitespace)
+}
+
+/// The words of a heading, and the `#` around them.
+fn heading<'a>(text: &'a str, line: &Line, dense: bool, each: &mut impl FnMut(Block<'a>)) {
+    let all = text[line.body..line.end].drop_end(char::is_whitespace);
+    let words = all.skip('#').skip(char::is_whitespace);
+    let start = line.body + all.len() - words.len();
+    let open = words.drop_end('#');
+    let words = if open.is_empty() || open.ends_with([' ', '\t']) {
+        open.drop_end(char::is_whitespace)
+    } else {
+        words
+    };
+    let end = start + words.len();
+    each(Block::Marks(&text[line.start..start]));
+    each(Block::Prose(Prose {
+        text: words,
+        dense,
+        paragraph: false,
+    }));
+    each(Block::Marks(&text[end..line.end]));
 }
 
 /// A line between blocks: `---`, `* * *`.
 fn is_rule(c: &Cursor<'_>) -> bool {
-    let body = c.body().trim_end();
-    let Some(mark @ (b'-' | b'*' | b'_')) = body.bytes().next() else {
+    let body = c.body().drop_end(char::is_whitespace);
+    let Some(mark @ ('-' | '*' | '_')) = body.chars().next() else {
         return false;
     };
     c.indent() <= 3
-        && body.bytes().all(|b| b == mark || b" \t".contains(&b))
-        && body.bytes().filter(|b| *b == mark).count() >= 3
+        && body.run([mark, ' ', '\t']) == body.len()
+        && body.bytes().filter(|b| char::from(*b) == mark).count() >= 3
 }
 
 /// `===` or `---` under a paragraph makes it a heading.
 fn is_underline(c: &Cursor<'_>) -> bool {
-    let body = c.body().trim_end();
-    let all = |mark| !body.is_empty() && body.bytes().all(|b| b == mark);
-    c.indent() <= 3 && (all(b'=') || all(b'-'))
+    let body = c.body().drop_end(char::is_whitespace);
+    let all = |mark: char| !body.is_empty() && body.run(mark) == body.len();
+    c.indent() <= 3 && (all('=') || all('-'))
 }
 
 /// The blocks in the lines of a paragraph: itself, or, from the line above a
@@ -562,24 +610,42 @@ fn paragraph_blocks<'a>(
 ) {
     let Some(first) = lines.first() else { return };
     let row = |l: &Line| &text[l.body..l.end];
-    let table = (1..lines.len()).find(|k| starts_table(row(&lines[k - 1]), row(&lines[*k])));
-    let above = table.map_or(lines.len(), |k| k - 1);
-    if above > 0 {
-        each(Block::Code(&text[first.start..first.body]));
-        let text = &text[first.body..lines[above - 1].end];
-        each(Block::Prose(Prose { text, dense }));
+    let mut above = 0;
+    while let Some(line) = lines.get(above)
+        && !lines
+            .get(above + 1)
+            .is_some_and(|next| starts_table(row(line), row(next)))
+    {
+        above += 1;
     }
-    for line in &lines[above..] {
-        each(Block::Code(&text[line.start..line.body]));
+    if above > 0 {
+        each(Block::Marks(&text[first.start..first.body]));
+        each(Block::Prose(Prose {
+            text: &text[first.body..lines[above - 1].end],
+            dense,
+            paragraph: true,
+        }));
+    }
+    for (n, line) in lines[above..].iter().enumerate() {
+        if n == 1 {
+            // `|---|---|`
+            each(Block::Marks(&text[line.start..line.end]));
+            continue;
+        }
+        each(Block::Marks(&text[line.start..line.body]));
         let row = row(line);
         let lead = usize::from(row.starts_with('|'));
-        each(Block::Code(&row[..lead]));
+        each(Block::Marks(&row[..lead]));
         let mut at = lead;
         for text in cells(row) {
-            each(Block::Prose(Prose { text, dense }));
+            each(Block::Prose(Prose {
+                text,
+                dense,
+                paragraph: false,
+            }));
             at += text.len();
             let bar = usize::from(row[at..].starts_with('|'));
-            each(Block::Code(&row[at..at + bar]));
+            each(Block::Marks(&row[at..at + bar]));
             at += bar;
         }
     }
@@ -591,33 +657,35 @@ fn cells(row: &str) -> impl Iterator<Item = &str> {
     let mut rest = Some(row.strip_prefix('|').unwrap_or(row));
     std::iter::from_fn(move || {
         let row = rest?;
-        let mut escaped = false;
-        let bar = row.bytes().position(|b| {
-            let found = b == b'|' && !escaped;
-            escaped = b == b'\\' && !escaped;
-            found
-        });
-        rest = bar
-            .map(|at| &row[at + 1..])
-            .filter(|r| !r.trim().is_empty());
+        let bar = row.to(unescaped('|'));
+        rest = bar.map(|at| &row[at + 1..]).filter(|r| !r.blank());
         Some(&row[..bar.unwrap_or(row.len())])
     })
+}
+
+/// The first of `these` that has no backslash before it.
+fn unescaped(these: impl Chars) -> impl Fn(char) -> bool {
+    let escaped = Cell::new(false);
+    move |c| {
+        let was = escaped.replace(c == '\\' && !escaped.get());
+        !was && these.is(c)
+    }
 }
 
 /// Whether `rule`, under `head`, makes a table of the two.
 fn starts_table(head: &str, rule: &str) -> bool {
     is_delimiter_row(rule)
-        && (head.contains('|') || rule.contains('|'))
+        && (head.has('|') || rule.has('|'))
         && cells(head).count() == cells(rule).count()
 }
 
 /// `|---|:-:|`
 fn is_delimiter_row(row: &str) -> bool {
     cells(row).all(|cell| {
-        let cell = cell.trim();
+        let cell = cell.core();
         let cell = cell.strip_prefix(':').unwrap_or(cell);
         let cell = cell.strip_suffix(':').unwrap_or(cell);
-        !cell.is_empty() && cell.bytes().all(|b| b == b'-')
+        !cell.is_empty() && cell.run('-') == cell.len()
     })
 }
 
@@ -637,28 +705,28 @@ fn dense_lines(text: &str) -> Vec<bool> {
     for line in text.split('\n') {
         let (cols, bytes) = indent(line);
         let body = &line[bytes..];
-        let marks = cols <= 3 && line[..bytes].bytes().all(|b| b == b' ');
+        let marks = cols <= 3 && line.run(' ') == bytes;
         if let Some((mark, len)) = fence {
-            let run = body.chars().take_while(|c| *c == mark).count();
-            if marks && run >= len && body[run..].trim().is_empty() {
+            let run = body.run(mark);
+            if marks && run >= len && body[run..].blank() {
                 fence = None;
             }
         } else if let Some(open) = fence_open(body).filter(|_| marks) {
             finish(&mut out, &mut start, &mut count);
             fence = Some(open);
         } else {
-            let heading = marks && is_heading(body) && body.contains("# ");
+            let heading = marks && is_heading(body) && body.has_text("# ");
             let item = ["- ", "* ", "+ ", "1. ", "1) "]
                 .iter()
-                .any(|m| marks && body.strip_prefix(m).is_some_and(|b| !b.trim().is_empty()));
-            if heading || item || body.trim().is_empty() {
+                .any(|m| marks && body.strip_prefix(m).is_some_and(|b| !b.blank()));
+            if heading || item || body.blank() {
                 finish(&mut out, &mut start, &mut count);
             }
             let mut escaped = false;
             count += body[usize::from(item)..]
                 .bytes()
                 .filter(|b| {
-                    let found = !escaped && b"_*~`".contains(b);
+                    let found = !escaped && matches!(b, b'_' | b'*' | b'~' | b'`');
                     escaped = *b == b'\\' && !escaped;
                     found
                 })
@@ -686,9 +754,10 @@ pub(crate) enum Piece<'a> {
     Link(&'a str),
     /// Where a link goes: `(…)` after its text, or what follows `[label]:`.
     Target(&'a str),
-    /// Words that are not part of the text: what an image shows if it cannot be
-    /// loaded, and the `[label]:` of a link definition.
+    /// What an image shows if it cannot be loaded.
     Label(&'a str),
+    /// The `[label]:` of a link definition.
+    Name(&'a str),
 }
 
 /// Split the text of a block into its code spans, link targets, autolinks and
@@ -697,7 +766,11 @@ pub(crate) enum Piece<'a> {
 /// with its length and not faster.
 pub(crate) fn inline<'a>(prose: Prose<'a>, mut each: impl FnMut(Piece<'a>)) {
     type Kind<'a> = fn(&'a str) -> Piece<'a>;
-    let Prose { text, dense } = prose;
+    let Prose {
+        text,
+        dense,
+        paragraph,
+    } = prose;
     let bytes = text.as_bytes();
     let ahead = Ahead::new(text);
     let (mut start, mut i) = (0, 0);
@@ -710,7 +783,7 @@ pub(crate) fn inline<'a>(prose: Prose<'a>, mut each: impl FnMut(Piece<'a>)) {
     // The place after a `!` that is not escaped.
     let mut bang = None;
     // Definitions come before the text of a paragraph.
-    let mut definitions = true;
+    let mut definitions = paragraph;
     while i < bytes.len() {
         let line_start = i == 0 || bytes[i - 1] == b'\n';
         let definition = (line_start && definitions)
@@ -738,7 +811,7 @@ pub(crate) fn inline<'a>(prose: Prose<'a>, mut each: impl FnMut(Piece<'a>)) {
             Some((from, to, kind)) => {
                 let before = &text[start..from];
                 pieces.push(if definition.is_some() {
-                    Piece::Label(before)
+                    Piece::Name(before)
                 } else {
                     Piece::Prose(before)
                 });
@@ -750,7 +823,7 @@ pub(crate) fn inline<'a>(prose: Prose<'a>, mut each: impl FnMut(Piece<'a>)) {
                 start = to;
                 i = to;
             }
-            None if bytes[i] == b'`' => i += run_at(bytes, i),
+            None if bytes[i] == b'`' => i += text[i..].run('`'),
             // An escaped character starts nothing.
             None if bytes[i] == b'\\' && bytes.get(i + 1).is_some_and(u8::is_ascii_punctuation) => {
                 i += 2;
@@ -785,13 +858,9 @@ pub(crate) fn inline<'a>(prose: Prose<'a>, mut each: impl FnMut(Piece<'a>)) {
     }
 }
 
-/// The length of the run of backticks at `i`.
-fn run_at(bytes: &[u8], i: usize) -> usize {
-    bytes[i..].iter().take_while(|b| **b == b'`').count()
-}
-
 /// What the text of a block has further on, found in one pass each.
 struct Ahead<'a> {
+    text: &'a str,
     bytes: &'a [u8],
     /// Where each run of backticks starts, by its length.
     ticks: HashMap<usize, Vec<usize>>,
@@ -809,15 +878,18 @@ impl<'a> Ahead<'a> {
         let mut i = 0;
         // Backslashes escape nothing in a code span: its end is found first.
         while i < bytes.len() {
-            let run = run_at(bytes, i);
-            if run > 0 {
+            if bytes[i] == b'`' {
+                let run = text[i..].run('`');
                 ticks.entry(run).or_default().push(i);
+                i += run;
+            } else {
+                i += 1;
             }
-            i += run.max(1);
         }
-        if !text.contains("](") {
+        if !text.has_text("](") {
             // No links: what else is ahead does not matter.
             return Self {
+                text,
                 bytes,
                 ticks,
                 parens,
@@ -840,6 +912,7 @@ impl<'a> Ahead<'a> {
             i += 1;
         }
         Self {
+            text,
             bytes,
             ticks,
             parens,
@@ -850,7 +923,7 @@ impl<'a> Ahead<'a> {
     /// The end of the code span that starts at `i`: a run of backticks up to
     /// the next run of the same length.
     fn code_span(&self, i: usize) -> Option<usize> {
-        let run = run_at(self.bytes, i);
+        let run = self.text[i..].run('`');
         let same = self.ticks.get(&run)?;
         let next = same.get(same.partition_point(|at| *at < i + run))?;
         Some(next + run)
@@ -860,10 +933,9 @@ impl<'a> Ahead<'a> {
     fn destination(&self, i: usize) -> Option<usize> {
         let mut at = self.skip_space(i + 1);
         if self.bytes.get(at) == Some(&b'<') {
-            let inner = &self.bytes[at + 1..];
-            let end = inner.iter().position(|b| b"<>\n".contains(b))?;
-            at += 1 + end + 1;
-            if inner[end] != b'>' {
+            at += 1 + self.text[at + 1..].to(['<', '>', '\n'])?;
+            at += 1;
+            if self.bytes[at - 1] != b'>' {
                 return None;
             }
         } else {
@@ -893,33 +965,31 @@ impl<'a> Ahead<'a> {
             if close == b')' && self.bytes[end] == b'(' {
                 return None;
             }
-            end += 1 + usize::from(self.bytes[end] == b'\\');
+            end += looked(1 + usize::from(self.bytes[end] == b'\\'));
         }
         let end = self.skip_space(end + 1);
         (self.bytes.get(end) == Some(&b')')).then_some(end + 1)
     }
 
     fn skip_space(&self, i: usize) -> usize {
-        let rest = self.bytes.get(i..).unwrap_or_default();
-        i + rest.iter().take_while(|b| b.is_ascii_whitespace()).count()
+        let rest = self.text.get(i..).unwrap_or_default();
+        i + rest.run(|c: char| c.is_ascii_whitespace())
     }
 }
 
 /// `<scheme:…>` or `<user@host>`: its length.
 fn autolink(s: &str) -> Option<usize> {
-    let end = 1 + s[1..].find(|c: char| c.is_whitespace() || matches!(c, '<' | '>'))?;
+    let end = 1 + s[1..].to(|c: char| c.is_whitespace() || matches!(c, '<' | '>'))?;
     let inner = &s[1..end];
     if inner.is_empty() || !s[end..].starts_with('>') {
         return None;
     }
-    let uri = inner.split_once(':').is_some_and(|(scheme, _)| {
-        (2..=32).contains(&scheme.len())
-            && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
-            && scheme
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
+    let uri = inner.to(':').is_some_and(|end| {
+        (2..=32).contains(&end)
+            && inner.starts_with(|c: char| c.is_ascii_alphabetic())
+            && inner.run(|c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-')) == end
     });
-    (uri || inner.contains('@')).then_some(end + 1)
+    (uri || inner.has('@')).then_some(end + 1)
 }
 
 /// A bare URL (`http://`, `https://`, `www.`) as GFM autolinks it: up to
@@ -933,15 +1003,19 @@ fn bare_url(s: &str) -> Option<usize> {
     if !["http://", "https://", "www."].into_iter().any(starts) {
         return None;
     }
-    let end = s
-        .char_indices()
-        .find(|(at, c)| c.is_whitespace() || matches!(c, '<' | '[') || s[*at..].starts_with("]("))
-        .map_or(s.len(), |(at, _)| at);
-    let mut url = &s[..end];
-    let count = |c| url.matches(c).count();
-    let mut extra = count(')').saturating_sub(count('('));
+    let mut end = 0;
     loop {
-        let trimmed = url.trim_end_matches(['?', '!', '.', ',', ':', '*', '_', '~', '\'', '"']);
+        end += s[end..].run(|c: char| !(c.is_whitespace() || matches!(c, '<' | '[' | ']')));
+        if !s[end..].starts_with(']') || s[end..].starts_with("](") {
+            break;
+        }
+        end += 1;
+    }
+    let mut url = &s[..end];
+    let count = |mark| url.bytes().filter(|b| *b == mark).count();
+    let mut extra = count(b')').saturating_sub(count(b'('));
+    loop {
+        let trimmed = url.drop_end(['?', '!', '.', ',', ':', '*', '_', '~', '\'', '"']);
         url = match trimmed.strip_suffix(')') {
             Some(rest) if extra > 0 => rest,
             _ => return Some(trimmed.len()),
@@ -954,23 +1028,18 @@ fn bare_url(s: &str) -> Option<usize> {
 /// which may be on the next line.
 fn reference_definition(s: &str) -> Option<(usize, usize)> {
     // Lines after the first still have the `>` of a quote.
-    let marks = s.len() - s.trim_start_matches([' ', '\t', '>']).len();
+    let marks = s.run([' ', '\t', '>']);
     let body = s[marks..].strip_prefix('[')?;
     if indent(s).0 > 3 {
         return None;
     }
-    let mut escaped = false;
-    let close = body.bytes().position(|b| {
-        let found = !escaped && b"[]".contains(&b);
-        escaped = b == b'\\' && !escaped;
-        found
-    })?;
-    if !body[close..].starts_with("]:") || body[..close].trim().is_empty() {
+    let close = body.to(unescaped(['[', ']']))?;
+    if !body[close..].starts_with("]:") || body[..close].blank() {
         return None;
     }
     let from = marks + 1 + close + 2;
-    let address = from + s[from..].find(|c: char| !c.is_whitespace())?;
-    let to = s[address..].find('\n').map_or(s.len(), |n| address + n);
+    let address = from + s[from..].to(|c: char| !c.is_whitespace())?;
+    let to = address + s[address..].until('\n').len();
     Some((from, to))
 }
 

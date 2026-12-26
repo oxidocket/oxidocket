@@ -17,7 +17,7 @@ const { paletteSearch } = await import('./palette.svelte.js');
 const page = (id, title) => ({ id, short_id: 'p4x8w2nc', title, path: `/projects/OPS/pages/${id}`, project: { id: 'p', key: 'OPS', name: 'Operations' }, space: null, ancestors: [] });
 const issue = (key, summary) => ({ id: `i-${key}`, key, summary, status: { name: 'To Do' } });
 const hits = { issues: [{ issue: issue('OXI-4', 'Backup fails'), matched: 'summary' }], projects: [] };
-const pages = { pages: [{ page: page('g1', 'Backups'), matched: 'title', snippet: null }, { page: page('g2', 'Nightly'), matched: 'body', snippet: 'the **backup** runs' }], pages_incomplete: false };
+const pages = { pages: [{ page: page('g1', 'Backups'), matched: 'title', snippet: null }, { page: page('g2', 'Nightly'), matched: 'body', snippet: 'the backup runs' }], pages_incomplete: false };
 
 /** Every search that is under way, to be answered by hand. */
 let asked;

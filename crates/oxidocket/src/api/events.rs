@@ -449,7 +449,7 @@ async fn stream_events(
         shutdown: state.shutdown.clone(),
         watched_projects: HashSet::new(),
         spaces: Spaces::default(),
-        access_ends: Instant::now(),
+        access_ends: Spaces::default().deadline(),
         topics,
         parsed,
         state,
