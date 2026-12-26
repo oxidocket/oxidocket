@@ -63,6 +63,31 @@ pub async fn rows_read(conn: &mut sqlx::PgConnection, tables: &[&str]) -> i64 {
     .expect("statistics are readable")
 }
 
+/// How many blocks of the test's database `work` touches, whichever
+/// connections of its [`own_pool`] it uses, and whatever triggers and foreign
+/// keys do. Unlike the time, this does not depend on what else runs.
+pub async fn blocks_touched<T>(pool: &PgPool, work: impl Future<Output = T>) -> (i64, T) {
+    let so_far = async || -> i64 {
+        // A connection reports what it did when it gets to it: ask all of them.
+        let all = (0..OWN_CONNECTIONS).map(|_| pool.acquire());
+        for conn in futures_util::future::join_all(all).await {
+            sqlx::query("SELECT pg_stat_force_next_flush()")
+                .execute(&mut *conn.expect("a connection"))
+                .await
+                .expect("reported");
+        }
+        sqlx::query_scalar(
+            "SELECT blks_hit + blks_read FROM pg_stat_database WHERE datname = current_database()",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("statistics are readable")
+    };
+    let before = so_far().await;
+    let out = work.await;
+    (so_far().await - before, out)
+}
+
 pub struct TestApp {
     pub state: AppState,
     pub router: Router,
@@ -87,6 +112,8 @@ pub fn app_with_key(pool: PgPool) -> (TestApp, String) {
     (TestApp::with_config(pool, config), key)
 }
 
+const OWN_CONNECTIONS: u32 = 5;
+
 /// The test's database with connections of its own. The pools that
 /// `sqlx::test` hands out share 20 connections in each test binary, so tests
 /// that hold one while they wait for another can wait for each other. Close it
@@ -94,7 +121,7 @@ pub fn app_with_key(pool: PgPool) -> (TestApp, String) {
 pub async fn own_pool(pool: PgPool) -> PgPool {
     let options = pool.connect_options().as_ref().clone();
     sqlx::postgres::PgPoolOptions::new()
-        .max_connections(5)
+        .max_connections(OWN_CONNECTIONS)
         .connect_with(options)
         .await
         .expect("a pool")

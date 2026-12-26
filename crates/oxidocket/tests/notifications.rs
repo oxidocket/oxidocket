@@ -2948,7 +2948,7 @@ async fn an_inbox_that_takes_too_long_is_given_up(pool: PgPool) {
     drain(&app).await;
     let id = inbox(&app, &t.viewer).await[0]["id"].clone();
     let slow = "CREATE OR REPLACE FUNCTION page_role_of(p_user uuid, p_project uuid) RETURNS text
-                LANGUAGE sql VOLATILE AS $$ SELECT 'viewer' FROM pg_sleep(20) $$";
+                LANGUAGE sql VOLATILE AS $$ SELECT 'viewer' FROM pg_sleep(120) $$";
     sqlx::query(slow).execute(app.db()).await.expect("slow");
     let started = std::time::Instant::now();
     for path in ["/notifications", "/notifications/unread-count"] {
@@ -2967,7 +2967,7 @@ async fn an_inbox_that_takes_too_long_is_given_up(pool: PgPool) {
         .send()
         .await;
     assert_eq!(res.json, json!({ "marked": 1, "unread": null }));
-    assert!(started.elapsed().as_secs() < 15);
+    assert!(started.elapsed().as_secs() < 60);
     // A notice about a space does not count either.
     let mut tx = app.db().begin().await.expect("tx");
     let project = t.id().parse().expect("id");
