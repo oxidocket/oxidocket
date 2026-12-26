@@ -5,16 +5,23 @@
   import Avatar from '../components/Avatar.svelte';
   import Icon from '../components/Icon.svelte';
   import Lozenge from '../components/Lozenge.svelte';
+  import { reveal } from '../lib/reveal.js';
   import { cleanTitle } from '../lib/text.js';
   import { placeOf, titleOf } from '../pages/cards.js';
 
-  /** `style`: where it stands, next to the caret or under the field.
-   * @type {{ suggest: import('./suggest.svelte.js').Suggest, style?: string }} */
-  let { suggest, style = '' } = $props();
+  /** `style`: where it stands. `caret`: where the line is that it belongs to.
+   * @type {{ suggest: import('./suggest.svelte.js').Suggest, style: string, caret: () => { top: number } }} */
+  let { suggest, style, caret } = $props();
   const count = $derived(suggest.items.length);
   const source = $derived(suggest.current?.source);
   /** @type {HTMLElement} */ let list = $state();
   $effect(() => list?.children[suggest.current?.active]?.scrollIntoView?.({ block: 'nearest' }));
+  // A list below the end of the screen helps nobody.
+  $effect(() => {
+    if (!list || !count) return;
+    const frame = requestAnimationFrame(() => list && reveal(list, { top: caret().top, bottom: list.getBoundingClientRect().bottom + 8 }));
+    return () => cancelAnimationFrame(frame);
+  });
 </script>
 
 {#if suggest.open}

@@ -69,6 +69,11 @@ export class Suggest {
     return this.current?.query === this.#found.query;
   }
 
+  /** How wide the list may get (px). */
+  get room() {
+    return this.current?.source.id === 'people' ? 240 : 440;
+  }
+
   /** What the field says about the list, for assistive technology. */
   get aria() {
     return {

@@ -288,6 +288,19 @@ describe('RichEditor', () => {
       expect(document.querySelector('textarea').value).toBe('Another');
       expect(undoable).toEqual([]);
     });
+    it('keeps the suggestions for someone who was away for a moment', async () => {
+      open('', { project: 'OXI' });
+      area.focus();
+      area.blur();
+      area.focus();
+      typed('@gr');
+      await pause(200);
+      expect(await option()).not.toBeNull();
+      area.blur();
+      await pause(200);
+      flushSync();
+      expect(document.querySelector('[role=option]')).toBeNull();
+    });
     it('suggests nothing when the caret comes to a name, or for undo', async () => {
       open('Ask @gr now @gr', { project: 'OXI' });
       area.focus();

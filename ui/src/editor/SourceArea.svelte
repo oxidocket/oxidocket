@@ -10,6 +10,7 @@
   import SuggestList from './SuggestList.svelte';
   import { Suggest } from './suggest.svelte.js';
   import { markdownOf, putIn } from './suggestions.js';
+  import { caretIn, underCaret } from './underCaret.js';
 
   /** `onkey` returns whether it used the key. `field`: attributes for the textarea. `outside`: text as it is copied.
    * @type {{ value: string, id: string, rows: number, project: string, placeholder: string, field: Record<string, any>, onkey: (e: KeyboardEvent) => boolean, outside?: (text: string) => string }} */
@@ -78,6 +79,11 @@
     const { value: now, selectionStart: at, selectionEnd: end } = area;
     const before = now.slice(0, at);
     suggest.check(at === end && !isInFence(before) ? before : null, how, { at, after: now.slice(at, at + 2) });
+    placeList();
+  }
+  let spot = $state('');
+  function placeList() {
+    if (suggest.current) spot = underCaret(caretIn(area), (area.offsetParent ?? document.body).getBoundingClientRect(), suggest.room);
   }
   function howTyped({ inputType = 'insertText' }) {
     if (ours || /^history|Paste|Drop|Yank/.test(inputType)) return 'change';
@@ -159,7 +165,8 @@
   oncut={oncopy}
   {onpaste}
   onkeyup={() => check('caret')}
-  onblur={() => setTimeout(suggest.close, 150)}
+  onscroll={placeList}
+  onblur={() => setTimeout(() => document.activeElement !== area && suggest.close(), 150)}
   oncompositionstart={() => (composing = true)}
   oncompositionend={() => (composing = false)}
   role="combobox"
@@ -168,7 +175,7 @@
   {...field}
 ></textarea>
 {/key}
-<SuggestList {suggest} style="left: var(--space-2)" />
+<SuggestList {suggest} style={spot} caret={() => caretIn(area)} />
 
 <style>
   textarea {

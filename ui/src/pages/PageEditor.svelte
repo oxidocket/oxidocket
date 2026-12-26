@@ -535,6 +535,10 @@
       display: none;
     }
     /* From edge to edge: the text keeps its place here, too. */
+    .bar {
+      margin-inline: calc(-1 * var(--space-4));
+      padding-inline: var(--space-4);
+    }
     .writing {
       margin-inline: calc(-1 * var(--space-4));
     }

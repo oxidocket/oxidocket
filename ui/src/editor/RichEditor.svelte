@@ -19,7 +19,6 @@
   import { isHeavy } from '../lib/denseText.js';
   import { fileIds, replaceIds, withoutFiles } from '../lib/attachments.js';
   import { mentionNames } from '../lib/mentions.js';
-  import { reveal } from '../lib/reveal.js';
   import { typedText } from '../lib/typeahead.js';
   import { writesPaused } from '../state/instance.svelte.js';
   import { mentionResolver, requestMentions } from '../state/mentions.svelte.js';
@@ -38,6 +37,7 @@
   import { rememberMode, rememberedMode } from './mode.js';
   import SourceArea from './SourceArea.svelte';
   import { Suggest } from './suggest.svelte.js';
+  import { underCaret } from './underCaret.js';
   import SuggestList from './SuggestList.svelte';
   import Toolbar from './Toolbar.svelte';
 
@@ -538,22 +538,8 @@
     if (suggest.current) placeList();
     else fromMenu = false;
   }
-  // A list below the end of the screen helps nobody.
-  $effect(() => {
-    if (!rich || !suggest.open) return;
-    const frame = requestAnimationFrame(() => {
-      const list = document.getElementById(suggest.id);
-      if (rich && list) reveal(holder, { top: rich.caretRect().top, bottom: list.getBoundingClientRect().bottom + 8 });
-    });
-    return () => cancelAnimationFrame(frame);
-  });
-  const placeList = () => (spot = besideCaret(suggest.current.source.id === 'people' ? 240 : 440));
-  /** Under the caret, and inside the editor on both sides, also when its width changes. */
-  function besideCaret(room) {
-    const caret = rich.caretRect();
-    const box = editor.getBoundingClientRect();
-    return `left: max(8px, min(${caret.left - box.left}px, 100% - ${room + 8}px)); top: ${caret.bottom - box.top + 6}px`;
-  }
+  const placeList = () => (spot = besideCaret(suggest.room));
+  const besideCaret = (room) => underCaret(rich.caretRect(), editor.getBoundingClientRect(), room);
 
   // What the field says about itself, and who is a chip, change without typing.
   $effect(() => {
@@ -734,7 +720,7 @@
     ></div>
     {#if phase === 'ready'}
       {#if format.empty}<p class="placeholder" aria-hidden="true">{placeholder}</p>{/if}
-      <SuggestList {suggest} style={spot} />
+      <SuggestList {suggest} style={spot} caret={rich.caretRect} />
       {#if linking}
         <LinkPanel
           href={format.href}
