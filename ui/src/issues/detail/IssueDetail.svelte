@@ -96,6 +96,8 @@
   // Primitives, so effects re-run only when these change, not on every edit.
   const issueId = $derived(issue?.id ?? null);
   const liveKey = $derived(issue?.key ?? null);
+  /** A copy from a list came without the description: it is unknown then, not empty. */
+  const descUnknown = $derived(!!issue && issue.description === undefined);
   const projectId = $derived(meta.project?.id ?? null);
   const announcer = createAnnouncer({ set: (t) => (announce = t) });
 
@@ -150,6 +152,13 @@
 
   $effect(() => {
     issueUi.contextProject = projectKey;
+  });
+
+  // Usually the event of the change brings the whole issue. If none comes, ask.
+  $effect(() => {
+    if (!descUnknown || status !== 'ready') return;
+    const timer = setTimeout(() => issueStore.full(issueKey).catch(() => {}), 1000);
+    return () => clearTimeout(timer);
   });
   $effect(() => {
     if (mode === 'page' && liveKey) page.title = `${liveKey} ${issue?.summary ?? ''}`;
@@ -271,7 +280,7 @@
       { id: 'issue-assign-me', title: 'Assign to me', group, keys: ISSUE_KEYS.assignMe, icon: 'user', ...edit, run: () => canEdit && fields?.assignToMe() },
       { id: 'issue-comment', title: 'Comment', group, keys: ISSUE_KEYS.comment, icon: 'message', ...edit, run: () => timeline?.focusComposer() },
       { id: 'issue-copy-link', title: `Copy link to ${untrack(() => liveKey)}`, group, icon: 'link', run: copyLink },
-      { id: 'issue-edit-description', title: 'Edit description', group, keys: ISSUE_KEYS.editDescription, icon: 'pencil', ...edit, run: () => canEdit && !editingDesc && startDesc() },
+      { id: 'issue-edit-description', title: 'Edit description', group, keys: ISSUE_KEYS.editDescription, icon: 'pencil', ...edit, run: openDesc },
       // Asks first, like the ⋯ menu.
       ...(canDelete ? [{ id: 'issue-delete', title: `Delete ${untrack(() => liveKey)}`, group, icon: 'trash', keywords: 'delete remove issue', run: () => (confirmDelete = true) }] : []),
     ]);
@@ -303,8 +312,31 @@
     editingSummary = true;
   }
 
+/** Edit the description, once it is known: what is saved replaces it. */
+async function openDesc() {
+  if (!canEdit || editingDesc) return;
+  typedAhead = '';
+  if (descUnknown) {
+    const { key } = issue;
+    stopKeeping();
+    window.addEventListener('keydown', keepTyping, true);
+    try {
+      await issueStore.full(key);
+    } catch (e) {
+      if (!left) failToast(`The description of ${key} didn't load`, e);
+      return;
+    } finally {
+      stopKeeping();
+    }
+    if (left || issue?.key !== key || editingDesc) return;
+  }
+  startDesc();
+  if (typedAhead) descEditor?.insertText(typedAhead);
+  typedAhead = '';
+}
+
 function startDesc() {
-  if (!canEdit) return;
+  if (!canEdit || descUnknown) return;
   descFor = issue.key;
   const draft = loadBasedDraft(descFor, 'description');
   descRestored = !!draft;
@@ -347,6 +379,7 @@ function onDescClick(e) {
   descClickTimer = setTimeout(() => {
     stopKeeping();
     if (window.getSelection()?.toString() || editingDesc) return;
+    if (descUnknown) return openDesc();
     startDesc();
     if (typedAhead) descEditor?.insertText(typedAhead);
     typedAhead = '';
@@ -406,7 +439,7 @@ async function cancelDesc() {
 
 /** What is written here was saved, from an earlier visit: it is nothing unsaved any more. */
 function arrivedDesc() {
-  if (!editingDesc || savingDesc === descFor || descDraft === descBaseText || descDraft.trimEnd() !== (issue.description ?? '').trimEnd()) return;
+  if (!editingDesc || descUnknown || savingDesc === descFor || descDraft === descBaseText || descDraft.trimEnd() !== (issue.description ?? '').trimEnd()) return;
   descBase = issue.updated_at;
   descBaseText = descDraft;
   descRestored = false;
@@ -442,7 +475,7 @@ async function saveDesc(text) {
     descEditor?.flush();
     if (descDraft === text) return stopDesc();
     // What was written since is not saved: go on from what is.
-    if ((now.description ?? '').trimEnd() === text.trimEnd()) {
+    if (now.description?.trimEnd() === text.trimEnd()) {
       descBase = now.updated_at;
       descBaseText = now.description ?? '';
       conflict = null;
@@ -468,7 +501,15 @@ async function saveDesc(text) {
 }
 
 /** Keep my text: their version becomes the base, so saving replaces it knowingly. */
-function keepMine() {
+async function keepMine() {
+  const { key } = issue;
+  try {
+    await issueStore.full(key);
+  } catch (e) {
+    if (!left) failToast(`The description of ${key} didn't load`, e);
+    return;
+  }
+  if (left || issue?.key !== key || !conflict || descUnknown) return;
   descBase = issue.updated_at;
   descBaseText = issue.description ?? '';
   conflict = null;
@@ -604,7 +645,7 @@ function keepMine() {
           {#if editingDesc}
             {#if conflict}
               <ConflictNote by={conflict.by} bind:open={showTheirs} onkeep={keepMine} ontake={takeTheirs}>
-                <Markdown project={issue.project_key} source={issue.description} empty="They cleared the description." />
+                {#if descUnknown}<Skeleton lines={3} />{:else}<Markdown project={issue.project_key} source={issue.description} empty="They cleared the description." />{/if}
               </ConflictNote>
             {:else if descRestored}
               <p class="restored"><Icon name="refresh" size={14} />Restored your unsaved draft.</p>

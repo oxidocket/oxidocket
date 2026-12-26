@@ -103,6 +103,23 @@ export function createIssueStore({ api, now = () => Date.now() }) {
   }
 
   /**
+   * The issue with its description. Copies from lists have none, so whoever edits it
+   * asks here first: an unknown text is not an empty one.
+   * @param {string} ref
+   */
+  async function full(ref) {
+    // A copy without the text can arrive once more while we ask.
+    for (let tries = 0; tries < 3; tries++) {
+      const issue = view(entries.get(idOf(ref)));
+      if (issue && issue.description !== undefined) return issue;
+      await refresh(ref, { since: now() });
+    }
+    const issue = view(entries.get(idOf(ref)));
+    if (issue?.description === undefined) throw new Error('The description did not load.');
+    return issue;
+  }
+
+  /**
    * Optimistically apply `optimistic` (fields as the API returns them), send
    * `changes` (the PATCH body), and reconcile. Rejects with the API error
    * after rolling back only this edit.
@@ -150,6 +167,7 @@ export function createIssueStore({ api, now = () => Date.now() }) {
     merge,
     remove,
     refresh,
+    full,
     update,
     stage,
     /** @param {(id: string, view: any|null) => void} fn */

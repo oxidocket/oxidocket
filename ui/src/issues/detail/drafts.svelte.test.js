@@ -4,12 +4,15 @@
 // Text that was not sent is kept, to the last key, however someone leaves:
 // what counts is the stored draft.
 import { flushSync, mount, unmount } from 'svelte';
-import { afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { modelModals } from '../../components/__fixtures__/modal.js';
 import { fakeLayout } from '../../editor/testing.js';
 import { answerConfirm } from '../../state/confirm.svelte.js';
 import { clearAllDrafts, loadBasedDraft, loadDraft, setDraftOwner } from '../../lib/drafts.js';
+import { issueStore } from '../../state/issues.svelte.js';
+import { contextCommands } from '../../state/registry.svelte.js';
 import { session } from '../../state/session.svelte.js';
+import { api } from '../../lib/api.js';
 import IssueDetail from './IssueDetail.svelte';
 
 const keys = ['OXI-1', 'OXI-2'];
@@ -100,6 +103,76 @@ it('keeps a description typed just before leaving, with the version it is based 
   expect(kept.base).toEqual({ updatedAt: issue(keys[0]).updated_at, text: 'Text' });
 });
 
+describe('a copy from a list, without the description', () => {
+  const later = '2026-01-03T00:00:00Z';
+  const editKey = () => contextCommands().find((c) => c.id === 'issue-edit-description').run();
+  /** The store gets a short copy; the whole issue comes when `arrive` is called. */
+  async function short() {
+    await vi.waitFor(() => expect(button('Edit description')).toBeTruthy());
+    let arrive, fail;
+    const whole = new Promise((resolve, reject) => {
+      arrive = () => resolve({ ...issue(keys[0]), description: 'Their text', updated_at: later });
+      fail = () => reject(new Error('offline'));
+    });
+    const usual = api.get.getMockImplementation();
+    api.get.mockImplementation((path) => (path === `/issues/${keys[0]}` ? whole : usual(path)));
+    onTestFinished(() => {
+      api.get.mockImplementation(usual);
+      issueStore.clear();
+    });
+    const { description: _, ...copy } = issue(keys[0]);
+    issueStore.put({ ...copy, updated_at: later });
+    flushSync();
+    return { arrive, fail };
+  }
+
+  it('opens for editing only with the text, and keeps what is typed until then', async () => {
+    const { arrive } = await short();
+    editKey();
+    flushSync();
+    expect(editor('Description')).toBeNull();
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'X', bubbles: true, cancelable: true }));
+    arrive();
+    await writer('Description');
+    await vi.waitFor(() => expect(editor('Description').textContent).toContain('X'));
+    expect(editor('Description').textContent).toContain('Their text');
+    await leave();
+    expect(loadBasedDraft(keys[0], 'description').base).toEqual({ updatedAt: later, text: 'Their text' });
+  });
+
+  it('does not open if the text does not come', async () => {
+    const { fail } = await short();
+    editKey();
+    fail();
+    await new Promise((done) => setTimeout(done, 50));
+    flushSync();
+    expect(editor('Description')).toBeNull();
+    expect(loadBasedDraft(keys[0], 'description')).toBeNull();
+  });
+
+  it('does not take a cleared text for a saved one', async () => {
+    await vi.waitFor(() => expect(button('Edit description')).toBeTruthy());
+    button('Edit description').click();
+    await writer('Description');
+    const surface = editor('Description').querySelector('.ProseMirror');
+    surface.focus();
+    const press = (init) => surface.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, cancelable: true, ...init }));
+    press({ key: 'a', keyCode: 65, ctrlKey: true });
+    press({ key: 'Backspace', keyCode: 8 });
+    await vi.waitFor(() => expect(surface.textContent).toBe(''));
+    await new Promise((done) => setTimeout(done, 250));
+    refusal = { promise: new Promise(() => {}) };
+    const { description: _, ...copy } = issue(keys[0]);
+    issueStore.put({ ...copy, updated_at: later });
+    flushSync();
+    onTestFinished(() => issueStore.clear());
+    button('Save').click();
+    await vi.waitFor(() => expect(api.patch).toHaveBeenCalled());
+    const sent = api.patch.mock.lastCall[1];
+    expect(sent.description.trim()).toBe('');
+    expect(sent.expected_updated_at).toBe(issue(keys[0]).updated_at);
+  });
+});
 it('keeps the last words with the issue they were written for', async () => {
   const goTo = async (key) => {
     props.issueKey = key;
