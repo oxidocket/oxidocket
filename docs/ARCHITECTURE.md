@@ -251,13 +251,20 @@ event listing `{id, rank}` so clients patch them in place.
 and related functions in their transaction. That call only enqueues a
 `notifications.fanout` job. The job decides who to notify: mentioned people,
 the new assignee and watchers. It never notifies the actor, and it notifies
-only people who can see the project. It pushes `notification.created` on
-`user:<id>`. Events by the same actor on one issue are merged into one unread
-entry. A page only tells people who are newly mentioned in it; an import or a
-restored version tells nobody. Beyond 20 unread mentions in pages by
-one author, one entry per project counts the others and names the newest
-pages. The deliveries of one person's activity are spread over time, so they do
-not hold up those of others (the module docs have the rules).
+only people who can see the project. Events by the same actor on one issue are
+merged into one unread entry. A page only tells people who are newly mentioned
+in it; an import or a restored version tells nobody. Beyond 20 unread mentions
+in pages by one author, one entry per project stands for the others
+(`notification_pages`).
+- A delivery does not count. `notification.created` on `user:<id>` says that
+  something is new, and the client asks for the badge, every 2 s at most.
+- The inbox and the badge find the areas (tickets, pages) of the projects that
+  someone has entries in, check access once for each, and read the entries of
+  the visible ones only. For this, the `project_id` of an entry must be right:
+  whoever moves pages calls `notifications::pages_moved`.
+- Hidden entries stay as they are, also when their reader marks all read, and
+  come back with the access.
+
 `@mentions` stay plain Markdown text. The server and UI parsers share
 the test vectors in `crates/oxidocket/tests/fixtures/mentions.json`.
 
@@ -334,7 +341,10 @@ the test vectors in `crates/oxidocket/tests/fixtures/mentions.json`.
   streams too (`api::events`: an administrator's hour, the instance setting).
 
 **Background work**: register a handler in `app::job_registry()` and enqueue it
-with `coord::jobs::enqueue(&mut *tx, "kind", payload, Some(user.id))`. Clients
+with `coord::jobs::enqueue(&mut *tx, "kind", payload, Some(user.id))`. Workers
+take turns by person and kind, and one person's jobs of a kind get at most half
+of a pod's workers. So always say who caused a job. If administrators must not
+see who it was, use `enqueue_unnamed`. Clients
 poll `GET /api/v1/jobs/{id}` for `progress` and `result`. Handlers must be
 idempotent because they are retried with backoff.
 
