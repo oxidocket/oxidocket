@@ -13,7 +13,7 @@ export function fenceTracker() {
   return (line) => {
     const m = MARKER.exec(line);
     if (fence) {
-      if (!m || m[1][0] !== fence[0] || m[1].length < fence.length || m[2].trim()) return 'code';
+      if (!m || m[1][0] !== fence[0] || m[1].length < fence.length || /[^ \t]/.test(m[2])) return 'code';
       fence = null;
       return 'close';
     }

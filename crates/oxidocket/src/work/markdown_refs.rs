@@ -224,6 +224,37 @@ mod tests {
         assert_eq!(refs("[a](<> \"OXI-1\")"), Refs::default());
     }
 
+    /// Only spaces and tabs can follow the end of a code block, and only they
+    /// make a blank line. As the page shows it.
+    #[test]
+    fn a_line_with_any_other_character_is_not_blank() {
+        let link = "[a](/p/k7m2qx9a)";
+        let found = |text: String| refs(&text).pages.len();
+        for (c, blank) in [
+            (" ", true),
+            ("\t", true),
+            ("\u{a0}", false),
+            ("\u{b}", false),
+            ("\u{c}", false),
+            ("\u{2003}", false),
+            ("\u{feff}", false),
+            (" ```", false),
+            (" a", false),
+        ] {
+            for mark in ["", "> "] {
+                let closes = format!("{mark}```\n{mark}x\n{mark}```{c}\n{mark}{link}");
+                assert_eq!(found(closes), usize::from(blank), "{mark}{c:?}");
+                // What did not close it does not open the next one.
+                let again = format!("```\nx\n```{c}\n{link}\n```\n{link}");
+                assert_eq!(found(again), 1, "{c:?}");
+            }
+            // Indented after a blank line it is code, in a paragraph it is not.
+            let after = format!("a\n{c}\n    {link}");
+            let is_text = !blank && !c.contains('`');
+            assert_eq!(found(after), usize::from(is_text), "{c:?}");
+        }
+    }
+
     #[test]
     fn a_blank_line_ends_a_link() {
         assert_eq!(refs("[a\n\nb](/p/k7m2qx9a)"), Refs::default());
