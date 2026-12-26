@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { beforeEach, describe, expect, it } from 'vitest';
-import { clearAllDrafts, clearBasedDraft, clearDraft, draftFields, hasDrafts, loadBasedDraft, loadDraft, restAfter, saveBasedDraft, saveDraft, setDraftOwner } from './drafts.js';
+import { clearAllDrafts, clearBasedDraft, clearDraft, clearSent, draftFields, hasDrafts, loadBasedDraft, loadDraft, loadSent, noteSent, restAfter, saveBasedDraft, saveDraft, setDraftOwner } from './drafts.js';
 
 function memoryStorage() {
   const m = new Map();
@@ -46,6 +46,16 @@ describe('drafts', () => {
     expect(hasDrafts()).toBe(true);
     clearAllDrafts();
     expect([draftFields('OXI-1'), hasDrafts()]).toEqual([[], false]);
+  });
+  it('remembers what was sent without an answer, which is no draft', () => {
+    noteSent('OXI-1', 'comment', { text: 'hello', since: 5 });
+    expect([loadSent('OXI-1', 'comment'), draftFields('OXI-1'), hasDrafts()]).toEqual([{ text: 'hello', since: 5 }, [], false]);
+    setDraftOwner('grace');
+    setDraftOwner('ada');
+    expect(loadSent('OXI-1', 'comment')).toBeNull();
+    noteSent('OXI-1', 'comment', { text: 'hello', since: 5 });
+    clearSent('OXI-1', 'comment');
+    expect(loadSent('OXI-1', 'comment')).toBeNull();
   });
   it('never shows one account the drafts of another', () => {
     saveDraft('OXI-1', 'comment', 'ada’s private reply');

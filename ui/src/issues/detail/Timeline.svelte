@@ -13,7 +13,8 @@
   import RichEditor from '../../editor/RichEditor.svelte';
   import { tick, untrack } from 'svelte';
   import { nav } from '../../state/nav.svelte.js';
-  import { api } from '../../lib/api.js';
+  import { ApiError, api } from '../../lib/api.js';
+  import { serverNow } from '../../lib/clock.js';
   import KeptDraft from '../../components/KeptDraft.svelte';
   import KeptTexts from './KeptTexts.svelte';
   import { takeStrayKeys } from '../../lib/strayKeys.js';
@@ -21,7 +22,7 @@
   import { askDiscard, guardUnsaved } from '../../state/leaveGuard.js';
   import { onItsWay, sendNew, takeAnswers } from '../../state/outbox.svelte.js';
   import { withNew } from '../../lib/lists.js';
-  import { STILL_UNSAVED, clearDraft, keptText, loadDraft, restAfter, saveDraft } from '../../lib/drafts.js';
+  import { STILL_UNSAVED, clearDraft, clearSent, keptText, loadDraft, loadSent, noteSent, restAfter, saveDraft } from '../../lib/drafts.js';
   import { writesPaused } from '../../state/instance.svelte.js';
   import { describeChange } from '../../lib/activityText.js';
   import { formatDateTime, relativeTime } from '../../lib/format.js';
@@ -115,20 +116,24 @@ $effect(() => {
     });
   });
 });
+  /** All of it. `get` asks for the first page, which may be prefetched with the issue. */
+  async function activityOf(issueKey, get = fetchSection) {
+    const first = issuePaths(issueKey).activity;
+    let page = await get(first);
+    const list = [...page.items];
+    while (page.next_cursor) {
+      page = await api.get(`${first}&cursor=${encodeURIComponent(page.next_cursor)}`);
+      list.push(...page.items);
+    }
+    return list;
+  }
   let loadSeq = 0;
   let loading = false;
   async function load() {
     const mine = ++loadSeq;
     loading = true;
     try {
-      // First page possibly prefetched with the issue; then any further pages.
-      const first = issuePaths(key).activity;
-      let page = await fetchSection(first);
-      const list = [...page.items];
-      while (page.next_cursor) {
-        page = await api.get(`${first}&cursor=${encodeURIComponent(page.next_cursor)}`);
-        list.push(...page.items);
-      }
+      const list = await activityOf(key);
       if (mine !== loadSeq) return;
       // Someone deleted the comment that is being edited.
       if (editing && !list.some((a) => a.id === editing)) {
@@ -196,9 +201,38 @@ $effect(() => {
     if (!text.trim()) return;
     const at = key;
     try {
-      await sendNew(outgoing(at), text, () => api.post(`${base}/comments`, { body: text }), () => saveDraft(at, 'comment', restAfter(text, loadDraft(at, 'comment') ?? '')));
+      await sendNew(outgoing(at), text, () => sendOnce(at, text), () => saveDraft(at, 'comment', restAfter(text, loadDraft(at, 'comment') ?? '')));
     } catch (e) {
-      failToast(`Your comment${on(at)} wasn't posted`, e);
+      if (loadSent(at, 'comment')) toast.error(`The server did not answer, so your comment${on(at)} may or may not be posted. If you send the same text again, we check first.`);
+      else failToast(`Your comment${on(at)} wasn't posted`, e);
+    }
+  }
+  /** Longer, and nobody knows any more (ms). */
+  const PATIENCE = 30_000;
+  /** Not when nothing answered, or only something in between: then it may have arrived. */
+  const isAnswer = (e) => e instanceof ApiError && (e.blocked || ![0, 502, 504].includes(e.status));
+  /** Post a comment, unless it turns out that it arrived the last time. */
+  async function sendOnce(at, text) {
+    const path = `/issues/${encodeURIComponent(at)}/comments`;
+    const sentBefore = loadSent(at, 'comment');
+    const before = sentBefore?.text === text ? sentBefore : null;
+    if (before) {
+      const list = await activityOf(at, (first) => api.get(first, { signal: AbortSignal.timeout(PATIENCE) }));
+      const mine = list.find((a) => a.kind === 'comment' && a.actor?.id === session.user?.id && a.body.trim() === text.trim() && Date.parse(a.at) >= before.since);
+      if (mine) {
+        clearSent(at, 'comment');
+        return { id: mine.id, created_at: mine.at, author: mine.actor, body: mine.body };
+      }
+    }
+    // The clock of the server, give or take a little.
+    noteSent(at, 'comment', before ?? { text, since: serverNow() - 5000 });
+    try {
+      const made = await api.post(path, { body: text }, { signal: AbortSignal.timeout(PATIENCE) });
+      clearSent(at, 'comment');
+      return made;
+    } catch (e) {
+      if (isAnswer(e)) clearSent(at, 'comment');
+      throw e;
     }
   }
   function posted(c, text) {

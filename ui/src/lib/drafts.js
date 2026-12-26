@@ -34,7 +34,7 @@ function stored(prefix) {
 /** Whether anything unsaved is kept in this tab, for any screen. */
 export function hasDrafts() {
   try {
-    return !!owner && stored(`${PREFIX}${owner}.`).length > 0;
+    return !!owner && stored(`${PREFIX}${owner}.`).some((k) => !k.endsWith(baseField('')));
   } catch {
     return false;
   }
@@ -111,6 +111,13 @@ export function loadDraft(issueKey, field) {
 }
 
 export const clearDraft = (issueKey, field) => saveDraft(issueKey, field, '');
+
+// A new text that was sent and has no answer (yet): `{ text, since }`, with the
+// time of the server. Nobody knows whether it arrived, also after a reload.
+export const noteSent = (issueKey, field, sent) => saveDraft(issueKey, baseField(field), JSON.stringify(sent));
+export const clearSent = (issueKey, field) => clearDraft(issueKey, baseField(field));
+/** @returns {{ text: string, since: number } | null} */
+export const loadSent = (issueKey, field) => JSON.parse(loadDraft(issueKey, baseField(field)) ?? 'null');
 
 /**
  * `sent` was saved, and more was written meanwhile: what is left to send, if
