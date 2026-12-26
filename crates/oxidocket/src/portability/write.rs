@@ -1158,9 +1158,8 @@ impl IssueColumns {
 /// Restore the instance settings through the settings save path (so other
 /// pods refresh their cache), validated by the settings rules (the dry run
 /// already reported problems as errors). API tokens over a restored maximum
-/// lifetime keep their expiry (the plan counts them). This locks the settings
-/// last, not first as others do: whoever holds them waits for nothing that an
-/// import holds: new rows, references to people, and what they are notified of.
+/// lifetime keep their expiry (the plan counts them). The settings are locked
+/// since the import began.
 async fn restore_settings(
     conn: &mut PgConnection,
     events: &Events,

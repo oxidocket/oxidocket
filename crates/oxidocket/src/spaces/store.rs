@@ -348,6 +348,11 @@ pub async fn create(w: &mut Writer<'_>, user: Uuid, new: NewSpace) -> ApiResult<
         None => users::get(&mut *w.conn, w.secret, user).await?.username,
     };
     check_name(&name)?;
+    // Whoever gives them a space at the same time locks them first, too.
+    sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(user)
+        .execute(&mut *w.conn)
+        .await?;
     let id = Uuid::now_v7();
     let visibility = new.visibility.unwrap_or(Visibility::Private);
     let inserted = sqlx::query(
@@ -370,7 +375,7 @@ pub async fn create(w: &mut Writer<'_>, user: Uuid, new: NewSpace) -> ApiResult<
             "you already have a personal space".into(),
         ));
     }
-    if !names::set(w.conn, w.secret, id, user, &name).await? {
+    if !names::set_soon(w.conn, w.secret, id, user, &name).await? {
         return Err(name_taken());
     }
     let data = json!({ "visibility": visibility });
@@ -412,6 +417,12 @@ pub async fn update(w: &mut Writer<'_>, user: Uuid, patch: SpacePatch) -> ApiRes
     if changes.is_empty() {
         return Ok(before);
     }
+    if let Some(name) = name {
+        if !names::set_soon(w.conn, w.secret, id, user, name).await? {
+            return Err(name_taken());
+        }
+        names::check_held(w.conn, user).await?;
+    }
     sqlx::query(
         "UPDATE projects SET visibility = COALESCE($2, visibility), updated_at = now() WHERE id = $1",
     )
@@ -419,13 +430,6 @@ pub async fn update(w: &mut Writer<'_>, user: Uuid, patch: SpacePatch) -> ApiRes
     .bind(patch.visibility)
     .execute(&mut *w.conn)
     .await?;
-    // After the visibility: names come after what its trigger locks.
-    if let Some(name) = name {
-        if !names::set(w.conn, w.secret, id, user, name).await? {
-            return Err(name_taken());
-        }
-        names::check_held(w.conn, user).await?;
-    }
     let fields: Vec<&str> = changes.keys().map(String::as_str).collect();
     w.announce(id, &fields).await?;
     w.tell(user, id).await?;

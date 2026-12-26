@@ -275,24 +275,78 @@ async fn tokens_are_locked_before_notifications(pool: PgPool) {
     app.db().close().await;
 }
 
-/// The name of a space comes after what a change of its visibility marks.
+/// Beside an import, which holds the names of its new accounts until it ends,
+/// and may take everyone's areas last: whoever waits for a name must not hold
+/// areas yet.
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
-async fn a_space_is_renamed_after_its_visibility_changes(pool: PgPool) {
+async fn a_space_is_named_before_notifications_are_locked(pool: PgPool) {
+    const NAME: &str = "SELECT 1 FROM space_names WHERE user_id = $1 FOR UPDATE";
     let app = TestApp::new(own_pool(pool).await);
+    let root = app.admin("root1").await;
     let ada = app.user("ada").await;
+    let bob = app.user("bob").await;
     let space = app.post("/api/v1/me/space").token(&ada).json(json!({}));
     let space: Uuid = serde_json::from_value(space.send().await.json["id"].clone()).unwrap();
     leave_out_areas(&app, &ada).await;
-    let both = json!({ "name": "lovelace", "visibility": "internal" });
-    let request = app.patch("/api/v1/me/space").token(&ada).json(both);
-    let mut tx = app.db().begin().await.unwrap();
-    assert!(lock(&mut tx, AREAS, ada.id).await);
+    let index =
+        |name| oxidocket::users::name::username_index(&app.state.config.secret_key, name).to_vec();
+    let rename = json!({ "name": "lovelace", "visibility": "internal" });
+    let rename = app.patch("/api/v1/me/space").token(&ada).json(rename);
+    let give = app
+        .post(&format!("/api/v1/admin/spaces/{space}/owner"))
+        .token(&root)
+        .json(json!({ "user_id": bob.id }));
+    for (what, request) in [("rename", rename), ("give", give)] {
+        let mut import = app.db().begin().await.unwrap();
+        if what == "rename" {
+            sqlx::query("SELECT claim_name($1, $2, NULL, NULL)")
+                .bind(index("lovelace"))
+                .bind(root.id)
+                .execute(&mut *import)
+                .await
+                .unwrap();
+        } else {
+            for change in [
+                "is_active = false",
+                "deactivated_at = now() - interval '8 days'",
+            ] {
+                let sql = format!("UPDATE users SET {change} WHERE id = $1");
+                sqlx::query(sqlx::AssertSqlSafe(sql))
+                    .bind(ada.id)
+                    .execute(app.db())
+                    .await
+                    .unwrap();
+            }
+            assert!(lock(&mut import, NAME, bob.id).await);
+        }
+        let (res, ()) = tokio::join!(request.send(), async {
+            app.someone_waits_for_a_lock().await;
+            assert!(
+                lock(&mut import, AREAS, ada.id).await,
+                "{what}: it has areas"
+            );
+            // The new account has the name, and the space keeps its own.
+            import.commit().await.unwrap();
+        });
+        res.assert_status(if what == "give" { 200 } else { 422 });
+    }
+    app.db().close().await;
+}
+
+/// Someone gets a space, and makes one at the same time: the person comes first,
+/// as one takes the name first, and the other the only space they can own.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn making_a_space_locks_the_person_first(pool: PgPool) {
+    let app = TestApp::new(own_pool(pool).await);
+    let ada = app.user("ada").await;
+    let request = app.post("/api/v1/me/space").token(&ada).json(json!({}));
+    let mut give = app.db().begin().await.unwrap();
+    assert!(lock(&mut give, PERSON, ada.id).await);
     let (res, ()) = tokio::join!(request.send(), async {
         app.someone_waits_for_a_lock().await;
-        assert!(lock(&mut tx, NAMES, space).await, "it took the name first");
-        tx.rollback().await.unwrap();
+        give.rollback().await.unwrap();
     });
-    res.assert_status(200);
+    res.assert_status(201);
     app.db().close().await;
 }
 

@@ -828,7 +828,7 @@ async fn max_token_lifetime(
     state: &AppState,
     tx: &mut sqlx::PgConnection,
 ) -> ApiResult<Option<u32>> {
-    let stored = settings::hold(tx, state.config.settings_wait).await?;
+    let stored = settings::hold(tx, settings::Lock::Share, state.config.settings_wait).await?;
     Ok(stored.settings.max_token_lifetime_days)
 }
 

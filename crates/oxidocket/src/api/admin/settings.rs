@@ -222,6 +222,9 @@ fn check_existing(
         (status = 401, body = Problem), (status = 403, body = Problem),
         (status = 409, body = VersionConflict, description = "Changed since the expected version"),
         (status = 422, body = Problem, description = "Unknown setting or invalid value (field errors)"),
+        (status = 503, body = Problem,
+         description = "The settings are being changed or restored (`overloaded`): try again",
+         headers(("Retry-After" = i64, description = "Seconds to wait"))),
     ),
     extensions(("x-oxidocket-admin" = json!(true))),
 )]
@@ -235,7 +238,7 @@ async fn update_settings(
     let existing = existing_tokens(&mut patch);
     let mut tx = state.db.begin().await?;
     // The row lock serialises edits, so the version check cannot race.
-    let before = settings::load(&mut *tx, Lock::Update).await?;
+    let before = settings::hold(&mut tx, Lock::Update, state.config.settings_wait).await?;
     if let Some(v) = expected
         && v != before.version
     {

@@ -143,23 +143,29 @@ docs/                    this file, API and admin guides
   the active administrators, in one statement by id: `guards::lock_admins`);
   that person's sessions (by id); `api_tokens` rows (by id). A new row that
   refers to a token locks it too, so insert several in the order of the token
-  ids. An import is the exception: it locks the settings last, so that nobody
-  waits for them until it ends. It otherwise holds new rows, references to people
-  and their notification settings, and whoever holds the settings waits for none
-  of these.
+  ids.
 - Lock people with `FOR NO KEY UPDATE`, never `FOR UPDATE`. `FOR UPDATE` also
   waits for everyone who only refers to a person, such as an audit entry or an
   import, which can take minutes. With `FOR NO KEY UPDATE` a reference to a
   person never waits, so it has no place in the order. `tests/lock_order.rs`
   checks both rules.
 - After people come projects: the project rows by id (`work::lock_project`),
-  then their content, then `notification_areas` (by person, project and area),
-  then `notifications` (by id), then the counters kept by triggers
-  (`page_text_usage`), then `space_names`. `pi_values` have no place in the
-  order: only whoever holds what a value belongs to writes it, and an erasure,
-  which deletes values everywhere, waits for nothing else. Every write to a
+  then their content, then `space_names`, then `notification_areas` (by person,
+  project and area), then `notifications` (by id), then the counters kept by
+  triggers (`page_text_usage`). `pi_values` have no place in the order: only
+  whoever holds what a value belongs to writes it. The exception is an erasure,
+  which deletes values everywhere: beside the deletion of something with many of
+  them it can end in a deadlock, and has to be tried again. Every write to a
   page holds its project's lock, and a move to another project holds both.
   `pages::access::begin` takes them and checks access again under them.
+- **An import** of an instance locks the settings first and holds them until it
+  ends, which can take minutes. Requests that need them give up soon
+  (`settings::hold`). It writes them last, because that can lock everyone's
+  `notification_areas`. It also holds what it wrote: new rows with their unique
+  values (usernames, which are also `space_names`, email addresses, project keys,
+  names of providers and filters), people's notification settings, and references
+  to people. Whoever holds areas must not wait for any of these: a name is taken
+  before, and the other unique values are checked before a trigger locks areas.
 - **Whatever changes who can see something locks the project first**: its
   settings, members, sharing and owner. A trigger then marks the notifications
   that come into view, which locks rows of many people (migration 1005). The
