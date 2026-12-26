@@ -10,12 +10,15 @@ import { navigate, setLeaveGuard } from './nav.svelte.js';
 const watched = new Set();
 /**
  * Have signing out ask about text on the screen: `dirty` is called when it
- * matters, and brings the draft up to date. Returns the cleanup.
+ * matters, and brings the draft up to date. The browser asks as well, before
+ * it closes or reloads the page. Returns the cleanup.
  * @param {() => boolean} dirty
  */
 export function watchUnsaved(dirty) {
+  const warn = (ev) => dirty() && ev.preventDefault();
   watched.add(dirty);
-  return () => watched.delete(dirty);
+  addEventListener('beforeunload', warn);
+  return () => (removeEventListener('beforeunload', warn), watched.delete(dirty));
 }
 /** Is anything in this tab not saved, on this screen or kept from another? */
 export const anythingUnsaved = () => [...watched].filter((dirty) => dirty()).length > 0 || hasDrafts();
@@ -31,13 +34,11 @@ export const askDiscard = (title = 'Discard your changes?') =>
  * @param {(href?: string) => boolean} [dirty] asked on the way out (to `href`, if that is known), by a screen that only knows then
  */
 export function guardUnsaved(body, dirty = () => true) {
-  const warn = (ev) => dirty() && ev.preventDefault();
-  addEventListener('beforeunload', warn);
   const stop = setLeaveGuard((href) => {
     if (!dirty(href)) return true;
     confirmAction({ title: 'Leave without saving?', body, confirmLabel: 'Leave', cancelLabel: 'Keep editing', danger: true }).then((yes) => yes && (stop(), navigate(href, { force: true })));
     return false;
   });
   const forget = watchUnsaved(() => dirty());
-  return () => (removeEventListener('beforeunload', warn), forget(), stop());
+  return () => (forget(), stop());
 }

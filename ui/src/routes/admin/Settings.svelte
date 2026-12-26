@@ -122,8 +122,6 @@
   /** @type {string|null} */ let leaving = $state(null);
   $effect(() => {
     if (!dirty) return;
-    const warn = (e) => e.preventDefault();
-    addEventListener('beforeunload', warn);
     const stop = setLeaveGuard((href) => {
       const to = href.split(/[?#]/)[0];
       if (to === '/admin/settings' || to === '/login') return true;
@@ -131,7 +129,7 @@
       return false;
     });
     const forget = watchUnsaved(() => true);
-    return () => (removeEventListener('beforeunload', warn), forget(), stop());
+    return () => (forget(), stop());
   });
   function leaveAnyway() {
     const href = leaving;
