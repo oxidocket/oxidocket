@@ -11,6 +11,19 @@ import { seenIn, seenInHtml } from './readingView.js';
 import { mountRich } from './rich.js';
 import { fakeLayout } from './testing.js';
 
+// Known failures, about 1 in 8,000 edits, where no text is lost:
+//   - A table right after a line of text in a list in a list, as in
+//     `- 1. x` and `  | a | b |`: the editor shows its rows as lines of text,
+//     the reading view as a table. The saved text stays as it was written.
+//   - `&amp;` typed at the end of an address, or in one: it is saved as typed,
+//     and the reading view shows `&`. The editor shows addresses as they are
+//     written, so it cannot tell it from one that was there.
+//   - A heading that starts with a line break is saved without it.
+//   - Two links to the same address side by side become one.
+//   - `+@example.com` is a mail address to the reading view only.
+//   - Bullets for a selection that ends in a quote take in the whole quote,
+//     with what else is in it.
+
 // EDITS=20000 EDITS_FROM=100000 EDITS_OUT=/tmp/failed.json looks further.
 const COUNT = Number(process.env.EDITS ?? 300);
 const FROM = Number(process.env.EDITS_FROM ?? 0);

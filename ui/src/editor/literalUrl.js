@@ -9,6 +9,9 @@ const PREFIXES = ['http://', 'https://', 'www.'];
 const TRAIL = new Set([...'!"\'),.:;?_~*'].map((c) => c.charCodeAt(0)));
 const RIGHT_BRACKET = 93;
 
+/** What a host can start with, as in the reading view. */
+const startsHost = (code) => code !== null && code > 0 && /[a-z\d-]/i.test(String.fromCodePoint(code));
+const isAsciiLetter = (code) => code !== null && code > 0 && /[a-z]/i.test(String.fromCodePoint(code));
 const isWord = (code) => code !== null && code > 0 && /[\p{L}\p{N}]/u.test(String.fromCodePoint(code));
 /** Line ends and tabs are negative codes, some spaces are beyond ASCII; `]` may end the text of a link. */
 const isEnd = (code) => code === null || code <= 32 || code === 60 /* < */ || code === RIGHT_BRACKET || (code > 127 && /\s/.test(String.fromCodePoint(code)));
@@ -41,7 +44,7 @@ function tokenize(effects, ok, nok) {
     return PREFIXES.includes(head) ? first : prefix;
   }
   function first(code) {
-    return isEnd(code) ? nok(code) : body(code);
+    return startsHost(code) ? body(code) : nok(code);
   }
   function body(code) {
     if (isEnd(code)) return end(code);
@@ -61,10 +64,12 @@ function tokenize(effects, ok, nok) {
   }
 }
 
-const construct = { name: 'literalUrl', tokenize, previous: (code) => !isWord(code) };
+// The reading view links `éhttps://…`, but not `ahttps://…`.
+const http = { name: 'literalUrl', tokenize, previous: (code) => !isAsciiLetter(code) };
+const www = { name: 'literalUrl', tokenize, previous: (code) => !isWord(code) };
 
 /** The micromark extension, and what makes text of its token in mdast. */
-export const literalUrl = { text: Object.fromEntries([...'hHwW'].map((c) => [c.charCodeAt(0), construct])) };
+export const literalUrl = { text: { 72: http, 104: http, 87: www, 119: www } };
 export const literalUrlFromMarkdown = {
   enter: {
     literalUrl(token) {
