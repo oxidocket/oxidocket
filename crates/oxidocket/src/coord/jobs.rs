@@ -11,19 +11,21 @@
 //!   served the longest ago, so a thousand jobs of one person hold up those of
 //!   others by one job each time. And one person's jobs of a kind take at most
 //!   half of a pod's workers, however long each of them is.
+//! * Working out whose turn it is takes longer the more people wait (a few µs
+//!   each), so with many a pod serves everyone on its list once before it asks again.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     future::Future,
     pin::Pin,
     sync::{Arc, Mutex, PoisonError},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::Value;
-use sqlx::{PgExecutor, PgPool};
+use sqlx::{PgConnection, PgExecutor, PgPool};
 use tokio::{
     sync::{Notify, OwnedSemaphorePermit, Semaphore},
     task::JoinHandle,
@@ -110,7 +112,50 @@ type Turn = (Uuid, String);
 struct Running {
     count: Mutex<HashMap<Turn, usize>>,
     /// Held while a worker claims, so that two do not take the last place.
-    claiming: tokio::sync::Mutex<()>,
+    turns: tokio::sync::Mutex<Turns>,
+}
+
+/// Whose turn is next.
+#[derive(Default)]
+struct Turns {
+    next: VecDeque<Turn>,
+    /// How long that is good enough.
+    until: Option<Instant>,
+}
+
+impl Turns {
+    /// How much longer than it took to make, a list is used.
+    const WORTH: u32 = 10;
+
+    /// Claim the first job that is due of whoever is next, unless there is no
+    /// room for the kind (`full`), or they have their share (`busy`).
+    async fn claim(
+        &mut self,
+        conn: &mut PgConnection,
+        worker: &str,
+        full: &[&str],
+        busy: &[Turn],
+    ) -> sqlx::Result<Option<Claimed>> {
+        loop {
+            let started = Instant::now();
+            let new = self.next.is_empty() || self.until.is_none_or(|until| until < started);
+            if new {
+                self.next = waiting(conn).await?.into();
+                self.until = Some(Instant::now() + started.elapsed() * Self::WORTH);
+            }
+            while let Some(turn) = self.next.pop_front() {
+                if full.contains(&turn.1.as_str()) || busy.contains(&turn) {
+                    continue;
+                }
+                if let Some(job) = claim(conn, worker, &turn).await? {
+                    return Ok(Some(job));
+                }
+            }
+            if new {
+                return Ok(None);
+            }
+        }
+    }
 }
 
 impl Running {
@@ -124,13 +169,13 @@ impl Running {
     }
 
     /// Those with `max` jobs or more. The server's own jobs have no limit.
-    fn at_limit(&self, max: usize) -> (Vec<Uuid>, Vec<String>) {
+    fn at_limit(&self, max: usize) -> Vec<Turn> {
         let count = self.count.lock().unwrap_or_else(PoisonError::into_inner);
         count
             .iter()
             .filter(|((by, _), n)| !by.is_nil() && **n >= max)
             .map(|(turn, _)| turn.clone())
-            .unzip()
+            .collect()
     }
 }
 
@@ -378,18 +423,15 @@ struct Claimed {
     caused_by: Uuid,
 }
 
-/// Of each person and kind the first jobs that are due (more than one, as
-/// other pods claim at the same time), those served the longest ago first.
-/// Jumps over what waits behind them, so a long queue costs nothing. Then it
-/// tries one after the other until it gets one (a join could lock, or read,
-/// all of them).
-async fn claim(
-    db: impl PgExecutor<'_>,
-    worker: &str,
-    skip: &[&str],
-    (busy, busy_kinds): (Vec<Uuid>, Vec<String>),
-) -> sqlx::Result<Option<Claimed>> {
-    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+/// How many of a pod's `workers` one person's jobs of a kind get.
+fn share(workers: usize) -> usize {
+    (workers / 2).max(1)
+}
+
+/// Everyone who has a job that is due, and its kind, those served the longest
+/// ago first. Jumps from one to the next, so a long queue of one costs nothing.
+async fn waiting(conn: &mut PgConnection) -> sqlx::Result<Vec<Turn>> {
+    sqlx::query_as(
         "WITH RECURSIVE turn AS (
              (SELECT caused_by, kind FROM jobs WHERE status = 'queued' ORDER BY caused_by, kind LIMIT 1)
              UNION ALL
@@ -397,33 +439,40 @@ async fn claim(
                  SELECT caused_by, kind FROM jobs
                   WHERE status = 'queued' AND (caused_by, kind) > (t.caused_by, t.kind)
                   ORDER BY caused_by, kind LIMIT 1) n
-         ), next AS MATERIALIZED (
-             SELECT j.id, j.run_at,
-                    (SELECT max(s.claimed_at) FROM jobs s
-                      WHERE s.caused_by = t.caused_by AND s.kind = t.kind AND s.claimed_at IS NOT NULL) AS served
-               FROM turn t CROSS JOIN LATERAL (
-                    SELECT id, run_at FROM jobs
-                     WHERE status = 'queued' AND caused_by = t.caused_by AND kind = t.kind AND run_at <= now()
-                     ORDER BY caused_by, kind, run_at LIMIT 8) j
-              WHERE t.kind <> ALL($3)
-                AND NOT EXISTS (SELECT 1 FROM unnest($4::uuid[], $5::text[]) AS b(caused_by, kind)
-                                 WHERE (b.caused_by, b.kind) = (t.caused_by, t.kind))
          )
-         UPDATE jobs SET status = 'running', attempts = attempts + 1, locked_by = $1,
+         SELECT t.caused_by, t.kind
+           FROM turn t CROSS JOIN LATERAL (
+                SELECT run_at FROM jobs
+                 WHERE status = 'queued' AND caused_by = t.caused_by AND kind = t.kind AND run_at <= now()
+                 ORDER BY caused_by, kind, run_at LIMIT 1) j
+          ORDER BY (SELECT max(s.claimed_at) FROM jobs s
+                     WHERE s.caused_by = t.caused_by AND s.kind = t.kind AND s.claimed_at IS NOT NULL) NULLS FIRST,
+                   j.run_at",
+    )
+    .fetch_all(conn)
+    .await
+}
+
+/// The first job of this person and kind that is due, and that no other pod is
+/// claiming.
+async fn claim(
+    conn: &mut PgConnection,
+    worker: &str,
+    (caused_by, kind): &Turn,
+) -> sqlx::Result<Option<Claimed>> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "UPDATE jobs SET status = 'running', attempts = attempts + 1, locked_by = $1,
                 locked_until = now() + make_interval(secs => $2), claimed_at = clock_timestamp()
-          WHERE id = (SELECT j.id
-                        FROM (SELECT id FROM next ORDER BY served NULLS FIRST, run_at) n CROSS JOIN LATERAL (
-                             SELECT id FROM jobs WHERE id = n.id AND status = 'queued'
-                                FOR UPDATE SKIP LOCKED) j
-                       LIMIT 1)
+          WHERE id = (SELECT id FROM jobs
+                       WHERE status = 'queued' AND caused_by = $3 AND kind = $4 AND run_at <= now()
+                       ORDER BY caused_by, kind, run_at LIMIT 1 FOR UPDATE SKIP LOCKED)
       RETURNING {JOB_COLUMNS}, caused_by"
     )))
     .bind(worker)
     .bind(LEASE.as_secs_f64())
-    .bind(skip)
-    .bind(busy)
-    .bind(busy_kinds)
-    .fetch_optional(db)
+    .bind(caused_by)
+    .bind(kind)
+    .fetch_optional(conn)
     .await
 }
 
@@ -507,10 +556,12 @@ pub async fn run_once(state: &AppState, worker: &str) -> sqlx::Result<bool> {
     let (job, _permit, _place) = {
         // One at a time: a worker that only tries for a permit or a place must
         // not make another one believe that it is taken.
-        let _claiming = running.claiming.lock().await;
+        let mut turns = running.turns.lock().await;
         let (mut permits, full) = state.jobs.reserve();
-        let busy = running.at_limit((state.config.workers / 2).max(1));
-        let Some(Claimed { job, caused_by }) = claim(&state.db, worker, &full, busy).await? else {
+        let busy = running.at_limit(share(state.config.workers));
+        let mut conn = state.db.acquire().await?;
+        let claimed = turns.claim(&mut conn, worker, &full, &busy).await?;
+        let Some(Claimed { job, caused_by }) = claimed else {
             return Ok(false);
         };
         // Keep only the permit of the claimed job's lane (held until it ends).
@@ -645,9 +696,10 @@ mod tests {
             .await
             .expect("queued");
         };
-        let next = async |full: &[&str], busy| {
+        let next = async |full: &[&str], busy: &[Turn]| {
             let mut tx = db.begin().await.expect("tx");
-            let claimed = claim(&mut *tx, "w", full, busy).await.expect("claim");
+            let claimed = Turns::default().claim(&mut tx, "w", full, busy).await;
+            let claimed = claimed.expect("claim");
             let read: i64 = sqlx::query_scalar(
                 "SELECT sum(pg_stat_get_xact_tuples_returned(oid))::bigint FROM pg_class
                   WHERE oid = 'jobs'::regclass
@@ -659,12 +711,11 @@ mod tests {
             tx.commit().await.expect("commit");
             (claimed.map(|c| (c.caused_by, c.job.kind)), read)
         };
-        let any = || (Vec::new(), Vec::new());
         queue(many, "news", 20).await;
         queue(many, "export", 1).await;
-        let (_, few) = next(&[], any()).await;
+        let (_, few) = next(&[], &[]).await;
         queue(many, "news", 5_000).await;
-        let (_, much) = next(&[], any()).await;
+        let (_, much) = next(&[], &[]).await;
         assert!(
             few > 0 && much < 100,
             "{much} rows, {few} with a short queue"
@@ -674,15 +725,67 @@ mod tests {
             .await
             .expect("queued");
         let news = |by| Some((by, "news".to_owned()));
-        assert_eq!(next(&[], any()).await.0, news(one));
-        assert_eq!(next(&[], any()).await.0, news(many));
+        assert_eq!(next(&[], &[]).await.0, news(one));
+        assert_eq!(next(&[], &[]).await.0, news(many));
         // Not beyond their share, and not what has no room now.
         queue(one, "news", 1).await;
-        let busy = || (vec![many], vec!["news".to_owned()]);
-        assert_eq!(next(&["news"], any()).await.0, None);
-        assert_eq!(next(&[], busy()).await.0, news(one));
-        assert_eq!(next(&[], busy()).await.0, None);
-        assert_eq!(next(&[], any()).await.0, news(many));
+        let busy = [(many, "news".to_owned())];
+        assert_eq!(next(&["news"], &[]).await.0, None);
+        assert_eq!(next(&[], &busy).await.0, news(one));
+        assert_eq!(next(&[], &busy).await.0, None);
+        assert_eq!(next(&[], &[]).await.0, news(many));
+    }
+
+    /// With many people a list of them is used for a while. Everyone on it is
+    /// served once, and what is not due is not.
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn a_list_of_turns_serves_everyone_once(db: PgPool) {
+        let [first, second, late] = [1, 2, 3].map(Uuid::from_u128);
+        let kind = || "news".to_owned();
+        let queue = async |by: Uuid, wait: i32| {
+            sqlx::query(
+                "INSERT INTO jobs (id, kind, caused_by, run_at)
+                 VALUES (gen_random_uuid(), 'news', $1, now() + make_interval(secs => $2))",
+            )
+            .bind(by)
+            .bind(wait)
+            .execute(&db)
+            .await
+            .expect("queued");
+        };
+        for wait in [-30, -20, 60] {
+            queue(first, wait).await;
+        }
+        queue(second, -10).await;
+        let mut conn = db.acquire().await.expect("conn");
+        let mut turns = Turns {
+            next: waiting(&mut conn).await.expect("turns").into(),
+            until: Some(Instant::now() + LEASE),
+        };
+        queue(late, -40).await;
+        let mut served = Vec::new();
+        while let Some(c) = turns.claim(&mut conn, "w", &[], &[]).await.expect("claim") {
+            served.push(c.caused_by);
+        }
+        // `late` was not on the first list, and is the first of the next one.
+        assert_eq!(served, [first, second, late, first]);
+        queue(second, 60).await;
+        assert_eq!(waiting(&mut conn).await.expect("turns"), Vec::new());
+        queue(second, -1).await;
+        assert_eq!(waiting(&mut conn).await.expect("turns"), [(second, kind())]);
+    }
+
+    #[test]
+    fn the_server_has_no_limit_and_everyone_a_place() {
+        let running = Running::default();
+        let turn = |by| (Uuid::from_u128(by), "news".to_owned());
+        for by in [0, 0, 1] {
+            running.change(&turn(by), |n| *n += 1);
+        }
+        assert_eq!(running.at_limit(1), [turn(1)]);
+        assert_eq!(running.at_limit(2), []);
+        running.change(&turn(1), |n| *n -= 1);
+        assert_eq!(running.at_limit(1), []);
     }
 
     #[test]
@@ -710,6 +813,11 @@ mod tests {
             others_waiting(2, "export/import"),
             "2 other export/import jobs"
         );
+    }
+
+    #[test]
+    fn one_person_gets_half_of_the_workers_but_always_one() {
+        assert_eq!([1, 2, 3, 8].map(share), [1, 1, 1, 4]);
     }
 
     #[test]

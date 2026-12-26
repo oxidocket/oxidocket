@@ -54,7 +54,9 @@ pub fn relink_pages<S: BuildHasher>(text: &str, renamed: &HashMap<String, String
     }
     rewrite_pieces(text, |piece, out| match piece {
         Piece::Target(target) => page_target(target, renamed, out),
-        Piece::Prose(text) | Piece::Code(text) | Piece::Link(text) => out.push_str(text),
+        Piece::Prose(text) | Piece::Label(text) | Piece::Code(text) | Piece::Link(text) => {
+            out.push_str(text);
+        }
     })
 }
 
@@ -362,7 +364,7 @@ fn fence_open(body: &str) -> Option<(char, usize)> {
 /// Apply `f` to the prose of a Markdown text (see the module docs).
 fn outside_code(text: &str, f: impl Fn(&str, &mut String)) -> String {
     rewrite_pieces(text, |piece, out| match piece {
-        Piece::Prose(text) => f(text, out),
+        Piece::Prose(text) | Piece::Label(text) => f(text, out),
         Piece::Code(text) | Piece::Link(text) | Piece::Target(text) => out.push_str(text),
     })
 }
@@ -684,6 +686,9 @@ pub(crate) enum Piece<'a> {
     Link(&'a str),
     /// Where a link goes: `(…)` after its text, or what follows `[label]:`.
     Target(&'a str),
+    /// Words that are not part of the text: what an image shows if it cannot be
+    /// loaded, and the `[label]:` of a link definition.
+    Label(&'a str),
 }
 
 /// Split the text of a block into its code spans, link targets, autolinks and
@@ -696,8 +701,14 @@ pub(crate) fn inline<'a>(prose: Prose<'a>, mut each: impl FnMut(Piece<'a>)) {
     let bytes = text.as_bytes();
     let ahead = Ahead::new(text);
     let (mut start, mut i) = (0, 0);
-    // The `[` before here without their `]`, and the place after a `]` that had one.
-    let (mut open, mut closed) = (0usize, None);
+    // The pieces, and by how much the number of images that they are in changes
+    // at each of them.
+    let (mut pieces, mut images) = (Vec::new(), HashMap::<usize, isize>::new());
+    // The `[` before here without their `]` (of an image: its first piece), and
+    // the place after a `]` that had one, with that.
+    let (mut open, mut closed) = (Vec::new(), None);
+    // The place after a `!` that is not escaped.
+    let mut bang = None;
     // Definitions come before the text of a paragraph.
     let mut definitions = true;
     while i < bytes.len() {
@@ -713,7 +724,7 @@ pub(crate) fn inline<'a>(prose: Prose<'a>, mut each: impl FnMut(Piece<'a>)) {
                     .code_span(i)
                     .map(|to| (i, to, Piece::Code as Kind<'a>)),
                 b'<' => autolink(&text[i..]).map(|n| (i, i + n, Piece::Link as Kind<'a>)),
-                b'(' if closed == Some(i) => ahead
+                b'(' if closed.is_some_and(|(at, _)| at == i) => ahead
                     .destination(i)
                     .map(|to| (i, to, Piece::Target as Kind<'a>)),
                 b'h' | b'H' | b'w' | b'W'
@@ -725,8 +736,17 @@ pub(crate) fn inline<'a>(prose: Prose<'a>, mut each: impl FnMut(Piece<'a>)) {
             });
         match special {
             Some((from, to, kind)) => {
-                each(Piece::Prose(&text[start..from]));
-                each(kind(&text[from..to]));
+                let before = &text[start..from];
+                pieces.push(if definition.is_some() {
+                    Piece::Label(before)
+                } else {
+                    Piece::Prose(before)
+                });
+                if let (b'(', Some((_, Some(image)))) = (bytes[i], closed) {
+                    *images.entry(image).or_default() += 1;
+                    *images.entry(pieces.len()).or_default() -= 1;
+                }
+                pieces.push(kind(&text[from..to]));
                 start = to;
                 i = to;
             }
@@ -736,18 +756,33 @@ pub(crate) fn inline<'a>(prose: Prose<'a>, mut each: impl FnMut(Piece<'a>)) {
                 i += 2;
             }
             None if bytes[i] == b'[' => {
-                open += 1;
+                let image = bang == Some(i);
+                if image {
+                    pieces.push(Piece::Prose(&text[start..i]));
+                    start = i;
+                }
+                open.push(image.then_some(pieces.len()));
                 i += 1;
             }
             None if bytes[i] == b']' => {
                 i += 1;
-                closed = (open > 0).then_some(i);
-                open = open.saturating_sub(1);
+                closed = open.pop().map(|image| (i, image));
             }
-            None => i += text[i..].chars().next().map_or(1, char::len_utf8),
+            None => {
+                bang = (bytes[i] == b'!').then_some(i + 1);
+                i += text[i..].chars().next().map_or(1, char::len_utf8);
+            }
         }
     }
-    each(Piece::Prose(&text[start..]));
+    pieces.push(Piece::Prose(&text[start..]));
+    let mut inside = 0;
+    for (n, piece) in pieces.into_iter().enumerate() {
+        inside += images.get(&n).copied().unwrap_or(0);
+        each(match piece {
+            Piece::Prose(text) if inside > 0 => Piece::Label(text),
+            piece => piece,
+        });
+    }
 }
 
 /// The length of the run of backticks at `i`.

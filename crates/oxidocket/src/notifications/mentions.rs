@@ -2,7 +2,9 @@
 
 //! `@username` mentions in Markdown. Mentions stay plain text in the stored
 //! Markdown (portable); this finds them. Code, link targets and URLs are
-//! skipped, as are e-mail addresses (`a@b.c`) and escaped `\@`.
+//! skipped, as are e-mail addresses (`a@b.c`) and escaped `\@`. So is what no
+//! reader of the text sees as part of it: the description of an image, and the
+//! label of a link definition.
 
 use std::collections::BTreeSet;
 
@@ -72,6 +74,22 @@ mod tests {
         );
         assert_eq!(names("@carol: thanks @dave."), ["carol", "dave"]);
         assert_eq!(names("(@erin) [@frank](x)"), ["erin", "frank"]);
+    }
+
+    #[test]
+    fn ignores_what_is_not_part_of_the_text() {
+        let nobody = Vec::<String>::new();
+        assert_eq!(names("![by @ana](/a.png)"), nobody);
+        assert_eq!(names("![by `x` @ana [@bob](/b)](/a.png)"), nobody);
+        assert_eq!(names("![a ![@ana](/b) @bob](/a.png)"), nobody);
+        assert_eq!(names("[![@ana](/a.png) @bob](/b)"), ["bob"]);
+        assert_eq!(names("![x](/a.png) @ana ![@bob](/b.png)"), ["ana"]);
+        assert_eq!(names("[@ana]: /a\n[see @bob]: /b\n@carol"), ["carol"]);
+        // These are shown as text.
+        assert_eq!(names("![@ana]"), ["ana"]);
+        assert_eq!(names("![@ana] (/a.png)"), ["ana"]);
+        assert_eq!(names("\\![@ana](/a.png)"), ["ana"]);
+        assert_eq!(names("[@ana][r]\n\n[r]: /a"), ["ana"]);
     }
 
     #[test]

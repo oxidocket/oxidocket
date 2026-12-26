@@ -58,7 +58,7 @@ impl Refs {
 
     fn add_prose(&mut self, prose: Prose<'_>) {
         inline(prose, |piece| match piece {
-            Piece::Prose(text) => self.issues.extend(
+            Piece::Prose(text) | Piece::Label(text) => self.issues.extend(
                 issue_key_words(text)
                     .filter(|(_, key)| !key.contains(|c: char| c.is_ascii_lowercase()))
                     .filter_map(|(_, key)| parse_issue_key(key))

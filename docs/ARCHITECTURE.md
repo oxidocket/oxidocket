@@ -344,12 +344,23 @@ in pages by one author, one entry per project stands for the others
 (`notification_pages`).
 - A delivery does not count. `notification.created` on `user:<id>` says that
   something is new, and the client asks for the badge, every 2 s at most.
-- The inbox and the badge find the areas (tickets, pages) of the projects that
-  someone has entries in, check access once for each, and read the entries of
-  the visible ones only. For this, the `project_id` of an entry must be right:
-  whoever moves pages calls `notifications::pages_moved`.
+- The inbox and the badge go through the areas (tickets, pages) of the projects
+  that someone has entries in, those with the newest entries first, and only as
+  far as they need. `notification_area_open` (SQL) decides who can open an area,
+  every time and nowhere else. For this, the `project_id` of an entry follows its
+  page.
+- `notification_areas` remembers in which areas a look found nothing to show, so
+  that hidden projects cost their former reader nothing. **Whatever can let someone
+  see more must mark these areas again, in the same transaction**, and hold the row
+  of the person, the project or the settings until the end. Triggers do it
+  for new entries, for pages that are moved or restored, and for all tables that
+  the role functions read (migration 1005): if a role function comes to depend on something else, add it there and
+  to the test `whatever_shows_entries_again_is_noticed_at_once`.
+  Only what the person cannot see is left out, never what only their token cannot reach.
 - Hidden entries stay as they are, also when their reader marks all read, and
   come back with the access.
+- Everything has a time limit (reading 2 s, "mark all read" 3 s). What was found
+  out until then is kept, so whoever tries again gets further.
 
 `@mentions` stay plain Markdown text. The server and UI parsers share
 the test vectors in `crates/oxidocket/tests/fixtures/mentions.json`.
@@ -435,7 +446,10 @@ the test vectors in `crates/oxidocket/tests/fixtures/mentions.json`.
 with `coord::jobs::enqueue(&mut *tx, "kind", payload, Some(user.id))`. Workers
 take turns by person and kind, and one person's jobs of a kind get at most half
 of a pod's workers. So always say who caused a job. If administrators must not
-see who it was, use `enqueue_unnamed`. Clients
+see who it was, use `enqueue_unnamed`. Finding out
+whose turn it is takes a few microseconds for each person who waits. With thousands, a
+pod uses the list for ten times as long as it took, so someone new can wait that
+much longer. Clients
 poll `GET /api/v1/jobs/{id}` for `progress` and `result`. Handlers must be
 idempotent because they are retried with backoff.
 

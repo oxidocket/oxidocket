@@ -1105,18 +1105,136 @@ async fn mentions_go_with_pages_that_move(pool: PgPool) {
     assert_eq!(got[1]["page"]["id"], single[0]);
 }
 
-/// How many rows and index entries of `notifications` `work` reads.
+/// A move takes its locks in the order of everything else that writes entries:
+/// first the areas, also those of the old project, and then the entries by id.
+/// While it waits for one, it holds none that comes later, so nothing that
+/// holds the first and wants the others can block it for good.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_move_takes_its_locks_in_order(pool: PgPool) {
+    use axum::http::Method;
+    let app = TestApp::new(pool);
+    let t = team(&app, "OLD").await;
+    work_support::create_project(&app, &t.admin, "NEW").await;
+    let page = write_page(&app, &t.member, "OLD", "x").await["id"].clone();
+    // By id in the opposite order of the persons, in which an index has them.
+    sqlx::query(
+        "INSERT INTO notifications (id, user_id, page_id, project_id, reasons)
+         SELECT lpad((100 - row_number() OVER (ORDER BY u.id))::text, 32, '0')::uuid, u.id, p.id, p.project_id, ARRAY['mentioned']
+           FROM users u, pages p ORDER BY u.id",
+    )
+    .execute(app.db())
+    .await
+    .expect("entries");
+    let rest = "SELECT id FROM notifications ORDER BY id OFFSET 1 FOR UPDATE NOWAIT";
+    for (first, then) in [
+        (
+            "SELECT id FROM notifications ORDER BY id LIMIT 1 FOR UPDATE",
+            rest,
+        ),
+        (
+            "SELECT user_id FROM notification_areas WHERE project_id = (SELECT project_id FROM pages) LIMIT 1 FOR UPDATE",
+            rest,
+        ),
+    ] {
+        let home: uuid::Uuid = sqlx::query_scalar("SELECT project_id FROM pages")
+            .fetch_one(app.db())
+            .await
+            .expect("home");
+        let to = if home.to_string() == t.id() {
+            "NEW"
+        } else {
+            "OLD"
+        };
+        let mut other = app.db().begin().await.expect("tx");
+        sqlx::query(first)
+            .execute(&mut *other)
+            .await
+            .expect("first");
+        let path = format!("{}/move", page_path(&page));
+        let moving = call(
+            &app,
+            &t.admin,
+            Method::POST,
+            &path,
+            json!({ "project": to, "parent_id": null }),
+        );
+        let checking = async {
+            let waits = "SELECT count(*) FROM pg_stat_activity
+                          WHERE datname = current_database() AND wait_event_type = 'Lock'";
+            let mut waited = false;
+            for _ in 0..500 {
+                let n: i64 = sqlx::query_scalar(waits)
+                    .fetch_one(app.db())
+                    .await
+                    .expect("n");
+                if n > 0 {
+                    waited = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert!(waited, "nothing waits for {first}");
+            let free = sqlx::query(then).fetch_all(&mut *other).await;
+            assert!(free.expect(first).len() > 2);
+            other.commit().await.expect("commit");
+        };
+        tokio::join!(moving, checking);
+    }
+}
+
+/// Also those that are read already, on their own or of many.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn read_mentions_go_with_their_pages_too(pool: PgPool) {
+    use axum::http::Method;
+    use oxidocket::notifications::MAX_UNREAD;
+    let app = TestApp::new(pool);
+    let t = team(&app, "OLD").await;
+    work_support::create_project(&app, &t.admin, "NEW").await;
+    add_member(&app, "NEW", &t.admin, &t.member, "member").await;
+    add_member(&app, "NEW", &t.admin, &t.viewer, "viewer").await;
+    let mut pages = Vec::new();
+    for _ in 0..=MAX_UNREAD {
+        let page = write_page(&app, &t.member, "OLD", "@old_viewer").await;
+        pages.push(page["id"].clone());
+        drain(&app).await;
+    }
+    let all = json!({ "all": true });
+    call(&app, &t.viewer, Method::POST, "/notifications/read", all).await;
+    let (single, of_many) = (&pages[0], pages.last().expect("pages"));
+    for page in [single, of_many] {
+        let to = json!({ "project": "NEW", "parent_id": null });
+        let path = format!("{}/move", page_path(page));
+        call(&app, &t.admin, Method::POST, &path, to).await;
+    }
+    leave(&app, "OLD", &t.admin, &t.viewer).await;
+    let got = inbox(&app, &t.viewer).await;
+    let ids: Vec<&Value> = got.iter().map(|n| &n["page"]["id"]).collect();
+    assert_eq!(ids, [of_many, single]);
+    assert!(got.iter().all(|n| !n["read_at"].is_null()));
+    assert_eq!(unread(&app, &t.viewer).await, 0);
+}
+
+/// How many rows and index entries of the notifications `work` reads.
 async fn rows_read(app: &TestApp, work: impl AsyncFnOnce(&mut sqlx::PgConnection)) -> i64 {
     let mut tx = app.db().begin().await.expect("tx");
+    // The tables here are so small that reading all of them would be cheaper.
+    let no_scan = sqlx::query("SET LOCAL enable_seqscan = off");
+    no_scan.execute(&mut *tx).await.expect("set");
+    // Also counts what the connection did before and has not reported yet.
+    let so_far = async |conn: &mut sqlx::PgConnection| -> i64 {
+        sqlx::query_scalar(
+            "SELECT sum(pg_stat_get_xact_tuples_returned(oid))::bigint FROM pg_class
+              WHERE relname IN ('notifications', 'notification_areas')
+                 OR oid IN (SELECT indexrelid FROM pg_index
+                             WHERE indrelid IN ('notifications'::regclass, 'notification_areas'::regclass))",
+        )
+        .fetch_one(conn)
+        .await
+        .expect("rows read")
+    };
+    let before = so_far(&mut tx).await;
     work(&mut tx).await;
-    sqlx::query_scalar(
-        "SELECT sum(pg_stat_get_xact_tuples_returned(oid))::bigint FROM pg_class
-          WHERE oid = 'notifications'::regclass
-             OR oid IN (SELECT indexrelid FROM pg_index WHERE indrelid = 'notifications'::regclass)",
-    )
-    .fetch_one(&mut *tx)
-    .await
-    .expect("rows read")
+    so_far(&mut tx).await - before
 }
 
 /// Whatever is hidden from someone displaces nothing that they can see, and
@@ -1202,6 +1320,678 @@ async fn hidden_entries_cost_nothing_and_hide_nothing(pool: PgPool) {
     let on = json!({ "tickets_enabled": true });
     call(&app, &t.member, Method::PATCH, "/projects/OFF", on).await;
     assert_eq!(unread(&app, &t.viewer).await, notifications::MAX_COUNTED);
+}
+
+/// An entry for `who` in each of `n` new projects with this visibility, the
+/// first one the oldest.
+async fn seed_projects(app: &TestApp, who: &TestUser, key: &str, visibility: &str, n: i32) {
+    let mut tx = app.db().begin().await.expect("tx");
+    sqlx::query(
+        "INSERT INTO projects (id, key, name, visibility)
+         SELECT gen_random_uuid(), $1 || n, 'x', $2 FROM generate_series(1, $3) n",
+    )
+    .bind(key)
+    .bind(visibility)
+    .bind(n)
+    .execute(&mut *tx)
+    .await
+    .expect("projects");
+    sqlx::query(
+        "INSERT INTO notifications (id, user_id, issue_id, project_id, reasons, updated_at)
+         SELECT gen_random_uuid(), $1, (SELECT id FROM issues LIMIT 1), id, ARRAY['mentioned'],
+                now() + substr(key, length($2) + 1)::int * interval '1 second'
+           FROM projects WHERE key LIKE $2 || '%'",
+    )
+    .bind(who.id)
+    .bind(key)
+    .execute(&mut *tx)
+    .await
+    .expect("entries");
+    tx.commit().await.expect("commit");
+}
+
+/// Neither do hidden projects: each is found out once. And of those that
+/// someone can see, only as many are looked at as it takes.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn the_number_of_projects_does_not_matter(pool: PgPool) {
+    use oxidocket::notifications;
+    let app = TestApp::new(pool);
+    let t = team(&app, "MEN").await;
+    create_issue(&app, &t.admin, "MEN", json!({ "summary": "t" })).await;
+    let me = t.viewer.id;
+    seed_projects(&app, &t.viewer, "SEE", "internal", 3).await;
+    seed_projects(&app, &t.viewer, "HID", "private", 1_500).await;
+    assert_eq!(unread(&app, &t.viewer).await, 3);
+    let badge = async |expected: i64| {
+        // Often enough for a connection to keep a plan that fits any person.
+        for _ in 0..6 {
+            assert_eq!(unread(&app, &t.viewer).await, expected);
+        }
+        // Without what an index still has of rows that are gone.
+        let vacuum = sqlx::query("VACUUM notification_areas");
+        vacuum.execute(app.db()).await.expect("vacuum");
+        rows_read(&app, async |conn| {
+            let count = notifications::unread_count(conn, me).await;
+            assert_eq!(count.expect("badge"), expected);
+        })
+        .await
+    };
+    let rows = badge(3).await;
+    assert!(rows < 60, "{rows} rows with many hidden projects");
+
+    // Shown first and hidden later costs their reader nothing, not even once.
+    seed_projects(&app, &t.viewer, "WAS", "internal", 1_500).await;
+    sqlx::query("UPDATE projects SET visibility = 'private' WHERE key LIKE 'WAS%'")
+        .execute(app.db())
+        .await
+        .expect("hidden");
+    let marked: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM notification_areas WHERE shown OR unread")
+            .fetch_one(app.db())
+            .await
+            .expect("marked");
+    assert_eq!(marked, 3);
+    let rows = badge(3).await;
+    assert!(rows < 60, "{rows} rows after many were hidden");
+
+    seed_projects(&app, &t.viewer, "ALL", "internal", 1_500).await;
+    let key = &app.state.config.secret_key;
+    let rows = rows_read(&app, async |conn| {
+        let list = notifications::list(conn, key, me, false, None, 10).await;
+        assert_eq!(list.expect("inbox").len(), 11);
+    })
+    .await;
+    assert!(
+        rows < 400,
+        "{rows} rows for a page of many visible projects"
+    );
+
+    // Page by page, all of them come, in order.
+    let mut after = None;
+    let mut all = Vec::new();
+    loop {
+        let mut conn = app.db().acquire().await.expect("conn");
+        let list = notifications::list(&mut conn, key, me, false, after, 399).await;
+        let list = list.expect("inbox");
+        all.extend(list.iter().map(|n| (n.updated_at, n.id)));
+        after = all.last().copied();
+        if list.len() < 400 {
+            break;
+        }
+    }
+    assert_eq!(all.len(), 1_503);
+    assert!(all.is_sorted_by(|a, b| a > b));
+}
+
+/// What was found out before the time was over is kept: whoever tries again
+/// gets there.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_slow_inbox_is_not_lost_for_good(pool: PgPool) {
+    use oxidocket::notifications;
+    let app = TestApp::new(pool);
+    let t = team(&app, "MEN").await;
+    create_issue(&app, &t.admin, "MEN", json!({ "summary": "t" })).await;
+    seed_projects(&app, &t.viewer, "SEE", "internal", 2).await;
+    seed_projects(&app, &t.viewer, "HID", "private", 200).await;
+    let slow = "CREATE OR REPLACE FUNCTION ticket_role_of(p_user uuid, p_project uuid) RETURNS text
+                LANGUAGE plpgsql VOLATILE AS $$ BEGIN
+                    PERFORM pg_sleep(0.01);
+                    RETURN project_role_of(p_user, p_project);
+                END $$";
+    sqlx::query(slow).execute(app.db()).await.expect("slow");
+    let mut conn = app.db().acquire().await.expect("conn");
+    let mut tries = 1;
+    // Also when all are marked read, which has its own limit.
+    let marked = async || {
+        let started = std::time::Instant::now();
+        let events = &app.state.events;
+        let marked = notifications::mark_all_read(app.db(), events, t.viewer.id).await;
+        assert!(started.elapsed().as_secs() < 5);
+        marked.expect("marked")
+    };
+    let count = loop {
+        match notifications::unread_count(&mut conn, t.viewer.id).await {
+            Ok(n) => break n,
+            Err(oxidocket::error::ApiError::Overloaded) if tries < 20 => tries += 1,
+            Err(e) => panic!("{e:?} after {tries} tries"),
+        }
+    };
+    assert!(tries > 1, "not slow enough to test anything");
+    assert_eq!((count, marked().await), (2, 2));
+}
+
+/// Everything that hides entries and shows them again. Each time their reader
+/// looks while they are hidden, so that the area is left out from then on.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn whatever_shows_entries_again_is_noticed_at_once(pool: PgPool) {
+    use axum::http::Method;
+    let app = TestApp::new(pool);
+    let t = team(&app, "MEN").await;
+    let own = async |by: &TestUser| {
+        let res = app.post("/api/v1/me/space").token(by).json(json!({}));
+        let space = res.send().await;
+        space.assert_status(201);
+        space.json["id"].as_str().expect("id").to_owned()
+    };
+    let (space, other) = (own(&t.member).await, own(&t.admin).await);
+    add_member(&app, &space, &t.member, &t.viewer, "viewer").await;
+    let ticket = json!({ "summary": "t", "description": "@men_viewer" });
+    create_issue(&app, &t.member, "MEN", ticket).await;
+    let page = write_page(&app, &t.member, "MEN", "@men_viewer").await["id"].clone();
+    write_page(&app, &t.member, &space, "@men_viewer").await;
+    drain(&app).await;
+    let me = t.viewer.id;
+    let sql = async |sql: String| {
+        let done = sqlx::raw_sql(sqlx::AssertSqlSafe(sql.clone()));
+        done.execute(app.db()).await.expect(&sql);
+    };
+    let look = async || {
+        (
+            inbox(&app, &t.viewer).await.len(),
+            unread(&app, &t.viewer).await,
+        )
+    };
+    // The first two are in the project, the last one in the space.
+    assert_eq!(look().await, (3, 3));
+
+    let project = |set: &str| format!("UPDATE projects SET {set} WHERE key = 'MEN'");
+    let shared = |set: &str| format!("UPDATE projects SET {set} WHERE id = '{space}'");
+    let user = |set: &str| format!("UPDATE users SET {set} WHERE id = '{me}'");
+    let leave = |id: &str| {
+        format!("DELETE FROM project_members WHERE user_id = '{me}' AND project_id = '{id}'")
+    };
+    let join = |id: &str| {
+        format!(
+            "INSERT INTO project_members (project_id, user_id, role) VALUES ('{id}', '{me}', 'viewer')"
+        )
+    };
+    let spaces = |on: bool| {
+        format!(
+            "UPDATE instance_settings SET settings = settings || '{{\"personal_spaces_enabled\": {on}}}'"
+        )
+    };
+    let hour = "now() + interval '1 hour'";
+    let access = format!(
+        "INSERT INTO space_access (id, project_id, user_id, reason, expires_at)
+         VALUES (gen_random_uuid(), '{space}', '{me}', 'x', {hour})"
+    );
+    let steps = [
+        ("tickets", project("tickets_enabled = false"), 2),
+        ("", project("tickets_enabled = true"), 3),
+        ("pages", project("pages_enabled = false"), 2),
+        ("", project("pages_enabled = true"), 3),
+        ("removed", leave(t.id()), 1),
+        ("internal", project("visibility = 'internal'"), 3),
+        ("private", project("visibility = 'private'"), 1),
+        ("administrator", user("is_admin = true"), 3),
+        ("", user("is_admin = false"), 1),
+        ("member", join(t.id()), 3),
+        ("spaces off", spaces(false), 2),
+        ("", spaces(true), 3),
+        ("not shared", leave(&space), 2),
+        ("open space", shared("visibility = 'internal'"), 3),
+        ("", shared("visibility = 'private'"), 2),
+        (
+            "administrator with access",
+            format!("{access}; {}", user("is_admin = true")),
+            3,
+        ),
+        (
+            "expired",
+            format!("UPDATE space_access SET expires_at = now() WHERE user_id = '{me}'"),
+            2,
+        ),
+        (
+            "extended",
+            format!("UPDATE space_access SET expires_at = {hour} WHERE user_id = '{me}'"),
+            3,
+        ),
+        ("", user("is_admin = false"), 2),
+        ("shared", join(&space), 3),
+    ];
+    for (what, change, seen) in steps {
+        sql(change.clone()).await;
+        assert_eq!(
+            look().await,
+            (seen, i64::try_from(seen).expect("few")),
+            "{what}: {change}"
+        );
+    }
+
+    let path = page_path(&page);
+    let post = async |what: &str, body| {
+        call(
+            &app,
+            &t.admin,
+            Method::POST,
+            &format!("{path}/{what}"),
+            body,
+        )
+        .await;
+    };
+    call(&app, &t.admin, Method::DELETE, &path, Value::Null).await;
+    assert_eq!(look().await, (2, 2));
+    post("restore", Value::Null).await;
+    assert_eq!(look().await, (3, 3));
+    let to = |project: &str| json!({ "project": project, "parent_id": null });
+    post("move", to(&other)).await;
+    assert_eq!(look().await, (2, 2));
+    post("move", to("MEN")).await;
+    assert_eq!(look().await, (3, 3));
+
+    // Nothing unread is not nothing to show, and something new is unread.
+    call(
+        &app,
+        &t.viewer,
+        Method::POST,
+        "/notifications/read",
+        json!({ "all": true }),
+    )
+    .await;
+    assert_eq!(look().await, (3, 0));
+    let ticket = json!({ "summary": "t", "description": "@men_viewer" });
+    create_issue(&app, &t.member, "MEN", ticket).await;
+    drain(&app).await;
+    assert_eq!(look().await, (4, 1));
+}
+
+/// Someone looks while access is being given, and finds nothing yet. Whoever
+/// is first, the entries are there afterwards.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn access_given_during_a_look_counts(pool: PgPool) {
+    use oxidocket::notifications;
+    let app = TestApp::new(pool);
+    let t = team(&app, "MEN").await;
+    let ticket = json!({ "summary": "t", "description": "@men_viewer" });
+    create_issue(&app, &t.member, "MEN", ticket).await;
+    drain(&app).await;
+    let hide = async || {
+        for sql in [
+            "UPDATE projects SET tickets_enabled = false WHERE key = 'MEN'",
+            // As if nobody had looked since.
+            "UPDATE notification_areas SET shown = true, unread = true",
+        ] {
+            sqlx::query(sql).execute(app.db()).await.expect("hidden");
+        }
+    };
+    let show = "UPDATE projects SET tickets_enabled = true WHERE key = 'MEN'";
+    let look = async |conn: &mut sqlx::PgConnection| {
+        let count = notifications::unread_count(conn, t.viewer.id).await;
+        assert_eq!(count.expect("badge"), 0);
+    };
+
+    hide().await;
+    let mut giving = app.db().begin().await.expect("tx");
+    sqlx::query(show)
+        .execute(&mut *giving)
+        .await
+        .expect("shown");
+    look(&mut *app.db().acquire().await.expect("conn")).await;
+    giving.commit().await.expect("commit");
+    assert_eq!(unread(&app, &t.viewer).await, 1);
+
+    hide().await;
+    let mut looking = app.db().begin().await.expect("tx");
+    look(&mut looking).await;
+    let db = app.db().clone();
+    let giving = tokio::spawn(async move { sqlx::query(show).execute(&db).await });
+    // It waits for the look to end.
+    let waits = async || {
+        let sql = "SELECT count(*) FROM pg_stat_activity
+                    WHERE datname = current_database() AND wait_event_type = 'Lock'";
+        let n: i64 = sqlx::query_scalar(sql)
+            .fetch_one(app.db())
+            .await
+            .expect("n");
+        n > 0
+    };
+    for _ in 0..500 {
+        if waits().await {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(waits().await && !giving.is_finished());
+    looking.commit().await.expect("commit");
+    giving.await.expect("joined").expect("shown");
+    assert_eq!(unread(&app, &t.viewer).await, 1);
+}
+
+/// Access is given while an area is only just being created: whoever gives it
+/// cannot see the area, and a reader who looks in between sees no access yet.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn access_given_while_an_entry_arrives_counts(pool: PgPool) {
+    use oxidocket::notifications;
+    let app = TestApp::new(pool);
+    let t = team(&app, "MEN").await;
+    create_issue(&app, &t.admin, "MEN", json!({ "summary": "t" })).await;
+    let space = app
+        .post("/api/v1/me/space")
+        .token(&t.member)
+        .json(json!({}));
+    let space = space.send().await.json["id"].clone();
+    let space = space.as_str().expect("id");
+    write_page(&app, &t.member, space, "x").await;
+    let (me, project) = (t.outsider.id, t.id());
+    let spaces = |on: bool| {
+        format!(
+            "UPDATE instance_settings SET settings = settings || '{{\"personal_spaces_enabled\": {on}}}'"
+        )
+    };
+    for give in [
+        format!(
+            "INSERT INTO project_members (project_id, user_id, role) VALUES ('{project}', '{me}', 'viewer')"
+        ),
+        format!("UPDATE projects SET visibility = 'internal' WHERE id = '{project}'"),
+        format!("UPDATE users SET is_admin = true WHERE id = '{me}'"),
+        spaces(true),
+    ] {
+        let run = async |conn: &mut sqlx::PgConnection, sql: String| {
+            let done = sqlx::raw_sql(sqlx::AssertSqlSafe(sql.clone()));
+            done.execute(conn).await.expect(&sql);
+        };
+        let mut conn = app.db().acquire().await.expect("conn");
+        run(
+            &mut conn,
+            format!(
+                "DELETE FROM notifications; DELETE FROM notification_areas;
+                 DELETE FROM project_members WHERE user_id = '{me}';
+                 UPDATE projects SET visibility = 'private'; UPDATE users SET is_admin = false WHERE id = '{me}'; {}",
+                // Shared, so that only the setting is missing.
+                if give == spaces(true) {
+                    format!(
+                        "INSERT INTO project_members (project_id, user_id, role) VALUES ('{space}', '{me}', 'viewer'); {}",
+                        spaces(false)
+                    )
+                } else {
+                    String::new()
+                }
+            ),
+        )
+        .await;
+        let mut arriving = app.db().begin().await.expect("tx");
+        let about = if give == spaces(true) {
+            ("page_id", "pages")
+        } else {
+            ("issue_id", "issues")
+        };
+        let entry = format!(
+            "INSERT INTO notifications (id, user_id, {}, project_id, reasons)
+             SELECT gen_random_uuid(), '{me}', id, project_id, ARRAY['updated'] FROM {}",
+            about.0, about.1
+        );
+        run(&mut arriving, entry).await;
+        let mut giving = app.db().begin().await.expect("tx");
+        run(&mut giving, give.clone()).await;
+        arriving.commit().await.expect("commit");
+        let count = notifications::unread_count(&mut conn, me).await;
+        assert_eq!(count.expect("badge"), 0);
+        giving.commit().await.expect("commit");
+        let count = notifications::unread_count(&mut conn, me).await;
+        assert_eq!(count.expect("badge"), 1, "{give}");
+    }
+}
+
+/// Many changes in any order: after each, the inbox and the badge are what a
+/// plain query says that knows nothing of `notification_areas`.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn the_inbox_is_right_after_any_changes(pool: PgPool) {
+    use axum::http::Method;
+    use oxidocket::notifications;
+    let app = TestApp::new(pool);
+    let t = team(&app, "MEN").await;
+    let two = work_support::create_project(&app, &t.admin, "TWO").await;
+    let mut projects = vec![
+        t.id().to_owned(),
+        two["id"].as_str().expect("id").to_owned(),
+    ];
+    for by in [&t.member, &t.admin] {
+        let res = app.post("/api/v1/me/space").token(by).json(json!({}));
+        let res = res.send().await;
+        projects.push(res.json["id"].as_str().expect("id").to_owned());
+    }
+    let mut pages = Vec::new();
+    for project in &projects {
+        let by = if project == &projects[2] {
+            &t.member
+        } else {
+            &t.admin
+        };
+        for _ in 0..3 {
+            pages.push(write_page(&app, by, project, "x").await["id"].clone());
+        }
+    }
+    let issue = create_issue(&app, &t.admin, "MEN", json!({ "summary": "t" })).await;
+    let issue = issue["id"].as_str().expect("id").to_owned();
+
+    // Something for everyone everywhere, so that what changes access shows.
+    for who in [&t.viewer, &t.member, &t.outsider] {
+        sqlx::query(
+            "INSERT INTO notifications (id, user_id, issue_id, page_id, project_id, reasons, updated_at)
+             SELECT gen_random_uuid(), $1, x.issue, x.page, x.project, ARRAY['mentioned'], clock_timestamp()
+               FROM (SELECT id AS issue, NULL::uuid AS page, project_id AS project FROM issues
+                     UNION ALL SELECT NULL, id, project_id FROM pages) x",
+        )
+        .bind(who.id)
+        .execute(app.db())
+        .await
+        .expect("entries");
+    }
+
+    // Repeat a failure with its seed.
+    let seed: u64 = rand::random();
+    let mut state = seed;
+    let mut random = |n: usize| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        usize::try_from(state >> 33).expect("fits") % n
+    };
+    let plain = "SELECT n.id, n.read_at IS NULL FROM notifications n
+         LEFT JOIN pages g ON g.id = n.page_id
+          WHERE n.user_id = $1
+            AND CASE WHEN n.issue_id IS NOT NULL THEN ticket_role_of($1, n.project_id) IS NOT NULL
+                     WHEN n.page_id IS NOT NULL THEN g.deleted_at IS NULL AND page_role_of($1, g.project_id) IS NOT NULL
+                     WHEN n.bundle IS NOT NULL THEN page_role_of($1, n.project_id) IS NOT NULL AND EXISTS (
+                          SELECT 1 FROM notification_pages m JOIN pages b ON b.id = m.page_id
+                           WHERE m.bundle = n.bundle AND b.deleted_at IS NULL)
+                     ELSE true END
+          ORDER BY n.updated_at DESC, n.id DESC";
+    let (mut before, mut differences) = (Vec::new(), 0);
+    for step in 0..400 {
+        let project = &projects[random(projects.len())];
+        let who = [&t.viewer, &t.member, &t.outsider][random(3)];
+        let (me, page, yes) = (who.id, &pages[random(pages.len())], random(2) == 0);
+        let path = page_path(page);
+        let api = async |method: Method, path: &str, body: Value| {
+            // Not everything is possible in every state.
+            let req = app
+                .request(method, &format!("/api/v1{path}"))
+                .token(&t.admin);
+            if body.is_null() { req } else { req.json(body) }
+                .send()
+                .await;
+        };
+        let change = match random(19) {
+            0 | 1 => format!(
+                "INSERT INTO project_members (project_id, user_id, role)
+                 VALUES ('{project}', '{me}', 'viewer') ON CONFLICT DO NOTHING"
+            ),
+            2 | 3 => format!("DELETE FROM project_members WHERE project_id = '{project}' AND user_id = '{me}'"),
+            4 => format!("UPDATE project_members SET role = 'member' WHERE project_id = '{project}'"),
+            5 => format!(
+                "UPDATE projects SET visibility = '{}' WHERE id = '{project}'",
+                if yes { "internal" } else { "private" }
+            ),
+            6 => format!("UPDATE projects SET tickets_enabled = {yes} WHERE id = '{project}' AND kind = 'team' AND pages_enabled"),
+            7 => format!("UPDATE projects SET pages_enabled = {yes} WHERE id = '{project}' AND kind = 'team' AND tickets_enabled"),
+            8 => format!("UPDATE users SET is_admin = {yes} WHERE id = '{me}'"),
+            9 => format!(
+                "UPDATE users SET is_active = {} WHERE id = '{me}'",
+                random(4) > 0
+            ),
+            10 => format!(
+                "UPDATE instance_settings SET settings = settings || '{{\"personal_spaces_enabled\": {yes}}}'"
+            ),
+            11 => format!(
+                "INSERT INTO space_access (id, project_id, user_id, reason, expires_at)
+                 SELECT gen_random_uuid(), id, '{me}', 'x', now() + interval '1 hour' FROM projects
+                  WHERE id = '{project}' AND kind = 'personal'"
+            ),
+            12 => format!("UPDATE space_access SET expires_at = now() WHERE user_id = '{me}'"),
+            13 if yes => {
+                api(Method::DELETE, &path, Value::Null).await;
+                "SELECT 'trash'".into()
+            }
+            13 => {
+                api(Method::POST, &format!("{path}/restore"), Value::Null).await;
+                "SELECT 'restore'".into()
+            }
+            14 => {
+                let to = json!({ "project": project, "parent_id": null });
+                api(Method::POST, &format!("{path}/move"), to).await;
+                format!("SELECT 'move to {project}'")
+            }
+            // The same by any other code that changes pages, several at once.
+            15 => format!("UPDATE pages SET deleted_at = NULL, trash_root_id = NULL, slug = 's{step}-' || short_id, rank = 'r{step}' || short_id WHERE deleted_at IS NOT NULL"),
+            16 => format!(
+                "UPDATE pages SET project_id = '{project}', slug = 's{step}-' || short_id, rank = 'r{step}' || short_id
+                  WHERE id IN (SELECT id FROM pages ORDER BY md5(id::text || '{step}') LIMIT 3)"
+            ),
+            17 => format!(
+                "UPDATE notifications SET updated_at = clock_timestamp()
+                  WHERE id = (SELECT id FROM notifications WHERE user_id = '{me}' ORDER BY id LIMIT 1)"
+            ),
+            _ if yes => format!(
+                "INSERT INTO notifications (id, user_id, issue_id, project_id, reasons, updated_at)
+                 SELECT gen_random_uuid(), '{me}', id, project_id, ARRAY['updated'], clock_timestamp()
+                   FROM issues WHERE id = '{issue}'"
+            ),
+            _ => format!(
+                "WITH b AS (INSERT INTO notifications (id, user_id, bundle, project_id, reasons, updated_at)
+                            SELECT gen_random_uuid(), '{me}', gen_random_uuid(), project_id, ARRAY['mentioned'], clock_timestamp()
+                              FROM pages WHERE id = {0} AND {1} RETURNING bundle),
+                      s AS (INSERT INTO notifications (id, user_id, page_id, project_id, reasons, updated_at)
+                            SELECT gen_random_uuid(), '{me}', id, project_id, ARRAY['mentioned'], clock_timestamp()
+                              FROM pages WHERE id = {0} AND NOT {1} RETURNING id)
+                 SELECT count(*) FROM b, s;
+                 INSERT INTO notification_pages (bundle, page_id, mentioned_at)
+                 SELECT bundle, {0}, now() FROM notifications n WHERE bundle IS NOT NULL
+                    AND NOT EXISTS (SELECT 1 FROM notification_pages m WHERE m.bundle = n.bundle)",
+                page.to_string().replace('"', "'"),
+                random(2) == 0
+            ),
+        };
+        let done = sqlx::raw_sql(sqlx::AssertSqlSafe(change.clone()));
+        done.execute(app.db()).await.expect(&change);
+        if random(8) == 0 {
+            let done = notifications::mark_all_read(app.db(), &app.state.events, me).await;
+            done.expect("marked");
+        }
+        let mut now = Vec::new();
+        for who in [&t.viewer, &t.member, &t.outsider] {
+            let context = format!("seed {seed}, step {step}: {change}");
+            let expected: Vec<(uuid::Uuid, bool)> = sqlx::query_as(plain)
+                .bind(who.id)
+                .fetch_all(app.db())
+                .await
+                .expect(&context);
+            let mut conn = app.db().acquire().await.expect("conn");
+            // Which is asked for first should not matter.
+            let mut badge = None;
+            if yes {
+                badge = Some(
+                    notifications::unread_count(&mut conn, who.id)
+                        .await
+                        .expect(&context),
+                );
+            }
+            let key = &app.state.config.secret_key;
+            let list = notifications::list(&mut conn, key, who.id, false, None, 500).await;
+            let list: Vec<_> = (list.expect(&context).iter())
+                .map(|n| (n.id, n.read_at.is_none()))
+                .collect();
+            let badge = match badge {
+                Some(n) => n,
+                None => notifications::unread_count(&mut conn, who.id)
+                    .await
+                    .expect(&context),
+            };
+            assert_eq!(list, expected, "{context}");
+            let unread = expected.iter().filter(|e| e.1).count();
+            assert_eq!(badge, i64::try_from(unread).expect("few"), "{context}");
+            now.push(expected);
+        }
+        // By this the inbox goes through the areas.
+        let older: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM notifications n LEFT JOIN notification_areas a USING (user_id, project_id, area)
+              WHERE a.updated_at IS NULL OR a.updated_at < n.updated_at",
+        )
+        .fetch_one(app.db())
+        .await
+        .expect("areas");
+        assert_eq!(older, 0, "seed {seed}, step {step}: {change}");
+        differences += usize::from(now != before);
+        before = now;
+    }
+    assert!(
+        differences > 40,
+        "seed {seed}: only {differences} changes were visible"
+    );
+}
+
+/// All of one's own, however many, and nobody else's.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn marking_all_read_is_for_oneself(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "MEN").await;
+    create_issue(&app, &t.admin, "MEN", json!({ "summary": "t" })).await;
+    for (who, n) in [(&t.viewer, 2_500), (&t.member, 3)] {
+        sqlx::query(
+            "INSERT INTO notifications (id, user_id, issue_id, project_id, reasons)
+             SELECT gen_random_uuid(), $1, i.id, i.project_id, ARRAY['updated']
+               FROM issues i, generate_series(1, $2)",
+        )
+        .bind(who.id)
+        .bind(n)
+        .execute(app.db())
+        .await
+        .expect("seed");
+    }
+    let all = app.post("/api/v1/notifications/read").token(&t.viewer);
+    let res = all.json(json!({ "all": true })).send().await;
+    assert_eq!(res.json, json!({ "marked": 2_500, "unread": 0 }));
+    assert_eq!(unread(&app, &t.member).await, 3);
+}
+
+/// "Mark all read" goes by when something was added to an entry, so that has
+/// to be right for an entry of many as well.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn what_is_added_to_an_entry_arrives_anew(pool: PgPool) {
+    use oxidocket::notifications::MAX_UNREAD;
+    let app = TestApp::new(pool);
+    let t = team(&app, "MEN").await;
+    let ticket = json!({ "summary": "t", "description": "@men_viewer" });
+    create_issue(&app, &t.member, "MEN", ticket).await;
+    mention_in_pages(&app, &t.member, "MEN", MAX_UNREAD + 1).await;
+    let recent = async || -> (i64, i64) {
+        sqlx::query_as(
+            "SELECT count(*) FILTER (WHERE issue_id IS NOT NULL), count(*) FILTER (WHERE bundle IS NOT NULL)
+               FROM notifications WHERE user_id = $1 AND arrived_at > now() - interval '1 hour'",
+        )
+        .bind(t.viewer.id)
+        .fetch_one(app.db())
+        .await
+        .expect("recent")
+    };
+    sqlx::query("UPDATE notifications SET arrived_at = now() - interval '1 day'")
+        .execute(app.db())
+        .await
+        .expect("older");
+    assert_eq!(recent().await, (0, 0));
+    comment(&app, &t.member, "MEN-1", "@men_viewer").await;
+    mention_in_pages(&app, &t.member, "MEN", 1).await;
+    assert_eq!(recent().await, (1, 1));
 }
 
 /// Tickets have an entry each, and the badge does not count them all.
