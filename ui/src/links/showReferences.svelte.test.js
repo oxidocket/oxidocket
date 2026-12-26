@@ -9,25 +9,23 @@ vi.mock('../lib/api.js', async (original) => ({ ...(await original()), api: { ge
 const { api, ApiError } = await import('../lib/api.js');
 const { toasts } = await import('../state/toasts.svelte.js');
 const { forgetPerson } = await import('../lib/forget.js');
-const { refsHeard } = await import('../state/references.svelte.js');
+const { noteFiles, refsHeard } = await import('../state/references.svelte.js');
 const { nav, navigate } = await import('../state/nav.svelte.js');
 const { default: Markdown } = await import('../issues/Markdown.svelte');
 const { default: PageText } = await import('../pages/PageText.svelte');
 
 let issues;
 let pages;
-let files;
 let app;
 const card = (title) => ({ id: 'p1', short_id: 'k7m2qx9a', title, path: '/projects/OPS/pages/install-k7m2qx9a', project: { id: 'x', key: 'OPS', name: 'Operations' }, space: null, ancestors: [{ id: 'r', short_id: 'r2345678', title: 'Runbooks', slug: 'runbooks' }] });
 beforeEach(() => {
   fakeLayout();
   issues = { 'OXI-4': { id: 'i4', key: 'OXI-4', summary: 'Rotate the keys', status: { name: 'In progress', category: 'in_progress' } } };
   pages = { k7m2qx9a: card('Install guide') };
-  files = [];
   api.get.mockImplementation(async (path) => {
     const q = new URL(path, 'http://x').searchParams;
     const pick = (from, name) => (q.get(name)?.split(',') ?? []).map((id) => from[id]).filter(Boolean);
-    return { issues: pick(issues, 'issues'), pages: pick(pages, 'pages'), files: (q.get('files')?.split(',') ?? []).filter((id) => files.includes(id)) };
+    return { issues: pick(issues, 'issues'), pages: pick(pages, 'pages') };
   });
 });
 afterEach(async () => {
@@ -225,7 +223,7 @@ describe('a file that is not there for the reader', () => {
   const [HERE, GONE] = ['0197f0a2-1111-4abc-8def-0123456789ab', '0197f0a2-2222-4abc-8def-0123456789ab'];
   const url = (id) => `/api/v1/attachments/${id}/content`;
   const words = () => box().textContent.replace(/\s+/g, ' ').trim();
-  beforeEach(() => (files = [HERE]));
+  beforeEach(() => noteFiles({ attachments: [{ id: HERE, available: true }, { id: GONE, available: false }] }));
 
   it('is a card of the same shape, with nothing to press', async () => {
     await show(`::file[plan.pdf]{ref=${HERE}}\n\n::file[salary.pdf]{ref=${GONE} align=right width=50}`);
@@ -246,12 +244,12 @@ describe('a file that is not there for the reader', () => {
     expect(box().querySelector('strong').textContent).toBe('report');
     expect(box().querySelector('a')).toBeNull();
   });
-  it('is found out before the text shows, with one question', async () => {
-    app = mount(Markdown, { target: document.body, props: { source: `OXI-4 ![a](${url(GONE)}) ![b](${url(HERE)})` } });
-    expect(box().className).toContain('waits');
-    await settle();
+  it('is known as soon as the text shows, without a question', async () => {
+    app = mount(Markdown, { target: document.body, props: { source: `![a](${url(GONE)}) ![b](${url(HERE)})` } });
     expect(box().className).not.toContain('waits');
-    expect(api.get).toHaveBeenCalledOnce();
+    expect(words()).toBe('Image: a (not available)');
+    await settle();
+    expect(api.get).not.toHaveBeenCalled();
   });
   it('is said of an image that does not load, too', async () => {
     api.get.mockRejectedValue(new Error('offline'));
@@ -262,9 +260,8 @@ describe('a file that is not there for the reader', () => {
   it('comes back when it is there again', async () => {
     await show(`::file[salary.pdf]{ref=${GONE}} \n\n![s](${url(GONE)}) [x](${url(GONE)})`);
     const before = box().innerHTML;
-    files = [GONE];
-    refsHeard({ kind: 'member.updated', data: {} });
-    await settle(500);
+    noteFiles({ attachments: [{ id: GONE, available: true }] });
+    flushSync();
     expect(box().querySelectorAll('a')).toHaveLength(2);
     expect(box().querySelector('img').getAttribute('src')).toBe(url(GONE));
     expect(box().innerHTML).not.toBe(before);
@@ -290,7 +287,7 @@ describe('a file that is not there for the reader', () => {
       return e.defaultPrevented;
     };
     const answers = (value) => api.get.mockImplementation(async (path) => {
-      if (path.startsWith('/references')) return { issues: [], pages: [], files };
+      if (path.startsWith('/references')) return { issues: [], pages: [] };
       expect(path).toBe(`/attachments/${HERE}`);
       if (value instanceof Error) throw value;
       return value;

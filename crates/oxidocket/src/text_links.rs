@@ -22,7 +22,6 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::{
-    attachments,
     crypto::SecretKey,
     error::ApiResult,
     pages::cards::{self, PageCard},
@@ -287,11 +286,9 @@ pub async fn backlinks(
 pub struct Resolved {
     pub issues: Vec<LinkedIssue>,
     pub pages: Vec<PageCard>,
-    /// The attachments that they can read.
-    pub files: Vec<Uuid>,
 }
 
-/// Look up tickets by key, pages by short id and attachments by id. One that is hidden, in the
+/// Look up tickets by key and pages by short id. One that is hidden, in the
 /// trash, or switched off is left out like one that never existed.
 pub async fn resolve(
     conn: &mut PgConnection,
@@ -299,7 +296,6 @@ pub async fn resolve(
     user: Uuid,
     issues: &BTreeSet<(String, i64)>,
     pages: &BTreeSet<String>,
-    files: &BTreeSet<Uuid>,
 ) -> ApiResult<Resolved> {
     let (keys, numbers): (Vec<&String>, Vec<i64>) = issues.iter().map(|(k, n)| (k, *n)).unzip();
     let issue_ids: Vec<Uuid> = sqlx::query_scalar(
@@ -328,13 +324,7 @@ pub async fn resolve(
     let issues = issue_ids.iter().filter_map(|id| found.remove(id)).collect();
     let mut found = cards::of(conn, secret, &page_ids).await?;
     let pages = page_ids.iter().filter_map(|id| found.remove(id)).collect();
-    let files: Vec<Uuid> = files.iter().copied().collect();
-    let files = attachments::store::all_readable(conn, user, &files).await?;
-    Ok(Resolved {
-        issues,
-        pages,
-        files,
-    })
+    Ok(Resolved { issues, pages })
 }
 
 #[cfg(test)]

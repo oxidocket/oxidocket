@@ -454,29 +454,6 @@ pub async fn unused(
         .collect())
 }
 
-/// Those of the attachments `ids` that `user` may read, by the rule of
-/// [`readable`]. The others are left out, whether they are hidden or gone.
-pub async fn all_readable(
-    db: impl PgExecutor<'_>,
-    user: Uuid,
-    ids: &[Uuid],
-) -> sqlx::Result<Vec<Uuid>> {
-    if ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    sqlx::query_scalar(concat!(
-        "SELECT a.id FROM attachments a
-          WHERE a.id = ANY($1) AND a.state = 'ready'
-            AND project_role_of($2, a.project_id) IS NOT NULL AND ",
-        readable!(),
-        " ORDER BY a.id"
-    ))
-    .bind(ids)
-    .bind(user)
-    .fetch_all(db)
-    .await
-}
-
 /// What a deletion has to know about a file.
 #[derive(Debug, sqlx::FromRow)]
 pub struct Known {

@@ -434,7 +434,7 @@ the test vectors in `crates/oxidocket/tests/fixtures/mentions.json`.
   it survives renames and moves and may point at something that does not exist
   yet. At most 500 are kept per text.
 - Lists of links leave out what the reader cannot open and never say so: no
-  counts, no gaps. `GET /references` looks up many keys, short ids and files at once;
+  counts, no gaps. `GET /references` looks up many keys and short ids at once;
   a hidden target answers like a missing one.
 - To show a page outside its own screen, use `pages::cards::of`.
 
@@ -724,10 +724,11 @@ place. On read, each reference is replaced by its address.
 - **A file that is not there** says “Not available” in place of its card, image or link, in
   the reading view and in the editor, with nothing to press. Hidden and deleted look the
   same. Unlike with links this is said: a reader would run into it anyway. What the server
-  says of files (`attachments` of an answer, `GET /references`) goes through
-  `state/references.svelte.js`. A file that it says nothing about counts as there, until it does not
-  load or open. Open one with `links/openFile.js`, which asks first: its address
-  would show JSON.
+  says of files (`attachments` of an answer) goes through `noteFiles` in
+  `state/references.svelte.js`. A file that it says nothing about counts as there, until it
+  does not load or open. Open one with `links/openFile.js`, which asks first. The one way
+  around that is “Open in new tab” in the browser’s own menu: the address of a file that is not
+  there shows the server’s JSON answer.
 - **Others never change an author’s sentence.** The words of a link stand; the title and
   place that a page has now are in its tooltip. Only a bare address that stands alone in
   its paragraph or list item shows the title, and an issue key keeps its place before title

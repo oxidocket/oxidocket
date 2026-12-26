@@ -8,6 +8,7 @@ vi.mock('../lib/api.js', async (original) => ({ ...(await original()), api: { ge
 
 const { api } = await import('../lib/api.js');
 const { forgetPerson } = await import('../lib/forget.js');
+const { noteFiles } = await import('../state/references.svelte.js');
 const { mountRich } = await import('../editor/rich.js');
 const { cleanPasted } = await import('../editor/pastedHtml.js');
 const { default: Markdown } = await import('../issues/Markdown.svelte');
@@ -142,7 +143,7 @@ describe('pasted HTML', () => {
 
 it('copies what was written about a file that is not there', async () => {
   const url = '/api/v1/attachments/0197f0a2-2222-4abc-8def-0123456789ab/content';
-  api.get.mockResolvedValue({ issues: [], pages: [], files: [] });
+  noteFiles({ attachments: [{ id: '0197f0a2-2222-4abc-8def-0123456789ab', available: false }] });
   await show(`See ![sketch](${url}) and [the report](${url}).`);
   expect(box().textContent).toContain('(not available)');
   expect(copy()['text/plain']).toBe('See sketch and the report.');

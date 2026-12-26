@@ -183,72 +183,29 @@ it('keeps nothing for the next person, and asks for what the last one still wait
 
 const FILE = '0197f0a2-1111-4abc-8def-0123456789ab';
 const OTHER = '0197f0a2-2222-4abc-8def-0123456789ab';
-const files = (...ids) => ({ ...refs(), files: new Set(ids) });
 describe('files', () => {
-  it('are asked about with the rest, and gone if the answer leaves them out', async () => {
-    api.get.mockResolvedValue({ issues: [], pages: [], files: [FILE] });
-    show({ ...refs(['A-1']), files: new Set([FILE, OTHER]) });
-    expect(isGone(OTHER)).toBe(false);
-    await pass();
-    expect(asked()).toEqual([`/references?issues=A-1&files=${FILE},${OTHER}`]);
-    expect([isGone(FILE), isGone(OTHER)]).toEqual([false, true]);
-  });
-  it.each([
-    ['no answer', () => api.get.mockRejectedValue(new Error('offline'))],
-    ['an answer that says nothing about files', () => api.get.mockResolvedValue({ issues: [], pages: [] })],
-  ])('are not gone for %s', async (_, answers) => {
-    answers();
-    show(files(FILE));
-    await pass();
-    expect(refsKnown(files(FILE))).toBe(true);
-    expect(isGone(FILE)).toBe(false);
-  });
-  it('are looked for again by the next text, as they may be there now', async () => {
-    api.get.mockResolvedValue({ issues: [], pages: [], files: [] });
-    show(files(FILE));
-    await pass();
-    expect(isGone(FILE)).toBe(true);
-    show(files(FILE));
-    await pass(3000);
-    expect(api.get).toHaveBeenCalledOnce();
-    api.get.mockResolvedValue({ issues: [], pages: [], files: [FILE] });
-    show(files(FILE));
-    await pass();
-    expect(isGone(FILE)).toBe(false);
-  });
+  const said = () => [isGone(FILE), isGone(OTHER)];
   it.each([
     ['a page, version or ticket', (attachments) => ({ id: 'p', attachments })],
     ['a list of comments', (attachments) => ({ items: [{ id: 'c' }, { id: 'd', attachments }] })],
-  ])('are known from the answer that brought the text: %s', async (_, answer) => {
+  ])('are known from the answer that brought the text: %s', (_, answer) => {
     noteFiles(answer([{ id: FILE, name: 'plan.pdf' }, { id: OTHER, available: false }]));
-    expect(refsKnown(files(FILE, OTHER))).toBe(true);
-    expect([isGone(FILE), isGone(OTHER)]).toEqual([false, true]);
-    // A lookup that says nothing about files takes nothing back.
-    await pass(3000);
-    api.get.mockResolvedValue({ issues: [], pages: [] });
-    show(files(FILE, OTHER));
-    await pass();
-    expect([isGone(FILE), isGone(OTHER)]).toEqual([false, true]);
+    expect(said()).toEqual([false, true]);
     noteFiles(answer([{ id: OTHER, available: true }]));
-    expect(isGone(OTHER)).toBe(false);
+    expect(said()).toEqual([false, false]);
   });
   it.each([true, false])('that are not listed are unknown, not gone (complete: %s)', (attachments_complete) => {
     noteFiles({ items: [{ attachments: [{ id: OTHER, available: false }], attachments_complete }] });
-    expect(refsKnown(files(FILE))).toBe(false);
-    expect([isGone(FILE), isGone(OTHER)]).toEqual([false, true]);
+    expect(said()).toEqual([false, true]);
   });
   it('are left alone by answers that name none', () => {
-    for (const answer of [null, '', [], {}, { attachments: 3 }, { items: [null, { attachments: [null] }] }]) expect(() => noteFiles(answer)).not.toThrow();
-  });
-  it('can go while the text is on the screen', async () => {
-    api.get.mockResolvedValue({ issues: [], pages: [], files: [FILE] });
-    show(files(FILE));
-    await pass();
     fileLost(FILE);
-    expect(isGone(FILE)).toBe(true);
-    api.get.mockResolvedValue({ issues: [], pages: [], files: [FILE] });
-    refsHeard({ kind: 'member.updated', data: {} });
-    await pass();
-    expect(isGone(FILE)).toBe(false);
+    for (const answer of [null, '', [], {}, { attachments: 3 }, { items: [null, { attachments: [null] }] }]) noteFiles(answer);
+    expect(said()).toEqual([true, false]);
+  });
+  it('are forgotten with the person', () => {
+    fileLost(FILE);
+    forgetPerson();
+    expect(said()).toEqual([false, false]);
   });
 });

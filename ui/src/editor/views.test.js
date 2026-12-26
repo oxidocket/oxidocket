@@ -8,7 +8,7 @@ vi.mock('../lib/api.js', async (original) => ({ ...(await original()), api: { ge
 
 const { api } = await import('../lib/api.js');
 const { forgetPerson } = await import('../lib/forget.js');
-const { refsHeard } = await import('../state/references.svelte.js');
+const { fileLost, noteFiles } = await import('../state/references.svelte.js');
 const { mountRich } = await import('./rich.js');
 
 let rich;
@@ -59,34 +59,31 @@ describe('a file that is not there', () => {
   const [HERE, GONE] = ['0197f0a2-1111-4abc-8def-0123456789ab', '0197f0a2-2222-4abc-8def-0123456789ab'];
   const url = (id) => `/api/v1/attachments/${id}/content`;
   const TEXT = `::file[plan.pdf]{ref=${HERE}}\n\n::file[salary.pdf]{ref=${GONE}}\n\n![sketch](${url(GONE)}) ![okay](${url(HERE)})\n\n:::figure{align=center width=50}\n![plan](${url(GONE)})\nThe caption\n:::`;
-  let files;
   const settle = (ms = 80) => new Promise((done) => setTimeout(done, ms));
   const cards = (root) => [...root.querySelectorAll('.md-file-card')].map((c) => [...c.children].map((n) => n.textContent));
   const chips = (root) => [...root.querySelectorAll('.image-chip')].map((c) => c.textContent);
   beforeEach(() => {
-    files = [HERE];
-    api.get.mockImplementation(async () => ({ issues: [], pages: [], files }));
+    noteFiles({ attachments: [{ id: HERE, available: true }, { id: GONE, available: false }] });
   });
 
-  it('is told in the words of the reading view, with one question, and the text stays', async () => {
+  it('is told in the words of the reading view, without a question, and the text stays', async () => {
     const root = await start(TEXT);
     await settle();
     expect(cards(root)).toEqual([['PDF', 'plan.pdf'], ['PDF', 'salary.pdf', 'Not available']]);
     expect(chips(root)).toEqual(['Image: sketch (not available)', 'Image: plan (not available)']);
     expect(root.querySelector('figcaption').textContent).toBe('The caption');
-    expect(api.get).toHaveBeenCalledOnce();
+    expect(api.get).not.toHaveBeenCalled();
     expect(rich.getMarkdown().trim()).toBe(TEXT);
-    files = [HERE, GONE];
-    refsHeard({ kind: 'member.updated', data: {} });
-    await settle(500);
+    noteFiles({ attachments: [{ id: GONE, available: true }] });
+    await settle();
     expect(cards(root)[1]).toEqual(['PDF', 'salary.pdf']);
     expect(chips(root)).toEqual([]);
   });
-  it('is not asked about while this tab uploads it', async () => {
+  it('is there while this tab uploads it', async () => {
     const upload = { id: GONE, state: 'running', progress: 0.5, isUnderWay: true, file: {}, preview: '' };
     const root = await start(`::file[salary.pdf]{ref=${GONE}}`, { get: () => upload, now: (a) => a, watch: () => () => {}, onalt: () => {} });
+    fileLost(GONE);
     await settle();
-    expect(api.get).not.toHaveBeenCalled();
     expect(root.querySelector('.md-file-card').textContent).not.toContain('Not available');
   });
 });

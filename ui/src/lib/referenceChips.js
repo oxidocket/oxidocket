@@ -233,7 +233,7 @@ export function asWritten(copy) {
  * What in `root` can become a chip.
  * @param {Element} root
  * @returns {{ issues: Set<string>, pages: Set<string>, files: Set<string>, failed: (image: EventTarget | null) => boolean, show: (lookup: { issue: (key: string) => any, page: (id: string) => any, place: (card: any) => string, gone: (file: string) => boolean }) => (() => void) | null }}
- *   `issues`, `pages`, `files`: what to look up. `failed`: an image did not load; whether it is one of ours. `show` gives what brings the document
+ *   `issues`, `pages`: what to look up; `files`: those it names. `failed`: an image did not load; whether it is one of ours. `show` gives what brings the document
  *   up to date, or null if it is.
  */
 export function chipsIn(root) {
