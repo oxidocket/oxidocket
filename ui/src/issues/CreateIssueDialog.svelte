@@ -33,6 +33,7 @@
   import { issueStore, priorityOf, errorText, failToast } from '../state/issues.svelte.js';
   import { navigate } from '../state/nav.svelte.js';
   import { toast } from '../state/toasts.svelte.js';
+  import { homeOf } from '../pages/cards.js';
   import { statusItems, typeItems, priorityItems, labelItems, validLabel } from './pickerItems.js';
 
   let open = $state(false);
@@ -236,13 +237,13 @@
       <p class="muted">You need to be a member of a project to create issues in it.</p>
       <KeptDraft draft={projectKey} load={() => (dirty ? { title: summary, body: description } : null)} clear={() => (summary = description = '')} why="You can’t create this issue any more." />
     {:else}
-      {#if ended}<p class="error" role="alert">You can’t create issues in {ended} any more.{#if target}{' '}This one now goes to {target.name}.{/if}</p>{/if}
+      {#if ended}<p class="error" role="alert">You can’t create issues in {ended} any more.{#if target}{' '}This one now goes to {homeOf({ project: target, space: null })}.{/if}</p>{/if}
       <div role="status">
         {#if away}
           <p class="notice" id="goes-to">
             <Icon name="alert" size={16} />
             {#if target}
-              <span>This text, with the title of its page, goes from {from.name} to <strong>{target.name}</strong>. {target.visibility === 'private' ? 'The members of that project' : visibilityOf(target.visibility).label} can read it there.</span>
+              <span>This text, with the title of its page, goes from {from.name} to <strong>{homeOf({ project: target, space: null })}</strong>. {target.visibility === 'private' ? 'The members of that project' : visibilityOf(target.visibility).label} can read it there.</span>
             {:else}
               <span>This text is from {from.name}. Choose the project where the issue goes.</span>
             {/if}
