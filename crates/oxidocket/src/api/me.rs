@@ -257,7 +257,7 @@ async fn get_preferences(State(state): State<AppState>, user: AuthUser) -> ApiRe
 async fn put_preferences(
     State(state): State<AppState>,
     user: AuthUser,
-    Json(prefs): Json<Value>,
+    JsonBody(prefs): JsonBody<Value>,
 ) -> ApiResult<Json<Value>> {
     let Value::Object(map) = &prefs else {
         return Err(ApiError::invalid("preferences", "must be a JSON object"));

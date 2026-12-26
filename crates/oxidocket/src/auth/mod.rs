@@ -34,7 +34,7 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use self::grants::Grant;
-use crate::{audit::Actor, error::ApiError, state::AppState};
+use crate::{audit::Actor, bodies, error::ApiError, state::AppState};
 
 pub const SESSION_COOKIE: &str = "oxidocket_session";
 pub const CSRF_HEADER: &str = "x-requested-with";
@@ -409,6 +409,7 @@ impl FromRequestParts<AppState> for AuthUser {
         let user = authenticate(parts, state)
             .await?
             .ok_or(ApiError::Unauthenticated)?;
+        bodies::belongs_to(&parts.extensions, user.id);
         parts.extensions.insert(user.clone());
         Ok(user)
     }
@@ -426,6 +427,7 @@ impl OptionalFromRequestParts<AppState> for AuthUser {
         }
         let user = authenticate(parts, state).await?;
         if let Some(u) = &user {
+            bodies::belongs_to(&parts.extensions, u.id);
             parts.extensions.insert(u.clone());
         }
         Ok(user)
@@ -500,6 +502,7 @@ impl FromRequestParts<AppState> for AdminUser {
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
         if bearer(&parts.headers).is_some_and(|raw| master_key::is_master_key(state, raw)) {
+            bodies::belongs_to(&parts.extensions, Uuid::nil());
             return Ok(Self::MasterKey);
         }
         let AdminAccount(user) = AdminAccount::from_request_parts(parts, state).await?;

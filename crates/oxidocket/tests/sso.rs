@@ -646,6 +646,8 @@ fn form(saml_response: &str, relay: &str) -> String {
 }
 
 async fn post_acs(app: &TestApp, s: &Saml, b: &Browser, saml_response: &str) -> TestResponse {
+    // Ordinary responses take no place among the large bodies.
+    assert!(form(saml_response, &b.relay).len() < oxidocket::bodies::SMALL / 2);
     // A cross-site POST: the browser sends no SameSite=Lax cookie here.
     app.post(&format!("/api/v1/auth/saml/{}/acs", s.id))
         .body(

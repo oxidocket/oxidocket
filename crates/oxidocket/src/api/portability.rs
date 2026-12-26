@@ -882,13 +882,14 @@ pub fn is_upload(method: &Method, path: &str) -> bool {
 }
 
 pub fn router() -> OpenApiRouter<AppState> {
-    // Uploads stream past the global 10 MiB body limit; `with_upload`
-    // enforces each endpoint's own limit while streaming.
+    // Uploads stream past the global body limit, and are not held in memory;
+    // `with_upload` enforces each endpoint's own limit while streaming.
     let uploads = OpenApiRouter::new()
         .routes(routes!(import_project))
         .routes(routes!(import_jira))
         .routes(routes!(import_instance))
-        .layer(DefaultBodyLimit::disable());
+        .layer(DefaultBodyLimit::disable())
+        .layer(axum::middleware::from_fn(crate::bodies::streamed));
     OpenApiRouter::new()
         .routes(routes!(export_project))
         .routes(routes!(export_projects))

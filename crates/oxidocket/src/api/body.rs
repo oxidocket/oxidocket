@@ -13,48 +13,69 @@
 //! goals), where clients may send `null` for "none".
 
 use axum::{
+    body::{Body, Bytes},
     extract::{FromRequest, FromRequestParts, Request, rejection::JsonRejection},
     http::request::Parts,
     response::{IntoResponse, Response},
 };
-use serde::{Deserialize, Deserializer, de::DeserializeOwned};
+use serde::{
+    Deserialize, Deserializer,
+    de::{DeserializeOwned, IgnoredAny},
+};
 
-use crate::{error::ApiError, state::AppState};
+use crate::{bodies, error::ApiError, state::AppState};
 
 pub struct JsonBody<T>(pub T);
 
 pub struct QueryParams<T>(pub T);
 
-impl<T: DeserializeOwned> FromRequest<AppState> for JsonBody<T> {
+impl<T: DeserializeOwned + Send + 'static> FromRequest<AppState> for JsonBody<T> {
     type Rejection = Response;
 
     async fn from_request(req: Request, state: &AppState) -> Result<Self, Self::Rejection> {
-        let value = match axum::Json::<serde_json::Value>::from_request(req, state).await {
-            Ok(axum::Json(value)) => value,
-            Err(JsonRejection::JsonSyntaxError(e)) => {
-                return Err(ApiError::bad_request(format!(
-                    "the body is not valid JSON: {}",
-                    strip_position(
-                        &std::error::Error::source(&e)
-                            .map_or_else(|| e.body_text(), ToString::to_string)
-                    )
-                ))
-                .into_response());
-            }
-            Err(other) => return Err(other.into_response()),
-        };
-        let is_array = value.is_array();
-        serde_path_to_error::deserialize(value)
+        // axum's own check of the content type, on an empty body.
+        let mut head = Request::new(Body::empty());
+        *head.headers_mut() = req.headers().clone();
+        if let Err(e @ JsonRejection::MissingJsonContentType(_)) =
+            axum::Json::<IgnoredAny>::from_request(head, state).await
+        {
+            return Err(e.into_response());
+        }
+        let body = Bytes::from_request(req, state)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        bodies::work(body.len(), move || read_json(&body))
+            .await
             .map(Self)
-            .map_err(|e| {
-                // An array where an object belongs: serde reads it as a tuple
-                // and blames `[0]`; say what is wrong with the body instead.
-                if is_array && e.path().to_string().starts_with('[') && !accepts_array::<T>() {
-                    return ApiError::invalid("body", "must be an object").into_response();
-                }
-                field_error(&e).into_response()
-            })
+            .map_err(IntoResponse::into_response)
     }
+}
+
+/// `body` as a `T`, without a tree of values in between.
+fn read_json<T: DeserializeOwned>(body: &[u8]) -> Result<T, ApiError> {
+    let syntax = |why: &str| {
+        ApiError::bad_request(format!(
+            "the body is not valid JSON: {}",
+            strip_position(why)
+        ))
+    };
+    let text = bodies::json_text(body).map_err(|why| syntax(&why))?;
+    serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(text)).map_err(|e| {
+        // What the check passes over, such as half of an escaped pair.
+        if !e.inner().is_data() {
+            return syntax(&e.inner().to_string());
+        }
+        // An array where an object belongs: serde reads it as a tuple and
+        // blames `[0]`; say what is wrong with the body instead.
+        let blamed = e.path().to_string();
+        if text.trim_start().starts_with('[')
+            && (blamed == "." || blamed.starts_with('['))
+            && !accepts_array::<T>()
+        {
+            return ApiError::invalid("body", "must be an object");
+        }
+        field_error(&e)
+    })
 }
 
 impl<T: DeserializeOwned> FromRequestParts<AppState> for QueryParams<T> {
@@ -177,7 +198,7 @@ pub fn plain_message(message: &str) -> String {
 }
 
 /// serde positions ("at line 1 column 34") mean nothing to people.
-fn strip_position(message: &str) -> String {
+pub fn strip_position(message: &str) -> String {
     message
         .rfind(" at line ")
         .map_or(message, |i| &message[..i])
@@ -294,6 +315,42 @@ mod tests {
             "must be an object"
         );
         assert_eq!(plain_message("something else"), "something else");
+    }
+
+    /// Reading straight into the type says the same as reading a tree first.
+    #[test]
+    fn bodies_are_read_without_a_tree() {
+        let read = |json: &str| read_json::<Body>(json.as_bytes()).map(|b| b.name);
+        assert_eq!(
+            read(r#" {"name": "\u0041"} "#).unwrap().as_deref(),
+            Some("A")
+        );
+        for bad in [
+            r#"{"name": "x""#,
+            r#"{"name": "x"} y"#,
+            r#"{"name": "\ud800"}"#,
+            "",
+            &format!(r#"{{"name": {}"#, "[".repeat(100_000)),
+        ] {
+            let ApiError::BadRequest(why) = read(bad).unwrap_err() else {
+                panic!("{bad:.40}");
+            };
+            assert!(why.starts_with("the body is not valid JSON"), "{why}");
+            assert!(!why.contains(" at line "), "{why}");
+        }
+        for (bad, field) in [
+            (r#"{"name": null}"#, "name"),
+            (r#"{"inner": {"n": "x"}}"#, "inner.n"),
+            (r#"["x"]"#, "body"),
+            ("[]", "body"),
+            ("5", "body"),
+        ] {
+            let ApiError::Validation(errors) = read(bad).unwrap_err() else {
+                panic!("{bad}");
+            };
+            assert!(errors.contains_key(field), "{bad}: {errors:?}");
+            assert!(!format!("{errors:?}").contains(" at line "), "{errors:?}");
+        }
     }
 
     #[test]

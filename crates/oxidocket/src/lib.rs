@@ -10,6 +10,7 @@ pub mod api;
 pub mod app;
 pub mod audit;
 pub mod auth;
+pub mod bodies;
 pub mod bootstrap;
 pub mod config;
 pub mod coord;

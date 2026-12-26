@@ -10,20 +10,26 @@
 //! projects, workflow rules, audit, events, notifications, maintenance
 //! mode) happens in the REST handlers, once.
 
+use std::{borrow::Cow, collections::BTreeMap};
+
 use serde::{Deserialize, de::DeserializeOwned};
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value, json, value::RawValue};
 use uuid::Uuid;
 
-use super::api::{Api, ToolError};
+use super::{
+    api::{Api, ToolError},
+    rpc::Raw,
+};
 
 mod pages;
 
 use crate::{
-    api::serde_util::double_option,
+    api::{body::strip_position, serde_util::double_option},
     auth::{
         TokenIdentity,
         grants::{self, Grant, Route},
     },
+    bodies,
     search::oql::lexer,
     users::resolve::{Directory, MAX_MATCHES},
     work::access,
@@ -391,15 +397,18 @@ impl Tool {
 
     /// Run the tool with the agent's arguments. The result is the
     /// `structuredContent`.
-    pub async fn run(&self, ctx: &Ctx<'_>, args: Value) -> Result<Value, ToolError> {
-        check_lengths(&self.input_schema(), &args)?;
+    pub async fn run(&self, ctx: &Ctx<'_>, args: Option<Raw>) -> Result<Value, ToolError> {
+        let args = Args {
+            schema: self.input_schema(),
+            raw: args,
+        };
         match self.kind {
-            Kind::Search => search(ctx, self, parse(args)?).await,
-            Kind::Get => get(ctx, self, parse(args)?).await,
-            Kind::Create => create(ctx, self, parse(args)?).await,
-            Kind::Update => update(ctx, self, parse(args)?).await,
-            Kind::Delete => delete(ctx, self, parse(args)?).await,
-            Kind::FindUsers => find_users(ctx, parse(args)?).await,
+            Kind::Search => search(ctx, self, args.read().await?).await,
+            Kind::Get => get(ctx, self, args.read().await?).await,
+            Kind::Create => create(ctx, self, args.read().await?).await,
+            Kind::Update => update(ctx, self, args.read().await?).await,
+            Kind::Delete => delete(ctx, self, args.read().await?).await,
+            Kind::FindUsers => find_users(ctx, args.read().await?).await,
             Kind::Pages(kind) => pages::run(kind, ctx, self, args).await,
         }
     }
@@ -416,12 +425,38 @@ const MAX_NAME: usize = 320;
 /// The most characters of a cursor. Ours are much shorter.
 const MAX_CURSOR: usize = 1_000;
 
+/// The arguments of a call, not read yet.
+struct Args {
+    schema: Value,
+    raw: Option<Raw>,
+}
+
+impl Args {
+    /// Read them, naming the offending argument on failure.
+    async fn read<T: DeserializeOwned + Send + 'static>(self) -> Result<T, ToolError> {
+        let size = self.raw.as_ref().map_or(0, Raw::size);
+        bodies::work(size, move || {
+            let text = match self.raw.as_ref().map(Raw::text) {
+                None | Some("null") => "{}",
+                Some(text) => text,
+            };
+            check_lengths(&self.schema, text)?;
+            parse(text)
+        })
+        .await
+    }
+}
+
 /// Refuse a text that is longer than its `maxLength` in the schema, before
 /// anything is done with it.
-fn check_lengths(schema: &Value, args: &Value) -> Result<(), ToolError> {
-    for (name, value) in args.as_object().into_iter().flatten() {
-        let max = schema["properties"][name]["maxLength"].as_u64();
-        if let (Some(max), Some(text)) = (max, value.as_str())
+fn check_lengths(schema: &Value, args: &str) -> Result<(), ToolError> {
+    // What is no object, `parse` refuses. Unknown names too.
+    let args: BTreeMap<Cow<'_, str>, &RawValue> = serde_json::from_str(args).unwrap_or_default();
+    for (name, value) in args {
+        let max = schema["properties"][&*name]["maxLength"].as_u64();
+        if let Some(max) = max
+            && value.get().len() as u64 > max
+            && let Ok(text) = serde_json::from_str::<String>(value.get())
             && text.chars().count() as u64 > max
         {
             return Err(ToolError::new(format!("{name}: at most {max} characters")));
@@ -430,17 +465,19 @@ fn check_lengths(schema: &Value, args: &Value) -> Result<(), ToolError> {
     Ok(())
 }
 
-/// Decode the arguments, naming the offending argument on failure.
-fn parse<T: DeserializeOwned>(args: Value) -> Result<T, ToolError> {
-    let args = if args.is_null() { json!({}) } else { args };
-    serde_path_to_error::deserialize(args).map_err(|e| {
+fn parse<T: DeserializeOwned>(args: &str) -> Result<T, ToolError> {
+    if !args.starts_with('{') {
+        return Err(ToolError::new("invalid arguments: they must be an object"));
+    }
+    serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(args)).map_err(|e| {
         let path = e.path().to_string();
         let at = if path == "." {
             String::new()
         } else {
             format!("{path}: ")
         };
-        ToolError::new(format!("invalid arguments: {at}{}", e.inner()))
+        let why = strip_position(&e.inner().to_string());
+        ToolError::new(format!("invalid arguments: {at}{why}"))
     })
 }
 

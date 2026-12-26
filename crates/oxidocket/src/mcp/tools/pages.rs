@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use super::{Ctx, MAX_CURSOR, MAX_NAME, Tool, parse, project_key};
+use super::{Args, Ctx, MAX_CURSOR, MAX_NAME, Tool, project_key};
 use crate::{
     auth::grants::{self, Grant},
     mcp::{api::ToolError, origin},
@@ -122,16 +122,16 @@ pub(super) async fn run(
     kind: Kind,
     ctx: &Ctx<'_>,
     tool: &Tool,
-    args: Value,
+    args: Args,
 ) -> Result<Value, ToolError> {
     match kind {
-        Kind::Search => search(ctx, tool, parse(args)?).await,
-        Kind::List => list(ctx, tool, parse(args)?).await,
-        Kind::Get => get(ctx, tool, parse(args)?).await,
-        Kind::Create => create(ctx, tool, parse(args)?).await,
-        Kind::Update => update(ctx, tool, parse(args)?).await,
-        Kind::Move => move_page(ctx, tool, parse(args)?).await,
-        Kind::Delete => delete(ctx, tool, parse(args)?).await,
+        Kind::Search => search(ctx, tool, args.read().await?).await,
+        Kind::List => list(ctx, tool, args.read().await?).await,
+        Kind::Get => get(ctx, tool, args.read().await?).await,
+        Kind::Create => create(ctx, tool, args.read().await?).await,
+        Kind::Update => update(ctx, tool, args.read().await?).await,
+        Kind::Move => move_page(ctx, tool, args.read().await?).await,
+        Kind::Delete => delete(ctx, tool, args.read().await?).await,
     }
 }
 

@@ -21,9 +21,11 @@ use tower_http::{
     trace::TraceLayer,
 };
 
-use crate::{api, coord::jobs::JobRegistry, error::ApiError, state::AppState};
+use crate::{api, bodies, coord::jobs::JobRegistry, error::ApiError, state::AppState};
 
-pub const MAX_BODY_BYTES: usize = 10 * 1024 * 1024;
+/// Bytes of a request, on routes without a limit of their own: the longest
+/// description of an issue, every character escaped as a pair of `\uXXXX`, fits.
+pub const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 const REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 
 /// Background job handlers, by kind. Features register theirs here.
@@ -119,6 +121,10 @@ fn assemble(state: &AppState, mcp: Option<crate::mcp::Dispatch>) -> Router {
             .layer(axum::middleware::from_fn(crate::error::problem_json_errors))
             .layer(axum::middleware::from_fn(request_timeout))
             .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+            .layer(axum::middleware::from_fn_with_state(
+                bodies::Places::default(),
+                bodies::limit,
+            ))
             .layer(axum::middleware::from_fn_with_state(
                 state.clone(),
                 crate::admin::maintenance::guard,

@@ -34,8 +34,8 @@ use std::sync::{Arc, OnceLock};
 use axum::{
     Extension, Json, Router,
     body::Body,
-    extract::State,
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    extract::{Request, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
     routing::post,
 };
@@ -43,11 +43,12 @@ use serde_json::{Value, json};
 
 use self::{
     api::Api,
-    rpc::Message,
+    rpc::{Message, Raw},
     tools::{Ctx, Tool},
 };
 use crate::{
     auth::{self, TokenIdentity},
+    bodies,
     error::ApiError,
     pages,
     state::AppState,
@@ -154,10 +155,10 @@ fn unauthorized() -> Response {
 async fn handle(
     State(state): State<AppState>,
     Extension(dispatch): Extension<Dispatch>,
-    headers: HeaderMap,
-    body: Body,
+    req: Request,
 ) -> Response {
-    match serve(&state, &dispatch, &headers, body).await {
+    let (parts, body) = req.into_parts();
+    match serve(&state, &dispatch, &parts, body).await {
         Ok(res) | Err(res) => no_store(res),
     }
 }
@@ -167,9 +168,10 @@ async fn handle(
 async fn serve(
     state: &AppState,
     dispatch: &Dispatch,
-    headers: &HeaderMap,
+    parts: &Parts,
     body: Body,
 ) -> Result<Response, Response> {
+    let headers = &parts.headers;
     if !origin_allowed(headers, &state.config.public_url) {
         return Err(rpc_failure(
             StatusCode::FORBIDDEN,
@@ -186,6 +188,7 @@ async fn serve(
         Err(ApiError::Unauthenticated) => return Err(unauthorized()),
         Err(e) => return Err(e.into_response()),
     };
+    bodies::belongs_to(&parts.extensions, ident.user.id);
     if ident.must_change_password {
         return Err(ApiError::PasswordChangeRequired.into_response());
     }
@@ -213,19 +216,14 @@ async fn serve(
                 &format!("the request is larger than {} MiB", MAX_BODY_BYTES >> 20),
             )
         })?;
-    let value: Value = serde_json::from_slice(&body).map_err(|_| {
-        rpc_failure(
-            StatusCode::BAD_REQUEST,
-            rpc::PARSE_ERROR,
-            "the body is not valid JSON",
-        )
-    })?;
-    let message = rpc::parse(&value).map_err(|(id, code, why)| {
-        no_store((StatusCode::BAD_REQUEST, Json(rpc::error(&id, code, why))).into_response())
-    })?;
+    let message = bodies::work(body.len(), move || rpc::parse(&body))
+        .await
+        .map_err(|(id, code, why)| {
+            no_store((StatusCode::BAD_REQUEST, Json(rpc::error(&id, code, why))).into_response())
+        })?;
     match message {
         // Nothing to answer; the only notifications are about the (absent) session.
-        Message::Notification { .. } => Ok(StatusCode::ACCEPTED.into_response()),
+        Message::Notification => Ok(StatusCode::ACCEPTED.into_response()),
         Message::Response => Err(rpc_failure(
             StatusCode::BAD_REQUEST,
             rpc::INVALID_REQUEST,
@@ -250,7 +248,7 @@ async fn serve(
                 ident: &ident,
                 public_url: &state.config.public_url,
             };
-            let answer = respond(&ctx, &method, params).await;
+            let answer = respond(&ctx, &method, params.as_ref()).await;
             Ok(Json(match answer {
                 Ok(result) => rpc::result(&id, &result),
                 Err((code, message)) => rpc::error(&id, code, message),
@@ -262,9 +260,9 @@ async fn serve(
 
 type RpcResult = Result<Value, (i64, String)>;
 
-async fn respond(ctx: &Ctx<'_>, method: &str, params: Value) -> RpcResult {
+async fn respond(ctx: &Ctx<'_>, method: &str, params: Option<&Raw>) -> RpcResult {
     match method {
-        "initialize" => Ok(initialize(ctx.ident, &params)),
+        "initialize" => Ok(initialize(ctx.ident, params)),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({
             "tools": tools::granted(&ctx.ident.grants).map(Tool::describe).collect::<Vec<_>>(),
@@ -274,10 +272,11 @@ async fn respond(ctx: &Ctx<'_>, method: &str, params: Value) -> RpcResult {
     }
 }
 
-fn initialize(ident: &TokenIdentity, params: &Value) -> Value {
+fn initialize(ident: &TokenIdentity, params: Option<&Raw>) -> Value {
     // The client's version if we speak it, else our newest (it may then leave).
-    let version = params["protocolVersion"]
-        .as_str()
+    let wanted = rpc::wanted_version(params);
+    let version = wanted
+        .as_deref()
         .filter(|v| PROTOCOL_VERSIONS.contains(v))
         .unwrap_or(PROTOCOL_VERSIONS[0]);
     let instructions = if tools::granted(&ident.grants).next().is_none() {
@@ -330,11 +329,11 @@ fn tool_result(outcome: Result<Value, api::ToolError>, marked: bool) -> Value {
     result
 }
 
-async fn call_tool(ctx: &Ctx<'_>, params: Value) -> RpcResult {
-    let Some(name) = params["name"].as_str() else {
+async fn call_tool(ctx: &Ctx<'_>, params: Option<&Raw>) -> RpcResult {
+    let Some((name, args)) = rpc::tool_call(params) else {
         return Err((rpc::INVALID_PARAMS, "tools/call needs a tool name".into()));
     };
-    let Some(tool) = tools::find(name) else {
+    let Some(tool) = tools::find(&name) else {
         return Err((rpc::INVALID_PARAMS, format!("unknown tool {name:?}")));
     };
     // The key must hold the grant. (REST re-checks it for every call it makes.)
@@ -345,7 +344,6 @@ async fn call_tool(ctx: &Ctx<'_>, params: Value) -> RpcResult {
         )));
         return Ok(tool_result(refused, false));
     }
-    let args = params.get("arguments").cloned().unwrap_or(Value::Null);
     let outcome = tool.run(ctx, args).await;
     let marked = outcome.is_err() || tool.returns_text();
     Ok(tool_result(outcome, marked))
