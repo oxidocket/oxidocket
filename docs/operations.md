@@ -954,8 +954,11 @@ deleted, and made again when somebody asks.
 
 A document that is damaged, protected by a password, too slow or too large fails
 once and for all. If the converter breaks, OxiDocket tries 3 times. If the server
-itself stops while it has a document, it tries once more. If the converter does
-not answer, the next person who looks a minute later starts it again.
+itself is killed while it has a document, it tries once more. After a second time
+nothing happens for a day: then the next person who looks starts it a last time,
+and a third time is final. An ordinary restart does not count. If the converter
+does not answer, the next person who looks a minute later starts it again. What
+failed for good is forgotten after 30 days, and can be tried again then.
 
 **What it takes.** Measured with the image and limits of the Compose file on 2
 CPUs of an ARM laptop, from the request to the finished preview. Memory is the

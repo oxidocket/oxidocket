@@ -498,6 +498,14 @@ fn it_is_known_when_readers_miss_something() {
             "<mc:Choice xmlns:cx1=\"http://schemas.microsoft.com/office/drawing/2015/9/8/chartex\" Requires=\"cx1\"/>",
             true,
         ),
+        (
+            "<a:graphicData uri=\"http://schemas.microsoft.com/office/drawing/2014/chartex\"><cx:chart xmlns:cx=\"http://schemas.microsoft.com/office/drawing/2014/chartex\" r:id=\"rId2\"/></a:graphicData>",
+            true,
+        ),
+        (
+            "<a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/table\"><a:tbl/></a:graphicData>",
+            false,
+        ),
         ("<mc:Choice xmlns:n=\"urn:new\" Requires=\"n\"/>", false),
     ] {
         assert_eq!(incomplete(word(body, files)), expected, "{body}");
@@ -535,6 +543,44 @@ fn it_is_known_when_readers_miss_something() {
     ] {
         let bytes = open_document("text", &body, files);
         assert_eq!(incomplete(bytes), expected, "{body}");
+    }
+}
+
+/// It begins like a picture, so it has a place in the text before the damage is
+/// found.
+#[test]
+fn a_damaged_picture_is_left_out_and_missed() {
+    let mut n = 1u32;
+    let mut noise = || {
+        n = n.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        n.to_be_bytes()[0]
+    };
+    let rest: Vec<u8> = (0..200_000).map(|_| noise() % 16).collect();
+    let picture = [PNG, &rest].concat();
+    let content = format!(
+        "<office:document-content {OPEN}><office:body><office:text><draw:frame><draw:image xlink:href=\"a.png\"/></draw:frame></office:text></office:body></office:document-content>"
+    );
+    let whole = zip(&[
+        (
+            "mimetype",
+            b"application/vnd.oasis.opendocument.text",
+            false,
+        ),
+        ("content.xml", content.as_bytes(), true),
+        ("a.png", &picture, true),
+    ]);
+    let mut damaged = whole.clone();
+    let end = damaged.len() - 1000;
+    damaged[end - 50_000..end].fill_with(noise);
+    for (bytes, incomplete) in [(whole, false), (damaged, true)] {
+        let document = Document::new(media::detect(&bytes), bytes).unwrap();
+        assert_eq!(document.incomplete, incomplete);
+        let members = unzip(&document.bytes);
+        assert_eq!(members.contains_key("Pictures/1.png"), !incomplete);
+        assert_eq!(
+            members["META-INF/manifest.xml"].contains("Pictures/1.png"),
+            !incomplete
+        );
     }
 }
 

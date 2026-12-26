@@ -18,7 +18,8 @@
 //!   the files of someone else.
 //! * What fails because of the document stays failed. If the converter breaks
 //!   it is tried [`ATTEMPTS`] times. An attempt counts before it begins, so a
-//!   document that kills the server itself is given up after [`CRASHES`]. If it is away nothing is tried again until
+//!   document that kills the server itself is not tried again after
+//!   [`CRASHES`], unless somebody asks a day later, once. If it is away nothing is tried again until
 //!   somebody asks, after `retry_at`.
 
 use std::time::{Duration, Instant};
@@ -54,8 +55,11 @@ pub const KEPT_DAYS: i32 = 30;
 /// How often a document may break the converter.
 const ATTEMPTS: i32 = 3;
 /// How many attempts a document has if the worker did not come back. It may
-/// take this server down, not only the converter.
+/// take this server down, not only the converter. Or the document is fine, and
+/// the server was stopped: so one more is possible, if somebody asks after
+/// [`CRASH_RETRY`].
 const CRASHES: i32 = 2;
+const CRASH_RETRY: Duration = Duration::from_hours(24);
 /// How long after the converter was away somebody can ask again.
 const RETRY: Duration = Duration::from_mins(1);
 /// Longer than a conversion with what comes before (rebuilding, and finding a
@@ -99,7 +103,8 @@ pub enum PreviewFailure {
     OutOfMemory,
     /// The PDF would be too large.
     ResultTooLarge,
-    /// The converter did not answer. Ask again after `retry_at`.
+    /// The converter did not answer, or the server stopped twice during the
+    /// conversion. Ask again after `retry_at`.
     Unavailable,
 }
 
@@ -593,13 +598,16 @@ pub async fn housekeeping(state: &AppState) -> sqlx::Result<()> {
     let lost: Vec<(Uuid, Option<PreviewFailure>)> = sqlx::query_as(
         "UPDATE attachment_previews SET claim = NULL, lease_until = NULL,
                 state = CASE WHEN attempts >= $1 THEN 'failed' ELSE 'waiting' END,
-                reason = CASE WHEN attempts >= $1 THEN 'unreadable' END
+                reason = CASE WHEN attempts > $1 THEN 'unreadable'
+                              WHEN attempts = $1 THEN 'unavailable' END,
+                retry_at = CASE WHEN attempts = $1 THEN now() + make_interval(secs => $2) END
           WHERE content_id IN (SELECT content_id FROM attachment_previews
                                 WHERE state = 'converting' AND lease_until < now()
                                 ORDER BY content_id FOR UPDATE SKIP LOCKED)
           RETURNING content_id, reason",
     )
     .bind(CRASHES)
+    .bind(CRASH_RETRY.as_secs_f64())
     .fetch_all(&mut *tx)
     .await?;
     for (content, reason) in lost {
