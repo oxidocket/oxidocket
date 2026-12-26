@@ -6,11 +6,13 @@
 #![allow(clippy::unwrap_used)]
 
 mod common;
+mod log_support;
 mod mcp_support;
 mod work_support;
 
 use axum::http::Method;
 use common::{TestApp, TestUser};
+use log_support::Logs;
 use mcp_support::{ALL_GRANTS, call, rpc, tool_names};
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -265,6 +267,8 @@ async fn a_page_from_creation_to_the_trash(pool: PgPool) {
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn arguments_are_checked(pool: PgPool) {
+    let logs = Logs::default();
+    let _guard = logs.capture();
     let app = TestApp::new(pool);
     let t = team(&app, "OXI").await;
     let k = spaces_key(&app, &t.member).await;
@@ -367,6 +371,9 @@ async fn arguments_are_checked(pool: PgPool) {
         let r = call(&app, &k, tool, args.clone()).await;
         assert!(r.err().contains(why), "{tool} {args}: {}", r.text);
     }
+    // The agent's mistakes are none of the server.
+    let logged = logs.text();
+    assert!(logged.contains("request") && !logged.contains("ERROR"));
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
@@ -834,7 +841,15 @@ async fn every_result_is_marked_and_hides_nothing(pool: PgPool) {
         ("move_page", json!({ "page": id(&p), "parent": null })),
         (
             "update_page",
+            json!({ "page": id(&p), "version": 1, "title": "Zqx\u{202E}plan" }),
+        ),
+        (
+            "update_page",
             json!({ "page": id(&p), "version": 9, "body": "x" }),
+        ),
+        (
+            "create_issue",
+            json!({ "project": "OXI", "summary": "b\u{200B}c" }),
         ),
         ("get_page", json!({ "page": "nothing" })),
         ("search_issues", json!({ "text": "zqxissue" })),

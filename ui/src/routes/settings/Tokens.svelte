@@ -111,7 +111,7 @@
     try {
       const created = await createToken(createPayload({ name, scopes, grants, expires_at: createExpiry(chosen, serverNow()) }));
       const { info } = created;
-      createdAccess = { scopes: restScopes(info.scopes), grants: info.mcp_grants ?? [] };
+      createdAccess = { scopes: restScopes(info.scopes), grants: (info.mcp_grants ?? []).filter((g) => g !== SPACES_GRANT.id) };
       secret = created.secret;
       // The form (and the focused submit button) just disappeared: put focus
       // on the one thing to do next.
