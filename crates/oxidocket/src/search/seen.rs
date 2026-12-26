@@ -8,10 +8,12 @@
 //! image what it says in place of itself, a link its words.
 //!
 //! The text is read a little more simply than in the UI, as described at
-//! `work::markdown_refs`. The marks of a link by reference (`[words][label]`)
-//! stay.
+//! `work::markdown_refs`.
 
-use std::ops::Range;
+use std::{
+    collections::{HashMap, HashSet},
+    ops::Range,
+};
 
 use crate::{
     pi::reference,
@@ -22,7 +24,10 @@ use crate::{
 /// What a reader sees of `markdown` (as stored: references to personal values
 /// stay whole). Each block is a line, or more.
 pub fn seen(markdown: &str) -> String {
-    let mut out = Text::default();
+    let mut out = Text {
+        labels: labels(markdown),
+        ..Text::default()
+    };
     // The text is that of a list item, where `[x]` can be a box.
     let mut item = false;
     blocks(markdown, |block| match block {
@@ -44,6 +49,35 @@ pub fn seen(markdown: &str) -> String {
         Block::Prose(prose) => out.prose(prose, std::mem::take(&mut item)),
     });
     out.shown
+}
+
+/// The labels that links by reference can use: those of `[label]: address`.
+fn labels(markdown: &str) -> HashSet<String> {
+    let mut found = HashSet::new();
+    if !markdown.contains("]:") {
+        return found;
+    }
+    blocks(markdown, |block| {
+        if let Block::Prose(prose) = block {
+            inline(prose, |piece| {
+                if let Piece::Label(text) = piece
+                    && let Some(text) = text.strip_suffix("]:")
+                    && let Some((_, name)) = text.split_once('[')
+                {
+                    found.extend(label(name));
+                }
+            });
+        }
+    });
+    found
+}
+
+/// A label as compared, if it can be one: `[A  b]` is `[a B]`.
+fn label(text: &str) -> Option<String> {
+    (text.len() < 1000).then(|| {
+        let words: Vec<&str> = text.split_whitespace().collect();
+        words.join(" ").to_lowercase()
+    })
 }
 
 /// A line that opens or closes one of our blocks: `:::figure{…}`, `:::`.
@@ -73,12 +107,23 @@ struct Run {
     /// Where the characters not yet used are, in what is shown.
     at: Range<usize>,
     mark: char,
+    /// How many there were.
+    length: usize,
     opens: bool,
     closes: bool,
 }
 
+/// A `[` (with the `!` of an image) and its `]`.
+struct Pair {
+    open: Range<usize>,
+    close: usize,
+    /// It is a link or a label already.
+    done: bool,
+}
+
 #[derive(Default)]
 struct Text {
+    labels: HashSet<String>,
     shown: String,
     /// It ends with a `!` that makes an image of a `[` right after it.
     bang: bool,
@@ -135,9 +180,9 @@ impl Text {
         // What to take out again, in what is shown.
         let mut marks: Vec<Range<usize>> = Vec::new();
         let mut runs: Vec<Run> = Vec::new();
-        // The `[` still open (with the `!` of an image), and the last pair.
+        // The `[` still open, and the pairs in the order of their `]`.
         let mut open: Vec<Range<usize>> = Vec::new();
-        let mut pair: Option<(Range<usize>, usize)> = None;
+        let mut pairs: Vec<Pair> = Vec::new();
         let mut definition = false;
         inline(Prose { text, dense }, |piece| {
             self.bang &= matches!(piece, Piece::Prose(_) | Piece::Label(_));
@@ -146,9 +191,10 @@ impl Text {
                 Piece::Label(label) if label.ends_with("]:") => definition = true,
                 Piece::Target(_) if definition => definition = false,
                 Piece::Target(_) => {
-                    if let Some((open, close)) = pair.take() {
-                        marks.push(open);
-                        marks.push(close..close + 1);
+                    if let Some(pair) = pairs.last_mut() {
+                        pair.done = true;
+                        marks.push(pair.open.clone());
+                        marks.push(pair.close..pair.close + 1);
                     }
                 }
                 Piece::Code(span) => {
@@ -162,12 +208,15 @@ impl Text {
                     self.shown.push_str(bare.unwrap_or(link));
                 }
                 Piece::Prose(text) | Piece::Label(text) => {
-                    self.words(text, dense, &mut runs, &mut open, &mut pair);
+                    self.words(text, dense, &mut runs, &mut open, &mut pairs);
                 }
             }
         });
         if !dense {
             self.pair_up(from, runs, &mut marks);
+        }
+        if !self.labels.is_empty() {
+            self.by_reference(pairs, &mut marks);
         }
         self.take_out(from, marks);
         self.end();
@@ -180,7 +229,7 @@ impl Text {
         dense: bool,
         runs: &mut Vec<Run>,
         open: &mut Vec<Range<usize>>,
-        pair: &mut Option<(Range<usize>, usize)>,
+        pairs: &mut Vec<Pair>,
     ) {
         let mut rest = text;
         while let Some(c) = rest.chars().next() {
@@ -212,6 +261,7 @@ impl Text {
                     runs.push(Run {
                         at: at..at + used,
                         mark: c,
+                        length: used,
                         opens: false,
                         closes: false,
                     });
@@ -222,7 +272,11 @@ impl Text {
                 }
                 ']' => {
                     self.shown.push(c);
-                    *pair = open.pop().map(|open| (open, at));
+                    pairs.extend(open.pop().map(|open| Pair {
+                        open,
+                        close: at,
+                        done: false,
+                    }));
                 }
                 c => {
                     self.bang = c == '!';
@@ -253,8 +307,14 @@ impl Text {
         for mut run in runs {
             while run.closes && !run.at.is_empty() {
                 let fits = |o: &Run| {
+                    let (a, b) = (o.length, run.length);
                     o.mark == run.mark
-                        && (run.mark != '~' || (o.at.len() == run.at.len() && run.at.len() <= 2))
+                        && if run.mark == '~' {
+                            a == b && a <= 2
+                        } else {
+                            // `**a*b**` has a star in it.
+                            !(o.closes || run.opens) || (a + b) % 3 != 0 || a % 3 == 0
+                        }
                 };
                 let Some(found) = open.iter().rposition(fits) else {
                     break;
@@ -276,6 +336,41 @@ impl Text {
         }
     }
 
+    /// Find the marks of links by reference: `[words][label]`, `[label][]` and
+    /// `[label]`.
+    fn by_reference(&self, mut pairs: Vec<Pair>, marks: &mut Vec<Range<usize>>) {
+        pairs.sort_unstable_by_key(|p| p.open.end);
+        let starts: HashMap<usize, usize> = pairs
+            .iter()
+            .enumerate()
+            .map(|(n, p)| (p.open.start, n))
+            .collect();
+        let known = |p: &Pair| {
+            label(&self.shown[p.open.end..p.close]).filter(|name| self.labels.contains(name))
+        };
+        for n in 0..pairs.len() {
+            let Pair { open, close, done } = &pairs[n];
+            if *done {
+                continue;
+            }
+            let (open, close) = (open.clone(), *close);
+            let next = starts.get(&(close + 1)).copied();
+            let next = next.filter(|next| {
+                let next = &pairs[*next];
+                let empty = self.shown[next.open.end..next.close].trim().is_empty();
+                !next.done && known(if empty { &pairs[n] } else { next }).is_some()
+            });
+            if let Some(next) = next {
+                pairs[next].done = true;
+                marks.push(open);
+                marks.push(close..pairs[next].close + 1);
+            } else if known(&pairs[n]).is_some() {
+                marks.push(open);
+                marks.push(close..close + 1);
+            }
+        }
+    }
+
     /// Take `marks` out of what is shown since `from`.
     fn take_out(&mut self, from: usize, mut marks: Vec<Range<usize>>) {
         if marks.is_empty() {
@@ -285,24 +380,43 @@ impl Text {
         let block = self.shown.split_off(from);
         let mut at = 0;
         for mark in marks {
-            self.shown.push_str(&block[at..mark.start - from]);
-            at = mark.end - from;
+            // A label goes with the marks in it.
+            if mark.start - from >= at {
+                self.shown.push_str(&block[at..mark.start - from]);
+                at = mark.end - from;
+            }
         }
         self.shown.push_str(&block[at..]);
     }
 }
 
 /// The character that `text` starts with, which starts with `&`, and how many
-/// bytes that is. Only what people need to write is known by name.
+/// bytes that is. Only what people need to write is known by name. One that
+/// stands for part of a reference to a personal value stays as written: it
+/// would be taken for one.
 fn entity(text: &str) -> (char, usize) {
+    if let Some(number) = text.strip_prefix("&#")
+        && let Some((number, _)) = number
+            .split_at_checked(9)
+            .unwrap_or((number, ""))
+            .0
+            .split_once(';')
+    {
+        let code = match number.strip_prefix(['x', 'X']) {
+            Some(hex) => u32::from_str_radix(hex, 16),
+            None => number.parse(),
+        };
+        let c = code.ok().and_then(char::from_u32);
+        if let Some(c) = c.filter(|c| *c != '\0' && !reference::is_part(*c)) {
+            return (c, "&#;".len() + number.len());
+        }
+    }
     [
         ("&amp;", '&'),
         ("&lt;", '<'),
         ("&gt;", '>'),
         ("&quot;", '"'),
-        ("&#39;", '\''),
         ("&nbsp;", '\u{a0}'),
-        ("&#x20;", ' '),
     ]
     .into_iter()
     .find(|(name, _)| text.starts_with(name))
@@ -330,6 +444,7 @@ mod tests {
             ("## One ##\n---\nx", "One x"),
             ("**bold** _it_ ***both*** ~~old~~", "bold it both old"),
             ("**a [b](/c) d**", "a b d"),
+            ("**a*b** *a **b** c* a*b*c", "a*b a b c abc"),
             (
                 "2 * 3 * 4, snake_case_name, a ~ b, *",
                 "2 * 3 * 4, snake_case_name, a ~ b, *",
@@ -368,6 +483,41 @@ mod tests {
     }
 
     #[test]
+    fn links_by_reference_are_their_words() {
+        for (text, shown) in [
+            (
+                "[words][label] and [label] and [Label][] and [no]",
+                "words and label and Label and [no]",
+            ),
+            (
+                "![alt][label] [**a** b][ LABEL ] [x][no]",
+                "alt a b [x][no]",
+            ),
+            ("[a [label] b](/c) [_][label]", "a label b _"),
+        ] {
+            let text = format!("{text}\n\n[label]: https://example.com/hidden \"T\"\n");
+            assert_eq!(line(&text), shown, "{text}");
+        }
+        assert_eq!(line("[words][label]"), "[words][label]");
+    }
+
+    #[test]
+    fn no_entity_makes_a_reference() {
+        assert_eq!(
+            line("&#65;&#x42; &#39; &#0; &#x110000; &#;"),
+            "AB ' &#0; &#x110000; &#;"
+        );
+        let ada = reference::encode(Uuid::now_v7());
+        let forged = ada
+            .chars()
+            .map(|c| format!("&#{};", u32::from(c)))
+            .collect::<Vec<_>>()
+            .concat();
+        assert_eq!(line(&forged), forged);
+        assert!(!seen(&forged).contains(reference::is_part));
+    }
+
+    #[test]
     fn our_blocks_are_their_content() {
         let id = Uuid::now_v7();
         let text = format!(
@@ -395,8 +545,12 @@ mod tests {
     /// The text is read once, however it is made.
     #[test]
     fn many_marks_are_no_trouble() {
-        for part in ["*a ", "[", "![a](", "_a_ ", "~", "> ", "\\", "&"] {
+        for part in [
+            "*a ", "[", "![a](", "_a_ ", "~", "> ", "\\", "&", "[a]", "&#",
+        ] {
             let text = part.repeat(200_000 / part.len());
+            assert!(seen(&text).len() <= text.len() + 1);
+            let text = format!("{text}\n\n[a]: /b");
             assert!(seen(&text).len() <= text.len() + 1);
         }
     }
