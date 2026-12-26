@@ -25,6 +25,8 @@ const isBreak = (node) => node?.type.name === 'hardbreak';
 const isRaw = (node) => node.marks.some((m) => m.type.name === 'raw_html');
 const isBlank = (node) => node.isText && !node.text.trim();
 
+const STYLES = ['strong', 'emphasis', 'strike_through'];
+
 /** The content of a text block as it can be written, or null if it is that already. */
 function writable(block, parent) {
   const { schema } = block.type;
@@ -50,7 +52,14 @@ function writable(block, parent) {
     atStart = isBreak(node) || (atStart && isBlank(node));
     out.push(node);
   };
-  block.forEach((node) => {
+  block.forEach((child, _, index) => {
+    let node = child;
+    if (isBreak(node)) {
+      // Bold cannot start or end with a line break.
+      const beside = [index - 1, index + 1].map((i) => block.maybeChild(i));
+      node = node.mark(node.marks.filter((m) => !STYLES.includes(m.type.name) || beside.every((n) => n && m.isInSet(n.marks))));
+      changed ||= node.marks.length < child.marks.length;
+    }
     const at = node.marks.find((m) => m.type.name === 'escaped_at');
     if (at && node.text !== '@') {
       changed = true;

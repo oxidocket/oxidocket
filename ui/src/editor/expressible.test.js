@@ -198,6 +198,17 @@ it('keeps an image that is made code, and the `@` alone escaped', () => {
   expect(view.dom.querySelectorAll('[data-escaped-at]')).toHaveLength(2);
 });
 
+it.each([
+  ['<b><br>x</b>', 'https://example.com/a\n**x**'],
+  ['<b>x<br></b>y', 'https://example.com/a **x**\ny'],
+  ['<b>x<br>y</b>', 'https://example.com/a **x\ny**'],
+])('keeps bold inside the lines it is on: %s', (html, expected) => {
+  rich.setMarkdown('');
+  type(rich.view, 'https://example.com/a ');
+  paste(rich.view, { 'text/html': html });
+  expect(rich.getMarkdown()).toBe(expected);
+});
+
 it('puts lines copied from a code editor into the one cell', () => {
   caretAfter(TABLE, '1');
   paste(rich.view, { 'text/plain': 'l1\n\nl2', 'text/html': '<b>l1</b>', 'vscode-editor-data': '{}' });
