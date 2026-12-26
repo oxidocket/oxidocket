@@ -9,15 +9,16 @@ import { pageInHref } from '../lib/references.js';
 
 const BLOCKS = new Set(['ADDRESS', 'ASIDE', 'BLOCKQUOTE', 'DD', 'DIV', 'DL', 'DT', 'FIGCAPTION', 'FIGURE', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'HR', 'LI', 'OL', 'P', 'PRE', 'SECTION', 'TABLE', 'TBODY', 'THEAD', 'TR', 'UL']);
 /** Not part of the text: icons, and what links a heading to itself. */
-const isExtra = (el) => ['svg', 'BUTTON', 'SELECT', 'INPUT'].includes(el.nodeName) || el.matches('a[href^="#"]');
+export const isExtra = (el) => ['svg', 'BUTTON', 'SELECT', 'INPUT'].includes(el.nodeName) || el.matches('a.anchor');
 
-/** Each paragraph, item or row in `fragment`, a copy of what is on the screen. @param {Node} fragment @returns {{ md: string, plain: string, item: boolean }[]} */
+/** Each paragraph, item or row in `fragment`, a copy of what is on the screen. @param {Node} fragment @returns {{ md: string, plain: string, item?: boolean, row?: boolean, code?: boolean }[]} */
 export function linesOf(fragment) {
   const lines = [];
-  let now = { md: '', plain: '', item: false };
+  /** @type {ReturnType<typeof linesOf>[number]} */
+  let now = { md: '', plain: '' };
   const end = () => {
     if (now.plain.trim() || now.md.trim()) lines.push({ ...now, md: now.md.trim(), plain: now.plain.trim() });
-    now = { md: '', plain: '', item: false };
+    now = { md: '', plain: '' };
   };
   const add = (md, plain) => {
     now.md += md;
@@ -35,21 +36,23 @@ export function linesOf(fragment) {
     if (node.nodeName === 'PRE') {
       end();
       const fence = '`'.repeat(Math.max(3, ...[...text.matchAll(/`+/g)].map((m) => m[0].length + 1)));
-      lines.push({ md: `${fence}\n${text.replace(/\n$/, '')}\n${fence}`, plain: text.trim().split('\n')[0], item: false });
+      lines.push({ md: `${fence}\n${text.replace(/\n$/, '')}\n${fence}`, plain: text.replace(/\n$/, ''), code: true });
       return;
     }
     if (node.nodeName === 'CODE' && !text.includes('`')) return add(`\`${text}\``, text);
     if (node.nodeName === 'IMG') return add(escapeText(node.alt), node.alt);
-    if (node.nodeName === 'BR') return add(' ', ' ');
+    if (node.nodeName === 'BR') return add(' ', '\n');
     // An address without words of its own.
     if (node.nodeName === 'A' && node.href === text.trim()) return add(node.href, node.href);
     if (node.nodeName === 'A' && text.trim()) return add(linkTo(text.trim(), pageInHref(node.getAttribute('href')) ? node.getAttribute('href') : node.href), text);
     const block = BLOCKS.has(node.nodeName);
     if (block) end();
     if (node.nodeName === 'LI') now.item = true;
-    node.childNodes.forEach(read);
+    if (node.nodeName === 'TR') now.row = true;
+    // The line ends between cells are nobody's text.
+    [...(node.nodeName === 'TR' ? node.children : node.childNodes)].forEach(read);
     if (block) end();
-    if (['TD', 'TH'].includes(node.nodeName)) add('  ', ' ');
+    if (['TD', 'TH'].includes(node.nodeName)) add('  ', '\t');
   };
   read(asWritten(fragment));
   end();
@@ -59,10 +62,14 @@ export function linesOf(fragment) {
 /** @param {ReturnType<typeof linesOf>} lines */
 export const markdownOf = (lines) => lines.map((l, i) => `${i ? (l.item && lines[i - 1].item ? '\n' : '\n\n') : ''}${l.item ? '- ' : ''}${l.md}`).join('');
 
+/** For programs that know no formatting. @param {ReturnType<typeof linesOf>} lines */
+export const plainOf = (lines) => lines.map((l, i) => `${i ? ((l.item && lines[i - 1].item) || (l.row && lines[i - 1].row) ? '\n' : '\n\n') : ''}${l.plain}`).join('');
+
 const MOST = 120;
 /** The first line, cut between words. @param {ReturnType<typeof linesOf>} lines */
 export function summaryOf(lines) {
-  const line = (lines[0]?.plain ?? '').replace(/\s+/g, ' ');
+  const { plain = '', code } = lines[0] ?? {};
+  const line = (code ? plain.trim().split('\n')[0] : plain).replace(/\s+/g, ' ');
   if (line.length <= MOST) return line;
   const cut = [...line.slice(0, MOST)].join('').replace(/[\uD800-\uDBFF]$/, '');
   return `${cut.slice(0, Math.max(cut.lastIndexOf(' '), MOST / 2)).trimEnd()}…`;

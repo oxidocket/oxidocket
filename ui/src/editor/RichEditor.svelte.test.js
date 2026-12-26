@@ -105,6 +105,19 @@ describe('RichEditor', () => {
     expect(oncancel).toHaveBeenCalledOnce();
   });
 
+  it('a link in it opens with ⌘/Ctrl, or from its menu, in another tab', async () => {
+    const open = vi.fn();
+    vi.stubGlobal('open', open);
+    show('[the guide](/p/k7m2qx9a)');
+    await ready();
+    mounted.app.focus();
+    flushSync();
+    document.querySelector('.editor [aria-label^="Link"]').click();
+    flushSync();
+    document.querySelector('[role=dialog] [aria-label="Open in a new tab"]').click();
+    expect(open.mock.calls).toEqual([[`${location.origin}/p/k7m2qx9a`, '_blank', 'noopener,noreferrer']]);
+  });
+
   it('takes a new value from outside, and does not write it back', async () => {
     const at = show('One');
     await ready();

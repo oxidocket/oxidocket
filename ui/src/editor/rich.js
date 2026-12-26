@@ -38,6 +38,8 @@ import { findMentions } from '../lib/mentions.js';
 import { createEngine } from './engine.js';
 import { expressible, isWhole, pasteWhole } from './expressible.js';
 import { plainEnds } from './keepSource.js';
+import { openLink } from './linkAddress.js';
+import { cleanPasted } from './pastedHtml.js';
 import { addColumnAfter, deleteColumn, deleteRow, deleteTable, orderForReaders, readAs, readersOrder } from './tableCommands.js';
 import { referenceChips } from './references.svelte.js';
 import { viewedNode } from './schema.js';
@@ -252,6 +254,7 @@ export async function mountRich({ root, value, attributes, remoteImages, lookup,
     view: {
       attributes,
       handleKeyDown: (view, e) => onkey(e) || (e.key === 'Enter' && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey && (deleteBlocks(view) || splitDoneTask(engine.ctx, view))),
+      transformPastedHTML: cleanPasted,
       clipboardTextParser: (text, $context, plain) => (plain ? undefined : markdownSlice(text)),
       clipboardTextSerializer: (slice) => {
         const { schema } = engine.view.state;
@@ -283,7 +286,7 @@ export async function mountRich({ root, value, attributes, remoteImages, lookup,
       },
       handleClick: (_, __, e) => {
         const href = (e.metaKey || e.ctrlKey) && e.target.closest?.('a[href]')?.href;
-        if (href) window.open(href, '_blank', 'noopener,noreferrer');
+        if (href) openLink(href);
         return !!href;
       },
       handleDOMEvents: {

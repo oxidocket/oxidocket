@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { isSafeHref } from '../lib/markdown.js';
+import { isSafeHref, safeHref } from '../lib/markdown.js';
+
+/** Open a link of a text in another tab: the text stays. */
+export function openLink(href) {
+  const to = safeHref(href);
+  if (to !== null) window.open(new URL(to, location.href).href, '_blank', 'noopener,noreferrer');
+}
 
 /**
  * What someone typed as a link's address, completed: `example.com` gets

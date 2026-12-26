@@ -3,6 +3,7 @@
 // An attachment for a rendered text (issues/Markdown.svelte): links to pages
 // and issue keys show what they lead to, as it is now (lib/referenceChips.js).
 import { untrack } from 'svelte';
+import './copying.js';
 import { openIssue } from '../issues/jump.js';
 import { keepPlace } from '../lib/keepPlace.js';
 import { chipsIn } from '../lib/referenceChips.js';

@@ -4,7 +4,7 @@
   // The address of a link, next to the text it is for.
   import Button from '../components/Button.svelte';
   import IconButton from '../components/IconButton.svelte';
-  import { linkAddress } from './linkAddress.js';
+  import { linkAddress, openLink } from './linkAddress.js';
 
   /** `href`: the link at the caret, if any. `onset('')` removes it.
    * @type {{ href: string, style: string, onset: (href: string) => void, onclose: () => void }} */
@@ -55,6 +55,7 @@
       aria-describedby={bad ? `${uid}-bad` : undefined}
     />
     <Button size="sm" variant="primary" onclick={apply}>{href ? 'Update' : 'Add'}</Button>
+    {#if href}<IconButton icon="external" size="sm" label="Open in a new tab" onclick={() => openLink(href)} />{/if}
     {#if href}<IconButton icon="trash" size="sm" label="Remove link" onclick={() => onset('')} />{/if}
   </div>
   {#if bad}<p id="{uid}-bad" role="alert">Enter a web address, an email address or a path like /projects.</p>{/if}
