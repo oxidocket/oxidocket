@@ -311,6 +311,10 @@
   color: var(--text-muted);
   font-size: var(--text-sm);
 }
+/* An image in a link says it already. */
+.markdown .gone > .image-chip[data-gone] + .gone-note {
+  display: none;
+}
 .markdown :is(.md-file .gone, .md-file-card) .gone-note {
   flex: none;
   margin-inline-start: auto;
