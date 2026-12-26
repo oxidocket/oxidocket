@@ -107,7 +107,8 @@ pub const TOOLS: [Tool; 13] = [
 Use `oql` (OxiDocket Query Language, like JQL) for precise queries, e.g. \
 `project = OXI AND status = \"In Progress\" AND assignee = me() ORDER BY updated DESC`, \
 or `text` for plain words that must all appear in the summary or description. \
-Results are paginated: pass the returned `next_cursor` as `cursor` for the next page. \
+Results are paginated: pass the returned `next_cursor` as `cursor` for the next page, until \
+it is null; a page can be shorter than `limit` when descriptions are long. \
 Returns {items, next_cursor, total, warnings}; descriptions are left out unless \
 `include_description` is true.",
         grant: Grant::IssuesSearch,
@@ -120,7 +121,8 @@ Returns {items, next_cursor, total, warnings}; descriptions are left out unless 
         name: "get_issue",
         title: "Get an issue",
         description: "Read one issue by key (e.g. `OXI-12`) or id, with its description and \
-its comments (oldest first). Returns {issue, comments: {items, next_cursor}}. \
+its comments (oldest first). Returns {issue, comments: {items, next_cursor}}: there are more \
+comments until `next_cursor` is null, however few came. \
 Unknown issues and issues in projects the key's owner cannot see both answer \"not found\".",
         grant: Grant::IssuesRead,
         read_only: true,
@@ -305,6 +307,14 @@ impl Tool {
     /// Whether a success has text that people wrote, or their names.
     pub fn returns_text(&self) -> bool {
         !self.destructive
+    }
+
+    /// Whether it reads long texts that the request does not have.
+    pub fn reads_texts(&self) -> bool {
+        matches!(
+            self.kind,
+            Kind::Search | Kind::Get | Kind::Pages(pages::Kind::Get)
+        )
     }
 
     fn input_schema(&self) -> Value {

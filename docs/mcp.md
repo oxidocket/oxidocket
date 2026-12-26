@@ -153,9 +153,11 @@ itself. Argument names, types and maximum lengths are in each tool's `inputSchem
 
 * **`search_issues`** `{oql?, text?, limit?, cursor?, include_description?}`.
   `oql` is [OQL](oql.md); `text` is plain words (AND-ed with `oql`, before any
-  `ORDER BY`). At most 50 per page; pass `next_cursor` as `cursor` for more.
+  `ORDER BY`). At most 50 per page, and fewer when descriptions are long; pass `next_cursor`
+  as `cursor` until it is `null`.
 * **`get_issue`** `{issue, include_comments?, comment_limit?, comments_cursor?}`.
-  `issue` is a key (`OXI-12`) or id.
+  `issue` is a key (`OXI-12`) or id. Long comments also come in shorter pages: there are more
+  until `comments.next_cursor` is `null`.
 * **`create_issue`** `{project, summary, description?, type?, status?, priority?,
   assignee?, labels?, due_date?, estimate?, parent?}`. `type` and `status` are
   names (an unknown one lists the valid ones).

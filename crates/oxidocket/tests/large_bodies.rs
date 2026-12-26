@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: MPL-2.0
 
-//! What large request bodies may cost: many small values are refused before
+//! What large request bodies and answers may cost: many small values are refused before
 //! anything is made of them, the longest honest request of each route passes,
-//! nobody can lock others out with large bodies, and only the route for SAML
+//! nobody can lock others out with large bodies or answers, and only the route for SAML
 //! responses reads one of someone who is not signed on.
 #![allow(clippy::unwrap_used)]
 
 mod common;
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
 };
 
 use axum::{
@@ -19,9 +22,11 @@ use axum::{
 };
 use common::{TestApp, TestUser, fill_path};
 use futures_util::{StreamExt, future::join_all, stream};
-use serde_json::json;
+use oxidocket::answers::{Limits, Rooms};
+use serde_json::{Value, json};
 use sqlx::PgPool;
 use tokio::sync::Semaphore;
+use uuid::Uuid;
 
 /// `n` characters, each escaped as a pair: the most bytes a text can take.
 fn escaped(n: usize) -> String {
@@ -335,4 +340,119 @@ async fn strangers_send_large_bodies_only_to_saml(pool: PgPool) {
         ask(Method::POST, "/mcp", "application/json").await,
         (0, 401)
     );
+}
+
+/// Others hold all the memory for large answers: what is short still comes, a
+/// list is shorter but complete, and only one long text has to wait. Then it is
+/// free again.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn large_answers_lock_nobody_out(pool: PgPool) {
+    let mut app = TestApp::new(pool);
+    let limits = Limits {
+        patience: Duration::from_millis(100),
+        ..Limits::default()
+    };
+    app.state.answers = Rooms::new(limits);
+    app.router = oxidocket::app::build(&app.state);
+    let ada = app.user("ada").await;
+    app.post("/api/v1/projects")
+        .token(&ada)
+        .json(json!({ "key": "OXI", "name": "Oxi" }))
+        .send()
+        .await
+        .assert_status(201);
+    let create = async |path: &str, body: Value| {
+        let res = app
+            .post(&format!("/api/v1{path}"))
+            .token(&ada)
+            .json(body)
+            .send()
+            .await;
+        res.assert_status(201);
+        res.json
+    };
+    let page = |body: String| json!({ "title": "Page", "body": body });
+    let long = create("/projects/OXI/pages", page("x".repeat(100_000))).await;
+    let short = create("/projects/OXI/pages", page("x".repeat(50_000))).await;
+    let texts: Vec<String> = (0..5)
+        .map(|n| n.to_string() + &"x".repeat(39_999))
+        .collect();
+    for text in &texts {
+        let new = json!({ "summary": "Issue", "description": text });
+        create("/projects/OXI/issues", new).await;
+        create("/issues/OXI-1/comments", json!({ "body": text })).await;
+    }
+    let get = async |path: &str| app.get(&format!("/api/v1{path}")).token(&ada).send().await;
+    let read = async |id: &Value| get(&format!("/pages/{}", id["id"].as_str().unwrap())).await;
+    let key = app
+        .mcp_key(&ada, &["pages.read", "issues.search", "pages.search"])
+        .await;
+    let tool = async |name: &str, arguments: Value| {
+        let call = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": name, "arguments": arguments } });
+        let res = app
+            .post("/mcp")
+            .token(&key)
+            .header("accept", "application/json, text/event-stream")
+            .json(call)
+            .send()
+            .await;
+        res.assert_status(200);
+        res.json["result"].clone()
+    };
+    let lists = [
+        ("/projects/OXI/issues?include=description", "description", 5),
+        (
+            "/search/issues?oql=ORDER%20BY%20key&include=description",
+            "description",
+            5,
+        ),
+        ("/issues/OXI-1/comments?limit=200", "body", 5),
+        ("/issues/OXI-1/activity?limit=200", "body", 6),
+    ];
+    let list = async |path: &str, field: &str| {
+        let (mut found, mut pages, mut cursor) = (Vec::new(), 0, String::new());
+        loop {
+            let res = get(&format!("{path}{cursor}")).await;
+            res.assert_status(200);
+            pages += 1;
+            for item in res.json["items"].as_array().unwrap() {
+                found.push(item[field].as_str().unwrap_or_default().to_owned());
+            }
+            match res.json["next_cursor"].as_str() {
+                Some(next) => cursor = format!("&cursor={next}"),
+                None => return (found, pages),
+            }
+        }
+    };
+
+    let mut others = Vec::new();
+    while let Ok(room) = app.state.answers.tool(Uuid::now_v7()).await {
+        others.push(room);
+    }
+    assert_eq!(others.len(), 8);
+    read(&short).await.assert_status(200);
+    let refused = read(&long).await;
+    refused.assert_status(503);
+    assert!(refused.header("retry-after").is_some());
+    for (path, field, entries) in lists {
+        let (found, pages) = list(path, field).await;
+        let with_text: Vec<&String> = found.iter().filter(|t| !t.is_empty()).collect();
+        assert_eq!(with_text, texts.iter().collect::<Vec<_>>(), "{path}");
+        assert_eq!((found.len(), pages), (entries, 5), "{path}");
+    }
+    let id = json!({ "page": long["id"] });
+    let busy = tool("get_page", id.clone()).await;
+    assert_eq!(busy["isError"], true);
+    assert!(busy.to_string().contains("try again"), "{busy}");
+    let found = tool("search_pages", json!({ "query": "Page" })).await;
+    assert_eq!(found["isError"], false, "{found}");
+
+    others.clear();
+    read(&long).await.assert_status(200);
+    for (path, field, entries) in lists {
+        let (found, pages) = list(path, field).await;
+        assert_eq!((found.len(), pages), (entries, 1), "{path}");
+    }
+    assert_eq!(tool("get_page", id).await["isError"], false);
 }

@@ -12,6 +12,7 @@ use axum::{
     Json,
     extract::{Path, State},
     http::StatusCode,
+    response::{IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
@@ -21,7 +22,7 @@ use uuid::Uuid;
 use crate::{
     api::{
         body::{JsonBody, QueryParams},
-        pagination::{MAX_TEXTS, Page, PageParams},
+        pagination::{Page, PageParams},
     },
     auth::{AuthUser, authz::ProjectRole},
     error::{ApiError, ApiResult, Problem},
@@ -83,19 +84,28 @@ async fn run(
     oql: String,
     page: PageParams,
     description: bool,
-) -> SearchResult<Json<SearchPage>> {
+) -> SearchResult<Response> {
     let ctx = ctx(state, user, &oql).await?;
+    let long = if description {
+        Some(state.answers.list(user).await)
+    } else {
+        None
+    };
+    let descriptions = long.as_ref().map(|(_, max_texts)| *max_texts);
     let db = state.db.clone();
     let page = guard::run(&state.db, user.id, Class::Search, async move {
         let req = Request {
             oql: &oql,
             page: &page,
-            descriptions: description.then_some(MAX_TEXTS),
+            descriptions,
         };
         issues::search(&db, &ctx, &req).await
     })
     .await?;
-    Ok(Json(page))
+    Ok(match long {
+        Some((room, _)) => room.answer(&page),
+        None => Json(page).into_response(),
+    })
 }
 
 #[derive(Debug, Default, Deserialize, ToSchema)]
@@ -128,7 +138,7 @@ async fn search_issues(
     State(state): State<AppState>,
     user: AuthUser,
     JsonBody(body): JsonBody<SearchRequest>,
-) -> SearchResult<Json<SearchPage>> {
+) -> SearchResult<Response> {
     let description = include_description(body.include.iter().map(String::as_str))?;
     let page = PageParams {
         limit: body.limit,
@@ -163,7 +173,7 @@ async fn search_issues_get(
     user: AuthUser,
     QueryParams(q): QueryParams<SearchQuery>,
     QueryParams(page): QueryParams<PageParams>,
-) -> SearchResult<Json<SearchPage>> {
+) -> SearchResult<Response> {
     let description = include_description(q.include.as_deref().unwrap_or_default().split(','))?;
     run(&state, &user, q.oql, page, description).await
 }
@@ -615,7 +625,7 @@ async fn filter_issues(
     Path(id): Path<String>,
     QueryParams(q): QueryParams<FilterIssuesQuery>,
     QueryParams(page): QueryParams<PageParams>,
-) -> SearchResult<Json<SearchPage>> {
+) -> SearchResult<Response> {
     let filter = filters::get(
         &mut *state.db.acquire().await?,
         &state.config.secret_key,

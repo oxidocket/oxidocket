@@ -7,6 +7,7 @@ use axum::{
     Json,
     extract::{Path, State},
     http::StatusCode,
+    response::Response,
 };
 use chrono::{DateTime, Utc};
 use utoipa_axum::{router::OpenApiRouter, routes};
@@ -15,7 +16,7 @@ use uuid::Uuid;
 use crate::{
     api::{
         body::{JsonBody, QueryParams},
-        pagination::{MAX_TEXTS, Page, PageParams},
+        pagination::{Page, PageParams},
     },
     auth::{AuthUser, authz::ProjectRole},
     error::{ApiError, ApiResult, Problem},
@@ -37,19 +38,20 @@ async fn list_comments(
     user: AuthUser,
     Path(issue_key): Path<String>,
     QueryParams(page): QueryParams<PageParams>,
-) -> ApiResult<Json<Page<Comment>>> {
+) -> ApiResult<Response> {
     let i = access::issue(&state.db, &user, &issue_key, ProjectRole::Viewer).await?;
     let after: Option<(DateTime<Utc>, Uuid)> = page.after()?;
+    let (room, max_texts) = state.answers.list(&user).await;
     let rows = comments::list(
         &mut *state.db.acquire().await?,
         &state.config.secret_key,
         i.id,
         after,
         page.limit(),
-        MAX_TEXTS,
+        max_texts,
     )
     .await?;
-    Ok(Json(Page::from_read(rows, |c| (c.created_at, c.id))))
+    Ok(room.answer(&Page::from_read(rows, |c| (c.created_at, c.id))))
 }
 
 /// Comment on an issue (members).

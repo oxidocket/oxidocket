@@ -156,11 +156,21 @@ async fn get_page(
     State(state): State<AppState>,
     user: AuthUser,
     Path(page): Path<String>,
-) -> ApiResult<Json<Page>> {
+) -> ApiResult<Response> {
     let mut conn = state.db.acquire().await?;
     let p = access::page(&mut conn, &user, &page, ProjectRole::Viewer).await?;
-    let page = store::get(&mut conn, &state.config.secret_key, user.viewer(), p.id).await?;
-    Ok(Json(page))
+    drop(conn);
+    whole_page(&state, &user, p.id).await
+}
+
+/// The answer with a page and its text, which the caller may see. Give back
+/// your connection first: this can wait.
+async fn whole_page(state: &AppState, user: &AuthUser, id: Uuid) -> ApiResult<Response> {
+    let length = store::length(&state.db, id).await?;
+    let room = state.answers.text(user, length).await?;
+    let mut conn = state.db.acquire().await?;
+    let page = store::get(&mut conn, &state.config.secret_key, user.viewer(), id).await?;
+    Ok(room.answer(&page))
 }
 
 #[derive(Debug, Deserialize, IntoParams)]
@@ -183,11 +193,11 @@ async fn resolve_page(
     State(state): State<AppState>,
     user: AuthUser,
     QueryParams(params): QueryParams<ResolveParams>,
-) -> ApiResult<Json<Page>> {
+) -> ApiResult<Response> {
     let mut conn = state.db.acquire().await?;
     let p = access::resolve(&mut conn, &state.config.secret_key, &user, &params.path).await?;
-    let page = store::get(&mut conn, &state.config.secret_key, user.viewer(), p.id).await?;
-    Ok(Json(page))
+    drop(conn);
+    whole_page(&state, &user, p.id).await
 }
 
 /// 409 body of a stale edit: the problem plus the page as it is now, so a
@@ -420,11 +430,15 @@ async fn get_version(
     State(state): State<AppState>,
     user: AuthUser,
     Path((page, version)): Path<(String, i32)>,
-) -> ApiResult<Json<PageVersion>> {
+) -> ApiResult<Response> {
     let mut conn = state.db.acquire().await?;
     let p = access::page(&mut conn, &user, &page, ProjectRole::Viewer).await?;
+    drop(conn);
+    let length = versions::length(&state.db, p.id, version).await?;
+    let room = state.answers.text(&user, length).await?;
+    let mut conn = state.db.acquire().await?;
     let version = versions::get(&mut conn, &state.config.secret_key, p.id, version).await?;
-    Ok(Json(version))
+    Ok(room.answer(&version))
 }
 
 /// Save an old version's title and body again, as a new version (members).

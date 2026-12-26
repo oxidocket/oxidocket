@@ -6,6 +6,7 @@ use axum::{
     Json,
     extract::{Path, State},
     http::StatusCode,
+    response::Response,
 };
 use serde::Deserialize;
 use sqlx::PgConnection;
@@ -16,7 +17,7 @@ use uuid::Uuid;
 use crate::{
     api::{
         body::{JsonBody, QueryParams},
-        pagination::{MAX_TEXTS, Page, PageParams},
+        pagination::{Page, PageParams},
     },
     auth::{AuthUser, authz::ProjectRole},
     error::{ApiResult, Problem},
@@ -48,8 +49,9 @@ async fn list_projects(
     user: AuthUser,
     QueryParams(page): QueryParams<PageParams>,
     QueryParams(filter): QueryParams<ProjectFilter>,
-) -> ApiResult<Json<Page<Project>>> {
+) -> ApiResult<Response> {
     let after: Option<String> = page.after()?;
+    let (room, max_texts) = state.answers.list(&user).await;
     let rows = projects::list(
         &mut *state.db.acquire().await?,
         &state.config.secret_key,
@@ -57,10 +59,10 @@ async fn list_projects(
         filter.archived,
         after.as_deref(),
         page.limit(),
-        MAX_TEXTS,
+        max_texts,
     )
     .await?;
-    Ok(Json(Page::from_read(rows, |p| p.key.clone())))
+    Ok(room.answer(&Page::from_read(rows, |p| p.key.clone())))
 }
 
 /// Create a project. You become its admin; default issue types and workflow are added.

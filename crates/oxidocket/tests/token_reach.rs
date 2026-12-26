@@ -629,6 +629,22 @@ async fn the_audit_log_leaves_out_personal_spaces(pool: PgPool) {
         assert!(!name.contains("without"), "{name}");
     }
 
+    // What someone who may know of spaces exported can name one, so nothing of it
+    // is shown.
+    let path = format!("/admin/audit/export?target_type=space&target_id={space}");
+    get(&app, &t.person, &path).await.assert_status(200);
+    get(&app, &t.plain, "/admin/audit/export?action=page.").await;
+    let exports = "/admin/audit?action=audit.export&limit=2";
+    let seen = get(&app, &t.person, exports).await.json;
+    let filter = &seen["items"][1]["data"]["in_personal_spaces"]["filter"];
+    assert_eq!(filter["target_id"], space);
+    let seen = get(&app, &t.plain, exports).await.json;
+    assert_eq!(seen["items"][0]["data"]["filter"]["action"], "page.");
+    assert!(seen["items"][1]["data"].get("filter").is_none(), "{seen}");
+    assert!(!seen.to_string().contains(space), "{seen}");
+    let file = get(&app, &t.plain, "/admin/audit/export").await;
+    assert!(!file.text().contains(space));
+
     // Each sign of a space is enough: its owner's account or the space itself
     // can be gone, and then the others are missing.
     let owner = w.ada.id.to_string();
@@ -811,6 +827,30 @@ const ABOUT_SPACES: [&str; 6] = [
     "updateMySpace",
 ];
 
+/// A body with which `operation`, which changes something at an address, gets as
+/// far as looking for what is there.
+fn valid_body(operation: &str, user: Uuid) -> Value {
+    let color = "#336699";
+    match operation {
+        "createBoard" => json!({ "name": "x", "kind": "kanban" }),
+        "createIssueType" => json!({ "name": "x", "icon": "bug", "color": color }),
+        "createStatus" => json!({ "name": "x", "category": "todo", "color": color }),
+        "createIssue" => json!({ "summary": "x" }),
+        "bulkUpdateIssues" => json!({ "issues": ["DOC-1"], "changes": { "priority": "low" } }),
+        "createPage" => json!({ "title": "x" }),
+        "updatePage" => json!({ "version": 1, "title": "x" }),
+        "movePage" => json!({ "parent_id": null }),
+        "updateProject" | "updateIssueType" | "updateStatus" => json!({ "name": "x" }),
+        "addProjectMember" => json!({ "user_id": user, "role": "viewer" }),
+        "updateProjectMember" => json!({ "role": "viewer" }),
+        "openSpaceAsAdmin" => json!({ "reason": "Someone asked for it" }),
+        "reassignSpace" => json!({ "user_id": user }),
+        "setWorkflowTransitions" => json!({ "restricted": false, "transitions": [] }),
+        "reorderStatuses" => json!({ "status_ids": [user] }),
+        _ => json!({}),
+    }
+}
+
 /// Every operation of the API, with the token of an administrator who has access
 /// to spaces in person: reading shows no trace of one, and an address of
 /// something in a space gives the answer of one of nothing. A query that forgets
@@ -899,7 +939,7 @@ async fn no_operation_forgets_the_reach(pool: PgPool) {
             let body = if reads || method == Method::DELETE {
                 Value::Null
             } else {
-                json!({})
+                valid_body(name, w.ada.id)
             };
             // It does not end; `notifications_about_spaces_need_the_grant`.
             if name == "streamEvents" {
@@ -913,6 +953,11 @@ async fn no_operation_forgets_the_reach(pool: PgPool) {
                 let (hidden, missing) = (ask(true).await, ask(false).await);
                 if (hidden.status, hidden.text()) != (missing.status, missing.text()) {
                     leaks.push(format!("{name}: {} {}", hidden.status, hidden.text()));
+                }
+                // Access must be what refused it, not the body: a new operation
+                // needs one in `valid_body`.
+                if !matches!(missing.status.as_u16(), 403 | 404) && !reads {
+                    leaks.push(format!("{name} did not look for it: {}", missing.text()));
                 }
                 compared += 1;
             } else if !reads {

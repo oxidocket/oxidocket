@@ -47,6 +47,7 @@ use self::{
     tools::{Ctx, Tool},
 };
 use crate::{
+    answers::{Room, Rooms},
     auth::{self, TokenIdentity},
     bodies,
     error::ApiError,
@@ -248,26 +249,33 @@ async fn serve(
                 ident: &ident,
                 public_url: &state.config.public_url,
             };
-            let answer = respond(&ctx, &method, params.as_ref()).await;
-            Ok(Json(match answer {
+            let (answer, room) = if method == "tools/call" {
+                call_tool(&ctx, &state.answers, params.as_ref()).await
+            } else {
+                (respond(&ctx, &method, params.as_ref()), None)
+            };
+            let answer = match answer {
                 Ok(result) => rpc::result(&id, &result),
                 Err((code, message)) => rpc::error(&id, code, message),
+            };
+            Ok(match room {
+                Some(room) => room.answer(&answer),
+                None => Json(answer).into_response(),
             })
-            .into_response())
         }
     }
 }
 
 type RpcResult = Result<Value, (i64, String)>;
 
-async fn respond(ctx: &Ctx<'_>, method: &str, params: Option<&Raw>) -> RpcResult {
+/// The answer to all but `tools/call`.
+fn respond(ctx: &Ctx<'_>, method: &str, params: Option<&Raw>) -> RpcResult {
     match method {
         "initialize" => Ok(initialize(ctx.ident, params)),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({
             "tools": tools::granted(&ctx.ident.grants).map(Tool::describe).collect::<Vec<_>>(),
         })),
-        "tools/call" => call_tool(ctx, params).await,
         _ => Err((rpc::METHOD_NOT_FOUND, format!("unknown method {method:?}"))),
     }
 }
@@ -329,12 +337,18 @@ fn tool_result(outcome: Result<Value, api::ToolError>, marked: bool) -> Value {
     result
 }
 
-async fn call_tool(ctx: &Ctx<'_>, params: Option<&Raw>) -> RpcResult {
+/// The result of a tool, and the room to keep until it is sent.
+async fn call_tool(
+    ctx: &Ctx<'_>,
+    rooms: &Rooms,
+    params: Option<&Raw>,
+) -> (RpcResult, Option<Room>) {
+    let refused = |message: String| (Err((rpc::INVALID_PARAMS, message)), None);
     let Some((name, args)) = rpc::tool_call(params) else {
-        return Err((rpc::INVALID_PARAMS, "tools/call needs a tool name".into()));
+        return refused("tools/call needs a tool name".into());
     };
     let Some(tool) = tools::find(&name) else {
-        return Err((rpc::INVALID_PARAMS, format!("unknown tool {name:?}")));
+        return refused(format!("unknown tool {name:?}"));
     };
     // The key must hold the grant. (REST re-checks it for every call it makes.)
     if !ctx.ident.grants.contains(&tool.grant) {
@@ -342,11 +356,20 @@ async fn call_tool(ctx: &Ctx<'_>, params: Option<&Raw>) -> RpcResult {
             "this API key was not granted `{}`, which the tool {name} needs. The key's owner can create a key with that grant in Settings > API tokens.",
             tool.grant.as_str()
         )));
-        return Ok(tool_result(refused, false));
+        return (Ok(tool_result(refused, false)), None);
     }
+    let room = if tool.reads_texts() {
+        let Ok(room) = rooms.tool(ctx.ident.user.id).await else {
+            let busy = "the server has too many long answers to give; try again in a few seconds";
+            return (Ok(tool_result(Err(api::ToolError::new(busy)), false)), None);
+        };
+        Some(room)
+    } else {
+        None
+    };
     let outcome = tool.run(ctx, args).await;
     let marked = outcome.is_err() || tool.returns_text();
-    Ok(tool_result(outcome, marked))
+    (Ok(tool_result(outcome, marked)), room)
 }
 
 #[cfg(test)]

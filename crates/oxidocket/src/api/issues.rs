@@ -20,7 +20,7 @@ use uuid::Uuid;
 use crate::{
     api::{
         body::{JsonBody, QueryParams},
-        pagination::{MAX_TEXTS, Page, PageParams},
+        pagination::{Page, PageParams},
     },
     auth::{AuthUser, authz::ProjectRole},
     error::{ApiError, ApiResult, Problem, problem_response},
@@ -183,7 +183,7 @@ async fn list_issues(
     Path(key): Path<String>,
     QueryParams(q): QueryParams<IssueQuery>,
     QueryParams(page): QueryParams<PageParams>,
-) -> ApiResult<Json<Page<Issue>>> {
+) -> ApiResult<Response> {
     let p = access::ticket_project(&state.db, &user, &key, ProjectRole::Viewer).await?;
     let order = q.order.unwrap_or_default();
     if let Some(unknown) = q
@@ -201,6 +201,12 @@ async fn list_issues(
         .as_deref()
         .is_some_and(|i| split(i).any(|f| f == "description"));
     let filter = build_filter(&state, &user, &p, q).await?;
+    // Only the descriptions can be long.
+    let long = if with_description {
+        Some(state.answers.list(&user).await)
+    } else {
+        None
+    };
     let rows = issues::list(
         &mut *state.db.acquire().await?,
         &state.config.secret_key,
@@ -210,10 +216,14 @@ async fn list_issues(
         order,
         page.after()?,
         page.limit(),
-        with_description.then_some(MAX_TEXTS),
+        long.as_ref().map(|(_, max_texts)| *max_texts),
     )
     .await?;
-    Ok(Json(Page::from_read(rows, |i| order.cursor_of(i))))
+    let page = Page::from_read(rows, |i| order.cursor_of(i));
+    Ok(match long {
+        Some((room, _)) => room.answer(&page),
+        None => Json(page).into_response(),
+    })
 }
 
 /// Create an issue (members). You are the reporter.
@@ -320,16 +330,17 @@ async fn get_issue(
     State(state): State<AppState>,
     user: AuthUser,
     Path(issue_key): Path<String>,
-) -> ApiResult<Json<Issue>> {
+) -> ApiResult<Response> {
     let i = access::issue(&state.db, &user, &issue_key, ProjectRole::Viewer).await?;
-    Ok(Json(
-        issues::get(
-            &mut *state.db.acquire().await?,
-            &state.config.secret_key,
-            i.id,
-        )
-        .await?,
-    ))
+    let length = issues::length(&state.db, i.id).await?;
+    let room = state.answers.text(&user, length).await?;
+    let issue = issues::get(
+        &mut *state.db.acquire().await?,
+        &state.config.secret_key,
+        i.id,
+    )
+    .await?;
+    Ok(room.answer(&issue))
 }
 
 /// 409 body of a stale update: the problem plus the issue as it is now, so a
@@ -488,9 +499,10 @@ async fn list_activity(
     user: AuthUser,
     Path(issue_key): Path<String>,
     QueryParams(page): QueryParams<PageParams>,
-) -> ApiResult<Json<Page<Activity>>> {
+) -> ApiResult<Response> {
     let i = access::issue(&state.db, &user, &issue_key, ProjectRole::Viewer).await?;
     let after: Option<(DateTime<Utc>, String)> = page.after()?;
+    let (room, max_texts) = state.answers.list(&user).await;
     let rows = history::activity(
         &state.db,
         &state.config.secret_key,
@@ -498,10 +510,10 @@ async fn list_activity(
         i.id,
         after,
         page.limit(),
-        MAX_TEXTS,
+        max_texts,
     )
     .await?;
-    Ok(Json(Page::from_read(rows, |a| (a.at, a.id.clone()))))
+    Ok(room.answer(&Page::from_read(rows, |a| (a.at, a.id.clone()))))
 }
 
 pub fn router() -> OpenApiRouter<AppState> {

@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sqlx::PgConnection;
+use sqlx::{PgConnection, PgPool};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -168,6 +168,15 @@ pub(super) async fn ancestors(
         out.entry(row.below).or_default().push(row.page);
     }
     Ok(out)
+}
+
+/// Bytes of the text of a page.
+pub async fn length(db: &PgPool, id: Uuid) -> sqlx::Result<i32> {
+    let length = sqlx::query_scalar("SELECT octet_length(body) FROM pages WHERE id = $1")
+        .bind(id)
+        .fetch_optional(db)
+        .await?;
+    Ok(length.unwrap_or_default())
 }
 
 /// A page as `viewer` sees it. Access is the caller's to check.

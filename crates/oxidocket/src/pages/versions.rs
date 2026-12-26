@@ -6,7 +6,7 @@
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
-use sqlx::PgConnection;
+use sqlx::{PgConnection, PgPool};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -122,6 +122,18 @@ pub async fn list(
     .await?;
     let versions = open(conn, secret, rows).await?;
     Ok(versions.into_iter().map(|v| v.info).collect())
+}
+
+/// Bytes of the text of a version.
+pub async fn length(db: &PgPool, page_id: Uuid, version: i32) -> sqlx::Result<i32> {
+    let length = sqlx::query_scalar(
+        "SELECT octet_length(body) FROM page_versions WHERE page_id = $1 AND version = $2",
+    )
+    .bind(page_id)
+    .bind(version)
+    .fetch_optional(db)
+    .await?;
+    Ok(length.unwrap_or_default())
 }
 
 pub async fn get(

@@ -6,6 +6,7 @@
 
 pub mod admin;
 pub mod agile;
+pub mod answers;
 pub mod api;
 pub mod app;
 pub mod audit;

@@ -108,6 +108,10 @@ docs/                    this file, API and admin guides
   1,000 characters each) also has a limit in bytes: read it through `first_rows!`, which ends it early,
   and do not read texts that the answer does not have. Clients go on until `next_cursor` is null,
   however short a page is.
+- Large answers share memory (`answers`). A handler that reads long texts takes a room first
+  (`state.answers.list` or `.text`), while it holds no database connection, and returns
+  `room.answer(&value)`. A list without a room gets a lower limit in bytes instead of a refusal.
+  A tool that reads long texts (`Tool::reads_texts`) takes one room for all of its calls.
 - Partial updates use `PATCH` with every field optional. Use
   `Option<Option<T>>` (with `#[serde(default, deserialize_with = "crate::api::serde_util::double_option")]`)
   only where clearing a value to null is meaningful.
