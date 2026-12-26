@@ -153,7 +153,11 @@ docs/                    this file, API and admin guides
   that has one never waits for the project, so `project_id` is no foreign key
   there: migration 0903 says why. Copy that shape for other counters.
 - **References to attachments.** Whatever adds or removes `attachment_refs` rows
-  first locks the files they point to, by id, `FOR KEY SHARE`. `sync_refs` does,
+  first locks the files they point to, by id, `FOR KEY SHARE`. A transaction that
+  does so for several texts locks all of their files at once, before the first:
+  `attachments::lock_files` (a page save that prunes, a bulk edit),
+  `attachments::moves::lock_files_of` (a deletion of pages) and the
+  `attachments_lock` trigger on `issues` (an issue with its comments). `sync_refs` does,
   and so does the `attachment_refs_owned_delete` trigger, for single deletes and
   cascades alike. A deletion of a file locks it `FOR UPDATE`, so once it has the
   file nobody else holds a reference to it, and it never waits for one. It takes
@@ -245,9 +249,15 @@ raw text decides, in code too: a reference that is missed loses the file.
 - While nothing refers to a file, only its uploader can read it. A file that is
   used only where someone cannot look is a 404 for them, also for its uploader,
   but it is not unused: no list shows it and no job deletes it.
-- A reference counts only if the file is in the same project and its writer
-  uploaded it, or if something that the writer can read refers to it already. So knowing an id
-  gives no access and keeps nothing.
+- A new reference counts only if the file is in the same project and something
+  the writer can read refers to it already, or if the writer uploaded it and
+  puts its id into the text with this very change. Pass `sync_refs` what the
+  text said `before`, and for a restored version that version too: an id in
+  there may be someone else's attempt to publish the file. So knowing an id gives
+  no access and keeps nothing, whoever saves the text next.
+- What a page names without referring to it is noted in `attachment_mentions`.
+  When the page moves to the project of such a file, it becomes a reference if
+  the person who moves it can read the file through another one.
 - A new kind of owner needs a variant of `attachments::Owner`, a branch in
   `live_ref!`, the `attachment_refs_owned_delete` trigger on its table
   (migrations 0903 and 1004) and calls to `sync_refs`.
@@ -257,7 +267,7 @@ raw text decides, in code too: a reference that is missed loses the file.
   what moves with it use. The others are copied, and its texts and versions name
   the copies (`attachments::moves`). That raises the version of a page whose
   text changed: the current version gets the new number, so its history skips
-  one. A move that would search more than 256 MiB of text for ids is refused
+  one. A move that would search more than 32 MiB of text for ids is refused
   (409 `move_too_large`).
 - A trigger that uses its transition table for thousands of rows copies the ids
   to an array first (`attachment_refs_delete_owned`). PostgreSQL does not know
