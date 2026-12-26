@@ -17,6 +17,8 @@
   import ProjectSwatch from '../../components/ProjectSwatch.svelte';
   import TypeIcon from '../TypeIcon.svelte';
   import Markdown from '../Markdown.svelte';
+  import KeptDraft from '../../components/KeptDraft.svelte';
+  import KeptTexts from './KeptTexts.svelte';
   import RichEditor from '../../editor/RichEditor.svelte';
   import Fields from './Fields.svelte';
   import PausedNote from '../../components/PausedNote.svelte';
@@ -27,10 +29,10 @@
   import { flushSync, tick, untrack } from 'svelte';
   import { api } from '../../lib/api.js';
   import { createAnnouncer } from '../../lib/announce.js';
-  import { clearBasedDraft, loadBasedDraft, saveBasedDraft } from '../../lib/drafts.js';
+  import { STILL_UNSAVED, clearBasedDraft, draftFields, loadBasedDraft, saveBasedDraft } from '../../lib/drafts.js';
   import { copyText } from '../../lib/clipboard.js';
   import { fieldsPhrase } from '../../lib/activityText.js';
-  import { ISSUE_KEYS } from '../../lib/issueKeys.js';
+  import { ISSUE_KEYS, showsIssue } from '../../lib/issueKeys.js';
   import { editIssue, errorText, failToast, issueStore, prefetchSections } from '../../state/issues.svelte.js';
   import { projectMeta } from '../../state/projectMeta.svelte.js';
   import { issueUi } from '../../state/issueUi.svelte.js';
@@ -38,9 +40,11 @@
   import { navigate, page } from '../../state/nav.svelte.js';
   import { registerCommands } from '../../state/registry.svelte.js';
   import { session } from '../../state/session.svelte.js';
-  import { toast } from '../../state/toasts.svelte.js';
+  import { saved, toast } from '../../state/toasts.svelte.js';
   import { recordView } from '../../search/recent.js';
+  import { takeStrayKeys } from '../../lib/strayKeys.js';
   import { typedText } from '../../lib/typeahead.js';
+  import { guardUnsaved } from '../../state/leaveGuard.js';
 
   /** @type {{ issueKey: string, mode?: 'page'|'panel', onclose?: () => void, onready?: () => void, headingId?: string }} */
   let { issueKey, mode = 'page', onclose, onready, headingId = 'issue-title' } = $props();
@@ -64,6 +68,8 @@
   /** @type {HTMLElement} */ let root = $state();
   let descDraft = $state('');
   let savingDesc = $state(false);
+  /** The issue `descDraft` is written for: its last words may come when another is shown. */
+  let descFor = '';
   /** The version the description edit started from (for the stale-edit check). */
   let descBase = $state('');
   /** The description text the edit started from. */
@@ -154,11 +160,15 @@
 
   /** The issue is gone: show that, and stop following it. */
   function gone(why, actorId = null) {
+    if (typing()) takeStrayKeys();
     status = why;
     deletedBy = actorId && actorId !== session.user?.id ? who(actorId) : actorId ? 'You' : '';
     if (issue) issueStore.remove(issue.id);
     issue = null;
+    editingDesc = false;
   }
+  /** Whether the caret is in one of the editors. */
+  const typing = () => !!root?.contains(document.activeElement) && !!document.activeElement.closest('.editor');
 
   /** Does a project event concern this issue? */
   function about(ev, id) {
@@ -277,7 +287,8 @@
 
 function startDesc() {
   if (!canEdit) return;
-  const draft = loadBasedDraft(issue.key, 'description');
+  descFor = issue.key;
+  const draft = loadBasedDraft(descFor, 'description');
   descRestored = !!draft;
   descBase = draft?.base.updatedAt ?? issue.updated_at;
   descBaseText = draft?.base.text ?? issue.description ?? '';
@@ -328,46 +339,87 @@ $effect(() => () => stopKeeping());
 // Keep the draft safe while typing (reloads, lost sessions, lost access),
 // with its base version. Unchanged text is not a draft.
 function keepDesc(text) {
-  if (!editingDesc || !liveKey) return;
+  if (!descFor) return;
   if (text === descBaseText) {
-    clearBasedDraft(liveKey, 'description');
+    clearBasedDraft(descFor, 'description');
   } else {
-    saveBasedDraft(liveKey, 'description', text, { updatedAt: descBase, text: descBaseText });
+    saveBasedDraft(descFor, 'description', text, { updatedAt: descBase, text: descBaseText });
   }
 }
 $effect(() => keepDesc(descDraft));
 
-// During maintenance nothing can be edited, but a kept draft stays visible
-// (read-only) so nobody thinks their work was lost.
-const pausedDraft = $derived(
-  writesPaused() && !editingDesc && issue?.key ? loadBasedDraft(issue.key, 'description') : null,
+// Who may not write here any more finds their text below what they can read.
+$effect(() => {
+  if (!meta.project || meta.canContribute) return;
+  untrack(() => {
+    if (typing()) takeStrayKeys();
+    descEditor?.flush();
+    editingDesc = false;
+  });
+});
+/** Why nothing can be saved here. */
+const why = $derived(meta.project?.is_archived ? 'The project is archived.' : !meta.canContribute ? 'You can only view this issue now.' : 'Changes are paused for maintenance.');
+
+$effect(() =>
+  guardUnsaved('Your description is not saved yet.', (href) => {
+    if (href && showsIssue(href, issueKey)) return false;
+    descEditor?.flush();
+    return editingDesc && descDraft !== descBaseText;
+  }),
 );
 
 function stopDesc() {
-  clearBasedDraft(issue.key, 'description');
+  clearBasedDraft(descFor, 'description');
+  descFor = '';
   editingDesc = false;
   conflict = null;
 }
 
-async function saveDesc(text, retried = false) {
+/** Send a description. Changes to other fields meanwhile are nothing to resolve. */
+async function sendDesc(at, text, base) {
+  const send = (updatedAt) => issueStore.update(at, { description: text, expected_updated_at: updatedAt }, { description: text });
+  try {
+    return await send(base.updatedAt);
+  } catch (e) {
+    const current = e?.status === 409 ? e.problem?.current : null;
+    if (!current || (current.description ?? '') !== base.text) throw e;
+    return send(current.updated_at);
+  }
+}
+
+async function saveDesc(text) {
+  const at = descFor;
+  const here = () => descFor === at && editingDesc;
   savingDesc = true;
   try {
-    await issueStore.update(issue.key, { description: text, expected_updated_at: descBase }, { description: text });
-    stopDesc();
+    const now = await sendDesc(at, text, { updatedAt: descBase, text: descBaseText });
+    if (!here()) {
+      // Another issue is shown by now. What is kept may be newer.
+      if (loadBasedDraft(at, 'description')?.text === text) clearBasedDraft(at, 'description');
+      return;
+    }
+    descEditor?.flush();
+    if (descDraft === text) return stopDesc();
+    // What was written since is not saved: go on from what is.
+    if ((now.description ?? '').trimEnd() === text.trimEnd()) {
+      descBase = now.updated_at;
+      descBaseText = now.description ?? '';
+      conflict = null;
+    }
+    descRestored = false;
+    keepDesc(descDraft);
+    saved(at, { detail: STILL_UNSAVED });
   } catch (e) {
     const current = e?.status === 409 ? e.problem?.current : null;
     if (current) issueStore.put(current);
-    if (current && !retried && (current.description ?? '') === descBaseText) {
-      // Someone changed other fields, not the description: nothing to resolve.
-      descBase = current.updated_at;
-      savingDesc = false;
-      return saveDesc(text, true);
-    }
-    if (current) {
+    if (!here()) {
+      if (current) toast.error(`${at} wasn't saved: someone else changed it too. What you wrote is kept in this tab.`);
+      else failToast(`${at} wasn't updated`, e);
+    } else if (current) {
       conflict = { by: conflict?.by ?? null };
       showTheirs = true;
     } else {
-      failToast(`${issue.key} wasn't updated`, e, () => saveDesc(text));
+      failToast(`${at} wasn't updated`, e, () => here() && saveDesc(text));
     }
   } finally {
     savingDesc = false;
@@ -395,18 +447,22 @@ function keepMine() {
     copyText(`${location.origin}/issues/${issue.key}`, `Copied a link to ${issue.key}`);
   }
 
+  const unsent = $derived(confirmDelete && draftFields(issueKey).length > 0);
   async function doDelete() {
     deleting = true;
     try {
       await api.delete(`/issues/${encodeURIComponent(issue.key)}`);
-      const key = issue.key;
-      issueStore.remove(issue.id);
+      const { key } = issue;
       confirmDelete = false;
+      // The editors go first, with their last words; then all that was kept.
+      flushSync(() => gone('deleted', session.user?.id));
+      draftFields(key).forEach((field) => clearBasedDraft(key, field));
+      descFor = '';
       toast.success(`Deleted ${key}`);
       if (mode === 'panel') onclose?.();
       else navigate(`/projects/${encodeURIComponent(projectKey)}`);
     } catch (e) {
-      failToast(`${issue.key} wasn't deleted`, e);
+      failToast(`${issueKey} wasn't deleted`, e);
     } finally {
       deleting = false;
     }
@@ -430,10 +486,13 @@ function keepMine() {
       <Skeleton lines={5} />
     </div>
   {:else if status === 'off'}
-    <div class="pad"><TicketsOff {projectKey} name={meta.project?.name} isAdmin={meta.isAdmin} level={mode === 'page' ? 1 : 2} onclose={mode === 'panel' ? onclose : undefined} /></div>
+    <div class="pad">
+      <TicketsOff {projectKey} name={meta.project?.name} isAdmin={meta.isAdmin} level={mode === 'page' ? 1 : 2} onclose={mode === 'panel' ? onclose : undefined} />
+      <KeptTexts {issueKey} why="It can’t be saved while tickets are off." />
+    </div>
   {:else if ['deleted', 'noaccess', 'missing', 'error'].includes(status)}
     {@const gone = {
-      deleted: { icon: 'trash', title: deletedBy ? `${deletedBy} deleted ${issueKey}` : `${issueKey} was deleted`, body: 'It was deleted while you were looking at it. Any unsaved text is kept in this tab until you close it.' },
+      deleted: { icon: 'trash', title: deletedBy ? `${deletedBy} deleted ${issueKey}` : `${issueKey} was deleted`, body: 'It was deleted while you were looking at it.' },
       noaccess: { icon: 'lock', title: 'You no longer have access to this project', body: `You were removed from ${projectKey}, or it became private. Ask a project admin if you still need it.` },
       missing: { icon: 'search', title: `No issue ${issueKey}`, body: 'It may have been deleted or moved, or you might not have access.' },
       error: { icon: 'alert', title: `${issueKey} didn't load`, body: error },
@@ -446,6 +505,7 @@ function keepMine() {
           {#if status !== 'noaccess'}<Button href="/projects/{encodeURIComponent(projectKey)}">Go to {projectKey}</Button>{:else}<Button href="/projects">See your projects</Button>{/if}
         {/snippet}
       </EmptyState>
+      {#if status !== 'error'}<KeptTexts {issueKey} why="It can’t be saved here any more." />{/if}
     </div>
   {:else if issue}
     {#snippet tools()}
@@ -521,18 +581,13 @@ function keepMine() {
                 {/if}
               {/if}
             </div>
-            {#if pausedDraft}
-              <div class="kept-draft" aria-label="Your unsaved draft">
-                <p class="restored"><Icon name="lock" size={14} />Your unsaved draft is kept. You can finish it when maintenance ends.</p>
-                <Markdown project={issue.project_key} source={pausedDraft.text} />
-              </div>
-            {/if}
+            <KeptDraft draft={issue.key} load={(key) => ({ title: '', body: loadBasedDraft(key, 'description')?.text ?? '' })} clear={(key) => clearBasedDraft(key, 'description')} what="Your description" of="the description" {why} oncontinue={canEdit ? startDesc : undefined} />
           {/if}
         </section>
 
         <SubIssues {issue} {meta} rev={subsRev} />
         <Links {issue} {meta} rev={linksRev} />
-        <Timeline bind:this={timeline} {issue} {meta} rev={activityRev} />
+        <Timeline bind:this={timeline} {issue} {meta} {why} rev={activityRev} />
       </div>
 
       <aside class="side" aria-label="Fields">
@@ -553,7 +608,7 @@ function keepMine() {
   {/if}
 </article>
 
-<Dialog bind:open={confirmDelete} title="Delete {issue?.key}?" size="sm" description="The issue, its comments and its history are removed for everyone. Sub-issues are detached. This can't be undone.">
+<Dialog bind:open={confirmDelete} title="Delete {issue?.key}?" size="sm" description="The issue, its comments and its history are removed for everyone. Sub-issues are detached. This can't be undone.{unsent ? ' What you wrote here and did not save goes too.' : ''}">
   {#snippet footer()}
     <Button variant="ghost" onclick={() => (confirmDelete = false)}>Keep it</Button>
     <Button variant="danger" loading={deleting} onclick={doDelete}>Delete issue</Button>
@@ -756,12 +811,6 @@ function keepMine() {
   .add-desc:hover {
     border-color: var(--control-border);
     color: var(--text);
-  }
-  .kept-draft {
-    margin-top: var(--space-3);
-    padding: var(--space-3);
-    border: 1px dashed var(--border);
-    border-radius: var(--radius-md);
   }
   .restored {
     display: flex;

@@ -40,6 +40,16 @@ export function hasDrafts() {
   }
 }
 
+/** The fields of an issue that have a draft. @returns {string[]} */
+export function draftFields(issueKey) {
+  try {
+    const start = key(issueKey, '');
+    return owner ? stored(start).map((k) => k.slice(start.length)).filter((f) => !f.endsWith(baseField(''))).sort((a, b) => b.localeCompare(a)) : [];
+  } catch {
+    return [];
+  }
+}
+
 /** Remove every draft in this tab (sign-out, account switch). */
 export function clearAllDrafts() {
   try {
@@ -93,6 +103,16 @@ export function clearDraft(issueKey, field) {
   } catch {
     /* nothing to clear */
   }
+}
+
+/**
+ * `sent` was saved, and more was written meanwhile: what is left to send, if
+ * it only follows it. A text that changed in other ways stays whole.
+ */
+export function restAfter(sent, now) {
+  const start = sent.trimEnd();
+  if (now.trimEnd() === start) return '';
+  return now.startsWith(start) && /^\s/.test(now.slice(start.length)) ? now.slice(start.length).trimStart() : now;
 }
 
 // A draft that remembers the version it was based on (`{ updatedAt, text }`),
