@@ -16,7 +16,8 @@
 //! **Why there is no index of words.** It would list the pages of every
 //! project, so a restricted caller could not use it (see [`guard`]), and that
 //! is nearly everybody as soon as one person has a private space. Reading the
-//! words of the visible pages takes about 10 ms per 1,000 pages of 20 KB.
+//! words of the visible pages takes about 15 ms per 1,000 pages of 20 KB of
+//! prose, and twice that if nearly every word is a different one.
 
 use std::collections::HashMap;
 

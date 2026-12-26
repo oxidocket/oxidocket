@@ -128,9 +128,9 @@ pub const COLUMNS: &[(&str, &str, Class)] = &[
     ("portability_chunks", "data", Class::Sealed),
     ("page_versions", "title", Class::Tokenised),
     ("page_versions", "body", Class::Tokenised),
-    // The words of the tokenised title and body, without the references.
-    ("page_words", "words", Class::Tokenised),
-    ("page_words", "more", Class::Tokenised),
+    // The words of the tokenised title and body: a reference leaves nothing.
+    ("page_words", "words", Class::Redacted),
+    ("page_words", "more", Class::Redacted),
     ("pages", "short_id", Class::NotPii),
     ("pages", "title", Class::Tokenised),
     // Made of a title or typed, after `pi::redact` took the addresses out.

@@ -114,7 +114,8 @@ fn runs(text: &str) -> Vec<Run> {
     let (mut length, mut last) = (0, None::<char>);
     for (at, c) in text.char_indices() {
         let dense = is_dense(c);
-        if !dense && !c.is_alphanumeric() && !(is_accent(c) && last.is_some()) {
+        let letter = c.is_alphanumeric() || (is_accent(c) && last.is_some());
+        if !dense && !letter {
             // A reference stands for an address: nothing goes on across it.
             gap = gap.filter(|_| !c.is_whitespace() && !reference::is_part(c));
             gap = gap.map(|n| n + 1).filter(|n| *n <= MAX_JOINT);
