@@ -5,7 +5,7 @@
 // whether there were any.
 import { isTiff, latin, need, valueOf, viewOf } from './bytes.js';
 import { credentialsTell } from './credentials.js';
-import { kodakGps, makerNote } from './placeNotes.js';
+import { adobe, kodakGps, makerNote } from './placeNotes.js';
 import { placesInText } from './placeText.js';
 
 /** What was read of each block so far, by its buffer. Entries can point to the same data again and again. */
@@ -20,6 +20,9 @@ const GPS = 0x8825;
 const EXIF_PART = 0x8769;
 const KODAK_PART = 0x8290;
 const CAMERA = 0x927c;
+const ADOBE = 0xc634;
+/** In a DNG: the file of the camera as it was, packed. */
+const ORIGINAL = 0xc68c;
 const PARTS = 0x014a;
 const CREDENTIALS = 0xcd41;
 /** GeoTIFF: the picture is a map. */
@@ -62,17 +65,17 @@ export function tiff(bytes) {
         need(list.length <= 256);
         for (let at = 0; at + 4 <= list.length; at += 4) waiting.push(viewOf(list).getUint32(at, little));
       } else if (tag === EXIF_PART || tag === KODAK_PART) waiting.push(view.getUint32(entry + 8, little));
-      else if (tag === CAMERA) {
+      else if (tag === CAMERA || tag === ADOBE) {
         const note = valueAt(entry);
         spend(bytes, note.length);
-        found = makerNote(bytes, note, little) || found;
+        found = (tag === CAMERA ? makerNote(bytes, note, little) : adobe(bytes, note)) || found;
       } else if (tag === CREDENTIALS) {
         const value = valueAt(entry);
         spend(bytes, value.length);
         signed = true;
         // They cannot be cut out here.
         need(!credentialsTell(value));
-      } else if (MAP.has(tag)) need(false);
+      } else if (MAP.has(tag) || tag === ORIGINAL) need(false);
       else if (tag === GPS && wipeGps(view.getUint32(entry + 8, little), start, end)) {
         found = true;
         // Without the entry, the rest moves up, with the offset after it.

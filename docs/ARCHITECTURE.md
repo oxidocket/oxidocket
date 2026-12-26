@@ -674,6 +674,7 @@ place. On read, each reference is replaced by its address.
     one photo at a time and for 20 seconds at most; after that the editor asks.
     Its code reads each part of a file once: write no pattern there that can start
     anywhere and run on without a limit.
+  - A DNG that carries the whole file of the camera, packed, is asked about.
   - Not checked, and the list says so: other notes in a camera's own format, a
     place that someone wrote in a title, keyword or comment, and what the picture
     itself shows. Most phone photos have such notes, and a question for each of

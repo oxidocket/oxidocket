@@ -35,8 +35,14 @@ const fields = (tags, at, number) => {
 export const panasonic = (tags, head = 'Panasonic\0\0\0', gap = 0, number = be) => withNote((at) => head + fields(tags, at + head.length + gap, number));
 export const nikon = (country, name) => withNote(() => `Nikon\0\x02\x10\0\0MM\0*${be(8)}${directory([[0x39, 7, 72, 26]])}0100\0${country}\0${name.padEnd(63, '\0')}`);
 /** `from`: the point from which it counts, the start of the notes or that of Exif. */
-export const samsung = (name, from = 0, behind = '') => withNote(() => directory([[0x01, 7, 4, '0100'], [0x30, 2, 32, 30 + from]]) + name.padEnd(32, '\0') + behind);
+export const samsung = (name, from = 0, behind = '', tag = 0x30) => withNote(() => directory([[0x01, 7, 4, '0100'], [tag, 2, 32, 30 + from]]) + name.padEnd(32, '\0') + behind);
 export const kodak = (gps) => exif([[0x8290, 4, 1, 26]], directory([[0x0402, 2, 32, 44]]) + gps.padEnd(32, '\0'));
+/** A DNG with the notes of a camera as Adobe's programs keep them. `was`: where they stood before. */
+export const adobeNote = (note, was, more = '') => {
+  const record = `MM${be(was)}${more}${note}`;
+  const data = `Adobe\0Test${be(3)}abc\0MakN${be(record.length)}${record}`;
+  return exif([[0xc634, 7, data.length, 26]], data);
+};
 /** Of a FLIR camera: a serial number, and where it was. */
 export const flirData = (gps, number = be) =>
   `FFF\0${'test'.padEnd(16, '\0')}${number(100)}${number(64)}${number(2)}`.padEnd(64, '\0') +

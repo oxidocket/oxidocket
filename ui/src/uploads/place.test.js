@@ -6,7 +6,7 @@ import { expectLinear } from '../lib/testing.js';
 import { Unreadable } from './bytes.js';
 import { placeTakenOut, withoutPlace } from './place.js';
 import { crc32, inflated, MOST } from './pngChunks.js';
-import { be, box, bytes, chunk, credentials, credentialsBox, directory, exif, flirData, flirOrders, flirPlace, flirSegments, goPro, gpmf, gpsAt, inSegments, jpeg, kodak, nikon, panasonic, png, samsung, samsungEnd, segment, uuid, wideBox, withGps, withNote, XMP } from './testFiles.js';
+import { adobeNote, be, box, bytes, chunk, credentials, credentialsBox, directory, exif, flirData, flirOrders, flirPlace, flirSegments, goPro, gpmf, gpsAt, inSegments, jpeg, kodak, nikon, panasonic, png, samsung, samsungEnd, segment, uuid, wideBox, withGps, withNote, XMP } from './testFiles.js';
 import { testPhotos } from './testPhotos.js';
 
 const kindOf = (name) => ({ clearWebp: 'webp', clearPng: 'png' })[name] ?? name;
@@ -386,6 +386,54 @@ describe('what cameras write in their own ways', () => {
   });
   it('Samsung: asked about when nobody can tell from where it is counted', async () => {
     expect((await look(inJpeg(samsung('', 100, 'Unknown number 1'.repeat(20)))))[0]).toBe('unsure');
+  });
+  it('Samsung: also the other name', async () => {
+    expect((await look(inJpeg(samsung('Quillhaven', 0, '', 0x31))))[0]).toBe('removed');
+  });
+  it('in what Adobe keeps in a DNG, with how far they were moved', async () => {
+    // As they stood in the file of the camera: the values are counted from there.
+    const note = (make) => make.slice(44);
+    const ofPanasonic = note(panasonic({ 0x25: 'F54 serial', 0x6d: 'Quillhaven' }));
+    for (const [file, stays] of [
+      [adobeNote(ofPanasonic, 44), 'F54 serial'],
+      [adobeNote(ofPanasonic, 44, `${be(1)}12345678`), 'F54 serial'],
+      [adobeNote(note(nikon('FRN', 'Quillhaven')), 44), 'Nikon'],
+      [adobeNote(note(samsung('Quillhaven', 44)), 44), '0100'],
+    ]) {
+      const [place, after] = await look(file, 'tiff');
+      expect([place, after?.includes('Quillhaven'), after?.includes(stays)]).toEqual(['removed', false, true]);
+    }
+    expect((await look(adobeNote(note(panasonic({ 0x25: 'F54 serial' })), 44), 'tiff'))[0]).toBe('none');
+    expect((await look(exif([[0xc634, 7, 20, 26]], 'PENTAX \0'.padEnd(20, 'x')), 'tiff'))[0]).toBe('none');
+    // It breaks off, or it is Kodak's.
+    expect((await look(adobeNote(note(nikon('FRN', 'Quillhaven')), 44).replace('Test\0\0\0\x03', 'Test\0\x01\0\x03'), 'tiff'))[0]).toBe('unsure');
+    expect((await look(adobeNote(ofPanasonic, 44).replace('Test', 'Koda'), 'tiff'))[0]).toBe('unsure');
+  });
+  it('are asked about when a DNG has all of the file of the camera in it, packed', async () => {
+    expect((await look(exif([[0xc68c, 7, 20, 26]], 'x'.repeat(20)), 'tiff'))[0]).toBe('unsure');
+    // Its name alone is no reason.
+    expect((await look(exif([[0xc68b, 7, 20, 26]], 'IMG_0001.NEF'.padEnd(20, '\0')), 'tiff'))[0]).toBe('none');
+  });
+  it('are never read or cleared outside of what they are', async () => {
+    const reads = (text) => placeTakenOut(bytes(text), 'jpeg');
+    // Nikon's value begins in the directory that names it.
+    await expect(reads(inJpeg(nikon('FRN', 'Lantern Church').replace(be(72) + be(26), be(72) + be(10))))).rejects.toThrow(Unreadable);
+    // Panasonic's value stands behind the notes, where other data may be.
+    const photo = inJpeg(panasonic({ 0x25: 'F54 serial', 0x6d: 'Quillhaven' }));
+    const size = 12 + 2 + 24 + 4 + 64;
+    expect(photo).toContain(be(7, 2) + be(size));
+    await expect(reads(photo.replace(be(7, 2) + be(size), be(7, 2) + be(size - 32)))).rejects.toThrow(Unreadable);
+    // FLIR: more records than there are, a record that is too short, one that breaks off, and other data.
+    const heat = flirData(flirPlace);
+    const at = 64 + 32 + 16;
+    for (const wrong of [heat.replace(be(64) + be(2), be(64) + be(90)), heat.slice(0, at) + be(24) + heat.slice(at + 4), heat.slice(0, at) + be(960) + heat.slice(at + 4), `X${heat.slice(1)}`, 'FFF\0'])
+      await expect(reads(jpeg(...flirSegments(wrong)))).rejects.toThrow(Unreadable);
+    // GoPro: a record that breaks off, and one without a name.
+    for (const wrong of [`SHUTl\x14${be(9, 2)}abcd`, `GPS5l\x14${be(9, 2)}${'Quillhaven Lantern 7'}`, `\x01\x02ab${'c\x01\0\x04'}abcd`]) await expect(reads(jpeg(goPro(wrong)))).rejects.toThrow(Unreadable);
+  });
+  it('are searched for only so often: each beginning can count all that follows as its own', async () => {
+    const marks = (n) => look(jpeg() + 'LEICA\0\0\0\x03\x84'.repeat(n));
+    expect([(await marks(1500))[0], (await marks(2500))[0]]).toEqual(['none', 'unsure']);
   });
   it('Kodak: the text with the degrees', async () => {
     const [place, after] = await look(inJpeg(kodak('N 12 34 E 5 6')));

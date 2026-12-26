@@ -69,8 +69,8 @@ function clearIn(bytes, start, little, tags, limit = bytes.length, shifts = [0])
   return found;
 }
 
-/** The notes of a camera (`note`) in Exif (`bytes`). */
-export function makerNote(bytes, note, little) {
+/** The notes of a camera (`note`) in Exif (`bytes`). @param {number} [shift] how far they were moved, if someone wrote it down */
+export function makerNote(bytes, note, little, shift = 0) {
   const head = latin(note.subarray(0, 24));
   const at = note.byteOffset - bytes.byteOffset;
   if (head.startsWith('Nikon\0\x02')) {
@@ -78,11 +78,34 @@ export function makerNote(bytes, note, little) {
     need(own.length >= 8 && isTiff(own));
     return clearIn(own, viewOf(own).getUint32(4, own[0] === 0x49), own[0] === 0x49, NIKON);
   }
-  if (headOf(head)) return clearIn(bytes, at + headOf(head), little, PANASONIC, at + note.length);
+  if (headOf(head)) return clearIn(bytes, at + headOf(head), little, PANASONIC, at + note.length, [shift]);
   if (/^(?:\0.\0\x01\0\x07\0{3}\x04|.\0\x01\0\x07\0\x04\0{3})0100/s.test(head)) {
-    return clearIn(bytes, at, little, SAMSUNG, at + note.length, [0, at]);
+    return clearIn(bytes, at, little, SAMSUNG, at + note.length, [shift, at]);
   }
   return false;
+}
+
+/** What Adobe's programs keep in a DNG (`data` in `bytes`): records with a name and a size. One is the notes of the camera, with the order of their bytes and where they stood before. */
+export function adobe(bytes, data) {
+  if (latin(data.subarray(0, 6)) !== 'Adobe\0') return false;
+  const view = viewOf(data);
+  let found = false;
+  for (let at = 6; at + 8 <= data.length; ) {
+    const name = latin(data.subarray(at, at + 4));
+    const from = at + 8;
+    const end = from + view.getUint32(at + 4);
+    need(end <= data.length);
+    // Kodak's are in a form of their own.
+    need(name !== 'Koda');
+    if (name === 'MakN' && end - from > 6) {
+      // Some versions put 12 bytes more before them.
+      const start = from + (end - from >= 18 && view.getUint32(from + 6) === 1 ? 18 : 6);
+      const note = data.subarray(start, end);
+      found = makerNote(bytes, note, data[from] === 0x49, note.byteOffset - bytes.byteOffset - view.getUint32(from + 2)) || found;
+    }
+    at = end + (end % 2);
+  }
+  return found;
 }
 
 /** The records of a thermal camera by FLIR. One of them is where it was. */
