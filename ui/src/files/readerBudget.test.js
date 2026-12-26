@@ -95,7 +95,7 @@ describe('with the real PDF.js', () => {
   });
 
   it('lets each image wait for its turn', async () => {
-    const { doc, sent } = await open(['10 0 0 10 0 0 cm /I Do'], {}, [20, 20]);
+    const { doc, lacks, sent } = await open(['10 0 0 10 0 0 cm /I Do'], {}, [20, 20]);
     const asked = [];
     const { imageTurn } = globalThis;
     globalThis.imageTurn = (id, dict) => (asked.push([id, dict.get('Width')]), false);
@@ -104,6 +104,23 @@ describe('with the real PDF.js', () => {
     const [image] = sent().filter((m) => m.action === 'obj');
     expect(asked).toEqual([[image.data[0], 20]]);
     expect(image.data[3]).toBeNull();
+    // Too large, or damaged: the page is not all there.
+    expect(lacks()).toEqual([0]);
+  });
+
+  it('knows of an image that PDF.js leaves out by itself', async () => {
+    const { doc, lacks } = await open(['/I Do', '0 0 m 9 9 l S'], {}, [20, 20], { maxImageSize: 100 });
+    for (const n of [1, 2]) await (await doc.getPage(n)).getOperatorList();
+    await expect.poll(lacks).toEqual([0]);
+  });
+
+  it('tells each page of a shared image that is missing', async () => {
+    const { doc, lacks } = await open(Array(4).fill('/I Do'), {}, [20, 20]);
+    const { imageTurn } = globalThis;
+    globalThis.imageTurn = async () => false;
+    for (const n of [1, 2, 3, 4]) await (await doc.getPage(n)).getOperatorList();
+    globalThis.imageTurn = imageTurn;
+    await expect.poll(lacks).toEqual([0, 1, 2, 3]);
   });
 
   it('gives the turn to the next when an image is on its way', async () => {

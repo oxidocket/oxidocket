@@ -34,20 +34,29 @@ export function pdfjsFiles() {
  * (`imageTurn` in src/files/readerBudget.js). A new version of PDF.js that has
  * no such place ends the build, and not the protection.
  */
-const PLACE = '    PDFImage.buildImage({\n      xref: this.xref,\n';
-const TURN = `    // Changed by OxiDocket: one large image after the other.
+const CHANGES = [
+  [
+    '    PDFImage.buildImage({\n      xref: this.xref,\n',
+    `    // Changed by OxiDocket: one large image after the other.
     if (globalThis.imageTurn && !(await globalThis.imageTurn(objId, dict))) {
       this._sendImgData(objId, null, cacheGlobally);
       return;
     }
-`;
+`,
+  ],
+  // An image that is too large is left out without a word. The reader is told.
+  ['      const msg = "Image exceeded maximum allowed size and was removed.";\n', '      globalThis.imageRemoved?.();\n'],
+];
 export function pdfjsTurns() {
   return {
     name: 'pdfjs-turns',
     transform(code, id) {
       if (!/pdfjs-dist\/legacy\/build\/pdf\.worker\.mjs/.test(id)) return null;
-      if (code.split(PLACE).length !== 2) throw new Error('PDF.js has changed: vite-pdfjs.js finds no place to limit the images of a page');
-      return { code: code.replace(PLACE, TURN + PLACE), map: null };
+      const changed = CHANGES.reduce((text, [place, added]) => {
+        if (text.split(place).length !== 2) throw new Error('PDF.js has changed: vite-pdfjs.js does not find the images of a page');
+        return text.replace(place, () => added + place);
+      }, code);
+      return { code: changed, map: null };
     },
   };
 }

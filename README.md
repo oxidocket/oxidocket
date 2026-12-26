@@ -164,5 +164,5 @@ changes.
 [MPL-2.0](LICENSE)
 
 The web interface contains [PDF.js](https://github.com/mozilla/pdf.js)
-(Apache-2.0), changed in one place (`ui/vite-pdfjs.js`), with its fonts,
+(Apache-2.0), changed in two places (`ui/vite-pdfjs.js`), with its fonts,
 character maps and image decoders. Their licenses are next to them in a build, in `assets/pdfjs-<version>/`.

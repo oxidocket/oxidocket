@@ -117,6 +117,8 @@ const bytesOf = (args) => {
 export function limitPages(port, limits = LIMITS) {
   const turns = createTurns(limits.together);
   globalThis.imageTurn = turns.take;
+  /** Images of several pages that are not there. */
+  const missing = new Set();
   /** What each page has cost since it was asked for, by the names PDF.js has for it. */
   const pages = new Map();
   const streams = new Map();
@@ -134,12 +136,17 @@ export function limitPages(port, limits = LIMITS) {
   });
 
   const send = port.postMessage.bind(port);
+  const incomplete = (page) => {
+    if (!page.lacks && page.index !== null) send({ lacks: page.index });
+    page.lacks = true;
+  };
+  // Called by PDF.js for an image over its `maxImageSize`, which it leaves out.
+  globalThis.imageRemoved = () => incomplete(latest);
   /** Whether `page` can pay for it. */
   const pays = (page, what, cost) => {
     page[what] += cost;
     if (page[what] <= limits[what]) return true;
-    if (!page.lacks && page.index !== null) send({ lacks: page.index });
-    page.lacks = true;
+    incomplete(page);
     return false;
   };
 
@@ -155,12 +162,17 @@ export function limitPages(port, limits = LIMITS) {
           page.ended = true;
           return send({ ...message, chunk: { ...chunk, fnArray: [], argsArray: [], length: 0, lastChunk: true } });
         }
+        if (missing.size && chunk.argsArray.some((args) => missing.has(args?.[0]))) incomplete(page);
         if (chunk.lastChunk) streams.delete(streamId);
       }
     } else if ((action === 'obj' || action === 'commonobj') && data.at(-2) === 'Image') {
       turns.done(data[0]);
       const page = action === 'obj' ? (pages.get(data[1]) ?? latest) : latest;
-      if (!data.at(-1)) return send(message);
+      if (!data.at(-1)) {
+        if (action === 'commonobj') missing.add(data[0]);
+        incomplete(page);
+        return send(message);
+      }
       const image = shrink(data.at(-1), roomFor(page.pixels, limits.share));
       // Without an image of several pages, the others would lack it and not know.
       // PDF.js has few of them: ten, or 50 MB. A font can have any number.

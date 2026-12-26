@@ -646,8 +646,9 @@ place. On read, each reference is replaced by its address.
     - Reading (`readerBudget.js`): 1,000,000 orders to draw, 32 MB of points
       in paths, 64 megapixels of images. Many images on a page are made
       smaller, and large ones are unpacked one after the other. PDF.js cannot
-      do that: `ui/vite-pdfjs.js` changes one place in it, and the build fails
-      when that place is gone.
+      do that, and leaves out one that is too large without a word:
+      `ui/vite-pdfjs.js` changes two places in it, and the build fails when
+      one of them is gone.
     - Drawing (`pace.js`): 2,000,000 dashes, and a limit for how often the
       edges of one shape cross the page. Dashes finer than a pixel are drawn
       as a lighter solid line.
