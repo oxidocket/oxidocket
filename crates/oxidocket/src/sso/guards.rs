@@ -11,9 +11,9 @@
 //! unproven until first used, so a typo in its subject cannot pass as a way
 //! in.
 //!
-//! Every guard first locks the active administrator rows (the same order as
-//! the deactivation guard in `api::users`), so concurrent changes serialise
-//! and cannot together leave the instance without a usable administrator.
+//! Every guard first locks the active administrators ([`lock_admins`]), so
+//! concurrent changes serialise and cannot together leave the instance without
+//! a usable administrator.
 
 use std::collections::HashMap;
 
@@ -49,19 +49,32 @@ fn can_sign_in_any() -> String {
 const JOIN_PROVIDER: &str = "LEFT JOIN auth_providers p
     ON u.auth_source <> 'local' AND u.external_provider_id = p.id";
 
-async fn lock_admins(conn: &mut PgConnection) -> sqlx::Result<()> {
-    sqlx::query("SELECT id FROM users WHERE is_admin AND is_active ORDER BY id FOR NO KEY UPDATE")
-        .execute(conn)
-        .await?;
-    Ok(())
+/// Lock the active administrators and whom a change is about, and return the
+/// administrators. All at once, by id: someone may become an administrator
+/// while this waits, and another change then locks them in that order too.
+/// Lock no other person afterwards.
+pub async fn lock_admins(conn: &mut PgConnection, about: Option<Uuid>) -> sqlx::Result<Vec<Uuid>> {
+    let people: Vec<(Uuid, bool)> = sqlx::query_as(
+        "SELECT id, is_admin AND is_active FROM users
+          WHERE (is_admin AND is_active) OR id = $1 ORDER BY id FOR NO KEY UPDATE",
+    )
+    .bind(about)
+    .fetch_all(conn)
+    .await?;
+    Ok(people.into_iter().filter(|p| p.1).map(|p| p.0).collect())
 }
 
-/// Active administrators who could still sign in under `assume`.
+/// Active administrators who could still sign in under `assume`. Locks them
+/// and whom it is about.
 pub async fn admins_who_can_sign_in(
     conn: &mut PgConnection,
     assume: Assume,
 ) -> sqlx::Result<Vec<Uuid>> {
-    lock_admins(&mut *conn).await?;
+    lock_admins(&mut *conn, assume.without_user).await?;
+    who_can_sign_in(conn, assume).await
+}
+
+async fn who_can_sign_in(conn: &mut PgConnection, assume: Assume) -> sqlx::Result<Vec<Uuid>> {
     sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT u.id FROM users u {JOIN_PROVIDER}
           WHERE u.is_admin AND u.is_active AND {CAN_SIGN_IN}
@@ -112,8 +125,8 @@ pub async fn impact(conn: &mut PgConnection, assume: Assume) -> sqlx::Result<Imp
         .bind(assume.local_login)
         .fetch_one(&mut *conn)
         .await?;
-    let now = admins_who_can_sign_in(&mut *conn, Assume::default()).await?;
-    let after = admins_who_can_sign_in(conn, assume).await?;
+    let after = admins_who_can_sign_in(&mut *conn, assume).await?;
+    let now = who_can_sign_in(conn, Assume::default()).await?;
     Ok(Impact {
         affected_users,
         affected_admins,

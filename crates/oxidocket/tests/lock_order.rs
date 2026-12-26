@@ -202,6 +202,68 @@ async fn a_forced_password_change_locks_the_person_first(pool: PgPool) {
     assert_the_person_comes_first(pool, Act::ChangePassword).await;
 }
 
+/// Someone can become an administrator while a change of theirs waits for the
+/// others. Another change then locks all of them by id, so this one must too:
+/// it holds the person already when it waits for an administrator after them.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn the_person_and_the_administrators_are_locked_by_id(pool: PgPool) {
+    let app = TestApp::new(own_pool(pool).await);
+    let root = app.admin("root").await;
+    ldap(&app, &root).await;
+    for (i, act) in [Act::Deactivate, Act::Link].into_iter().enumerate() {
+        let about = app.user(&format!("about{i}")).await;
+        let by = app.admin(&format!("by{i}")).await;
+        assert!(about.id < by.id);
+        let request = act.request(&app, &about, &by).await;
+        let mut tx = app.db().begin().await.unwrap();
+        assert!(lock(&mut tx, PERSON, by.id).await);
+        let (res, ()) = tokio::join!(request.send(), async {
+            app.someone_waits_for_a_lock().await;
+            let mut other = app.db().begin().await.unwrap();
+            assert!(!lock(&mut other, PERSON, about.id).await, "{act:?}");
+            other.rollback().await.unwrap();
+            tx.rollback().await.unwrap();
+        });
+        assert!(res.status.is_success(), "{act:?}: {}", res.text());
+    }
+    app.db().close().await;
+}
+
+/// Settings that change both: tokens first, and then what a trigger marks for
+/// the notifications of many people.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn settings_lock_tokens_before_notifications(pool: PgPool) {
+    const AREAS: &str = "SELECT 1 FROM notification_areas WHERE user_id = $1 FOR UPDATE";
+    let app = TestApp::new(own_pool(pool).await);
+    let root = app.admin("root").await;
+    let ada = app.user("ada").await;
+    let space = app.post("/api/v1/me/space").token(&ada).json(json!({}));
+    space.send().await.assert_status(201);
+    // As after a look that found nothing.
+    sqlx::query(
+        "INSERT INTO notification_areas (user_id, project_id, area, updated_at, shown, unread)
+         SELECT $1, id, 'pages', now(), false, false FROM projects",
+    )
+    .bind(ada.id)
+    .execute(app.db())
+    .await
+    .unwrap();
+    let change = json!({ "personal_spaces_enabled": false, "max_token_lifetime_days": 90,
+                         "existing_tokens": { "action": "expire_now" } });
+    let request = app.patch(SETTINGS).token(&root).json(change);
+    let mut tx = app.db().begin().await.unwrap();
+    assert!(lock(&mut tx, AREAS, ada.id).await);
+    let (res, ()) = tokio::join!(request.send(), async {
+        app.someone_waits_for_a_lock().await;
+        let mut other = app.db().begin().await.unwrap();
+        assert!(!lock(&mut other, TOKENS, ada.id).await);
+        other.rollback().await.unwrap();
+        tx.rollback().await.unwrap();
+    });
+    res.assert_status(200);
+    app.db().close().await;
+}
+
 /// These lock no person: their audit entry only refers to the administrator,
 /// after they locked sessions or tokens. That must not wait for anyone who
 /// changes a person, who may be waiting for those.
