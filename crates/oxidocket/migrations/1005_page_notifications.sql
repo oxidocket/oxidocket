@@ -245,13 +245,16 @@ CREATE FUNCTION notifications_follow_pages() RETURNS trigger LANGUAGE plpgsql AS
 DECLARE
     v_pages uuid[];
     v_projects uuid[];
+    v_before uuid[];
     v_moved boolean[];
     v_project uuid;
     v_left uuid[];
 BEGIN
     -- Without a join, as above.
-    SELECT array_agg(id), array_agg(project_id), array_agg(moved) INTO v_pages, v_projects, v_moved
+    SELECT array_agg(id), array_agg(project_id), array_agg(before), array_agg(moved)
+      INTO v_pages, v_projects, v_before, v_moved
       FROM (SELECT id, (array_agg(project_id) FILTER (WHERE is_new))[1] AS project_id,
+                   (array_agg(project_id) FILTER (WHERE NOT is_new))[1] AS before,
                    count(DISTINCT project_id) > 1 AS moved,
                    bool_or(NOT is_new AND deleted_at IS NOT NULL) AND bool_or(is_new AND deleted_at IS NULL) AS restored
               FROM (SELECT id, project_id, deleted_at, true AS is_new FROM written
@@ -261,10 +264,11 @@ BEGIN
     IF v_pages IS NULL THEN
         RETURN NULL;
     END IF;
-    -- First, so that these locks are taken in one order (see above).
+    -- First the areas, those that the pages leave as well: jobs that tell of
+    -- pages there take them before the entries, so one waits for the other.
     INSERT INTO notification_areas AS a (user_id, project_id, area, updated_at)
     SELECT e.user_id, p.project_id, 'pages', max(e.updated_at)
-      FROM unnest(v_pages, v_projects) AS p(id, project_id)
+      FROM (SELECT * FROM unnest(v_pages, v_projects) UNION SELECT * FROM unnest(v_pages, v_before)) AS p(id, project_id)
      CROSS JOIN LATERAL (
             SELECT n.user_id, n.updated_at FROM notifications n WHERE n.page_id = p.id
             UNION ALL
@@ -274,6 +278,18 @@ BEGIN
      GROUP BY 1, 2 ORDER BY 1, 2
         ON CONFLICT (user_id, project_id, area)
         DO UPDATE SET shown = true, unread = true, updated_at = GREATEST(a.updated_at, EXCLUDED.updated_at);
+
+    -- Then all entries that change, by id, as whoever marks some of them read:
+    -- those about the pages, and those of many that their places go to.
+    PERFORM 1 FROM notifications WHERE id IN (
+            SELECT id FROM notifications WHERE page_id = ANY (v_pages)
+            UNION ALL
+            SELECT e.id FROM notification_pages m
+              JOIN notifications n ON n.bundle = m.bundle
+              JOIN notifications e ON e.user_id = n.user_id AND e.actor_id = n.actor_id AND e.bundle IS NOT NULL
+                                  AND (e.id = n.id OR (e.read_at IS NULL AND e.project_id = ANY (v_projects)))
+             WHERE m.page_id = ANY (v_pages))
+      ORDER BY id FOR UPDATE;
 
     FOR v_project, v_pages IN
         SELECT p.project_id, array_agg(p.id) FROM unnest(v_pages, v_projects, v_moved) AS p(id, project_id, moved)

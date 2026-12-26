@@ -1105,6 +1105,83 @@ async fn mentions_go_with_pages_that_move(pool: PgPool) {
     assert_eq!(got[1]["page"]["id"], single[0]);
 }
 
+/// A move takes its locks in the order of everything else that writes entries:
+/// first the areas, also those of the old project, and then the entries by id.
+/// While it waits for one, it holds none that comes later, so nothing that
+/// holds the first and wants the others can block it for good.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_move_takes_its_locks_in_order(pool: PgPool) {
+    use axum::http::Method;
+    let app = TestApp::new(pool);
+    let t = team(&app, "OLD").await;
+    work_support::create_project(&app, &t.admin, "NEW").await;
+    let page = write_page(&app, &t.member, "OLD", "x").await["id"].clone();
+    // By id in the opposite order of the persons, in which an index has them.
+    sqlx::query(
+        "INSERT INTO notifications (id, user_id, page_id, project_id, reasons)
+         SELECT lpad((100 - row_number() OVER (ORDER BY u.id))::text, 32, '0')::uuid, u.id, p.id, p.project_id, ARRAY['mentioned']
+           FROM users u, pages p ORDER BY u.id",
+    )
+    .execute(app.db())
+    .await
+    .expect("entries");
+    let rest = "SELECT id FROM notifications ORDER BY id OFFSET 1 FOR UPDATE NOWAIT";
+    for (first, then) in [
+        (
+            "SELECT id FROM notifications ORDER BY id LIMIT 1 FOR UPDATE",
+            rest,
+        ),
+        (
+            "SELECT user_id FROM notification_areas WHERE project_id = (SELECT project_id FROM pages) LIMIT 1 FOR UPDATE",
+            rest,
+        ),
+    ] {
+        let home: uuid::Uuid = sqlx::query_scalar("SELECT project_id FROM pages")
+            .fetch_one(app.db())
+            .await
+            .expect("home");
+        let to = if home.to_string() == t.id() {
+            "NEW"
+        } else {
+            "OLD"
+        };
+        let mut other = app.db().begin().await.expect("tx");
+        sqlx::query(first)
+            .execute(&mut *other)
+            .await
+            .expect("first");
+        let path = format!("{}/move", page_path(&page));
+        let moving = call(
+            &app,
+            &t.admin,
+            Method::POST,
+            &path,
+            json!({ "project": to, "parent_id": null }),
+        );
+        let checking = async {
+            let waits = "SELECT count(*) FROM pg_stat_activity
+                          WHERE datname = current_database() AND wait_event_type = 'Lock'";
+            let mut waited = false;
+            for _ in 0..500 {
+                let n: i64 = sqlx::query_scalar(waits)
+                    .fetch_one(app.db())
+                    .await
+                    .expect("n");
+                if n > 0 {
+                    waited = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert!(waited, "nothing waits for {first}");
+            let free = sqlx::query(then).fetch_all(&mut *other).await;
+            assert!(free.expect(first).len() > 2);
+            other.commit().await.expect("commit");
+        };
+        tokio::join!(moving, checking);
+    }
+}
+
 /// Also those that are read already, on their own or of many.
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn read_mentions_go_with_their_pages_too(pool: PgPool) {

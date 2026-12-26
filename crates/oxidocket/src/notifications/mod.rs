@@ -1410,6 +1410,14 @@ pub async fn mark_read(
 ) -> ApiResult<u64> {
     let time = Limit::of(READING);
     let step = time.step(conn, async |conn| {
+        // In this order, as when pages move with their entries.
+        sqlx::query(
+            "SELECT 1 FROM notifications WHERE user_id = $1 AND id = ANY($2) ORDER BY id FOR UPDATE",
+        )
+        .bind(user_id)
+        .bind(ids)
+        .execute(&mut *conn)
+        .await?;
         let done = sqlx::query(concat!(
             "UPDATE notifications n SET read_at = now()
               WHERE n.user_id = $1 AND n.read_at IS NULL AND n.id = ANY($2) AND ",
