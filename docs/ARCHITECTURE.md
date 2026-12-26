@@ -482,11 +482,21 @@ place. On read, each reference is replaced by its address.
   (`ui/src/tables/`). The controls are built after sanitizing, by our code
   only, and loaded for texts that have a table. Rows that are filtered out
   leave the document, so copying and printing give what is shown. A reader's
-  choice is never written to the text: it stays through live changes and is
-  kept in the browser's history entry, so Back and a reload keep it and a new
-  visit starts in the author's order. `lib/cellValues.js` reads numbers and
-  dates, a whole column at a time and without the reader's language, because
-  the author's saved order must be the same for everyone.
+  choice is never written to the text: it stays through live changes and
+  belongs to the browser's history entry, so Back and a reload keep it and a
+  new visit starts in the author's order. The entry holds only a random name;
+  the words are kept for the person like a draft (`keepForPerson` in
+  `lib/drafts.js`) and go when they sign out. `lib/cellValues.js` reads
+  numbers and dates, a whole column at a time and without the reader's
+  language, and the author's order of words follows one fixed collation: it
+  must be the same for everyone. Where a point can mean two things (`1.234`),
+  it divides thousands in amounts of money and beside whole numbers below
+  1,000, else it is a decimal mark. Authors can correct what a column is taken
+  for in the table menu.
+- **Characters that turn text around** (bidi controls) are removed before
+  Markdown is read and again from the result, because a reference such as
+  `&#x202e;` becomes one only then. The host of a remote image stands in a
+  `<bdi>`, apart from the name.
 - Import and export screens live in `ui/src/portability/` (logic in
   `ui/src/lib/portability/`, tested): `ExportPanel` follows an export job to
   its download (project settings, admin console); the admin console's

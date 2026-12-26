@@ -117,6 +117,10 @@
 .markdown .md-filtered > .md-filter {
   opacity: 1;
 }
+.markdown .md-filter:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
 .markdown .md-filter:is(:hover, [aria-expanded='true']) {
   background: var(--surface-3);
   color: var(--text);

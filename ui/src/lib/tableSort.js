@@ -15,6 +15,9 @@ const NOTHING = /^(?:[\p{Pd}\u2212?…]{1,3}|n\/a|tbd|tba)$/iu;
 /** So much of a column must be of a kind for the column to be. */
 const MOST = 0.8;
 
+/** Tables with so many rows can be filtered; with fewer, all of them are in sight. */
+export const FILTER_FROM = 5;
+
 const clean = (texts) => texts.map((text) => plainDigits(text.trim().slice(0, 500)));
 
 const READ = {

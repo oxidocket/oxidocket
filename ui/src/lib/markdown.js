@@ -16,7 +16,7 @@ import { stripBidi } from './text.js';
 import { mapDenseDelimiters } from './denseText.js';
 import { parseAroundBlocks } from './layoutBlocks.js';
 import { extensionOf } from './fileNames.js';
-import { sortOrder } from './tableSort.js';
+import { FILTER_FROM, sortOrder } from './tableSort.js';
 import { ESCAPED_AT, linkMentions } from './mentions.js';
 
 const ESC = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
@@ -115,7 +115,8 @@ const marked = new Marked({
       return `<img src="${escape(show.src)}" alt="${escape(alt)}"${t}>`;
     },
     table(token) {
-      return `<div class="md-grid">${Renderer.prototype.table.call(this, token)}</div>`;
+      // The room for a filter is there before the filter (styles/markdown.css).
+      return `<div class="md-grid${token.rows.length >= FILTER_FROM ? ' md-filterable' : ''}">${Renderer.prototype.table.call(this, token)}</div>`;
     },
     // `2026-01-31` and `OXI-12` are one word, also in a narrow column.
     tablecell(token) {
@@ -202,7 +203,7 @@ const ALLOWED_TAGS = [
 ];
 const ALLOWED_ATTR = ['href', 'title', 'src', 'alt', 'start', 'type', 'checked', 'disabled', 'align', 'class', 'aria-sort'];
 // The only classes that survive: those of our own layout blocks. Users cannot write any.
-const LAYOUT_CLASS = /^md-(?:figure|table|grid|word|by-(?:text|number|date)|columns?|cols-[234]|file(?:-type|-name)?|view-(?:card|preview)|align-(?:left|center|right|full)|w-(?:25|33|50|66|75|100))$/;
+const LAYOUT_CLASS = /^md-(?:figure|table|grid|filterable|word|by-(?:text|number|date)|columns?|cols-[234]|file(?:-type|-name)?|view-(?:card|preview)|align-(?:left|center|right|full)|w-(?:25|33|50|66|75|100))$/;
 
 let purify = null;
 function purifier() {

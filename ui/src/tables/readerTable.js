@@ -5,7 +5,7 @@
 // nothing a text says makes one. Rows that are filtered out leave the
 // document, so copying, printing and searching the page take what is shown.
 import { icons } from '../components/icons.js';
-import { columnValues, kindOf, orderInWords, sortOrder } from '../lib/tableSort.js';
+import { FILTER_FROM, columnValues, kindOf, orderInWords, sortOrder } from '../lib/tableSort.js';
 
 /** @typedef {{ column: number, dir: 'asc'|'desc' }} Sort */
 /** @typedef {{ values: string[] } | { text: string }} Filter */
@@ -13,8 +13,6 @@ import { columnValues, kindOf, orderInWords, sortOrder } from '../lib/tableSort.
 
 /** Up to so many different values can be picked from a list. */
 const FEW = 12;
-/** With fewer rows, all of them are in sight. */
-const FILTER_FROM = 5;
 
 const fold = (text) => text.normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase();
 
@@ -92,7 +90,6 @@ export class ReaderTable {
         break;
       }
     }
-    grid.classList.toggle('md-filterable', this.filterable);
     this.heads.forEach((head, column) => {
       const { name } = this.#columns[column];
       // Else the names of the buttons are read as part of the header, at every cell.
