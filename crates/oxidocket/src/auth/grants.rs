@@ -3,9 +3,11 @@
 //! MCP grants: what an API key may do on the `/mcp` endpoint.
 //!
 //! A grant is stored on the key (`api_tokens.mcp_grants`) and is independent
-//! of the REST scopes: grants imply nothing on REST, scopes imply nothing on
-//! MCP. A grant is only ever *half* of the permission: the key's owner must
-//! also hold the right in the project, every time (see `crate::mcp`).
+//! of the REST scopes: grants open nothing on REST, scopes open nothing on
+//! MCP. [`Grant::SpacesInclude`] opens nothing by itself: it is how far the whole
+//! key reaches, on both (see `super::Reach`). A grant is only ever *half* of the
+//! permission: the key's owner must also hold the right in the project, every
+//! time (see `crate::mcp`).
 //!
 //! MCP tools reach the data through the ordinary REST handlers, dispatched
 //! in-process, so there is one authorization path. Such a request carries an
@@ -64,8 +66,8 @@ pub enum Grant {
     /// Move pages to the trash.
     #[serde(rename = "pages.delete")]
     PagesDelete,
-    /// No tool of its own: the grants for pages also cover personal spaces.
-    /// Without it, a key does not learn that they exist.
+    /// No tool of its own: all that the key may do, on REST as well, also covers
+    /// personal spaces. Without it, a key does not learn that they exist.
     #[serde(rename = "spaces.include")]
     SpacesInclude,
 }
@@ -113,6 +115,11 @@ impl Grant {
                 | Self::PagesUpdate
                 | Self::PagesDelete
         )
+    }
+
+    /// Works only along with [`Self::PagesRead`]: what it returns shows the page.
+    pub const fn needs_reading(self) -> bool {
+        matches!(self, Self::PagesUpdate | Self::PagesDelete)
     }
 
     pub fn parse(s: &str) -> Option<Self> {

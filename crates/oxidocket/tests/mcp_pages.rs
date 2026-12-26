@@ -111,7 +111,11 @@ async fn each_tool_needs_its_grant(pool: PgPool) {
     let app = TestApp::new(pool);
     let t = team(&app, "OXI").await;
     for (tool, grant) in PAGE_TOOLS {
-        let others: Vec<&str> = ALL_GRANTS.into_iter().filter(|g| *g != grant).collect();
+        let needs = |g: &str| grant == "pages.read" && matches!(g, "pages.update" | "pages.delete");
+        let others: Vec<&str> = ALL_GRANTS
+            .into_iter()
+            .filter(|g| *g != grant && !needs(g))
+            .collect();
         let k = app.mcp_key(&t.member, &others).await;
         assert!(!tool_names(&app, &k).await.contains(&tool.to_owned()));
         let r = call(&app, &k, tool, json!({})).await;
@@ -120,7 +124,8 @@ async fn each_tool_needs_its_grant(pool: PgPool) {
             "{tool}: {}",
             r.text
         );
-        let k = app.mcp_key(&t.member, &[grant]).await;
+        // Changing and deleting need reading as well.
+        let k = app.mcp_key(&t.member, &[grant, "pages.read"]).await;
         assert!(tool_names(&app, &k).await.contains(&tool.to_owned()));
     }
     // A key made before these grants has none of the tools.

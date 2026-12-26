@@ -564,7 +564,8 @@ pub struct TokenInfo {
     /// no REST access at all.
     pub scopes: Vec<String>,
     /// What the key may do on the `/mcp` endpoint (see `docs/mcp.md`). Empty:
-    /// nothing. Independent of `scopes`.
+    /// nothing. Independent of `scopes`, but for `spaces.include`: without it the
+    /// key reaches no personal space over REST either.
     #[schema(value_type = Vec<Grant>)]
     pub mcp_grants: Vec<String>,
     pub created_at: DateTime<Utc>,
@@ -600,10 +601,11 @@ pub struct CreateToken {
     #[serde(default)]
     #[schema(value_type = Vec<TokenScope>, example = json!(["read"]))]
     pub scopes: Vec<String>,
-    /// What the key may do on the `/mcp` endpoint: any of `issues.search`,
-    /// `issues.read`, `issues.create`, `issues.update`, `issues.delete`,
-    /// `users.find`. Grants never imply REST access, and never go beyond what
-    /// the key's owner may do at the time of the call.
+    /// What the key may do on the `/mcp` endpoint (see `docs/mcp.md`). These
+    /// grants never imply REST access, and never go beyond what the key's owner
+    /// may do at the time of the call. `pages.update` and `pages.delete` need
+    /// `pages.read`. `spaces.include` is for the whole key: without it, there are
+    /// no personal spaces for it, on `/mcp` or over REST.
     #[serde(default)]
     #[schema(value_type = Vec<Grant>, example = json!(["issues.search", "issues.read"]))]
     pub mcp_grants: Vec<String>,
@@ -635,8 +637,9 @@ const TOKEN_COLUMNS: &str =
 
 /// Validate requested MCP grants: known values only, deduplicated, in the
 /// canonical order. Creating keys is session-only, so the creator holds every
-/// right; the owner's rights are checked again at each call.
-fn effective_grants(requested: &[String]) -> Result<Vec<String>, Vec<String>> {
+/// right; the owner's rights are checked again at each call. `has_scopes`: the
+/// key can use the REST API too.
+fn effective_grants(requested: &[String], has_scopes: bool) -> Result<Vec<String>, Vec<String>> {
     let unknown: Vec<String> = requested
         .iter()
         .filter(|g| Grant::parse(g).is_none())
@@ -654,9 +657,19 @@ fn effective_grants(requested: &[String]) -> Result<Vec<String>, Vec<String>> {
         .into_iter()
         .filter(|g| requested.iter().any(|r| r == g.as_str()))
         .collect();
-    if grants.contains(&Grant::SpacesInclude) && !grants.iter().any(|g| g.is_for_pages()) {
+    if !grants.contains(&Grant::PagesRead)
+        && let Some(g) = grants.iter().find(|g| g.needs_reading())
+    {
+        return Err(vec![format!(
+            "{} needs pages.read: what it returns shows the page",
+            g.as_str()
+        )]);
+    }
+    let for_pages = grants.iter().any(|g| g.is_for_pages());
+    if grants.contains(&Grant::SpacesInclude) && !for_pages && !has_scopes {
         return Err(vec![
-            "spaces.include only widens the grants for pages; add one of those".into(),
+            "spaces.include has nothing that it could apply to; add a scope or a grant for pages"
+                .into(),
         ]);
     }
     Ok(grants.iter().map(|g| g.as_str().to_owned()).collect())
@@ -881,10 +894,11 @@ async fn create_token(
     let name = req.name.trim().to_owned();
     let mut errs = FieldErrors::default();
     errs.add("name", users::text_errors(&name, 1, MAX_TOKEN_NAME));
-    let mcp_grants = effective_grants(&req.mcp_grants).unwrap_or_else(|e| {
-        errs.add("mcp_grants", e);
-        Vec::new()
-    });
+    let mcp_grants =
+        effective_grants(&req.mcp_grants, !req.scopes.is_empty()).unwrap_or_else(|e| {
+            errs.add("mcp_grants", e);
+            Vec::new()
+        });
     let scopes =
         effective_scopes(&user, &req.scopes, !req.mcp_grants.is_empty()).unwrap_or_else(|e| {
             errs.add("scopes", e);
@@ -1329,13 +1343,17 @@ mod tests {
     #[test]
     fn grants_are_validated_deduplicated_and_ordered() {
         assert_eq!(
-            effective_grants(&req(&["users.find", "issues.read", "issues.read"])).unwrap(),
+            effective_grants(&req(&["users.find", "issues.read", "issues.read"]), false).unwrap(),
             ["issues.read", "users.find"]
         );
-        assert_eq!(effective_grants(&req(&[])).unwrap(), Vec::<String>::new());
-        assert!(effective_grants(&req(&["spaces.include", "issues.read"])).is_err());
-        assert!(effective_grants(&req(&["spaces.include", "pages.read"])).is_ok());
-        let errs = effective_grants(&req(&["issues.read", "issues.*", "admin"])).unwrap_err();
+        assert_eq!(
+            effective_grants(&req(&[]), false).unwrap(),
+            Vec::<String>::new()
+        );
+        assert!(effective_grants(&req(&["spaces.include", "issues.read"]), false).is_err());
+        assert!(effective_grants(&req(&["spaces.include", "pages.read"]), false).is_ok());
+        let errs =
+            effective_grants(&req(&["issues.read", "issues.*", "admin"]), false).unwrap_err();
         assert_eq!(errs.len(), 2);
         assert!(errs[0].contains("issues.*"));
     }
