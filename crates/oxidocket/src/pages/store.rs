@@ -22,7 +22,7 @@ use crate::{
     error::{ApiError, ApiResult},
     notifications,
     pi::{self, Owner},
-    spaces,
+    search, spaces,
     text_links::{self, Source},
     user_ref_columns,
     users::{self, UserRef},
@@ -310,7 +310,7 @@ pub(super) struct Text<'a> {
 /// save goes through here with its final Markdown: a new page, an edit and a
 /// restored version. Whatever is derived from the text of a page (the files
 /// it refers to) belongs here, once for the page and once for the version.
-/// What it links to is kept for the page only.
+/// What it links to and its words are kept for the page only.
 ///
 /// Both texts are tokenized on their own: a stored reference only opens for
 /// the row it was written for, so one cannot be copied to the other.
@@ -362,6 +362,7 @@ pub(super) async fn save_text(
     .execute(&mut *w.conn)
     .await?;
     text_links::sync(w.conn, Source::Page(page_id), &stored[1]).await?;
+    search::pages::keep_words(w.conn, page_id, &stored[0], &stored[1]).await?;
     tree::check_text(w.conn, project_id).await
 }
 

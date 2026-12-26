@@ -222,6 +222,7 @@ async fn remove(
     for sql in [
         "DELETE FROM page_versions WHERE page_id = ANY($1)",
         "DELETE FROM text_links WHERE page_id = ANY($1)",
+        "DELETE FROM page_words WHERE page_id = ANY($1)",
     ] {
         sqlx::query(sql).bind(&ids).execute(&mut *w.conn).await?;
     }

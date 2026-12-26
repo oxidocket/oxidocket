@@ -27,8 +27,18 @@ CREATE INDEX text_links_comment_idx ON text_links (comment_id) WHERE comment_id 
 CREATE INDEX text_links_to_page_idx ON text_links (to_page, project_id) WHERE to_page IS NOT NULL;
 CREATE INDEX text_links_to_issue_idx ON text_links (to_key, to_number, project_id) WHERE to_key IS NOT NULL;
 
--- The last changed pages of a project, for the search (`crate::search::pages`).
-CREATE INDEX pages_changed_idx ON pages (project_id, updated_at DESC, id DESC) WHERE deleted_at IS NULL;
+-- The words of a page's title and text, for the search
+-- (`crate::search::words`). A table of its own, written only when a text is
+-- saved: moving, ranking or trashing a page does not write its text again.
+--
+-- No index, on purpose: its lists would hold the pages of every project, so the
+-- time of a search would tell of hidden ones (`crate::search::guard`).
+CREATE TABLE page_words (
+    page_id     uuid PRIMARY KEY REFERENCES pages (id) ON DELETE CASCADE,
+    words       tsvector NOT NULL,
+    -- What does not fit: a tsvector holds up to 1 MB.
+    more        tsvector[] NOT NULL DEFAULT '{}'
+);
 
 -- As recent_issues (0602), for pages.
 CREATE TABLE recent_pages (

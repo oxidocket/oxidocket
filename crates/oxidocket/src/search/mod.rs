@@ -22,6 +22,7 @@ pub mod pages;
 pub mod quick;
 pub mod recent;
 pub mod suggest;
+pub mod words;
 
 /// An ILIKE pattern matching text that starts with `q` (wildcards escaped).
 pub fn prefix_pattern(q: &str) -> String {

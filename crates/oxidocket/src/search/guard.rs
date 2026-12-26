@@ -326,10 +326,11 @@ pub async fn page_scope(conn: &mut PgConnection, user: Uuid) -> ApiResult<Scope>
 }
 
 /// Whether a statement was cancelled because it took too long.
-pub fn is_timeout(e: &ApiError) -> bool {
-    matches!(e, ApiError::Internal(e) if e.downcast_ref::<sqlx::Error>().is_some_and(|e| {
-        e.as_database_error().and_then(sqlx::error::DatabaseError::code).as_deref() == Some("57014")
-    }))
+pub fn is_timeout(e: &sqlx::Error) -> bool {
+    let code = e
+        .as_database_error()
+        .and_then(sqlx::error::DatabaseError::code);
+    code.as_deref() == Some("57014")
 }
 
 /// Database errors of a search: a cancelled (too slow) statement or a value

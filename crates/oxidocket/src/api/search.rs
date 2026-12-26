@@ -280,13 +280,13 @@ struct QuickQuery {
     /// Results per group, 1..=50 (default 10).
     limit: Option<u32>,
     /// Comma-separated groups to look for: `issues`, `projects`, `pages`
-    /// (default: all).
+    /// (default: `issues,projects`).
     kinds: Option<String>,
 }
 
 fn kinds(list: Option<&str>) -> ApiResult<Vec<Kind>> {
     let Some(list) = list else {
-        return Ok(Kind::ALL.to_vec());
+        return Ok(Kind::DEFAULT.to_vec());
     };
     list.split(',')
         .map(|k| match k.trim() {
@@ -301,9 +301,9 @@ fn kinds(list: Option<&str>) -> ApiResult<Vec<Kind>> {
         .collect()
 }
 
-/// Quick search for the command palette: issues, projects and pages, best
-/// first. An email address is found by typing all of it. The text of pages is
-/// searched in the ones that changed last.
+/// Quick search for the command palette: issues, projects and, if asked for in
+/// `kinds`, pages, best first. An email address is found by typing all of it.
+/// The text of a page is searched for words that begin like yours.
 #[utoipa::path(
     get, path = "/search", tag = "search", operation_id = "quickSearch",
     params(QuickQuery),

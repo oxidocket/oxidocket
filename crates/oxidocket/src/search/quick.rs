@@ -69,9 +69,10 @@ pub struct QuickResults {
     pub issues: Vec<IssueHit>,
     /// Best first.
     pub projects: Vec<ProjectHit>,
-    /// Best first.
+    /// Best first; empty unless asked for.
     pub pages: Vec<PageHit>,
-    /// Looking through the pages took too long, so `pages` is empty.
+    /// Looking through the texts of the pages took too long: `pages` has only
+    /// those found by their title or id.
     pub pages_incomplete: bool,
 }
 
@@ -85,7 +86,8 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Self; 3] = [Self::Issues, Self::Projects, Self::Pages];
+    /// Pages cost the most, and not every client shows them.
+    pub const DEFAULT: [Self; 2] = [Self::Issues, Self::Projects];
 }
 
 #[derive(sqlx::FromRow)]
@@ -125,18 +127,10 @@ pub async fn search(
             found.projects = projects(&mut tx, &scope, &q, limit.min(10)).await?;
         }
     }
-    // Last: it may only add restrictions, and if it takes too long the
-    // transaction ends with it, but not the other results.
+    // Last: it may only add restrictions.
     if kinds.contains(&Kind::Pages) {
-        match pages::search(&mut tx, key, user_id, &q, limit).await {
-            Ok(pages) => found.pages = pages,
-            Err(e) if guard::is_timeout(&e) => {
-                tracing::warn!("a quick search of pages took too long");
-                found.pages_incomplete = true;
-                return Ok(found);
-            }
-            Err(e) => return Err(e),
-        }
+        let pages = pages::search(&mut tx, key, user_id, &q, limit).await?;
+        (found.pages, found.pages_incomplete) = (pages.hits, pages.incomplete);
     }
     tx.commit().await?;
     Ok(found)

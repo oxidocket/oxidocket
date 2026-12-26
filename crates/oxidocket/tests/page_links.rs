@@ -459,7 +459,7 @@ async fn many_references_are_looked_up_at_once(pool: PgPool) {
 /// `(title, matched)` of the pages found, best first.
 async fn find(app: &TestApp, by: &TestUser, q: &str) -> Vec<(String, String)> {
     let q = q.replace('@', "%40").replace(' ', "%20");
-    let found = get(app, by, &format!("/search?q={q}")).await;
+    let found = get(app, by, &format!("/search?kinds=pages&q={q}")).await;
     assert_eq!(found["pages_incomplete"], false);
     let hits = found["pages"].as_array().unwrap().iter();
     hits.map(|h| {
@@ -500,7 +500,7 @@ async fn pages_are_found_by_title_text_and_id(pool: PgPool) {
         [hit("Manual", "id")]
     );
     assert_eq!(find(&app, v, "100%").await, []);
-    let found = get(&app, v, "/search?q=TURBINE").await;
+    let found = get(&app, v, "/search?kinds=issues,pages&q=TURBINE").await;
     assert_eq!(found["issues"][0]["issue"]["key"], "FND-1");
     let snippet = s(&found["pages"][1], "snippet");
     assert!(snippet.contains("The turbine needs *oil*"), "{snippet}");
@@ -560,7 +560,7 @@ async fn pages_are_found_by_a_whole_address(pool: PgPool) {
         [hit("Diary", "body")]
     );
     assert_eq!(find(&app, &t.viewer, "ada@example").await, []);
-    let found = get(&app, &t.viewer, "/search?q=oil").await;
+    let found = get(&app, &t.viewer, "/search?kinds=pages&q=oil").await;
     let snippets = found["pages"]
         .as_array()
         .unwrap()
@@ -651,6 +651,175 @@ async fn only_visible_pages_are_found_or_recent(pool: PgPool) {
     assert_eq!(titles(&recent["pages"]), ["Needle mine"]);
 }
 
+/// However much was written since: nothing pushes a page out of the search.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn old_pages_are_found_however_much_is_newer(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "OLD").await;
+    page(&app, &t.member, "OLD", "Minutes", "The turbine is loud").await;
+    sqlx::query("UPDATE pages SET updated_at = now() - interval '1 year'")
+        .execute(app.db())
+        .await
+        .unwrap();
+    let project = [t.id().parse().unwrap()];
+    seed_pages(&app, &project, 1_200, &sample_texts(true)).await;
+    assert_eq!(
+        find(&app, &t.viewer, "turbine loud").await,
+        [hit("Minutes", "body")]
+    );
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn titles_and_ids_are_found_when_the_texts_take_too_long(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "SLO").await;
+    let p = page(&app, &t.member, "SLO", "Turbine hall", "").await;
+    page(&app, &t.member, "SLO", "Manual", "turbine").await;
+    issue(&app, &t.member, "SLO", "Turbine").await;
+    // The statement for the texts waits here until its time is up.
+    let mut slow = app.db().begin().await.unwrap();
+    sqlx::query("LOCK TABLE page_words")
+        .execute(&mut *slow)
+        .await
+        .unwrap();
+    for q in ["turbine", s(&p, "short_id")] {
+        let path = format!("/search?kinds=issues,pages&q={q}");
+        let found = get(&app, &t.viewer, &path).await;
+        assert_eq!(found["pages_incomplete"], true);
+        assert_eq!(found["pages"].as_array().unwrap().len(), 1, "{found}");
+        assert_eq!(found["pages"][0]["page"]["id"], p["id"]);
+        let issues = found["issues"].as_array().unwrap().len();
+        assert_eq!(issues, usize::from(q == "turbine"));
+    }
+    // Nothing to look for in the texts once there are enough.
+    let found = get(&app, &t.viewer, "/search?kinds=pages&limit=1&q=turbine").await;
+    assert_eq!(found["pages_incomplete"], false);
+    slow.rollback().await.unwrap();
+    let both = [hit("Turbine hall", "title"), hit("Manual", "body")];
+    assert_eq!(find(&app, &t.viewer, "turbine").await, both);
+}
+
+/// Who does not show pages does not wait for them.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn pages_are_searched_only_if_asked_for(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "ASK").await;
+    page(&app, &t.member, "ASK", "Turbine", "").await;
+    issue(&app, &t.member, "ASK", "Turbine").await;
+    let mut held = app.db().begin().await.unwrap();
+    sqlx::query("LOCK TABLE pages, page_words")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let found = get(&app, &t.viewer, "/search?q=turbine").await;
+    assert_eq!(found["issues"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        (&found["pages"], &found["pages_incomplete"]),
+        (&json!([]), &json!(false))
+    );
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn words_follow_the_text(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "WRD").await;
+    let other = create_project(&app, &t.admin, "NEW").await;
+    let by = &t.admin;
+    let text = "See OXI-42 in src/search/pages.rs. 東京都の天気 for ada@example.com";
+    let p = page(&app, by, "WRD", "Café", text).await;
+    let path = format!("/pages/{}", s(&p, "id"));
+    let found = async |q: &str| {
+        let q: String = url::form_urlencoded::byte_serialize(q.as_bytes()).collect();
+        let found = get(&app, by, &format!("/search?kinds=pages&q={q}")).await;
+        found["pages"].as_array().unwrap().len()
+    };
+    for q in ["OXI-42", "pages.rs", "京都", "cafe", "ada@example.com 天気"] {
+        assert_eq!(found(q).await, 1, "{q}");
+    }
+    for q in ["OXI-43", "example", "ada", "arch"] {
+        assert_eq!(found(q).await, 0, "{q}");
+    }
+    edit(&app, by, &p, "nothing").await;
+    assert_eq!((found("OXI-42").await, found("nothing").await), (0, 1));
+    let title = json!({ "title": "Tea", "version": 2 });
+    patch(&app, by, &path, title).await;
+    assert_eq!((found("cafe").await, found("tea nothing").await), (0, 1));
+    post(
+        &app,
+        by,
+        &format!("{path}/versions/1/restore"),
+        json!({ "version": 3 }),
+    )
+    .await;
+    assert_eq!((found("OXI-42").await, found("nothing").await), (1, 0));
+    let to = json!({ "project": other["key"], "parent_id": null });
+    post(&app, by, &format!("{path}/move"), to).await;
+    assert_eq!(found("OXI-42").await, 1);
+    delete(&app, by, &path).await;
+    assert_eq!(found("OXI-42").await, 0);
+    post(&app, by, &format!("{path}/restore"), Value::Null).await;
+    assert_eq!(found("OXI-42").await, 1);
+    delete(&app, by, &path).await;
+    delete(&app, by, &format!("{path}?permanent=true")).await;
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM page_words")
+        .fetch_one(app.db())
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+}
+
+/// 200,000 characters of which nearly every two are a word of their own: more
+/// than one `tsvector` can hold.
+fn worst_text() -> String {
+    let char = |n: u32| char::from_u32(0x20000 + n % 40_000).unwrap();
+    let pairs = (0..99_000_u32).flat_map(|n| [char(n), char(n * 7 + n / 40_000)]);
+    pairs.chain(" needle".chars()).collect()
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn any_text_can_be_saved_and_found(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "BIG").await;
+    let worst = worst_text();
+    let end: String = worst.chars().skip(197_990).take(8).collect();
+    page(&app, &t.member, "BIG", "Worst", &worst).await;
+    page(&app, &t.member, "BIG", "One word", &"x".repeat(200_000)).await;
+    let more: i32 = sqlx::query_scalar("SELECT max(cardinality(more)) FROM page_words")
+        .fetch_one(app.db())
+        .await
+        .unwrap();
+    assert!(more > 0);
+    let begin: String = worst.chars().take(4).collect();
+    for q in ["needle".to_owned(), begin, format!("{end} needle")] {
+        let q: String = url::form_urlencoded::byte_serialize(q.as_bytes()).collect();
+        assert_eq!(find(&app, &t.viewer, &q).await, [hit("Worst", "body")]);
+    }
+    assert_eq!(find(&app, &t.viewer, "needles").await, []);
+    assert_eq!(
+        find(&app, &t.viewer, &"x".repeat(150)).await,
+        [hit("One word", "body")]
+    );
+}
+
+/// Snippets are cut from a bounded amount of text, best pages first.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn hits_in_very_long_texts_may_have_no_snippet(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "SNP").await;
+    let long = format!("needle {}", "lorem ".repeat(33_000));
+    for n in 0..12 {
+        page(&app, &t.member, "SNP", &format!("P{n}"), &long).await;
+    }
+    let found = get(&app, &t.viewer, "/search?kinds=pages&limit=20&q=needle").await;
+    let with: Vec<bool> = found["pages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["snippet"].is_string())
+        .collect();
+    assert_eq!(with, (0..12).map(|n| n < 10).collect::<Vec<_>>());
+}
+
 /// The lists of areas that the search reads from agree with the functions
 /// that every other endpoint asks.
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
@@ -703,27 +872,66 @@ async fn the_guard_agrees_with_the_roles(pool: PgPool) {
 
 // --------------------------------------------------------------------- cost
 
-/// `pages` pages of about 20 KB in each of the projects.
-async fn seed_pages(app: &TestApp, projects: &[uuid::Uuid], pages: i32) {
+/// 200 texts of about 20 KB: lines of our own documents, mixed (`prose`), or
+/// words that are nearly all different, which is the most there is to keep.
+fn sample_texts(prose: bool) -> Vec<String> {
+    let docs = [
+        include_str!("../../../docs/ARCHITECTURE.md"),
+        include_str!("../../../docs/operations.md"),
+        include_str!("../../../docs/oql.md"),
+        include_str!("../../../docs/deploy.md"),
+        include_str!("../../../docs/export-format.md"),
+        include_str!("../../../docs/sso.md"),
+    ]
+    .concat();
+    let lines: Vec<&str> = docs.lines().filter(|l| l.len() > 20).collect();
+    let mut n = 1_usize;
+    let mut next = move || {
+        n = n * 48_271 % 0x7fff_ffff;
+        n
+    };
+    let mut text = |_| {
+        let mut text = String::new();
+        while text.len() < 20_000 {
+            if prose {
+                text.extend([lines[next() % lines.len()], "\n"]);
+            } else {
+                let word = format!("{:08x} ", next());
+                text += &word[next() % 6..];
+            }
+        }
+        text
+    };
+    (0..200).map(&mut text).collect()
+}
+
+/// `pages` pages with these texts in each of the projects.
+async fn seed_pages(app: &TestApp, projects: &[uuid::Uuid], pages: i32, texts: &[String]) {
     let mut conn = app.db().acquire().await.unwrap();
-    sqlx::raw_sql("SET session_replication_role = replica")
-        .execute(&mut *conn)
-        .await
-        .unwrap();
-    // A few hundred different texts are enough.
     sqlx::raw_sql(
-        "CREATE TEMP TABLE texts AS SELECT t, (SELECT string_agg(substr(md5((n * t)::text), 1, 3 + n % 7), ' ')
-                                                 FROM generate_series(1, 2900) n) AS body
-           FROM generate_series(0, 199) t",
+        "SET session_replication_role = replica;
+         CREATE TEMP TABLE texts (t serial, body text, words tsvector)",
     )
     .execute(&mut *conn)
     .await
     .unwrap();
+    for body in texts {
+        sqlx::query("INSERT INTO texts (body, words) VALUES ($1, array_to_tsvector($2))")
+            .bind(body)
+            .bind(&oxidocket::search::words::of(&["Title", body])[0])
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+    }
     sqlx::query(
-        "INSERT INTO pages (id, project_id, short_id, title, slug, body, rank, updated_at)
-         SELECT gen_random_uuid(), p.id, translate(substr(md5(p.id::text || n), 1, 8), '01', 'xy'), 'Title ' || md5(n::text), 's' || n,
-                t.body || ' ' || n, lpad(n::text, 12, '0'), now() - n * interval '1 minute'
-           FROM unnest($1::uuid[]) p(id), generate_series(1, $2) n JOIN texts t ON t.t = n % 200",
+        "WITH g AS (
+             INSERT INTO pages (id, project_id, short_id, title, slug, body, rank, updated_at)
+             SELECT gen_random_uuid(), p.id, translate(substr(md5(p.id::text || n), 1, 8), '01', 'xy'),
+                    'Title ' || md5(n::text), 's' || n, t.body, lpad(n::text, 12, '0'),
+                    now() - n * interval '1 minute'
+               FROM unnest($1::uuid[]) p(id), generate_series(1, $2) n JOIN texts t ON t.t = 1 + n % 200
+             RETURNING id, body)
+         INSERT INTO page_words (page_id, words) SELECT g.id, t.words FROM g JOIN texts t USING (body)",
     )
     .bind(projects)
     .bind(pages)
@@ -734,6 +942,7 @@ async fn seed_pages(app: &TestApp, projects: &[uuid::Uuid], pages: i32) {
         "RESET session_replication_role",
         "DROP TABLE texts",
         "VACUUM ANALYZE pages",
+        "VACUUM ANALYZE page_words",
     ] {
         sqlx::raw_sql(sql).execute(&mut *conn).await.unwrap();
     }
@@ -745,7 +954,7 @@ async fn page_plan(app: &TestApp, user: &TestUser, q: &str, how: &str) -> (bool,
     let mut tx = app.db().begin().await.unwrap();
     let scope = guard::page_scope(&mut tx, user.id).await.unwrap();
     let mut sql = Sql::new(user.id).with_key(key);
-    let text = pages::statement(&mut sql, key, &scope, q, 10).unwrap();
+    let text = pages::texts(&mut sql, key, &scope, q, Vec::new(), 10).unwrap();
     let query = format!("{how} {}", scope.sql(&text));
     let rows: Vec<(String,)> = bind_all(sqlx::query(sqlx::AssertSqlSafe(query)), &sql.params)
         .try_map(|r| sqlx::FromRow::from_row(&r))
@@ -766,25 +975,77 @@ async fn hidden_text_is_never_compared(pool: PgPool) {
     let t = team(&app, "VIS").await;
     let hidden = create_project(&app, &t.outsider, "HID").await;
     let ids = [&t.project, &hidden].map(|p| s(p, "id").parse().unwrap());
-    seed_pages(&app, &ids, 500).await;
+    seed_pages(&app, &ids, 500, &sample_texts(true)).await;
     for q in ["needle", "two words", "ada@example.com needle"] {
         let (restricted, plan) = page_plan(&app, &t.member, q, "EXPLAIN").await;
         assert!(restricted);
         assert!(!plan.contains("Bitmap"), "{q}: {plan}");
+        // The second form of the match is inside the same `CASE`.
         for line in plan
             .lines()
-            .filter(|l| l.contains("~~*") && !l.contains("Sort Key"))
+            .filter(|l| l.contains("w.words @@") && l.contains("CASE"))
         {
-            let case = line.find("CASE WHEN ").unwrap_or(usize::MAX);
-            assert!(case < line.find("~~*").unwrap(), "{q}: {line}\n{plan}");
+            let case = line
+                .find("CASE WHEN ((g.project_id = ANY")
+                .unwrap_or(usize::MAX);
+            assert!(case < line.find("@@").unwrap(), "{q}: {line}\n{plan}");
         }
+    }
+}
+
+/// What a save costs, with the words and without. For real figures, let
+/// `DATABASE_URL` name a server with its data on a disk.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+#[ignore = "a measurement"]
+async fn measure_saves(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "SAV").await;
+    let long = sample_texts(true).concat();
+    let random = sample_texts(false).concat();
+    for (what, text) in [
+        ("prose, 20 KB", &long[..20_000]),
+        ("prose, 200 KB", &long[..199_000]),
+        ("random words, 200 KB", &random[..199_000]),
+        ("worst", &worst_text()),
+    ] {
+        let p = page(&app, &t.member, "SAV", what, "").await;
+        let id: uuid::Uuid = s(&p, "id").parse().unwrap();
+        let (mut saves, mut words) = (Vec::new(), Vec::new());
+        for n in 0..15 {
+            let start = std::time::Instant::now();
+            edit(&app, &t.member, &p, &format!("{n}{text}")).await;
+            saves.push(start.elapsed());
+            let start = std::time::Instant::now();
+            let mut tx = app.db().begin().await.unwrap();
+            oxidocket::search::pages::keep_words(&mut tx, id, what, &format!("{n}x{text}"))
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            words.push(start.elapsed());
+        }
+        saves.sort();
+        words.sort();
+        println!(
+            "{what:22} a read and a save {:?}, words alone {:?}",
+            saves[7], words[7]
+        );
     }
 }
 
 /// Run with `--ignored --nocapture` for the figures in `search::pages`.
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 #[ignore = "a measurement"]
-async fn measure(pool: PgPool) {
+async fn measure_prose(pool: PgPool) {
+    measure(pool, sample_texts(true)).await;
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+#[ignore = "a measurement"]
+async fn measure_random_words(pool: PgPool) {
+    measure(pool, sample_texts(false)).await;
+}
+
+async fn measure(pool: PgPool, texts: Vec<String>) {
     let app = TestApp::new(pool);
     let t = team(&app, "VIS").await;
     let mut ids: Vec<uuid::Uuid> = vec![t.id().parse().unwrap()];
@@ -793,13 +1054,21 @@ async fn measure(pool: PgPool) {
         add_member(&app, s(&p, "key"), &t.admin, &t.member, "viewer").await;
         ids.push(s(&p, "id").parse().unwrap());
     }
-    seed_pages(&app, &ids, 1_000).await;
+    seed_pages(&app, &ids, 1_000, &texts).await;
+    let sizes: (i64, i64) = sqlx::query_as(
+        "SELECT sum(octet_length(body))::bigint, pg_total_relation_size('page_words') FROM pages",
+    )
+    .fetch_one(app.db())
+    .await
+    .unwrap();
+    println!("bytes of text, and of its words: {sizes:?}");
     let queries = [
         "zzqx",
         "zzqx yyqw xxqp wwqo vvqn uuqm ttql ssqk",
+        "the project",
+        "the project page role search job token zzqx",
         "title",
         "ada@example.com",
-        "abc",
     ];
     let run = async |what: &str| {
         for q in queries {
@@ -844,7 +1113,7 @@ async fn measure(pool: PgPool) {
     backlinks("10,000 visible mentions").await;
     let hidden = create_project(&app, &t.outsider, "HID").await;
     run("restricted").await;
-    seed_pages(&app, &[s(&hidden, "id").parse().unwrap()], 10_000).await;
+    seed_pages(&app, &[s(&hidden, "id").parse().unwrap()], 10_000, &texts).await;
     run("and 10,000 hidden pages").await;
     backlinks("and 10,000 hidden ones").await;
     println!(
