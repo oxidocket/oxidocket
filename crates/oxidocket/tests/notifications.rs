@@ -896,3 +896,36 @@ async fn the_job_waits_for_a_page_before_it_touches_an_entry(pool: PgPool) {
     tokio::join!(drain(&app), delete);
     assert_eq!(inbox(&app, &t.viewer).await[0]["events"], 2);
 }
+
+/// Administrators read jobs, also about pages that they cannot open: which one
+/// it is, and who is mentioned in it, is not theirs to know.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_job_does_not_say_which_page_mentions_whom(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "MEN").await;
+    let root = app.admin("root1").await;
+    let res = app
+        .post("/api/v1/me/space")
+        .token(&t.admin)
+        .json(json!({}))
+        .send()
+        .await;
+    let space = res.json["id"].as_str().expect("id").to_owned();
+    let p = write_page(&app, &t.admin, &space, "@men_viewer").await;
+    let id: uuid::Uuid = sqlx::query_scalar("SELECT id FROM jobs WHERE payload ? 'page_id'")
+        .fetch_one(app.db())
+        .await
+        .expect("the job");
+    for path in [
+        "/api/v1/admin/jobs".to_owned(),
+        format!("/api/v1/admin/jobs/{id}"),
+        format!("/api/v1/jobs/{id}"),
+    ] {
+        let res = app.get(&path).token(&root).send().await;
+        res.assert_status(200);
+        assert!(res.text().contains(&id.to_string()), "{path}");
+        for secret in [p["id"].as_str().expect("id"), &t.viewer.id.to_string()] {
+            assert!(!res.text().contains(secret), "{path}: {}", res.text());
+        }
+    }
+}

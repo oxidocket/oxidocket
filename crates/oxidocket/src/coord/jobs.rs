@@ -57,9 +57,16 @@ pub struct Job {
 }
 
 impl Job {
-    /// Open the personal values sealed inside this job's result (an import
-    /// names the accounts it created). Call it for whoever may read the job.
+    /// Make the job ready for whoever may read it: open the personal values
+    /// sealed inside its result (an import names the accounts it created), and
+    /// leave out which page a notification is about and whom it mentions, as
+    /// administrators read jobs about pages that they cannot open.
     pub fn reveal(&mut self, key: &crate::crypto::SecretKey) {
+        if self.kind == crate::notifications::JOB
+            && self.payload.get("page_id").is_some_and(|id| !id.is_null())
+        {
+            self.payload = serde_json::json!({});
+        }
         if self.kind == crate::portability::IMPORT_JOB
             && let Some(result) = self.result.as_mut()
             && let Some(import_id) = self
