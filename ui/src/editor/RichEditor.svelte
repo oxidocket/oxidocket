@@ -236,15 +236,15 @@
   function lookForPicks() {
     if (!rich || rich.composing) return;
     suggest.check(rich.focused ? rich.textBeforeCaret() : null);
-    if (suggest.current) spot = besideCaret(suggest.current.source.id === 'people' ? 240 : 440);
+    if (suggest.current) placeList();
     else fromMenu = false;
   }
-  /** Under the caret, and inside the editor on both sides. */
-  function besideCaret(room = 240) {
+  const placeList = () => (spot = besideCaret(suggest.current.source.id === 'people' ? 240 : 440));
+  /** Under the caret, and inside the editor on both sides, also when its width changes. */
+  function besideCaret(room) {
     const caret = rich.caretRect();
     const box = editor.getBoundingClientRect();
-    const left = Math.max(8, Math.min(caret.left - box.left, box.width - room - 8));
-    return `left: ${left}px; top: ${caret.bottom - box.top + 6}px`;
+    return `left: max(8px, min(${caret.left - box.left}px, 100% - ${room + 8}px)); top: ${caret.bottom - box.top + 6}px`;
   }
 
   // What the field says about itself, and who is a chip, change without typing.
@@ -403,7 +403,7 @@
       bind:this={holder}
       onfocusout={() => (flush(), setTimeout(() => !rich?.focused && suggest.close(), 150))}
       oncompositionend={() => setTimeout(lookForPicks, 30)}
-      onscroll={() => suggest.current && (spot = besideCaret())}
+      onscroll={() => suggest.current && placeList()}
     ></div>
     {#if phase === 'ready'}
       {#if format.empty}<p class="placeholder" aria-hidden="true">{placeholder}</p>{/if}
