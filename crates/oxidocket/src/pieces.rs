@@ -315,14 +315,14 @@ mod tests {
         while at < size {
             let most = (CHUNK - at % CHUNK).min(size - at);
             let bytes = piece(pieces, of, &sent, &mut pace, most).await;
-            let gone = Duration::from_secs(1).mul_f64(bytes.len() as f64 / rate as f64);
+            let gone = Duration::from_millis((bytes.len() * 1000 / rate) as u64);
             let (since, look) = (Instant::now(), Duration::from_secs(1));
             while since.elapsed() < gone {
                 // As the connection does.
                 if sent.late() || since.elapsed() >= Duration::from_secs(60) {
                     return None;
                 }
-                tokio::time::sleep(look.min(gone - since.elapsed())).await;
+                tokio::time::sleep(look.min(gone.saturating_sub(since.elapsed()))).await;
             }
             at += bytes.len();
         }

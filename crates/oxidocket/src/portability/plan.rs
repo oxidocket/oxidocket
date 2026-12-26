@@ -308,7 +308,7 @@ impl Plan {
                 .push(Finding::new("not_shown", NOT_SHOWN.to_owned()));
         }
         if let Some(failure) = &mut self.last_failure {
-            failure.message = ERROR_NOT_SHOWN.to_owned();
+            ERROR_NOT_SHOWN.clone_into(&mut failure.message);
             (failure.file, failure.line, failure.record) = (None, None, None);
         }
         self

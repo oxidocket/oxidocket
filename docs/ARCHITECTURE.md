@@ -671,7 +671,7 @@ Who could use up a limit that all share, and what the others can still do then:
 | Streams of events | 128 people with 32 each | have no live updates, and everything else |
 | Uploads of archives | 2 administrators | cannot import an archive until one is done |
 | Uploads of files | 5 people with 4 slow ones each | get `429`, and the UI tries again; everything else goes on |
-| Files that are read | nobody up to about 100 people who do not read what they asked for: something is left for the next one. With several hundred, connections that take more than 5 seconds for a piece are cut off | get their files as always; with several hundred such people, they wait up to about half a minute for each piece. Everything else goes on |
+| Files that are read | a few hundred people who do not read what they asked for. With fewer, something is left for the next one (measured below) | wait for each piece until connections that take more than 5 seconds for theirs are cut off: up to half a minute with 300 such people, in a simulation. Everything else goes on |
 | Requests for files | 8 people with 136 each | open 8 at a time each |
 | Conversion of a Jira file | 1 administrator, also while the file arrives, as it is held in memory | cannot import another Jira file meanwhile |
 
@@ -683,10 +683,21 @@ Measured with all of this at once (20 people who fill every share and do not rea
 do not read the UI files, 60 addresses that sign on, and exports; 1,300 connections): the server
 had about 300 MiB allocated, and 460 to 500 MiB in use with what the allocator keeps (release build on
 macOS, not measured on Linux yet). Someone who took no part had every change saved and every page
-opened within 3 seconds, and people signed on within 4; only files had to wait for those who did not read
-theirs. Not in it: a Jira file, which takes several times its size, a document that is
+opened within 3 seconds, and people signed on within 4 (files are sent in another way since then, within
+the same 20 MiB). Not in it: a Jira file, which takes several times its size, a document that is
 converted (up to about 85 MiB), and more connections of strangers (about 130 KiB for each that does not
 read a large file). Lower a share, or measure again, when you add a row.
+
+Files, measured for someone else while people read theirs not at all, at 2 KB or at 20 KB in a
+second, again and again (macOS; without them 5 MB take 0.06 seconds in the release build and 0.8 in
+the debug build):
+
+| Who | Picture of 20 KB | File of 5 MB | Debug build |
+|---|---|---|---|
+| 4 people with 28 connections | 0.02 s | 0.5 s | 0.2 s and 9 s |
+| 20 people with 100 connections | 0.02 s | 0.5 s | 1.5 s and 14 s; 112 s if they read at 20 KB in a second |
+
+What takes the time is that a chunk of 1 MiB is opened for each piece of 64 KiB.
 
 ## Personal data in free text (data protection impact)
 

@@ -474,9 +474,10 @@ async fn an_import_is_no_way_into_a_space(pool: PgPool) {
         .execute(b.db())
         .await
         .unwrap();
-    let plain = b.key_with(&mallory, &["read", "admin"], &[]).await;
+    let plain = b.key_with(&mallory, &["read", "write", "admin"], &[]).await;
     let seen = plan(&b, &plain, RESTORE, bob_changed).await;
-    assert_eq!(codes(&seen["errors"]), ["not_shown"]);
+    assert_eq!(seen["errors"][0]["code"], "not_shown", "{seen}");
+    assert_eq!(seen["errors"].as_array().unwrap().len(), 1);
     assert_eq!(seen["ready"], false);
     let told = seen["errors"].to_string();
     assert!(!told.contains("space"), "{told}");
