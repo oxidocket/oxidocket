@@ -208,9 +208,11 @@
     if (!next) return leave(before.path);
     if (page?.id === id) adopt(next);
     const old = Object.fromEntries(Object.keys(changedFields(from, now)).map((f) => [f, from[f]]));
+    // The editor is gone by the time someone presses Undo.
+    const shown = open;
     const undo = async () => {
       const back = await patch({ version: next.version, ...old });
-      if (open?.page?.id === id) open.adopt(back);
+      if (shown?.page?.id === id) shown.adopt(back);
     };
     done(next, now, { undo });
   }
