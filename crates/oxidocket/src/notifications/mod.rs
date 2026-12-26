@@ -419,7 +419,7 @@ pub async fn run_job(state: AppState, job: Job) -> anyhow::Result<Value> {
             > 0;
     let mut delivered = 0usize;
     if fresh {
-        delivered = fan_out(&mut tx, &state.events, &activity).await?;
+        delivered = fan_out(&mut tx, &state.events, activity).await?;
     }
     prune(&mut tx).await?;
     tx.commit().await?;
@@ -512,29 +512,110 @@ async fn page_news(
     .await
 }
 
-/// The project of what `a` is about; `None` if it is gone meanwhile.
-async fn project_of(conn: &mut PgConnection, a: &Activity) -> sqlx::Result<Option<Uuid>> {
-    if let Some(page) = a.page_id {
-        // Held, so that deleting the page for good, or moving it to another
-        // project, waits for the entries written here, and never the other
-        // way round.
-        return sqlx::query_scalar(
+/// Hold what `a` is about, first its project, and return the project. `None`
+/// if it is gone meanwhile. Whoever deletes it for good, or moves a page to
+/// another project, waits for the entries written here, and never the other
+/// way round.
+async fn hold(conn: &mut PgConnection, a: &mut Activity) -> ApiResult<Option<Uuid>> {
+    let (find, lock, id) = if a.page_id.is_some() {
+        (
+            "SELECT project_id FROM pages WHERE id = $1 AND deleted_at IS NULL",
             "SELECT project_id FROM pages WHERE id = $1 AND deleted_at IS NULL FOR SHARE",
+            a.page_id,
         )
-        .bind(page)
-        .fetch_optional(conn)
-        .await;
+    } else {
+        (
+            "SELECT project_id FROM issues WHERE id = $1",
+            "SELECT project_id FROM issues WHERE id = $1 FOR KEY SHARE",
+            a.issue_id,
+        )
+    };
+    let found: Option<Uuid> = sqlx::query_scalar(find)
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    let Some(project_id) = found else {
+        return Ok(None);
+    };
+    let personal: Option<bool> =
+        sqlx::query_scalar("SELECT kind = 'personal' FROM projects WHERE id = $1 FOR KEY SHARE")
+            .bind(project_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    if personal == Some(true) {
+        // Some changes of a space mark areas more than once. None may be new in
+        // between, or they would not be locked in the order of the persons.
+        sqlx::query("SELECT 1 FROM projects WHERE id = $1 FOR SHARE")
+            .bind(project_id)
+            .execute(&mut *conn)
+            .await?;
     }
-    sqlx::query_scalar("SELECT project_id FROM issues WHERE id = $1")
-        .bind(a.issue_id)
-        .fetch_optional(conn)
-        .await
+    let there: Option<Uuid> = sqlx::query_scalar(lock)
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    if there.is_some_and(|now| now != project_id) {
+        // Moved just now. Another job finds it there, and holds that project first.
+        queue(conn, a).await?;
+        return Ok(None);
+    }
+    if there.is_some() && a.comment_id.is_some() {
+        // If it is gone, the entry is as if it had been deleted afterwards.
+        a.comment_id = sqlx::query_scalar("SELECT id FROM comments WHERE id = $1 FOR KEY SHARE")
+            .bind(a.comment_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    }
+    Ok(there)
 }
 
-async fn fan_out(conn: &mut PgConnection, events: &Events, a: &Activity) -> ApiResult<usize> {
-    let Some(project_id) = project_of(conn, a).await? else {
+/// What takes notifications with it when it is deleted for good.
+#[derive(Debug, Clone, Copy)]
+pub enum Subject {
+    Pages,
+    Issue,
+    /// Entries about it stay, but refer to it no more.
+    Comment,
+}
+
+/// Before `ids` are deleted: lock them, and then all notifications that a
+/// foreign key deletes or changes with them. It would take them in any order,
+/// and everyone else takes them by id.
+pub async fn before_delete(
+    conn: &mut PgConnection,
+    what: Subject,
+    ids: &[Uuid],
+) -> sqlx::Result<()> {
+    let order: &[&str] = match what {
+        Subject::Pages => &[
+            "SELECT 1 FROM pages WHERE id = ANY($1) ORDER BY id FOR UPDATE",
+            "SELECT 1 FROM notifications WHERE page_id = ANY($1) ORDER BY id FOR UPDATE",
+        ],
+        Subject::Issue => &[
+            "SELECT 1 FROM issues WHERE id = ANY($1) ORDER BY id FOR UPDATE",
+            // They go with it, and may be being deleted on their own.
+            "SELECT 1 FROM comments WHERE issue_id = ANY($1) ORDER BY id FOR UPDATE",
+            "SELECT 1 FROM notifications WHERE issue_id = ANY($1) ORDER BY id FOR UPDATE",
+        ],
+        Subject::Comment => &[
+            "SELECT 1 FROM comments WHERE id = ANY($1) ORDER BY id FOR UPDATE",
+            // By the ticket, for which there is an index.
+            "SELECT 1 FROM notifications
+              WHERE issue_id IN (SELECT issue_id FROM comments WHERE id = ANY($1)) AND comment_id = ANY($1)
+              ORDER BY id FOR UPDATE",
+        ],
+    };
+    for sql in order {
+        sqlx::query(*sql).bind(ids).execute(&mut *conn).await?;
+    }
+    Ok(())
+}
+
+async fn fan_out(conn: &mut PgConnection, events: &Events, mut a: Activity) -> ApiResult<usize> {
+    let Some(project_id) = hold(conn, &mut a).await? else {
         return Ok(0);
     };
+    let a = &a;
     let who = audience(conn, a).await?;
     if who.is_empty() {
         return Ok(0);
@@ -585,9 +666,7 @@ async fn fan_out(conn: &mut PgConnection, events: &Events, a: &Activity) -> ApiR
             queue(conn, &rest).await?;
         }
         let told: Vec<Uuid> = news.iter().map(|n| n.0).collect();
-        if !expect(conn, &told, project_id, "pages", a.at).await? {
-            return Ok(0);
-        }
+        expect(conn, &told, project_id, "pages", a).await?;
         let shared: Vec<Uuid> = news.iter().filter(|n| n.1).map(|n| n.0).collect();
         users = news.iter().filter(|n| !n.1).map(|n| n.0).collect();
         // The only reason is that they are mentioned.
@@ -595,9 +674,8 @@ async fn fan_out(conn: &mut PgConnection, events: &Events, a: &Activity) -> ApiR
         delivered = upsert_all(conn, project_id, a, &users, &reasons).await?;
         delivered.extend(upsert_shared(conn, project_id, page, a, &shared).await?);
         users.extend(shared);
-    } else if !users.is_empty() && expect(conn, &users, project_id, "tickets", a.at).await? {
-        // `users` is in id order (above, and in `page_news`), so concurrent
-        // jobs take the unread rows' locks in the same order and cannot deadlock.
+    } else if !users.is_empty() {
+        expect(conn, &users, project_id, "tickets", a).await?;
         delivered = upsert_all(conn, project_id, a, &users, &reasons).await?;
     }
     if users.is_empty() {
@@ -729,36 +807,48 @@ async fn upsert_shared(
     Ok(entries.into_iter().map(|e| (e.0, e.1)).collect())
 }
 
-/// `users` may have something new to see in this area of the project. Returns
-/// whether the project is still there. Before any entry is written, so that
-/// everything takes these locks first, and in the same order.
+/// `users` may have something new to see in this area of the project, about
+/// `a`. Before any entry is written: everything takes these locks first, and
+/// then those of the entries that change, by id.
 async fn expect(
     conn: &mut PgConnection,
     users: &[Uuid],
     project_id: Uuid,
     area: &str,
-    at: DateTime<Utc>,
-) -> sqlx::Result<bool> {
-    // Whoever deletes the project waits, or has done it.
-    let there: Option<i32> =
-        sqlx::query_scalar("SELECT 1 FROM projects WHERE id = $1 FOR KEY SHARE")
-            .bind(project_id)
-            .fetch_optional(&mut *conn)
-            .await?;
+    a: &Activity,
+) -> sqlx::Result<()> {
     sqlx::query(
         "INSERT INTO notification_areas AS a (user_id, project_id, area, updated_at)
-         SELECT DISTINCT u.id, $2, $3, $4 FROM unnest($1::uuid[]) AS u(id) WHERE $5 ORDER BY u.id
+         SELECT DISTINCT u.id, $2, $3, $4 FROM unnest($1::uuid[]) AS u(id) ORDER BY u.id
          ON CONFLICT (user_id, project_id, area)
          DO UPDATE SET shown = true, unread = true, updated_at = GREATEST(a.updated_at, EXCLUDED.updated_at)",
     )
     .bind(users)
     .bind(project_id)
     .bind(area)
-    .bind(at)
-    .bind(there.is_some())
+    .bind(a.at)
     .execute(&mut *conn)
     .await?;
-    Ok(there.is_some())
+    // Nobody else adds one for them now: they would need the areas.
+    let entries = if a.page_id.is_some() {
+        "SELECT 1 FROM notifications
+          WHERE user_id = ANY($1) AND actor_id = $2 AND read_at IS NULL
+            AND (page_id = $3 OR (bundle IS NOT NULL AND project_id = $4))
+          ORDER BY id FOR UPDATE"
+    } else {
+        "SELECT 1 FROM notifications
+          WHERE user_id = ANY($1) AND actor_id = $2 AND read_at IS NULL
+            AND issue_id = $3 AND project_id = $4
+          ORDER BY id FOR UPDATE"
+    };
+    sqlx::query(entries)
+        .bind(users)
+        .bind(a.actor_id)
+        .bind(a.page_id.or(a.issue_id))
+        .bind(project_id)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
 }
 
 /// Tell the owner of a personal space that an administrator opened it.

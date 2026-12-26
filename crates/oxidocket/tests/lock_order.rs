@@ -44,6 +44,8 @@ async fn lock(conn: &mut PgConnection, sql: &str, id: Uuid) -> bool {
 /// As someone who changes the person.
 const PERSON: &str = "SELECT 1 FROM users WHERE id = $1 FOR NO KEY UPDATE";
 const SESSIONS: &str = "SELECT 1 FROM sessions WHERE user_id = $1 FOR UPDATE";
+const AREAS: &str = "SELECT 1 FROM notification_areas WHERE user_id = $1 FOR UPDATE";
+const NAMES: &str = "SELECT 1 FROM space_names WHERE project_id = $1 FOR UPDATE";
 const TOKENS: &str = "SELECT 1 FROM api_tokens WHERE user_id = $1 FOR UPDATE";
 const TOKEN: &str = "SELECT 1 FROM api_tokens WHERE id = $1 FOR UPDATE";
 
@@ -229,35 +231,65 @@ async fn the_person_and_the_administrators_are_locked_by_id(pool: PgPool) {
     app.db().close().await;
 }
 
-/// Settings that change both: tokens first, and then what a trigger marks for
-/// the notifications of many people.
-#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
-async fn settings_lock_tokens_before_notifications(pool: PgPool) {
-    const AREAS: &str = "SELECT 1 FROM notification_areas WHERE user_id = $1 FOR UPDATE";
-    let app = TestApp::new(own_pool(pool).await);
-    let root = app.admin("root").await;
-    let ada = app.user("ada").await;
-    let space = app.post("/api/v1/me/space").token(&ada).json(json!({}));
-    space.send().await.assert_status(201);
-    // As after a look that found nothing.
+/// As after a look that found nothing in any project.
+async fn leave_out_areas(app: &TestApp, user: &TestUser) {
     sqlx::query(
         "INSERT INTO notification_areas (user_id, project_id, area, updated_at, shown, unread)
          SELECT $1, id, 'pages', now(), false, false FROM projects",
     )
-    .bind(ada.id)
+    .bind(user.id)
     .execute(app.db())
     .await
     .unwrap();
-    let change = json!({ "personal_spaces_enabled": false, "max_token_lifetime_days": 90,
-                         "existing_tokens": { "action": "expire_now" } });
-    let request = app.patch(SETTINGS).token(&root).json(change);
+}
+
+/// Settings and accounts that change both: tokens first, and then what a
+/// trigger marks for the notifications.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn tokens_are_locked_before_notifications(pool: PgPool) {
+    let app = TestApp::new(own_pool(pool).await);
+    let root = app.admin("root").await;
+    let ada = app.user("ada").await;
+    let bob = app.user("bob").await;
+    let space = app.post("/api/v1/me/space").token(&ada).json(json!({}));
+    space.send().await.assert_status(201);
+    let account = app.patch(&format!("/api/v1/users/{}", bob.id));
+    let account = account.json(json!({ "is_admin": true, "is_active": false }));
+    let settings = app.patch(SETTINGS).json(
+        json!({ "personal_spaces_enabled": false, "max_token_lifetime_days": 90,
+                "existing_tokens": { "action": "expire_now" } }),
+    );
+    for (request, about) in [(account, &bob), (settings, &ada)] {
+        leave_out_areas(&app, about).await;
+        let mut tx = app.db().begin().await.unwrap();
+        assert!(lock(&mut tx, AREAS, about.id).await);
+        let (res, ()) = tokio::join!(request.token(&root).send(), async {
+            app.someone_waits_for_a_lock().await;
+            let mut other = app.db().begin().await.unwrap();
+            assert!(!lock(&mut other, TOKENS, about.id).await);
+            other.rollback().await.unwrap();
+            tx.rollback().await.unwrap();
+        });
+        res.assert_status(200);
+    }
+    app.db().close().await;
+}
+
+/// The name of a space comes after what a change of its visibility marks.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_space_is_renamed_after_its_visibility_changes(pool: PgPool) {
+    let app = TestApp::new(own_pool(pool).await);
+    let ada = app.user("ada").await;
+    let space = app.post("/api/v1/me/space").token(&ada).json(json!({}));
+    let space: Uuid = serde_json::from_value(space.send().await.json["id"].clone()).unwrap();
+    leave_out_areas(&app, &ada).await;
+    let both = json!({ "name": "lovelace", "visibility": "internal" });
+    let request = app.patch("/api/v1/me/space").token(&ada).json(both);
     let mut tx = app.db().begin().await.unwrap();
     assert!(lock(&mut tx, AREAS, ada.id).await);
     let (res, ()) = tokio::join!(request.send(), async {
         app.someone_waits_for_a_lock().await;
-        let mut other = app.db().begin().await.unwrap();
-        assert!(!lock(&mut other, TOKENS, ada.id).await);
-        other.rollback().await.unwrap();
+        assert!(lock(&mut tx, NAMES, space).await, "it took the name first");
         tx.rollback().await.unwrap();
     });
     res.assert_status(200);
@@ -639,7 +671,6 @@ async fn all_tokens_are_revoked_in_the_order_of_ids(pool: PgPool) {
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn a_space_is_locked_between_people_and_names(pool: PgPool) {
     const PROJECT: &str = "SELECT 1 FROM projects WHERE id = $1 FOR UPDATE";
-    const NAMES: &str = "SELECT 1 FROM space_names WHERE project_id = $1 FOR UPDATE";
     let app = TestApp::new(own_pool(pool).await);
     let root = app.admin("root1").await;
     let ada = app.user("ada").await;

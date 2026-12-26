@@ -15,6 +15,7 @@ use crate::{
     coord::events::Events,
     crypto::SecretKey,
     error::{ApiError, ApiResult},
+    notifications::{Subject, before_delete},
     pi::{self, Owner},
     text_links::{self, Source},
     users::{self, UserRef},
@@ -331,6 +332,7 @@ pub async fn delete(
         "comment.moderate_delete",
     )
     .await?;
+    before_delete(conn, Subject::Comment, &[id]).await?;
     sqlx::query("DELETE FROM comments WHERE issue_id = $1 AND id = $2")
         .bind(issue_id)
         .bind(id)

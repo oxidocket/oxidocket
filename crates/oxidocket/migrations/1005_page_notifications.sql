@@ -75,7 +75,9 @@ CREATE INDEX notification_pages_page_idx ON notification_pages (page_id, mention
 -- the areas of one project has the project locked first, whatever the statement
 -- was. One for a person or the settings locks no project: they may be many, and
 -- nothing after it may wait for one. What only refers to a person or a project
--- never waits, as nothing locks one of them `FOR UPDATE`.
+-- never waits, as nothing locks one of them `FOR UPDATE`. A foreign key that
+-- deletes or changes notifications takes them in any order, so whoever deletes
+-- what they are about locks them before (`notifications::before_delete`).
 CREATE TABLE notification_areas (
     user_id     uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
     project_id  uuid NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
@@ -215,9 +217,13 @@ BEGIN
     IF TG_TABLE_NAME <> 'projects' THEN
         PERFORM 1 FROM projects WHERE id = v_project FOR NO KEY UPDATE;
     END IF;
-    SELECT array_agg(user_id), array_agg(area), array_agg(project_id) INTO v_users, v_areas, v_projects
-      FROM (SELECT user_id, area, project_id FROM notification_areas
-             WHERE project_id = v_project AND (v_user IS NULL OR user_id = v_user)
+    -- Whoever opens a space then tells its owner, for which this locks the
+    -- place too: all at once, in the order of the persons.
+    SELECT array_agg(user_id) FILTER (WHERE theirs), array_agg(area) FILTER (WHERE theirs),
+           array_agg(project_id) FILTER (WHERE theirs) INTO v_users, v_areas, v_projects
+      FROM (SELECT user_id, area, project_id, v_user IS NULL OR user_id = v_user AS theirs FROM notification_areas
+             WHERE project_id = v_project
+               AND (v_user IS NULL OR user_id = v_user OR (TG_TABLE_NAME = 'space_access' AND area = 'notices'))
              ORDER BY user_id, area FOR UPDATE) a;
     IF v_users IS NULL THEN
         RETURN NULL;

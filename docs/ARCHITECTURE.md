@@ -160,6 +160,11 @@ docs/                    this file, API and admin guides
   that come into view, which locks rows of many people (migration 1005). The
   settings row and a person's row do the same for what is changed there, so
   change them after everything else that locks people, tokens or projects.
+- A foreign key with `ON DELETE CASCADE` or `SET NULL` locks rows in any order.
+  Before you delete a page, a ticket or a comment, call
+  `notifications::before_delete`: it locks them and then their notifications by
+  id. Nothing deletes people, projects or `space_access` yet; what does so one
+  day needs the same.
 - Never lock a project `FOR UPDATE` either, and keep unique indexes on
   `projects` and `users` partial, unless the column never changes: otherwise
   a change of it waits for all references, and they for it.

@@ -397,14 +397,9 @@ pub async fn update(w: &mut Writer<'_>, user: Uuid, patch: SpacePatch) -> ApiRes
     // Still theirs, now that nobody else changes it?
     let before = own(w.conn, w.secret, user).await?;
     let mut changes = Map::new();
-    if let Some(name) = patch.name.as_deref().map(str::trim)
-        && name != before.name
-    {
+    let name = (patch.name.as_deref().map(str::trim)).filter(|name| *name != before.name);
+    if let Some(name) = name {
         check_name(name)?;
-        if !names::set(w.conn, w.secret, id, user, name).await? {
-            return Err(name_taken());
-        }
-        names::check_held(w.conn, user).await?;
         // The log says that it changed, not from what to what.
         changes.insert("name".into(), json!("changed"));
     }
@@ -424,6 +419,13 @@ pub async fn update(w: &mut Writer<'_>, user: Uuid, patch: SpacePatch) -> ApiRes
     .bind(patch.visibility)
     .execute(&mut *w.conn)
     .await?;
+    // After the visibility: names come after what its trigger locks.
+    if let Some(name) = name {
+        if !names::set(w.conn, w.secret, id, user, name).await? {
+            return Err(name_taken());
+        }
+        names::check_held(w.conn, user).await?;
+    }
     let fields: Vec<&str> = changes.keys().map(String::as_str).collect();
     w.announce(id, &fields).await?;
     w.tell(user, id).await?;
