@@ -18,7 +18,8 @@ use super::{
 };
 use crate::{
     api::pagination::Read,
-    attachments, audit,
+    attachments::{self, listed::HasText},
+    audit,
     auth::authz::ProjectRole,
     coord::events::Events,
     crypto::SecretKey,
@@ -94,6 +95,12 @@ pub struct Issue {
     pub updated_at: DateTime<Utc>,
     /// When the issue entered a `done` status (null while unresolved).
     pub resolved_at: Option<DateTime<Utc>>,
+}
+
+impl HasText for Issue {
+    fn text(&self) -> &str {
+        self.description.as_deref().unwrap_or_default()
+    }
 }
 
 #[derive(sqlx::FromRow)]

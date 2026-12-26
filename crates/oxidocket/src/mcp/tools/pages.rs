@@ -201,8 +201,9 @@ fn path_of(raw: &str, public_url: &str) -> Result<Option<String>, ToolError> {
 fn outline(mut page: Value) -> Value {
     if let Some(page) = page.as_object_mut() {
         // The role is the person's, which a tool may not have in full.
-        page.remove("body");
-        page.remove("my_role");
+        for field in ["body", "my_role", "attachments", "attachments_complete"] {
+            page.remove(field);
+        }
     }
     page
 }
@@ -213,11 +214,15 @@ fn with_part(page: Value, offset: usize, max: usize) -> Value {
     let length = body.chars().count();
     let part: String = body.chars().skip(offset).take(max).collect();
     let end = offset.saturating_add(max);
+    let files = ["attachments", "attachments_complete"].map(|field| (field, page[field].clone()));
     let mut page = outline(page);
     page["body"] = json!(part);
     page["body_length"] = json!(length);
     page["offset"] = json!(offset);
     page["next_offset"] = json!((end < length).then_some(end));
+    for (field, files) in files {
+        page[field] = files;
+    }
     page
 }
 

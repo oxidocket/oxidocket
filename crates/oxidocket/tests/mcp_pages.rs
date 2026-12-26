@@ -875,6 +875,7 @@ async fn every_result_is_marked_and_hides_nothing(pool: PgPool) {
         page["body"],
         "zqxtext[U+E0041 and 1 more hidden character] 👩\u{200D}💻"
     );
+    assert_eq!(page["attachments"], json!([]));
     // Counted in the text as it is stored, which `offset` goes by.
     assert_eq!(page["body_length"], 13);
     // Written back, the marks are plain text and what was hidden is gone.

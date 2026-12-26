@@ -18,7 +18,7 @@ use super::{
     tree,
 };
 use crate::{
-    attachments::{self, Owner as Files},
+    attachments::{self, Owner as Files, listed::HasText},
     auth::{Viewer, authz::ProjectRole},
     crypto::SecretKey,
     error::{ApiError, ApiResult},
@@ -94,6 +94,12 @@ pub struct Page {
     pub deleted_at: Option<DateTime<Utc>>,
     /// The caller's role in the project.
     pub my_role: Option<ProjectRole>,
+}
+
+impl HasText for Page {
+    fn text(&self) -> &str {
+        &self.body
+    }
 }
 
 #[derive(sqlx::FromRow)]

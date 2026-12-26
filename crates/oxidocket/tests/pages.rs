@@ -529,6 +529,8 @@ async fn a_page_has_everything_the_contract_names(pool: PgPool) {
         "updated_at",
         "deleted_at",
         "my_role",
+        "attachments",
+        "attachments_complete",
     ];
     expected.sort_unstable();
     assert_eq!(keys, expected);

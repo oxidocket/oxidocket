@@ -277,3 +277,122 @@ async fn the_plan_of_an_import_says_that_it_leaves_out_spaces(pool: PgPool) {
         assert_eq!(log["items"].as_array().unwrap().len(), uploads);
     }
 }
+
+/// The files of a text: those that the reader cannot open are named, and no more.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_text_comes_with_the_files_that_its_reader_can_open(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let (ada, bob) = (app.user("ada").await, app.user("bob").await);
+    create_project(&app, &ada, "DOC").await;
+    add_member(&app, "DOC", &ada, &bob, "member").await;
+    let space = space_of(&app, &ada).await;
+    let by = ways(&app, &ada).await;
+    let plan = upload_bytes(&app, &ada, "DOC", b"plan".to_vec()).await;
+    let private = upload_bytes(&app, &ada, &space, b"private".to_vec()).await;
+    page(&app, &ada, &space, &Value::Null, &link(private)).await;
+    let gone = Uuid::from_u128(7);
+    let text = [plan, private, gone, plan].map(link).join("\n");
+    let there = |id: Uuid, size: usize| {
+        json!({ "id": id, "available": true, "name": "a", "media_type": "text/plain",
+            "size_bytes": size, "inline": false, "content_url": format!("/api/v1/attachments/{id}/content") })
+    };
+    let missing = |id: Uuid| json!({ "id": id, "available": false });
+    let full = json!([there(plan, 4), there(private, 7), missing(gone)]);
+    let limited = json!([there(plan, 4), missing(private), missing(gone)]);
+    let check = |answer: &Value, expected: &Value, what: &str| {
+        assert_eq!(answer["attachments"], *expected, "{what}: {answer}");
+        assert_eq!(answer["attachments_complete"], true, "{what}");
+    };
+
+    // In what is made and changed, and in the version that came too late.
+    let first = page(&app, &ada, "DOC", &Value::Null, "").await;
+    check(&first, &json!([]), "none");
+    let doc = edit(&app, &ada, &first, &text).await;
+    check(&doc, &full, "edit");
+    let stale = json!({ "version": 1, "body": "x" });
+    let path = format!("/pages/{}", id(&doc));
+    let late = send(&app, &ada, Method::PATCH, &path, stale).await;
+    late.assert_status(409);
+    check(&late.json["current"], &full, "conflict");
+    let what = json!({ "summary": "s", "description": text });
+    let issue = create_issue(&app, &ada, "DOC", what).await;
+    check(&issue, &full, "issue");
+    let ticket = format!("/issues/{}", issue["key"].as_str().unwrap());
+    let change = json!({ "priority": "high" });
+    let changed = done(&app, &by.plain, Method::PATCH, &ticket, change).await;
+    check(&changed.json, &limited, "a change of something else");
+    let stale = json!({ "summary": "t", "expected_updated_at": issue["created_at"] });
+    let late = send(&app, &ada, Method::PATCH, &ticket, stale).await;
+    late.assert_status(409);
+    check(&late.json["current"], &full, "conflict of a ticket");
+    let comments = format!("{ticket}/comments");
+    let new = json!({ "body": text });
+    let said = done(&app, &ada, Method::POST, &comments, new).await.json;
+    check(&said, &full, "comment");
+    let change = json!({ "body": format!("{text} ") });
+    let one = format!("{comments}/{}", id(&said));
+    let changed = done(&app, &ada, Method::PATCH, &one, change).await;
+    check(&changed.json, &full, "comment changed");
+
+    // Reading, each way.
+    let resolve = format!(
+        "/pages/resolve?path=/p/{}",
+        doc["short_id"].as_str().unwrap()
+    );
+    let version = format!("{path}/versions/2");
+    for path in [&path, &resolve, &version, &ticket, &comments] {
+        for (by, expected) in [
+            (&by.plain, &limited),
+            (&by.full, &full),
+            (&by.person, &full),
+            (&bob, &limited),
+        ] {
+            let answer = json_of(&app, by, path).await;
+            let answer = answer.pointer("/items/0").unwrap_or(&answer);
+            check(answer, expected, path);
+        }
+    }
+    // Lists of tickets do not say anything about files.
+    for query in ["", "?include=description"] {
+        let list = json_of(&app, &ada, &format!("/projects/DOC/issues{query}")).await;
+        assert_eq!(list["items"].as_array().unwrap().len(), 1);
+        assert!(!list.to_string().contains("attachments_complete"), "{list}");
+    }
+}
+
+/// No answer has a list without an end, and one that ends early says so.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn the_list_of_files_has_an_end(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let ada = app.user("ada").await;
+    create_project(&app, &ada, "DOC").await;
+    let many = |n: u128| {
+        (1..=n)
+            .map(|n| link(Uuid::from_u128(n)))
+            .collect::<String>()
+    };
+    let listed = |answer: &Value| {
+        let files = answer["attachments"].as_array().unwrap().len();
+        (files, answer["attachments_complete"].as_bool().unwrap())
+    };
+    for (files, expected) in [(200, (200, true)), (201, (200, false))] {
+        let page = page(&app, &ada, "DOC", &Value::Null, &many(files)).await;
+        assert_eq!(listed(&page), expected);
+        assert_eq!(page["attachments"][199]["id"], json!(Uuid::from_u128(200)));
+    }
+    let issue = create_issue(&app, &ada, "DOC", json!({ "summary": "s" })).await;
+    for files in [200, 200, 200, 200, 150, 100, 0, 1] {
+        comment(&app, &ada, &issue, &format!("x{}", many(files))).await;
+    }
+    let path = format!("/issues/{}/comments", issue["key"].as_str().unwrap());
+    let list = json_of(&app, &ada, &path).await;
+    let all: Vec<_> = list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(listed)
+        .collect();
+    let full = (200, true);
+    let last = [(150, true), (50, false), (0, true), (0, false)];
+    assert_eq!(all, [&[full; 4][..], &last].concat());
+}

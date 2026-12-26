@@ -4,7 +4,7 @@
 //! content as sealed chunks, which copies in other projects share
 //! ([`super::moves`]). The only module that knows where the bytes are.
 
-use std::{ops::Range, pin::pin, time::Duration};
+use std::{collections::HashMap, ops::Range, pin::pin, time::Duration};
 
 use axum::body::Bytes;
 use chrono::{DateTime, Utc};
@@ -14,7 +14,7 @@ use sqlx::{PgConnection, PgExecutor, PgPool};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use super::{live_ref, media, name::NAME};
+use super::{listed::FileSummary, live_ref, media, name::NAME};
 use crate::{
     answers::Rooms,
     auth::Viewer,
@@ -138,6 +138,32 @@ pub async fn readable(
         sha256: row.sha256,
         created_at: row.created_at,
     })
+}
+
+/// Those of `ids` that `viewer` may read, as [`readable`] has it.
+pub(super) async fn summaries(
+    db: impl PgExecutor<'_>,
+    key: &SecretKey,
+    viewer: Viewer,
+    ids: &[Uuid],
+) -> ApiResult<HashMap<Uuid, FileSummary>> {
+    let rows: Vec<(Uuid, Vec<u8>, String, i64)> = sqlx::query_as(concat!(
+        "SELECT a.id, a.name_ct, a.media_type, a.size_bytes FROM attachments a
+          WHERE a.id = ANY($1) AND a.state = 'ready' AND project_role_of($2, a.project_id, $3) IS NOT NULL
+            AND ",
+        readable!()
+    ))
+    .bind(ids)
+    .bind(viewer.user_id)
+    .bind(viewer.reach)
+    .fetch_all(db)
+    .await?;
+    rows.into_iter()
+        .map(|(id, name_ct, media_type, size)| {
+            let name = NAME.open(key, id, &name_ct).map_err(anyhow::Error::from)?;
+            Ok((id, FileSummary::new(id, name, media_type, size)))
+        })
+        .collect()
 }
 
 /// The bytes `range` of `file` for `person`, one chunk at a time, each when there is

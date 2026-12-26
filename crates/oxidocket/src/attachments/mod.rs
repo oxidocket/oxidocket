@@ -26,6 +26,7 @@
 //! its first bytes, the [`name`] is personal data and sealed.
 
 pub mod import;
+pub mod listed;
 pub mod media;
 pub mod moves;
 pub mod name;
@@ -133,24 +134,38 @@ pub fn mentioned(text: &str) -> bool {
 /// id inside an email address (`<id>@example.com`): that is stored sealed, where
 /// a move could not replace it, and no link leads to a file that way.
 pub(crate) fn referenced(texts: &[&str]) -> BTreeSet<Uuid> {
-    fn after<'a>(text: &'a str, marker: &'a str) -> impl Iterator<Item = Uuid> {
-        text.split(marker).skip(1).filter_map(|rest| {
+    let all = texts.iter().flat_map(|text| positions(text));
+    all.map(|(_, id)| id).collect()
+}
+
+/// The same with what says how they follow each other in `text`.
+fn positions(text: &str) -> Vec<(usize, Uuid)> {
+    /// In `part`, which begins at `start`.
+    fn after<'a>(
+        part: &'a str,
+        start: usize,
+        marker: &'a str,
+    ) -> impl Iterator<Item = (usize, Uuid)> {
+        part.match_indices(marker).filter_map(move |(at, _)| {
+            let rest = &part[at + marker.len()..];
             let id = rest.trim_start_matches(['"', '\'']).get(..36)?;
-            Uuid::try_parse(id).ok()
+            Some((start + at, Uuid::try_parse(id).ok()?))
         })
     }
-    let mut ids = BTreeSet::new();
-    for text in texts.iter().filter(|text| mentioned(text)) {
-        let text = pi::redact(text);
-        let text = text.as_str();
-        ids.extend(after(text, PATH));
-        for line in text.split(['\n', '\r']) {
-            if let Some((_, block)) = line.split_once(FILE_BLOCK) {
-                ids.extend(after(block, "ref="));
-            }
-        }
+    if !mentioned(text) {
+        return Vec::new();
     }
-    ids
+    let text = pi::redact(text);
+    let text = text.as_str();
+    let mut found: Vec<_> = after(text, 0, PATH).collect();
+    let mut start = 0;
+    for line in text.split_inclusive(['\n', '\r']) {
+        if let Some(block) = line.find(FILE_BLOCK) {
+            found.extend(after(&line[block..], start + block, "ref="));
+        }
+        start += line.len();
+    }
+    found
 }
 
 /// Where `text` names a file that it refers to: each of the ids of

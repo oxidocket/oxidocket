@@ -12,7 +12,8 @@ use uuid::Uuid;
 use super::{FieldErrors, publish_issue, watchers};
 use crate::{
     api::pagination::Read,
-    attachments, audit,
+    attachments::{self, listed::HasText},
+    audit,
     coord::events::Events,
     crypto::SecretKey,
     error::{ApiError, ApiResult},
@@ -32,6 +33,12 @@ pub struct Comment {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub edited: bool,
+}
+
+impl HasText for Comment {
+    fn text(&self) -> &str {
+        &self.body
+    }
 }
 
 #[derive(sqlx::FromRow)]

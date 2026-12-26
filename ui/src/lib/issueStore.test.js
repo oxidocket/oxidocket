@@ -76,6 +76,19 @@ describe('issue store', () => {
     expect('description' in store.get('i1')).toBe(false);
   });
 
+  it('keeps the files of a description it keeps', () => {
+    const { store } = setup();
+    const files = { attachments: [{ id: 'f1', available: false }], attachments_complete: false };
+    store.put({ ...base, description: 'full', ...files });
+    store.put({ ...base, summary: 'slim' });
+    expect(store.get('i1')).toMatchObject({ summary: 'slim', description: 'full', ...files });
+    // Lists with descriptions do not say which files there are.
+    store.put({ ...base, summary: 'long', description: 'full' });
+    expect(store.get('i1')).toMatchObject({ summary: 'long', ...files });
+    store.put({ ...base, summary: 'changed', updated_at: '2026-01-06T00:00:00Z' });
+    expect('attachments' in store.get('i1') || 'attachments_complete' in store.get('i1')).toBe(false);
+  });
+
   it('fetches a description that a list copy left out, and asks for nothing it has', async () => {
     const { store, api } = setup();
     api.get.mockResolvedValue({ ...base, description: '', updated_at: '2026-01-06T00:00:00Z' });

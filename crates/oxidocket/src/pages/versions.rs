@@ -15,6 +15,7 @@ use super::{
     store::{self, Edited, PagePatch, TextFrom},
 };
 use crate::{
+    attachments::listed::HasText,
     auth::Viewer,
     crypto::SecretKey,
     error::{ApiError, ApiResult},
@@ -38,6 +39,12 @@ pub struct PageVersion {
     pub info: PageVersionInfo,
     /// Markdown, stored raw: clients must render it sanitized.
     pub body: String,
+}
+
+impl HasText for PageVersion {
+    fn text(&self) -> &str {
+        &self.body
+    }
 }
 
 #[derive(sqlx::FromRow)]
