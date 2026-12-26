@@ -36,7 +36,7 @@
     <section class="card" aria-labelledby="export-h" id="export">
       <h3 id="export-h"><Icon name="server" size={18} />Export the whole instance</h3>
       <p class="lede">Every user, project, issue, page, file and saved filter, the instance settings and the sign-on providers (without their secrets). A logical backup you can restore here or on another server. To export one project, use the Export section of its settings.</p>
-      <p class="lede"><strong>Keep the server’s secret key with it.</strong> Personal spaces are sealed in the archive: it shows whose they are, not what is in them. Only a server with the same <code>OXIDOCKET_SECRET_KEY</code> can bring them back; on any other they are left out. For a server with another key, owners can export their own space.</p>
+      <p class="lede"><strong>Keep the server’s secret key with it.</strong> Personal spaces are sealed in the archive: it shows whose they are, not what is in them. Only a server with the same <code>OXIDOCKET_SECRET_KEY</code> can bring them back; on any other they are left out. Before you move to a server with another key, ask the owners to export their own spaces: they are not told that theirs were left out.</p>
       <ExportPanel
         storageKey="instance"
         buttonLabel="Export instance"

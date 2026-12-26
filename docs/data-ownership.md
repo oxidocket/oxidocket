@@ -322,7 +322,7 @@ From an **instance archive**, a personal space goes back to its owner or to nobo
 | Its owner has the same account (the same id), or the import restores it | It is imported and belongs to its owner, also if the account is deactivated. |
 | Its owner was matched to an account with another id | It is left out (`space_owner_differs`). Choose `"create"` for them in `user_mapping`, or let them export the space themselves. |
 | Its owner's account was already deleted when the archive was made | It is imported without an owner. Nobody but the people it is shared with can read it. |
-| The secret key is another one | It is left out (`space_other_key`). |
+| The secret key is another one | It is left out. One warning says how many (`space_other_key`). The owners are not told: [ask them for their own exports](operations.md#2-application-export-portability) before you move. |
 | The archive names this instance's key, but a space does not open with it, or the account of its owner or of someone it is shared with was changed | Nothing is imported: the whole archive is refused (`space_damaged`). |
 | The space is here already, or its owner has another one | It is left out (`space_exists`, `space_owner_has_one`). What is here does not change. |
 
@@ -461,7 +461,9 @@ Guidance:
 
 Personal spaces come along only if the new instance has the same
 `OXIDOCKET_SECRET_KEY` as the old one. Set it before the first start of the new instance,
-because it cannot be changed later.
+because it cannot be changed later. If it must have another key, ask the owners to export
+their own spaces before you switch the old instance off: nobody tells them that a space
+was left out.
 
 Exporting the new instance gives the same data files back; see the
 [round-trip guarantee](export-format.md#round-trip-guarantee).

@@ -114,7 +114,7 @@ export function spacesText(spaces = []) {
   const come = spaces.filter((s) => s.imported).length;
   const count = (n) => `${formatCount(n)} personal space${n === 1 ? '' : 's'}`;
   if (come === spaces.length) return `${count(come)} will be imported.`;
-  return `${formatCount(come)} of ${count(spaces.length)} will be imported. The notes say whose are left out, and why.`;
+  return `${formatCount(come)} of ${count(spaces.length)} will be imported. The notes say why the others are left out.`;
 }
 
 const isPlain = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);

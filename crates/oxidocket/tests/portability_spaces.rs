@@ -318,17 +318,16 @@ async fn another_key_does_not_open_them_and_the_dry_run_says_so(pool: PgPool) {
     assert_eq!(p["errors"], json!([]), "the rest can be imported");
     let none = [(None, false), (Some("ada"), false), (Some("carol"), false)];
     assert_eq!(spaces_of(&p), none);
-    let warnings = p["warnings"].as_array().unwrap();
-    let ada = (warnings.iter())
-        .find(|f| f["message"].as_str().unwrap().contains("space of ada"))
+    // One warning: how many, why and what to do. Not whose.
+    assert_eq!(codes(&p["warnings"]), ["space_other_key"]);
+    let warning = (p["warnings"].as_array().unwrap().iter())
+        .find(|f| f["code"] == "space_other_key")
         .unwrap();
-    assert_eq!(ada["code"], "space_other_key");
-    assert!(
-        ada["message"]
-            .as_str()
-            .unwrap()
-            .contains("OXIDOCKET_SECRET_KEY")
-    );
+    assert_eq!(warning["count"], 3);
+    let said = warning["message"].as_str().unwrap();
+    assert!(said.starts_with("3 personal spaces are left out"), "{said}");
+    assert!(said.contains("OXIDOCKET_SECRET_KEY") && said.contains("ask their owners"));
+    assert!(!said.contains("ada") && !said.contains("carol"), "{said}");
     let result = apply_import(&b, &importer, p["id"].as_str().unwrap(), json!({})).await;
     assert_eq!(result["spaces"], 0);
     assert_eq!(count(b.db(), "projects WHERE kind = 'personal'").await, 0);

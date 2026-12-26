@@ -381,9 +381,12 @@ not replace `pg_dump`, because it leaves out sessions, jobs and the audit log.
 **Keep `OXIDOCKET_SECRET_KEY` with an instance export, too.** Personal spaces are in it,
 but sealed with this key, because administrators may not read them. An instance with
 another key imports everything else and leaves the spaces out. If the server and its key
-are lost, nobody can open them any more. The dry run of an import says whose spaces are
-left out and why, before anything is written. To move to an instance with another key,
-ask the owners to export their own space first. See
+are lost, nobody can open them any more. The dry run of an import says how many spaces are
+left out and why, before anything is written.
+
+**Before you move to an instance with another key,** ask everyone who has a personal
+space (`GET /admin/spaces` lists them) to export it while the old instance still runs.
+OxiDocket does not tell the owners whose spaces are left out. See
 [What a backup shows](personal-spaces.md#what-a-backup-shows).
 
 ## Personal data at rest

@@ -254,7 +254,7 @@ ciphertext with its tag.
 
 **To import them**, an instance needs the same secret key. It compares
 `manifest.spaces_key` with its own. If they differ, it leaves the spaces out, with a
-warning in the plan for each, and imports the rest. If they are the same, every space
+warning in the plan that says how many, and imports the rest. If they are the same, every space
 must open, and the account of its owner and of each member in `users.ndjson` must match
 its digest: otherwise someone could change a password in the archive and read the space
 after the import. If not, the **whole archive is refused**, because it was changed or was

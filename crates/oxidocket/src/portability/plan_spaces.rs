@@ -92,12 +92,21 @@ pub(super) async fn plan_spaces(
     let named: HashMap<Uuid, &UserPlan> = users.iter().map(|u| (u.archive_id, u)).collect();
     let mut plans = Vec::with_capacity(analysis.spaces.len());
     let mut unshared = false;
+    let mut other_key = 0_u64;
     for s in &analysis.spaces {
         let owner = s.owner_id.and_then(|o| named.get(&o).copied());
         let whose = owner.map_or_else(
             || "a personal space without an owner".to_owned(),
             |u| format!("the personal space of {}", clip(&u.username)),
         );
+        if s.problem == Some(SpaceProblem::OtherKey) {
+            other_key += 1;
+            plans.push(SpacePlan {
+                owner: owner.map(|u| u.username.clone()),
+                imported: false,
+            });
+            continue;
+        }
         let refused = if instance {
             refuse_restore(s, res, &here)
         } else {
@@ -155,6 +164,7 @@ pub(super) async fn plan_spaces(
             imported,
         });
     }
+    warnings.extend(other_key_warning(other_key));
     if unshared {
         warnings.push(Finding::new(
             "space_unshared",
@@ -164,6 +174,23 @@ pub(super) async fn plan_spaces(
     Ok(plans)
 }
 
+/// How many spaces need another key, and what to do about it.
+fn other_key_warning(count: u64) -> Option<Finding> {
+    let spaces = match count {
+        0 => return None,
+        1 => "1 personal space is".to_owned(),
+        n => format!("{n} personal spaces are"),
+    };
+    let mut finding = Finding::new(
+        "space_other_key",
+        format!(
+            "{spaces} left out: sealed with the secret key of another instance (OXIDOCKET_SECRET_KEY). Import the archive into an instance with the same key, or ask their owners to export their spaces there. Nobody tells the owners"
+        ),
+    );
+    finding.count = Some(count);
+    Some(finding)
+}
+
 /// Why a space of a full-instance archive is left out.
 fn refuse_restore(
     s: &SpaceSummary,
@@ -171,19 +198,14 @@ fn refuse_restore(
     here: &Here,
 ) -> Option<(&'static str, &'static str)> {
     match s.problem {
-        Some(SpaceProblem::OtherKey) => {
-            return Some((
-                "space_other_key",
-                "is left out: it is sealed with the secret key of the instance that it comes from (OXIDOCKET_SECRET_KEY), and this one has another. Import the archive into an instance with the same key, or let the owner export the space",
-            ));
-        }
         Some(SpaceProblem::Damaged) => {
             return Some((
                 "space_damaged",
                 "does not open with the key that the archive names: it, or the account of someone who can read it, was changed since the export. Such an archive is not imported at all",
             ));
         }
-        None => {}
+        // Counted together by the caller.
+        Some(SpaceProblem::OtherKey) | None => {}
     }
     if here.ids.contains(&s.id) {
         return Some(("space_exists", "is left out: it is here already"));

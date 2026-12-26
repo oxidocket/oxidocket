@@ -29,7 +29,7 @@ describe('plan review', () => {
     const [yes, no] = [{ owner: 'ada', imported: true }, { owner: 'bob', imported: false }];
     expect(spacesText(undefined)).toBe('');
     expect(spacesText([yes])).toBe('1 personal space will be imported.');
-    expect(spacesText([yes, no])).toBe('1 of 2 personal spaces will be imported. The notes say whose are left out, and why.');
+    expect(spacesText([yes, no])).toBe('1 of 2 personal spaces will be imported. The notes say why the others are left out.');
     expect(groupWarnings([finding('space_exists'), finding('space_other_key')]).map((g) => g.level)).toEqual(['high', 'info']);
     expect(resultRows({ spaces: 2 })).toContainEqual({ label: 'Personal spaces', value: '2' });
     expect(resultRows({ spaces: 0 }).map((r) => r.label)).not.toContain('Personal spaces');
