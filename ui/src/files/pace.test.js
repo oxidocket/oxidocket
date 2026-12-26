@@ -74,10 +74,12 @@ it('gives no picture away that is not drawn', async () => {
   expect(await self.createImageBitmap(canvas)).toEqual({ waiting: 0 });
 });
 
+/** Not along the side of the page: such edges cost less, see the last test. */
 const line = (length, corners = 1) => {
   const path = new Path2D();
   path.moveTo(0, 0);
-  for (let i = 1; i <= corners; i++) path.lineTo((length * i) / corners, 0);
+  const [x, y] = [0.8, 0.6].map((part) => (part * length) / corners);
+  for (let i = 1; i <= corners; i++) path.lineTo(x * i, y * i);
   return path;
 };
 const begin = (drawing) => page.dispatchEvent(new MessageEvent('message', { data: { drawing } }));
@@ -571,4 +573,64 @@ describe('while others have their turn', () => {
     for (let i = 0; i < 60; i++) (next(), context.fillText('a', 0, 0), context.fillText('a', 0, 0));
     expect(strokes).toHaveLength(length + 121);
   });
+});
+
+it('fills a grid of thin strips, which costs little as long as no edge is slanted', () => {
+  const context = large();
+  let turned = { a: 1, b: 0, c: 0, d: 1 };
+  context.getTransform = () => turned;
+  /** `n` strips across the page, each with two edges as long as 0.7 of its diagonal. */
+  const strips = (n, { slant = 0, how = 'lines' } = {}) => {
+    const path = new Path2D();
+    for (let i = 0; i < n; i++) {
+      const y = i / n;
+      if (how === 'boxes') path.rect(0, y, 1000, 0.1);
+      else if (how === 'upright') {
+        path.moveTo(y, 0);
+        path.lineTo(y, 1000);
+        path.lineTo(y + 0.1, 1000);
+        path.lineTo(y + 0.1, 0);
+        path.closePath();
+      } else {
+        path.moveTo(0, y);
+        path.lineTo(1000, y + slant);
+        path.lineTo(1000, y + slant + 0.1);
+        path.lineTo(0, y + 0.1);
+        path.closePath();
+      }
+    }
+    return path;
+  };
+  const draws = (name, path) => {
+    begin(1);
+    const { length } = strokes;
+    context[name](path);
+    return strokes.length > length;
+  };
+  expect(draws('fill', strips(5000))).toBe(true);
+  expect(draws('fill', strips(5000, { how: 'boxes' }))).toBe(true);
+  expect(draws('fill', strips(5000, { how: 'upright' }))).toBe(true);
+  expect(draws('fill', strips(9500))).toBe(false);
+  expect(draws('fill', strips(5000, { slant: 0.01 }))).toBe(false);
+  // For a clip, WebKit needs seconds when the strips are wide and overlap.
+  expect(draws('clip', strips(5000))).toBe(false);
+  // They are slanted when the page is, and not when it stands on its side.
+  turned = { a: 0, b: 1, c: -1, d: 0 };
+  expect(draws('fill', strips(5000))).toBe(true);
+  turned = { a: 1, b: 0.01, c: 0, d: 1 };
+  expect(draws('fill', strips(5000))).toBe(false);
+  turned = { a: 1, b: 0, c: 0, d: 1 };
+  const within = (matrix) => {
+    const path = new Path2D();
+    path.addPath(strips(5000), matrix);
+    return path;
+  };
+  expect(draws('fill', within())).toBe(true);
+  expect(draws('fill', within({ a: 1, b: 0, c: 0, d: 1 }))).toBe(true);
+  expect(draws('fill', within({ a: 1, b: 0.01, c: 0, d: 1 }))).toBe(false);
+  // One that crosses slanted edges costs as much as they do.
+  const mixed = strips(2500);
+  mixed.addPath(strips(800, { slant: 5 }));
+  expect(draws('fill', strips(1600, { slant: 5 }))).toBe(true);
+  expect(draws('fill', mixed)).toBe(false);
 });

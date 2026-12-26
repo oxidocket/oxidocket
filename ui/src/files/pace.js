@@ -31,6 +31,8 @@ const PRICE = {
   /** The same for an area that is filled or clips: each edge costs as much more as there are others. */
   edge: 0.0425,
   round: 0.7,
+  /** An edge along a side of the page crosses only the slanted ones. When it is filled, it costs so much by itself. */
+  level: 20,
   /** Any clip, and a pixel of the page for one that has more corners than a box: the browser makes a mask of it. */
   clip: 50,
   mask: 0.0008,
@@ -167,14 +169,23 @@ self.MessageChannel = class extends MessageChannel {
 };
 
 // ---- how long a path is ----------------------------------------------------
-/** `curved`: how much of the length is not straight. `start`: where closing the path leads back to.
- * @type {WeakMap<Path2D, { corners: number, length: number, curved: number, x: number, y: number, start: number[] }>} */
+/** `curved`: how much of the length is not straight, `level`: how much is along one of the axes. `start`: where closing the path leads back to.
+ * @type {WeakMap<Path2D, { corners: number, length: number, curved: number, level: number, x: number, y: number, start: number[] }>} */
 const sizes = new WeakMap();
 const sizeOf = (path) => {
   let size = sizes.get(path);
-  if (!size) sizes.set(path, (size = { corners: 0, length: 0, curved: 0, x: 0, y: 0, start: [0, 0] }));
+  if (!size) sizes.set(path, (size = { corners: 0, length: 0, curved: 0, level: 0, x: 0, y: 0, start: [0, 0] }));
   return size;
 };
+/** The line from where the path is to `(x, y)`. */
+function goTo(size, x, y) {
+  const length = Math.hypot(x - size.x, y - size.y);
+  if (x === size.x || y === size.y) size.level += length;
+  size.length += length;
+  [size.x, size.y] = [x, y];
+}
+/** Whether what is along an axis still is when this has turned it. */
+const keepsLevel = ({ a = 1, b = 0, c = 0, d = 1 }) => (!b && !c) || (!a && !d);
 /** The canvas ignores a point that has no place. */
 const placed = (points) => points.every(Number.isFinite);
 /** For each way to draw a line: where in its arguments the points are. All of them make it longer. */
@@ -184,6 +195,10 @@ for (const [name, points] of [['moveTo', 1], ['lineTo', 1], ['quadraticCurveTo',
     if (!placed(args)) return;
     const size = sizeOf(this);
     size.corners++;
+    if (name === 'lineTo') {
+      goTo(size, ...args);
+      return order.apply(this, args);
+    }
     const { x, y } = size;
     let length = 0;
     for (let i = 0; i < 2 * points; i += 2) {
@@ -204,15 +219,16 @@ const { closePath, rect, addPath } = Path2D.prototype;
 Path2D.prototype.closePath = function () {
   const size = sizeOf(this);
   size.corners++;
-  size.length += Math.hypot(size.start[0] - size.x, size.start[1] - size.y);
-  [size.x, size.y] = size.start;
+  goTo(size, ...size.start);
   return closePath.call(this);
 };
 Path2D.prototype.rect = function (x, y, width, height) {
   if (!placed([x, y, width, height])) return;
   const size = sizeOf(this);
   size.corners += 4;
-  size.length += 2 * (Math.abs(width) + Math.abs(height));
+  const around = 2 * (Math.abs(width) + Math.abs(height));
+  size.length += around;
+  size.level += around;
   size.start = [size.x, size.y] = [x, y];
   return rect.call(this, x, y, width, height);
 };
@@ -223,6 +239,7 @@ Path2D.prototype.addPath = function (other, matrix) {
   size.corners += more.corners;
   size.length += more.length * scale;
   size.curved += more.curved * scale;
+  if (!matrix || keepsLevel(matrix)) size.level += more.level * scale;
   return addPath.call(this, other, matrix);
 };
 /** How many times longer a line can get. */
@@ -285,8 +302,9 @@ for (const name of ORDERS) {
     let price = 0;
     const [what] = args;
     if (what instanceof Path2D && PRICE.corner[name]) {
-      const { corners, length, curved } = sizeOf(what);
-      const scale = scaleOf(this.getTransform());
+      const { corners, length, curved, level } = sizeOf(what);
+      const transform = this.getTransform();
+      const scale = scaleOf(transform);
       // However long a line is, it crosses the page once, and a curve at most three times.
       const across = Math.hypot(this.canvas.width, this.canvas.height);
       const crossings = Math.min(3 * corners, (length * scale) / across);
@@ -294,7 +312,10 @@ for (const name of ORDERS) {
       const bent = curved / length || 0;
       price = corners * PRICE.corner[name];
       if (name === 'stroke') price += crossings * PRICE.crossing * larger * (1 + bent * PRICE.bent) * (1 + (this.lineWidth * scale) / PRICE.wide);
-      else price += (crossings * (1 + bent * PRICE.round)) ** 2 * PRICE.edge * larger;
+      else {
+        const cheap = name === 'fill' && keepsLevel(transform) ? (crossings * level) / length || 0 : 0;
+        price += (((crossings * (1 + bent * PRICE.round)) ** 2 - cheap ** 2) * PRICE.edge + cheap * PRICE.level) * larger;
+      }
       if (name === 'clip') price += PRICE.clip + (corners > BOX ? this.canvas.width * this.canvas.height * PRICE.mask : 0);
       if (!(price <= MOST_AT_ONCE)) {
         lacks();
