@@ -103,10 +103,10 @@ function ticked(before, after, box) {
 }
 
 /** The first of `old` that is not in `now`, in the same order; null if all are. */
-function missing(old, now) {
+function missing(old, now, inLists = true) {
   let at = 0;
   for (const piece of old) {
-    at = now.findIndex((n, i) => i >= at && n.text === piece.text && n.list === piece.list && (n.checked ?? null) === (piece.checked ?? null)) + 1;
+    at = now.findIndex((n, i) => i >= at && n.text === piece.text && (!inLists || (n.list === piece.list && (n.checked ?? null) === (piece.checked ?? null)))) + 1;
     if (!at) return `not there any more, or not in this order: ${piece.text}`;
   }
   return null;
@@ -118,7 +118,8 @@ const BLOCK_EDITS = {
   /** Adds the files, and may divide the text they come into. */
   files({ what, from, to, old, now }) {
     if (now.length > old.length + what.length + 1) return 'more than the files was added';
-    return missing(old.filter((piece) => piece.to <= from || piece.from >= to), now);
+    // Lists at the ends of what they replace become one.
+    return missing(old.filter((piece) => piece.to <= from || piece.from >= to), now, false);
   },
   remove: ({ what, old, now }) => missing(old.filter((piece) => !piece.text.includes(what)), now),
   arrange({ what: [action], from, to, old, now }) {
