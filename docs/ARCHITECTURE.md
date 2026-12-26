@@ -657,8 +657,8 @@ place. On read, each reference is replaced by its address.
   - Not everything can be counted cheaply. What a gradient, a pattern or a
     blend costs depends on the browser and its graphics processor. For these
     there is only the time limit, and waiting for the browser after some
-    orders. One such order that takes seconds can still stop the page for
-    that long. Unpacking one very large image can take several hundred
+    orders. A page of large meshes shows only a note after 30 seconds. One
+    such order that takes seconds can still stop the page for that long. Unpacking one very large image can take several hundred
     megabytes for a moment.
   - The budgets read messages of PDF.js that are no public interface.
     `readerBudget.test.js` runs the real PDF.js and fails when they change.
