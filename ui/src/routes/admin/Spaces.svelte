@@ -198,7 +198,7 @@
               <div class="acts">
                 {#if on && !(s.owner && s.owner_is_active)}<Button size="sm" variant="ghost" onclick={() => give(s)} aria-label="Give away {whose(s)}">Give away…</Button>{/if}
                 {#if s.my_role}
-                  <Button size="sm" href={basePath({ space: s.name })} aria-label="Go to {whose(s)}">Go to space</Button>
+                  <Button size="sm" href={basePath({ space: s.name })} aria-label="Go to space {s.name}">Go to space</Button>
                 {:else if on}
                   <Button size="sm" onclick={() => ask(s)} aria-label="Open {whose(s)}">Open…</Button>
                 {/if}
