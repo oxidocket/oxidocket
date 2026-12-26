@@ -37,6 +37,16 @@ describe('createPager', () => {
     expect(pager.state.total).toBe(2);
   });
 
+  it('shows and counts each item once, whatever brought it', async () => {
+    const pages = { first: { items: [{ id: 'new' }, { id: 'a' }], next_cursor: 'more', total: 3 }, more: { items: [{ id: 'a' }, { id: 'b' }], next_cursor: null, total: 3 } };
+    const pager = createPager(async (cursor) => pages[cursor ?? 'first']);
+    await pager.reset();
+    pager.prepend({ id: 'new' });
+    expect(pager.state.total).toBe(3);
+    await pager.more();
+    expect(pager.state.items.map((x) => x.id)).toEqual(['new', 'a', 'b']);
+  });
+
   it('refreshes the first page in place, without a loading state', async () => {
     let n = 0;
     const pager = createPager(async () => ({ items: [`v${++n}`], next_cursor: 'c', total: n }));
@@ -50,7 +60,8 @@ describe('createPager', () => {
   });
 
   it('stops loading more at the cap', async () => {
-    const pager = createPager(async () => ({ items: [1, 2, 3], next_cursor: 'more' }), { max: 5 });
+    let n = 0;
+    const pager = createPager(async () => ({ items: [++n, ++n, ++n], next_cursor: 'more' }), { max: 5 });
     await pager.reset();
     await pager.more();
     expect(pager.state.items).toHaveLength(6);
