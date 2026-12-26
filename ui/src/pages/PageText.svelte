@@ -5,7 +5,7 @@
   import '../styles/page.css';
   import { untrack } from 'svelte';
   import Markdown from '../issues/Markdown.svelte';
-  import { findSection, linkHeadings, linkPages } from '../lib/pages/headings.js';
+  import { findSection, linkHeadings, linkPages, reachScrolling } from '../lib/pages/headings.js';
 
   /** @type {{ source: string, project?: string, headings?: import('../lib/pages/headings.js').Heading[], links?: boolean }} */
   let { source, project = '', headings = $bindable([]), links = true } = $props();
@@ -19,12 +19,16 @@
     function prepare() {
       const next = linkHeadings(root);
       linkPages(root);
+      reachScrolling(root);
       observer.takeRecords(); // our own changes
       if (JSON.stringify(next) !== JSON.stringify(untrack(() => headings))) headings = next;
     }
     untrack(prepare);
     observer.observe(root, { childList: true, subtree: true });
-    return () => observer.disconnect();
+    // What fits on a wide screen scrolls on a narrow one.
+    const sizes = new ResizeObserver(() => reachScrolling(root));
+    sizes.observe(root);
+    return () => (observer.disconnect(), sizes.disconnect());
   });
 
   /** Go to the section an address names. @returns {boolean} whether there is one */
@@ -39,10 +43,13 @@
     h.classList.add('arrived');
     return true;
   }
+  /** What holds the paragraphs. */
+  export const blocks = () => root?.querySelector('.markdown');
   /** The headings as they stand on the screen, for the table of contents. */
+  export const element = () => root?.querySelector('.markdown');
   export const positions = () => headings.map((h) => findSection(root, h.slug)?.getBoundingClientRect().top ?? Infinity);
 </script>
 
-<div class="page-text" bind:this={root}>
+<div class="page-text" dir="auto" bind:this={root}>
   <Markdown {source} {project} />
 </div>

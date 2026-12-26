@@ -27,6 +27,7 @@ export function createPrefetcher({ get, now = () => Date.now(), ttl = 5000 }) {
       promise.catch(() => {}); // reported to whoever takes it
       started.set(path, { at: now(), promise });
     },
+    clear: () => started.clear(),
     /** The prefetched response promise, or null (then fetch it yourself). */
     take(path) {
       const hit = started.get(path);

@@ -75,11 +75,11 @@ pub async fn project(
     ident: &str,
     min: ProjectRole,
 ) -> ApiResult<ProjectAccess> {
-    let p = find_project(conn, user, ident)
+    let p = find_project(&mut *conn, user, ident)
         .await?
         .ok_or_else(|| ApiError::not_found("project"))?;
     ensure_pages(&p)?;
-    p.role.require(min)?;
+    p.require(conn, min).await?;
     Ok(p)
 }
 
@@ -130,7 +130,7 @@ pub async fn page(
     if is_trashed && project.role < ProjectRole::Member {
         return Err(not_found());
     }
-    project.role.require(min)?;
+    project.require(conn, min).await?;
     Ok(PageAccess {
         id,
         project,

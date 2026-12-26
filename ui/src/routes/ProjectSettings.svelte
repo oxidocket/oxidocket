@@ -12,6 +12,7 @@
   import Skeleton from '../components/Skeleton.svelte';
   import Textarea from '../components/Textarea.svelte';
   import Dialog from '../components/Dialog.svelte';
+  import Files from '../issues/settings/Files.svelte';
   import Members from '../issues/settings/Members.svelte';
   import PausedNote from '../components/PausedNote.svelte';
   import { writesPaused } from '../state/instance.svelte.js';
@@ -26,6 +27,7 @@
   import { projectMeta } from '../state/projectMeta.svelte.js';
   import { loadProjects } from '../state/projects.svelte.js';
   import { errorText, failToast } from '../state/issues.svelte.js';
+  import { guardUnsaved } from '../state/leaveGuard.js';
   import { saved, toast } from '../state/toasts.svelte.js';
   import ExportPanel from '../portability/ExportPanel.svelte';
   import { session } from '../state/session.svelte.js';
@@ -36,6 +38,7 @@
   const TABS = [
     { id: 'general', label: 'Details', icon: 'projects' },
     { id: 'members', label: 'Members', icon: 'users' },
+    { id: 'files', label: 'Files', icon: 'paperclip' },
     { id: 'statuses', label: 'Statuses', icon: 'layers', tickets: true },
     { id: 'workflow', label: 'Workflow', icon: 'arrow-right', tickets: true },
     { id: 'types', label: 'Issue types', icon: 'ticket', tickets: true },
@@ -107,6 +110,15 @@
     });
     loaded = { id: p.id, ...now };
   });
+
+  // Leaving with unsaved edits asks first.
+  $effect(() =>
+    guardUnsaved('Your changes to this project are not saved yet.', (href) => {
+      // Its other tabs keep the form.
+      if (href && new URL(href, 'http://x').pathname.startsWith(`${base}/settings`)) return false;
+      return !!meta.project && loaded.id === meta.project.id && Object.keys(form).some((field) => form[field] !== loaded[field]);
+    }),
+  );
 
   $effect(() => {
     const p = meta.project;
@@ -258,6 +270,8 @@
           </section>
         {:else if tab === 'members'}
           <Members {meta} />
+        {:else if tab === 'files'}
+          <Files {meta} />
         {:else if !meta.ticketsOn}
           <div class="panel"><TicketsOff projectKey={meta.key} name={meta.project.name} isAdmin level={2} /></div>
         {:else if tab === 'statuses'}

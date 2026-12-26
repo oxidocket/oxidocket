@@ -61,12 +61,32 @@ impl Writer<'_> {
     /// Tell a person's open tabs that their list of spaces, or one in it,
     /// changed.
     pub async fn tell(&mut self, person: Uuid, space: Uuid) -> ApiResult<()> {
-        let event = Event::new(
-            format!("user:{person}"),
-            "space.updated",
-            json!({ "space_id": space }),
-        );
-        self.events.publish(&mut *self.conn, &event).await?;
+        self.tell_people(&[person], space).await
+    }
+
+    /// Tell everyone who has the space in their list: its owner and the people it
+    /// is shared with. Each on their own topic, so nobody learns of the others.
+    /// What everyone can read is in no list; whoever has it open follows it.
+    pub async fn tell_all(&mut self, space: Uuid) -> ApiResult<()> {
+        let people: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT owner_id FROM projects WHERE id = $1 AND owner_id IS NOT NULL
+             UNION SELECT user_id FROM project_members WHERE project_id = $1",
+        )
+        .bind(space)
+        .fetch_all(&mut *self.conn)
+        .await?;
+        self.tell_people(&people, space).await
+    }
+
+    async fn tell_people(&mut self, people: &[Uuid], space: Uuid) -> ApiResult<()> {
+        // Which one, but not its name: that is personal data.
+        let data = json!({ "space_id": space });
+        let event = Event::new(String::new(), "space.updated", data);
+        let told: Vec<Event> = people
+            .iter()
+            .map(|person| event.on_topic(format!("user:{person}")))
+            .collect();
+        self.events.publish_many(&mut *self.conn, &told).await?;
         Ok(())
     }
 
@@ -86,7 +106,7 @@ pub async fn is_on(conn: &mut PgConnection) -> ApiResult<bool> {
 }
 
 /// 409 `personal_spaces_off` while the instance has them switched off.
-async fn ensure_on(conn: &mut PgConnection) -> ApiResult<()> {
+pub async fn ensure_on(conn: &mut PgConnection) -> ApiResult<()> {
     if is_on(conn).await? {
         Ok(())
     } else {

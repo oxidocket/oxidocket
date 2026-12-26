@@ -14,9 +14,10 @@ import { fenceTracker } from './codeFences.js';
 import { codeSpans } from './codeSpans.js';
 
 // A mention starts at a boundary (not inside a word, e-mail address or path).
-// U+E000 marks an escaped `\@` while rendering (see protectEscapes).
+// U+E000 marks an escaped `\@` while rendering (ESCAPED_AT).
 const MENTION = /(^|[^\w@.\\/-])@([A-Za-z0-9][A-Za-z0-9._-]*)/g;
-const ESCAPED = '';
+/** How an escaped `\@` comes out of the renderer: linkMentions leaves it a plain `@`. */
+export const ESCAPED_AT = '@';
 const trimTail = (name) => name.slice(0, trimBack(name, name.length, '._-'));
 
 /**
@@ -74,12 +75,6 @@ export function mentionNames(source) {
 }
 
 /**
- * Mark escaped `\@` (outside code) so the rendered `@` is never made a chip;
- * the marker is removed again by linkMentions.
- */
-export const protectEscapes = (source) => (source.includes('\\@') ? mapProse(source, (t) => t.replaceAll('\\@', `${ESCAPED}@`)) : source);
-
-/**
  * Replace resolved mentions in rendered (already sanitised) HTML with chips.
  * Text inside code is left alone; link text counts (as on the server). `lookup(name)` returns the user
  * for a lowercased username, or nothing (not mentionable: plain text).
@@ -115,10 +110,10 @@ export function linkMentions(root, lookup) {
     frag.append(text.slice(last));
     node.replaceWith(frag);
   }
-  // Drop the escape markers (protectEscapes) wherever they ended up.
+  // The escape markers have done their work.
   const sweep = doc.createTreeWalker(root, 4);
-  for (let n = sweep.nextNode(); n; n = sweep.nextNode()) if (n.nodeValue.includes(ESCAPED)) marked.push(n);
-  for (const n of marked) n.nodeValue = n.nodeValue.replaceAll(ESCAPED, '');
+  for (let n = sweep.nextNode(); n; n = sweep.nextNode()) if (n.nodeValue.includes(ESCAPED_AT)) marked.push(n);
+  for (const n of marked) n.nodeValue = n.nodeValue.replaceAll(ESCAPED_AT, '@');
 }
 
 /**
@@ -130,18 +125,4 @@ export function mentionAtCaret(value, caret) {
   const m = /(^|[^\w@.\\/`-])@([A-Za-z0-9._-]{0,40})$/.exec(before);
   if (!m) return null;
   return { start: m.index + m[1].length, query: m[2] };
-}
-
-/**
- * Insert `@username` for the mention being typed, with a space after it
- * unless a space or punctuation follows already; returns the new value and
- * the caret (after the space, if there is one).
- */
-export function insertMention(value, { start, query }, username) {
-  const end = start + 1 + query.length;
-  const rest = value.slice(end);
-  const spaced = /^\s/.test(rest);
-  const punctuated = /^[.,;:!?)\]}'"]/.test(rest);
-  const insert = `@${username}${spaced || punctuated ? '' : ' '}`;
-  return { value: value.slice(0, start) + insert + rest, caret: start + insert.length + (spaced ? 1 : 0) };
 }

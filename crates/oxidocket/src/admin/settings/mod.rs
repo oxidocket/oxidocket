@@ -31,7 +31,11 @@ use sqlx::PgExecutor;
 use uuid::Uuid;
 
 pub use crate::work::projects::Visibility;
-use crate::{coord::events::Event, error::ApiResult, state::AppState};
+use crate::{
+    coord::events::Event,
+    error::{ApiError, ApiResult},
+    state::AppState,
+};
 
 /// Topic and kind of the change event (cache invalidation and SSE).
 pub const TOPIC: &str = "instance";
@@ -86,22 +90,16 @@ pub enum Lock {
     Update,
 }
 
-/// [`load`] with [`Lock::Share`], for requests. An import holds the settings
-/// until it ends, which can be minutes; a request that waited for it would keep
-/// its database connection from everyone else. So this gives up after `wait`
-/// (`Config::settings_wait`), with
-/// [`ApiError::Overloaded`](crate::error::ApiError::Overloaded). Later locks of
-/// the transaction wait as long as before.
-pub async fn hold(tx: &mut sqlx::PgConnection, wait: Duration) -> sqlx::Result<Stored> {
-    let set = "SELECT set_config('lock_timeout', $1, true)";
-    let before: String = sqlx::query_scalar("SELECT current_setting('lock_timeout')")
-        .fetch_one(&mut *tx)
-        .await?;
-    let wait = format!("{}ms", wait.as_millis());
-    sqlx::query(set).bind(wait).execute(&mut *tx).await?;
-    let stored = load(&mut *tx, Lock::Share).await?;
-    sqlx::query(set).bind(before).execute(&mut *tx).await?;
-    Ok(stored)
+/// [`load`] with a lock, for requests. An import holds the settings until it
+/// ends, which can be minutes; a request that waited for it would keep its
+/// database connection from everyone else. So this gives up after `wait`
+/// (`Config::settings_wait`), with [`ApiError::SettingsBusy`].
+pub async fn hold(tx: &mut sqlx::PgConnection, lock: Lock, wait: Duration) -> ApiResult<Stored> {
+    let held = async |tx: &mut sqlx::PgConnection| Ok(load(tx, lock).await?);
+    match crate::db::waiting_at_most(tx, wait, held).await {
+        Err(ApiError::Overloaded) => Err(ApiError::SettingsBusy),
+        done => done,
+    }
 }
 
 /// Read the settings row.

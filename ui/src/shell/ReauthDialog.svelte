@@ -51,6 +51,7 @@
     return () => clearTimeout(t);
   });
 
+  // Not while a sign-on is on its way: its session would arrive after this one ended.
   function elsewhere() {
     const next = nav.href;
     endSession();
@@ -68,7 +69,7 @@
     <p>You signed on with your organization's sign-on. Continue there and you'll come back to this page.</p>
   {/if}
   {#snippet footer()}
-    <Button variant="ghost" onclick={elsewhere}>{local ? 'Use another account' : 'Continue to sign-on'}</Button>
+    <Button variant="ghost" disabled={busy} onclick={elsewhere}>{local ? 'Use another account' : 'Continue to sign-on'}</Button>
     {#if local}<Button variant="primary" type="submit" form="reauth" loading={busy} disabled={!password}>Sign on</Button>{/if}
   {/snippet}
 </Dialog>

@@ -11,7 +11,10 @@ use sqlx::PgConnection;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use super::{Writer, ensure_on, names};
+use super::{
+    Writer, ensure_on,
+    names::{self, Wait},
+};
 use crate::{
     audit::Actor,
     auth::authz::ProjectRole,
@@ -210,8 +213,12 @@ pub enum SharedWith {
 pub(super) enum Listed {
     /// Every space there is.
     All,
-    /// Those of others that this person can open.
-    SharedWith(Uuid, SharedWith),
+    /// Those of others that this person can open, and their own if `own`.
+    SharedWith {
+        user: Uuid,
+        with: SharedWith,
+        own: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -244,34 +251,36 @@ pub(super) async fn page(
         let snapshot = people.snapshot(&mut *conn).await?;
         snapshot.ids_matching_names(&q).into_iter().collect()
     };
-    let (user, with) = match listed {
-        Listed::All => (None, SharedWith::Any),
-        Listed::SharedWith(user, with) => (Some(user), with),
+    let (user, with, own) = match listed {
+        Listed::All => (None, SharedWith::Any, false),
+        Listed::SharedWith { user, with, own } => (Some(user), with, own),
     };
     let wanted = search.limit + 1;
     let batch = if q.is_empty() { wanted } else { NAMES_AT_ONCE };
     let mut after = search.after;
     let mut found = Vec::new();
     loop {
-        // The role is asked for last: only of spaces that may be shared.
+        // The role takes a query of its own. Only CASE makes sure that it is
+        // asked for last, of spaces that may be shared: AND has no order.
         let rows: Vec<(Uuid, Option<Uuid>, Option<Vec<u8>>)> = sqlx::query_as(
             "SELECT p.id, p.owner_id, n.name_ct
                FROM projects p LEFT JOIN space_names n ON n.project_id = p.id
               WHERE p.kind = 'personal' AND ($1::uuid IS NULL OR p.id < $1)
-                AND ($2::uuid IS NULL OR (
+                AND ($2::uuid IS NULL OR ($5 AND p.owner_id = $2) OR (
                         p.owner_id IS DISTINCT FROM $2
-                        AND (EXISTS (SELECT 1 FROM project_members m
+                        AND CASE WHEN EXISTS (SELECT 1 FROM project_members m
                                       WHERE m.project_id = p.id AND m.user_id = $2)
                              OR ($3 AND (p.visibility = 'internal'
                                          OR EXISTS (SELECT 1 FROM space_access a
-                                                     WHERE a.project_id = p.id AND a.user_id = $2))))
-                        AND project_role_of($2, p.id) IS NOT NULL))
+                                                     WHERE a.project_id = p.id AND a.user_id = $2)))
+                            THEN project_role_of($2, p.id) IS NOT NULL ELSE false END))
               ORDER BY p.id DESC LIMIT $4",
         )
         .bind(after)
         .bind(user)
         .bind(with == SharedWith::Any)
         .bind(i64::from(batch))
+        .bind(own)
         .fetch_all(&mut *conn)
         .await?;
         let last = rows.len() < batch as usize;
@@ -303,16 +312,17 @@ pub(super) async fn rows(
         .await?)
 }
 
-/// The spaces of others that the user can open, newest first, at most
+/// The spaces of others that the user can open (and their `own`), newest first, at most
 /// `limit + 1`.
 pub async fn shared(
     conn: &mut PgConnection,
     people: People<'_>,
     user: Uuid,
     with: SharedWith,
+    own: bool,
     search: Search<'_>,
 ) -> ApiResult<Vec<Space>> {
-    let ids = page(conn, people, Listed::SharedWith(user, with), search).await?;
+    let ids = page(conn, people, Listed::SharedWith { user, with, own }, search).await?;
     let rows = rows(conn, Some(user), &ids).await?;
     Ok(rows.into_iter().map(|r| r.open(people.key)).collect())
 }
@@ -377,6 +387,11 @@ pub async fn create(w: &mut Writer<'_>, user: Uuid, new: NewSpace) -> ApiResult<
         None => users::get(&mut *w.conn, w.secret, user).await?.username,
     };
     check_name(&name)?;
+    // Whoever gives them a space at the same time locks them first, too.
+    sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(user)
+        .execute(&mut *w.conn)
+        .await?;
     let id = Uuid::now_v7();
     let visibility = new.visibility.unwrap_or(Visibility::Private);
     if !insert(w.conn, id, Some(user), visibility, None).await? {
@@ -385,7 +400,7 @@ pub async fn create(w: &mut Writer<'_>, user: Uuid, new: NewSpace) -> ApiResult<
             "you already have a personal space".into(),
         ));
     }
-    if !names::set(w.conn, w.secret, id, Some(user), &name).await? {
+    if !names::set(w.conn, w.secret, id, Some(user), &name, Wait::Briefly).await? {
         return Err(name_taken());
     }
     let data = json!({ "visibility": visibility });
@@ -412,14 +427,9 @@ pub async fn update(w: &mut Writer<'_>, user: Uuid, patch: SpacePatch) -> ApiRes
     // Still theirs, now that nobody else changes it?
     let before = own(w.conn, w.secret, user).await?;
     let mut changes = Map::new();
-    if let Some(name) = patch.name.as_deref().map(str::trim)
-        && name != before.name
-    {
+    let name = (patch.name.as_deref().map(str::trim)).filter(|name| *name != before.name);
+    if let Some(name) = name {
         check_name(name)?;
-        if !names::set(w.conn, w.secret, id, Some(user), name).await? {
-            return Err(name_taken());
-        }
-        names::check_held(w.conn, user).await?;
         // The log says that it changed, not from what to what.
         changes.insert("name".into(), json!("changed"));
     }
@@ -432,6 +442,12 @@ pub async fn update(w: &mut Writer<'_>, user: Uuid, patch: SpacePatch) -> ApiRes
     if changes.is_empty() {
         return Ok(before);
     }
+    if let Some(name) = name {
+        if !names::set(w.conn, w.secret, id, Some(user), name, Wait::Briefly).await? {
+            return Err(name_taken());
+        }
+        names::check_held(w.conn, user).await?;
+    }
     sqlx::query(
         "UPDATE projects SET visibility = COALESCE($2, visibility), updated_at = now() WHERE id = $1",
     )
@@ -441,10 +457,23 @@ pub async fn update(w: &mut Writer<'_>, user: Uuid, patch: SpacePatch) -> ApiRes
     .await?;
     let fields: Vec<&str> = changes.keys().map(String::as_str).collect();
     w.announce(id, &fields).await?;
-    w.tell(user, id).await?;
+    w.tell_all(id).await?;
     let data = json!({ "changes": Value::Object(changes) });
     w.audit(Actor::User(user), "space.update", id, data).await?;
     get(w.conn, w.secret, user, id).await
+}
+
+/// After the account of `owner` was activated or deactivated: nobody can change
+/// their space meanwhile, so tell who has it in their list.
+pub async fn owner_changed(w: &mut Writer<'_>, owner: Uuid) -> ApiResult<()> {
+    let id: Option<Uuid> = sqlx::query_scalar("SELECT id FROM projects WHERE owner_id = $1")
+        .bind(owner)
+        .fetch_optional(&mut *w.conn)
+        .await?;
+    match id {
+        Some(id) => w.tell_all(id).await,
+        None => Ok(()),
+    }
 }
 
 /// Before the people of a space change, by its owner or by someone who leaves:

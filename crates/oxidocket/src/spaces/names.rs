@@ -11,6 +11,8 @@
 //! What a name check reveals: that a name is taken, never by what. A username,
 //! a space (private or not) and a held name get the same message.
 
+use std::time::Duration;
+
 use sqlx::{PgConnection, PgExecutor};
 use uuid::Uuid;
 
@@ -110,9 +112,64 @@ pub async fn unavailable<'e>(
     .await
 }
 
-/// Give the space of `owner` (`None`: of nobody) a name, and hold the one it had. False if the name
-/// is not for them.
+/// How long to wait for a name that someone else is taking or giving up. Others
+/// hold one for milliseconds, but an import holds those of its new accounts until
+/// it ends, which can take minutes.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Wait {
+    /// For requests: 409 after a moment.
+    Briefly,
+    /// For an import, which would have to start again.
+    AsNeeded,
+}
+
+const BRIEFLY: Duration = Duration::from_millis(500);
+
+/// Give the space of `owner` (`None`: of nobody) a name, and hold the one it had.
+/// False if the name is not for them.
+///
+/// Names come before `notification_areas` in the lock order, so call it before
+/// the space or its owner changes.
 pub(super) async fn set(
+    conn: &mut PgConnection,
+    key: &SecretKey,
+    space: Uuid,
+    owner: Option<Uuid>,
+    name: &str,
+    wait: Wait,
+) -> ApiResult<bool> {
+    let claim = async |conn: &mut PgConnection| claim(conn, key, space, owner, name).await;
+    let done = match wait {
+        Wait::Briefly => crate::db::waiting_at_most(conn, BRIEFLY, claim).await,
+        Wait::AsNeeded => return claim(conn).await,
+    };
+    match done {
+        Err(ApiError::Overloaded) => Err(ApiError::ConflictOf(
+            "name_busy",
+            "this name is being taken or given up right now; try again in a few minutes".into(),
+        )),
+        done => done,
+    }
+}
+
+/// Whether a space of `person` (`None`: of nobody) could have this name. Why not is not said.
+pub async fn available(
+    db: impl PgExecutor<'_>,
+    key: &SecretKey,
+    person: Option<Uuid>,
+    name: &str,
+) -> ApiResult<bool> {
+    let open: bool = sqlx::query_scalar(
+        "SELECT NOT EXISTS (SELECT 1 FROM space_names n WHERE name_bidx = $1 AND NOT name_open_to(n, $2))",
+    )
+    .bind(username_index(key, name).as_slice())
+    .bind(person)
+    .fetch_one(db)
+    .await?;
+    Ok(open && !is_reserved(name))
+}
+
+async fn claim(
     conn: &mut PgConnection,
     key: &SecretKey,
     space: Uuid,
@@ -169,11 +226,15 @@ pub(super) async fn check_held(conn: &mut PgConnection, owner: Uuid) -> ApiResul
     Ok(())
 }
 
-/// Forget names whose time on hold is over.
+/// Forget names whose time on hold is over, but for those that someone is taking.
 pub(super) async fn prune<'e>(db: impl PgExecutor<'e>) -> sqlx::Result<()> {
-    sqlx::query("DELETE FROM space_names WHERE released_at <= now() - name_hold()")
-        .execute(db)
-        .await?;
+    sqlx::query(
+        "DELETE FROM space_names WHERE name_bidx IN
+            (SELECT name_bidx FROM space_names WHERE released_at <= now() - name_hold()
+                FOR UPDATE SKIP LOCKED)",
+    )
+    .execute(db)
+    .await?;
     Ok(())
 }
 

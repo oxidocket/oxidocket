@@ -11,6 +11,7 @@
   import Select from '../components/Select.svelte';
   import Skeleton from '../components/Skeleton.svelte';
   import { api } from '../lib/api.js';
+  import { withMore } from '../lib/lists.js';
   import { formatDateTime, relativeTime } from '../lib/format.js';
   import { stripBidi } from '../lib/text.js';
   import { failToast } from '../state/issues.svelte.js';
@@ -33,6 +34,11 @@
   let more = $state(false);
   let busy = $state(false);
 
+  /** A busy page has more than a thousand versions. */
+  const MANY = 100;
+  /** The address the list came from. */
+  let of = '';
+
   const number = (text) => (/^\d+$/.test(text ?? '') ? Number(text) : null);
   const version = $derived(number(query.version) ?? latest);
   // Against the version before it, unless you choose another.
@@ -40,12 +46,25 @@
   const full = $derived(query.show === 'text' || compare < 1);
 
   async function load(cursor = null) {
+    const from = url;
     try {
-      const got = await api.get(`${url}?limit=50${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`);
-      list = [...(cursor ? list : []), ...got.items.map((v) => ({ ...v, title: stripBidi(v.title) }))];
-      next = got.next_cursor;
+      const got = await api.get(`${from}?limit=${MANY}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`);
+      // Another page is open by now.
+      if (from !== url) return;
+      const items = got.items.map((v) => ({ ...v, title: stripBidi(v.title) }));
+      const newest = of === url ? list[0]?.version : undefined;
+      // New ones go on top of the older ones that are already here.
+      const joins = !cursor && newest && items.some((v) => v.version === newest);
+      of = url;
+      const number = (v) => v.version;
+      if (joins) list = withMore(items.filter((v) => v.version > newest), list, number);
+      else {
+        list = withMore(cursor ? list : [], items, number);
+        next = got.next_cursor;
+      }
       status = 'ready';
     } catch (e) {
+      if (from !== url) return;
       if (cursor) failToast("Older versions didn't load", e);
       else [status, error] = ['error', e?.message ?? ''];
     }
@@ -86,9 +105,11 @@
 
   /** @type {HTMLElement} */ let versions = $state();
   function step(by) {
-    const at = list.findIndex((v) => v.version === version) + by;
-    if (!list[at]) return;
-    show({ version: list[at].version, compare: null });
+    const at = list.findIndex((v) => v.version === version);
+    // One from the address may not be in the list yet.
+    const to = at < 0 ? version - by : list[at + by]?.version;
+    if (!to || to > latest) return;
+    show({ version: to, compare: null });
     tick().then(() => versions?.querySelector('[aria-current]')?.scrollIntoView({ block: 'nearest' }));
   }
 
@@ -115,7 +136,7 @@
     registerCommands([
       { id: 'history-older', title: 'Older version', group: 'Page history', keys: 'j', palette: false, run: () => step(1) },
       { id: 'history-newer', title: 'Newer version', group: 'Page history', keys: 'k', palette: false, run: () => step(-1) },
-      { id: 'history-back', title: 'Back to the page', group: 'Page history', keys: 'escape', icon: 'arrow-left', run: () => navigate(page.path) },
+      { id: 'history-back', title: 'Back to the page', group: 'Page history', keys: 'escape', icon: 'chevron-left', run: () => navigate(page.path) },
     ]),
   );
 </script>
@@ -123,7 +144,7 @@
 <header class="head">
   <div class="grow">
     <h1 tabindex="-1">History</h1>
-    <p>{page.title}</p>
+    <p dir="auto">{page.title}</p>
   </div>
   <Button href={page.path}>Back to the page</Button>
 </header>
@@ -149,7 +170,7 @@
                 <span class="when"><time datetime={v.created_at} title={formatDateTime(v.created_at)}>{relativeTime(v.created_at)}</time></span>
               </span>
               {#if v.version === latest}<Badge>Current</Badge>{/if}
-              <span class="number"><span class="visually-hidden">Version </span>{v.version}</span>
+              <span class="number"><span class="visually-hidden">{'Version '}</span>{v.version}</span>
             </button>
           </li>
         {/each}
@@ -175,7 +196,7 @@
         {#if before}
           <PageDiff from={before} to={now} />
         {:else}
-          <h2 class="old-title">{now.title}</h2>
+          <h2 class="old-title" dir="auto">{now.title}</h2>
           {#if now.body.trim()}<PageText source={now.body} project={home.project} links={false} />{:else}<p class="none">This version has no text.</p>{/if}
         {/if}
       {:catch e}

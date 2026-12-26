@@ -17,6 +17,7 @@ vi.mock('./live.svelte.js', () => ({
 }));
 
 const { api } = await import('../lib/api.js');
+const { forgetPerson } = await import('../lib/forget.js');
 const { followNotifications, markAllRead, notifications } = await import('./notifications.svelte.js');
 
 const created = () => emit({ kind: 'notification.created', data: { id: 'n' } });
@@ -83,11 +84,24 @@ describe('the badge', () => {
     expect(notifications.unread).toBe(0);
   });
 
+  it('asks nothing more for someone who left', async () => {
+    api.post.mockResolvedValue({ marked: 4, unread: null });
+    await markAllRead();
+    await markAllRead();
+    forgetPerson();
+    await pass(5000);
+    expect(api.get).not.toHaveBeenCalled();
+  });
+
   it('keeps its number when the server could not count', async () => {
     notifications.unread = 4;
     api.post.mockResolvedValue({ marked: 4, unread: null });
     await markAllRead();
     expect(notifications.unread).toBe(0);
+    // It asks again a little later.
+    api.get.mockResolvedValue({ unread: 2 });
+    await pass(2100);
+    expect(notifications.unread).toBe(2);
     api.get.mockRejectedValue(new Error('503'));
     notifications.unread = 5;
     created();

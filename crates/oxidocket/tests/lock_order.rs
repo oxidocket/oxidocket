@@ -44,6 +44,8 @@ async fn lock(conn: &mut PgConnection, sql: &str, id: Uuid) -> bool {
 /// As someone who changes the person.
 const PERSON: &str = "SELECT 1 FROM users WHERE id = $1 FOR NO KEY UPDATE";
 const SESSIONS: &str = "SELECT 1 FROM sessions WHERE user_id = $1 FOR UPDATE";
+const AREAS: &str = "SELECT 1 FROM notification_areas WHERE user_id = $1 FOR UPDATE";
+const NAMES: &str = "SELECT 1 FROM space_names WHERE project_id = $1 FOR UPDATE";
 const TOKENS: &str = "SELECT 1 FROM api_tokens WHERE user_id = $1 FOR UPDATE";
 const TOKEN: &str = "SELECT 1 FROM api_tokens WHERE id = $1 FOR UPDATE";
 
@@ -229,38 +231,122 @@ async fn the_person_and_the_administrators_are_locked_by_id(pool: PgPool) {
     app.db().close().await;
 }
 
-/// Settings that change both: tokens first, and then what a trigger marks for
-/// the notifications of many people.
-#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
-async fn settings_lock_tokens_before_notifications(pool: PgPool) {
-    const AREAS: &str = "SELECT 1 FROM notification_areas WHERE user_id = $1 FOR UPDATE";
-    let app = TestApp::new(own_pool(pool).await);
-    let root = app.admin("root").await;
-    let ada = app.user("ada").await;
-    let space = app.post("/api/v1/me/space").token(&ada).json(json!({}));
-    space.send().await.assert_status(201);
-    // As after a look that found nothing.
+/// As after a look that found nothing in any project.
+async fn leave_out_areas(app: &TestApp, user: &TestUser) {
     sqlx::query(
         "INSERT INTO notification_areas (user_id, project_id, area, updated_at, shown, unread)
          SELECT $1, id, 'pages', now(), false, false FROM projects",
     )
-    .bind(ada.id)
+    .bind(user.id)
     .execute(app.db())
     .await
     .unwrap();
-    let change = json!({ "personal_spaces_enabled": false, "max_token_lifetime_days": 90,
-                         "existing_tokens": { "action": "expire_now" } });
-    let request = app.patch(SETTINGS).token(&root).json(change);
-    let mut tx = app.db().begin().await.unwrap();
-    assert!(lock(&mut tx, AREAS, ada.id).await);
+}
+
+/// Settings and accounts that change both: tokens first, and then what a
+/// trigger marks for the notifications.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn tokens_are_locked_before_notifications(pool: PgPool) {
+    let app = TestApp::new(own_pool(pool).await);
+    let root = app.admin("root").await;
+    let ada = app.user("ada").await;
+    let bob = app.user("bob").await;
+    let space = app.post("/api/v1/me/space").token(&ada).json(json!({}));
+    space.send().await.assert_status(201);
+    let account = app.patch(&format!("/api/v1/users/{}", bob.id));
+    let account = account.json(json!({ "is_admin": true, "is_active": false }));
+    let settings = app.patch(SETTINGS).json(
+        json!({ "personal_spaces_enabled": false, "max_token_lifetime_days": 90,
+                "existing_tokens": { "action": "expire_now" } }),
+    );
+    for (request, about) in [(account, &bob), (settings, &ada)] {
+        leave_out_areas(&app, about).await;
+        let mut tx = app.db().begin().await.unwrap();
+        assert!(lock(&mut tx, AREAS, about.id).await);
+        let (res, ()) = tokio::join!(request.token(&root).send(), async {
+            app.someone_waits_for_a_lock().await;
+            let mut other = app.db().begin().await.unwrap();
+            assert!(!lock(&mut other, TOKENS, about.id).await);
+            other.rollback().await.unwrap();
+            tx.rollback().await.unwrap();
+        });
+        res.assert_status(200);
+    }
+    app.db().close().await;
+}
+
+/// Beside an import, which holds the names of its new accounts until it ends,
+/// and may take everyone's areas last: whoever waits for a name must not hold
+/// areas yet.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_space_is_named_before_notifications_are_locked(pool: PgPool) {
+    const NAME: &str = "SELECT 1 FROM space_names WHERE user_id = $1 FOR UPDATE";
+    let app = TestApp::new(own_pool(pool).await);
+    let root = app.admin("root1").await;
+    let ada = app.user("ada").await;
+    let bob = app.user("bob").await;
+    let space = app.post("/api/v1/me/space").token(&ada).json(json!({}));
+    let space: Uuid = serde_json::from_value(space.send().await.json["id"].clone()).unwrap();
+    leave_out_areas(&app, &ada).await;
+    let index =
+        |name| oxidocket::users::name::username_index(&app.state.config.secret_key, name).to_vec();
+    let rename = json!({ "name": "lovelace", "visibility": "internal" });
+    let rename = app.patch("/api/v1/me/space").token(&ada).json(rename);
+    let give = app
+        .post(&format!("/api/v1/admin/spaces/{space}/owner"))
+        .token(&root)
+        .json(json!({ "user_id": bob.id }));
+    for (what, request) in [("rename", rename), ("give", give)] {
+        let mut import = app.db().begin().await.unwrap();
+        if what == "rename" {
+            sqlx::query("SELECT claim_name($1, $2, NULL, NULL)")
+                .bind(index("lovelace"))
+                .bind(root.id)
+                .execute(&mut *import)
+                .await
+                .unwrap();
+        } else {
+            for change in [
+                "is_active = false",
+                "deactivated_at = now() - interval '8 days'",
+            ] {
+                let sql = format!("UPDATE users SET {change} WHERE id = $1");
+                sqlx::query(sqlx::AssertSqlSafe(sql))
+                    .bind(ada.id)
+                    .execute(app.db())
+                    .await
+                    .unwrap();
+            }
+            assert!(lock(&mut import, NAME, bob.id).await);
+        }
+        let (res, ()) = tokio::join!(request.send(), async {
+            app.someone_waits_for_a_lock().await;
+            assert!(
+                lock(&mut import, AREAS, ada.id).await,
+                "{what}: it has areas"
+            );
+            // The new account has the name, and the space keeps its own.
+            import.commit().await.unwrap();
+        });
+        res.assert_status(if what == "give" { 200 } else { 422 });
+    }
+    app.db().close().await;
+}
+
+/// Someone gets a space, and makes one at the same time: the person comes first,
+/// as one takes the name first, and the other the only space they can own.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn making_a_space_locks_the_person_first(pool: PgPool) {
+    let app = TestApp::new(own_pool(pool).await);
+    let ada = app.user("ada").await;
+    let request = app.post("/api/v1/me/space").token(&ada).json(json!({}));
+    let mut give = app.db().begin().await.unwrap();
+    assert!(lock(&mut give, PERSON, ada.id).await);
     let (res, ()) = tokio::join!(request.send(), async {
         app.someone_waits_for_a_lock().await;
-        let mut other = app.db().begin().await.unwrap();
-        assert!(!lock(&mut other, TOKENS, ada.id).await);
-        other.rollback().await.unwrap();
-        tx.rollback().await.unwrap();
+        give.rollback().await.unwrap();
     });
-    res.assert_status(200);
+    res.assert_status(201);
     app.db().close().await;
 }
 
@@ -562,16 +648,26 @@ async fn two_tokens(app: &TestApp, user: &TestUser) -> (Uuid, Uuid) {
 /// While `work` waits for the token with the lower id, it must not hold the
 /// other one.
 async fn assert_by_id<T>(app: &TestApp, user: &TestUser, work: impl AsyncFnOnce() -> T) -> T {
-    let (low, high) = two_tokens(app, user).await;
+    let two = two_tokens(app, user).await;
+    assert_in_order(app, TOKEN, two, work).await
+}
+
+/// The same for the rows that `sql` finds.
+async fn assert_in_order<T>(
+    app: &TestApp,
+    sql: &str,
+    (low, high): (Uuid, Uuid),
+    work: impl AsyncFnOnce() -> T,
+) -> T {
     let mut tx = app.db().begin().await.unwrap();
-    assert!(lock(&mut tx, TOKEN, low).await);
+    assert!(lock(&mut tx, sql, low).await);
     let (done, free) = tokio::join!(work(), async {
         app.someone_waits_for_a_lock().await;
-        let free = lock(&mut tx, TOKEN, high).await;
+        let free = lock(&mut tx, sql, high).await;
         tx.rollback().await.unwrap();
         free
     });
-    assert!(free, "it locked the token with the higher id first");
+    assert!(free, "it locked the higher id first");
     done
 }
 
@@ -632,6 +728,66 @@ async fn all_tokens_are_revoked_in_the_order_of_ids(pool: PgPool) {
     app.db().close().await;
 }
 
+/// Signing out everywhere, a new password, and the clean-up of old sessions.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn sessions_are_deleted_in_the_order_of_ids(pool: PgPool) {
+    const SESSION: &str = "SELECT 1 FROM sessions WHERE id = $1 FOR UPDATE";
+    const THEIRS: &str = "SELECT id FROM sessions WHERE user_id = $1 ORDER BY id";
+    let app = TestApp::new(own_pool(pool).await);
+    let by = app.admin("by").await;
+    for (what, left) in [("all", 0), ("password", 1), ("expired", 0)] {
+        let mia = app.user(&format!("mia-{what}")).await;
+        app.session(&mia).await;
+        app.session(&mia).await;
+        let theirs = async || -> Vec<Uuid> {
+            let ids = sqlx::query_scalar(THEIRS).bind(mia.id);
+            ids.fetch_all(app.db()).await.unwrap()
+        };
+        let password = if what == "password" {
+            // From a session of its own, the last one, which it uses first.
+            Some(Act::ChangePassword.request(&app, &mia, &by).await)
+        } else {
+            None
+        };
+        let ids = theirs().await;
+        // The one with the lowest id is stored last, so any other order starts
+        // with another one.
+        let low = Uuid::from_u128(ids[0].as_u128() >> 64);
+        sqlx::query("UPDATE sessions SET id = $2 WHERE id = $1")
+            .bind(ids[0])
+            .bind(low)
+            .execute(app.db())
+            .await
+            .unwrap();
+        if what == "expired" {
+            sqlx::query("UPDATE sessions SET expires_at = now() - interval '1 hour'")
+                .execute(app.db())
+                .await
+                .unwrap();
+        }
+        assert_in_order(&app, SESSION, (low, ids[ids.len() - 1]), async || {
+            if let Some(password) = password {
+                password.send().await.assert_status(204);
+            } else if what == "all" {
+                let done = oxidocket::auth::session::destroy_all_for_user(app.db(), mia.id).await;
+                assert_eq!(done.unwrap(), 2);
+            } else {
+                let pod = oxidocket::bootstrap::spawn_housekeeping_every(
+                    app.state.clone(),
+                    Duration::from_secs(3600),
+                );
+                while !theirs().await.is_empty() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                pod.abort();
+            }
+        })
+        .await;
+        assert_eq!(theirs().await.len(), left, "{what}");
+    }
+    app.db().close().await;
+}
+
 // ------------------------------------------------------------------- spaces
 
 /// A request about a space waits for the project with the people locked and no
@@ -639,7 +795,6 @@ async fn all_tokens_are_revoked_in_the_order_of_ids(pool: PgPool) {
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn a_space_is_locked_between_people_and_names(pool: PgPool) {
     const PROJECT: &str = "SELECT 1 FROM projects WHERE id = $1 FOR UPDATE";
-    const NAMES: &str = "SELECT 1 FROM space_names WHERE project_id = $1 FOR UPDATE";
     let app = TestApp::new(own_pool(pool).await);
     let root = app.admin("root1").await;
     let ada = app.user("ada").await;

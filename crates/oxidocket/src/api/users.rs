@@ -27,6 +27,7 @@ use crate::{
     audit,
     auth::{AdminUser, AuthUser, session},
     error::{ApiError, ApiResult, Problem},
+    spaces,
     state::AppState,
     user_columns,
     users::{self, NewUser, User, UserChanges},
@@ -426,18 +427,28 @@ async fn update_user(
             "this is the last active administrator; promote another user first",
         ));
     }
-    let after = changes
-        .apply(&mut *tx, &state.config.secret_key, id)
-        .await?;
-    // Names, address and the account's state all feed the directory.
-    users::directory::announce_users(&mut *tx, &[id]).await?;
     let mut data = changes.audit_data(&state.config.secret_key, &before);
-    if before.is_active && !after.is_active {
+    // Before the change: a new administrator may see more notifications, and
+    // what a trigger locks for that comes after sessions and tokens.
+    if before.is_active && changes.is_active == Some(false) {
         // Kill every credential: sessions are deleted, tokens revoked (not
         // merely inert), so reactivation does not resurrect them.
         data["sessions_revoked"] = json!(session::destroy_all_for_user(&mut *tx, id).await?);
         data["tokens_revoked"] = json!(users::revoke_all_tokens(&mut tx, id).await?);
         users::announce_revocation(&mut tx, &state.events, id, "token.revoked").await?;
+    }
+    let after = changes
+        .apply(&mut *tx, &state.config.secret_key, id)
+        .await?;
+    // Names, address and the account's state all feed the directory.
+    users::directory::announce_users(&mut *tx, &[id]).await?;
+    if before.is_active != after.is_active {
+        let mut writer = spaces::Writer {
+            conn: &mut tx,
+            events: &state.events,
+            secret: &state.config.secret_key,
+        };
+        spaces::store::owner_changed(&mut writer, id).await?;
     }
     if !before.is_active && after.is_active {
         data["login_attempts_cleared"] = json!(limiter::clear_account(&mut *tx, id).await?);

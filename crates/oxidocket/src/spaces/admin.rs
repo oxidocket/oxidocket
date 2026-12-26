@@ -11,7 +11,8 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use super::{
-    Writer, ensure_on, names,
+    Writer, ensure_on,
+    names::{self, Wait},
     store::{self, Listed, Row, Search, Space, not_found, select},
 };
 use crate::{
@@ -119,6 +120,10 @@ pub async fn open(
 ) -> ApiResult<Space> {
     let mut errors = FieldErrors::default();
     let reason = errors.text("reason", &request.reason, 1, MAX_REASON);
+    // Erasing the addresses in it must not leave the owner without a reason.
+    if !reason.is_empty() && !pi::says_more(&reason) {
+        errors.add("reason", "must say more than an email address");
+    }
     errors.finish()?;
     ensure_on(w.conn).await?;
     get(w.conn, w.secret, Some(admin), id).await?;
@@ -222,6 +227,10 @@ pub async fn reassign(
     // Before the change: the log keeps whose space it was.
     let data = json!({ "from": old_owner, "user_id": new_owner });
     w.audit(actor, "space.reassign", id, data).await?;
+    // Its name first: what follows locks notifications.
+    if named_after_a_person(w.conn, id).await? {
+        rename_after(w, id, Some(new_owner), Wait::Briefly).await?;
+    }
     sqlx::query("UPDATE projects SET owner_id = $2, updated_at = now() WHERE id = $1")
         .bind(id)
         .bind(new_owner)
@@ -233,14 +242,11 @@ pub async fn reassign(
         .execute(&mut *w.conn)
         .await?;
     end_access(w.conn, id, None).await?;
-    if named_after_a_person(w.conn, id).await? {
-        rename_after(w, id, Some(new_owner)).await?;
-    }
     if let Some(old_owner) = old_owner {
         notifications::space_reassigned(w.conn, w.events, old_owner, viewer, id).await?;
     }
     w.announce(id, &["owner"]).await?;
-    w.tell(new_owner, id).await?;
+    w.tell_all(id).await?;
     get(w.conn, w.secret, viewer, id).await
 }
 
@@ -262,6 +268,7 @@ pub(super) async fn rename_after(
     w: &mut Writer<'_>,
     id: Uuid,
     owner: Option<Uuid>,
+    wait: Wait,
 ) -> ApiResult<()> {
     let username = match owner {
         Some(owner) => users::get(&mut *w.conn, w.secret, owner).await?.username,
@@ -270,7 +277,8 @@ pub(super) async fn rename_after(
     let stem: String = username.chars().take(users::MAX_USERNAME - 4).collect();
     let numbered = (2..1000).map(|n| format!("{stem}-{n}"));
     for name in std::iter::once(username).chain(numbered) {
-        if names::errors(&name).is_empty() && names::set(w.conn, w.secret, id, owner, &name).await?
+        if names::errors(&name).is_empty()
+            && names::set(w.conn, w.secret, id, owner, &name, wait).await?
         {
             return Ok(());
         }

@@ -3,6 +3,7 @@
 //! Mentions and notifications: who is told what, bursts, visibility, settings,
 //! the inbox API and live delivery.
 
+mod attachment_support;
 mod common;
 mod work_support;
 
@@ -1112,7 +1113,7 @@ async fn mentions_go_with_pages_that_move(pool: PgPool) {
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn a_move_takes_its_locks_in_order(pool: PgPool) {
     use axum::http::Method;
-    let app = TestApp::new(pool);
+    let app = TestApp::new(common::own_pool(pool).await);
     let t = team(&app, "OLD").await;
     work_support::create_project(&app, &t.admin, "NEW").await;
     let page = write_page(&app, &t.member, "OLD", "x").await["id"].clone();
@@ -1180,6 +1181,7 @@ async fn a_move_takes_its_locks_in_order(pool: PgPool) {
         };
         tokio::join!(moving, checking);
     }
+    app.db().close().await;
 }
 
 /// Whoever changes who can see something locks the project before anything
@@ -1377,6 +1379,64 @@ async fn changing_a_project_does_not_wait_for_references(pool: PgPool) {
     assert_eq!(keys, ["projects_key_key", "projects_pkey"]);
 }
 
+/// `{page}`, `{trashed}`, `{issue}`, `{comment}`, `{file}`, `{files}` (links to
+/// some), `"{tickets}"` and `"{entries}"` in a request by `who` are whatever there is at that moment: others create and delete it
+/// meanwhile.
+async fn fill(app: &TestApp, who: &TestUser, text: &str) -> String {
+    let mut text = text.to_owned();
+    for (name, sql) in [
+        (
+            "{page}",
+            "SELECT id::text FROM pages WHERE deleted_at IS NULL AND $1::uuid IS NOT NULL ORDER BY random() LIMIT 1",
+        ),
+        (
+            "{trashed}",
+            "SELECT id::text FROM pages WHERE id = trash_root_id AND $1::uuid IS NOT NULL ORDER BY random() LIMIT 1",
+        ),
+        (
+            "{issue}",
+            "SELECT p.key || '-' || i.number FROM issues i JOIN projects p ON p.id = i.project_id
+              WHERE $1::uuid IS NOT NULL ORDER BY random() LIMIT 1",
+        ),
+        (
+            "{comment}",
+            "SELECT p.key || '-' || i.number || '/comments/' || c.id
+               FROM comments c JOIN issues i ON i.id = c.issue_id JOIN projects p ON p.id = i.project_id
+              WHERE $1::uuid IS NOT NULL ORDER BY random() LIMIT 1",
+        ),
+        (
+            "{file}",
+            "SELECT id::text FROM attachments WHERE $1::uuid IS NOT NULL ORDER BY random() LIMIT 1",
+        ),
+        (
+            "{files}",
+            "SELECT string_agg('[a](/api/v1/attachments/' || id || '/content)', ' ')
+               FROM (SELECT id FROM attachments WHERE $1::uuid IS NOT NULL ORDER BY random() LIMIT 3) a",
+        ),
+        (
+            "\"{tickets}\"",
+            "SELECT string_agg(to_json(key)::text, ',')
+               FROM (SELECT p.key || '-' || i.number AS key FROM issues i JOIN projects p ON p.id = i.project_id
+                      WHERE p.key = 'ONE' AND $1::uuid IS NOT NULL ORDER BY random() LIMIT 3) i",
+        ),
+        (
+            "\"{entries}\"",
+            "SELECT string_agg(to_json(id)::text, ',')
+               FROM (SELECT id FROM notifications WHERE user_id = $1 ORDER BY random() LIMIT 40) n",
+        ),
+    ] {
+        if text.contains(name) {
+            let found: Option<Option<String>> = sqlx::query_scalar(sql)
+                .bind(who.id)
+                .fetch_optional(app.db())
+                .await
+                .expect(name);
+            text = text.replace(name, &found.flatten().unwrap_or_default());
+        }
+    }
+    text
+}
+
 /// The answers that are the server's fault, of several who each do their
 /// requests one after the other, all at the same time.
 async fn faults(
@@ -1386,6 +1446,9 @@ async fn faults(
     let clients = clients.into_iter().map(|requests| async move {
         let mut faults = Vec::new();
         for (by, method, path, body) in requests {
+            let path = fill(app, by, &path).await;
+            let body = fill(app, by, &body.to_string()).await;
+            let body: Value = serde_json::from_str(&body).expect("still JSON");
             let what = format!("{method} {path} {body}");
             let req = app.request(method, &format!("/api/v1{path}")).token(by);
             let res = if body.is_null() { req } else { req.json(body) };
@@ -1444,122 +1507,257 @@ async fn removing_a_member_while_the_project_changes_works(pool: PgPool) {
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn changes_at_the_same_time_do_not_fail(pool: PgPool) {
     use axum::http::Method;
+    use oxidocket::{attachments::CLEANUP_JOB, pages::trash};
     let app = TestApp::new(common::own_pool(pool).await);
     let t = team(&app, "ONE").await;
-    let root = app.admin("root1").await;
+    // Whose accounts change, so that the tokens of the others stay.
+    let spare = [app.user("spare0").await, app.user("spare1").await];
+    let root = [app.admin("root0").await, app.admin("root1").await];
     work_support::create_project(&app, &t.admin, "TWO").await;
     let space = app.post("/api/v1/me/space").token(&t.admin);
     let space = space.json(json!({})).send().await.json["id"].clone();
     let projects = ["ONE", "TWO", space.as_str().expect("id")];
-    let everyone = "@one_admin @one_member @one_viewer @one_outsider @root1";
-    let mut pages = Vec::new();
+    let everyone = "@one_admin @one_member @one_viewer @one_outsider @spare0 @spare1 @root0 @root1";
+    // Texts are about everyone, and use files that other texts use as well.
+    let text = format!("{everyone} {{files}}");
     for project in projects {
-        for _ in 0..2 {
-            pages.push(write_page(&app, &t.admin, project, everyone).await["id"].clone());
+        for _ in 0..3 {
+            attachment_support::upload(&app, &t.admin, project).await;
         }
+        for _ in 0..2 {
+            write_page(&app, &t.admin, project, everyone).await;
+        }
+    }
+    for _ in 0..6 {
+        let ticket = json!({ "summary": "t", "description": everyone });
+        create_issue(&app, &t.admin, "ONE", ticket).await;
     }
     drain(&app).await;
 
     let seed: u64 = rand::random();
     let mut random = random(seed);
-    let people = [&t.member, &t.viewer, &t.outsider];
+    let people = [&t.member, &t.viewer, &t.outsider, &spare[0], &spare[1]];
+    let readers = [
+        &t.member,
+        &t.viewer,
+        &t.outsider,
+        &t.admin,
+        &root[0],
+        &root[1],
+    ];
     let mut clients = Vec::new();
     for _ in 0..6 {
         let mut requests = Vec::new();
-        for _ in 0..60 {
+        for _ in 0..110 {
             let project = projects[random(3)];
-            let page = page_path(&pages[random(pages.len())]);
-            let (who, yes) = (people[random(3)], random(2) == 0);
-            let one = format!("/projects/{project}/members/{}", who.id);
+            let team = projects[random(2)];
+            let who = people[random(people.len())];
+            let reader = readers[random(readers.len())];
+            let (root, spare, yes) = (&root[random(2)], &spare[random(2)], random(2) == 0);
             let admin = &t.admin;
+            let one = format!("/projects/{project}/members/{}", who.id);
+            let account = format!("/users/{}", spare.id);
             let role = if yes { "viewer" } else { "member" };
-            let visibility = json!({ "visibility": if yes { "internal" } else { "private" } });
-            requests.push(match random(16) {
-                0 | 1 => {
-                    let new = json!({ "user_id": who.id, "role": role });
-                    (
-                        admin,
-                        Method::POST,
-                        format!("/projects/{project}/members"),
-                        new,
-                    )
-                }
-                2 | 3 => (admin, Method::DELETE, one, Value::Null),
-                4 => (admin, Method::PATCH, one, json!({ "role": role })),
-                5 | 6 if project == projects[2] => {
-                    (admin, Method::PATCH, "/me/space".into(), visibility)
-                }
-                5 | 6 => (
+            let visibility = if yes { "internal" } else { "private" };
+            let (method, by, path, body) = match random(39) {
+                0 | 1 => (
+                    Method::POST,
                     admin,
-                    Method::PATCH,
-                    format!("/projects/{project}"),
-                    visibility,
+                    format!("/projects/{project}/members"),
+                    json!({ "user_id": who.id, "role": role }),
                 ),
-                7 => (
-                    admin,
+                2 => (Method::DELETE, admin, one, Value::Null),
+                3 => (Method::PATCH, admin, one, json!({ "role": role })),
+                4 => (
                     Method::PATCH,
+                    admin,
+                    format!("/projects/{team}"),
+                    json!({ "visibility": visibility }),
+                ),
+                5 => (
+                    Method::PATCH,
+                    admin,
                     "/projects/TWO".into(),
                     json!({ "tickets_enabled": yes }),
                 ),
-                8 | 9 => {
-                    let to = json!({ "project": project, "parent_id": null });
-                    (admin, Method::POST, format!("{page}/move"), to)
-                }
-                10 if yes => (admin, Method::DELETE, page, Value::Null),
-                10 => (admin, Method::POST, format!("{page}/restore"), Value::Null),
-                11 => {
-                    let new = json!({ "title": "New", "body": everyone });
-                    (
-                        admin,
-                        Method::POST,
-                        format!("/projects/{project}/pages"),
-                        new,
-                    )
-                }
-                12 => (
-                    &root,
+                6 => (
                     Method::PATCH,
-                    format!("/users/{}", who.id),
-                    json!({ "is_admin": yes }),
+                    admin,
+                    "/me/space".into(),
+                    // Mostly private: only then does an administrator have to open it.
+                    json!({ "visibility": (["private", "private", "private", "internal"][random(4)]),
+                            "name": format!("space-{}", random(3)) }),
                 ),
-                13 => {
-                    let on = json!({ "personal_spaces_enabled": random(3) > 0 });
-                    (&root, Method::PATCH, "/admin/settings".into(), on)
-                }
-                14 if yes => {
-                    let why = json!({ "reason": "asked" });
-                    (
-                        &root,
-                        Method::POST,
-                        format!("/admin/spaces/{}/access", projects[2]),
-                        why,
-                    )
-                }
-                14 => (
-                    who,
+                7 | 8 => (
                     Method::POST,
+                    admin,
+                    format!("/projects/{project}/pages"),
+                    json!({ "title": "New", "body": text }),
+                ),
+                9 => (
+                    Method::POST,
+                    admin,
+                    format!("/projects/{project}/pages"),
+                    json!({ "title": "Below", "body": text, "parent_id": "{page}" }),
+                ),
+                10 | 36..=38 => (
+                    Method::POST,
+                    admin,
+                    "/pages/{page}/move".into(),
+                    json!({ "project": project, "parent_id": null }),
+                ),
+                11 | 12 => (Method::DELETE, admin, "/pages/{page}".into(), Value::Null),
+                13 => (
+                    Method::POST,
+                    admin,
+                    "/pages/{trashed}/restore".into(),
+                    Value::Null,
+                ),
+                14 => (
+                    Method::DELETE,
+                    admin,
+                    "/pages/{trashed}?permanent=true".into(),
+                    Value::Null,
+                ),
+                28 | 29 => (
+                    Method::PATCH,
+                    admin,
+                    "/pages/{page}".into(),
+                    json!({ "version": 1 + random(2), "body": text }),
+                ),
+                30 => (
+                    Method::PATCH,
+                    admin,
+                    "/issues/{issue}".into(),
+                    json!({ "description": text }),
+                ),
+                31 => (
+                    Method::PATCH,
+                    admin,
+                    "/issues/{comment}".into(),
+                    json!({ "body": text }),
+                ),
+                32 => (
+                    Method::POST,
+                    admin,
+                    "/projects/ONE/issues/bulk-update".into(),
+                    json!({ "issues": ["{tickets}"], "changes": { "description": text } }),
+                ),
+                35 => (
+                    Method::POST,
+                    admin,
+                    "/pages/{page}/versions/1/restore".into(),
+                    Value::Null,
+                ),
+                33 | 34 => (
+                    Method::DELETE,
+                    admin,
+                    "/attachments/{file}".into(),
+                    Value::Null,
+                ),
+                15 | 27 => (
+                    Method::POST,
+                    admin,
+                    format!("/projects/{team}/issues"),
+                    json!({ "summary": "New", "description": text }),
+                ),
+                16 | 17 => (
+                    Method::POST,
+                    admin,
+                    "/issues/{issue}/comments".into(),
+                    json!({ "body": text }),
+                ),
+                18 => (
+                    Method::DELETE,
+                    admin,
+                    "/issues/{comment}".into(),
+                    Value::Null,
+                ),
+                19 => (Method::DELETE, admin, "/issues/{issue}".into(), Value::Null),
+                20 => (
+                    Method::PATCH,
+                    root,
+                    account,
+                    json!({ "is_admin": yes, "is_active": random(2) == 0 }),
+                ),
+                21 => (
+                    Method::PATCH,
+                    root,
+                    "/admin/settings".into(),
+                    json!({ "personal_spaces_enabled": random(3) > 0, "max_token_lifetime_days": 90,
+                            "existing_tokens": { "action": "grace", "days": 30 } }),
+                ),
+                22 => (
+                    Method::POST,
+                    root,
+                    format!("/admin/spaces/{}/access", projects[2]),
+                    json!({ "reason": "asked" }),
+                ),
+                23 | 24 => (
+                    Method::POST,
+                    reader,
+                    "/notifications/read".into(),
+                    json!({ "ids": ["{entries}"] }),
+                ),
+                25 => (
+                    Method::POST,
+                    reader,
                     "/notifications/read".into(),
                     json!({ "all": true }),
                 ),
                 _ => (
-                    who,
                     Method::GET,
+                    reader,
                     "/notifications/unread-count".into(),
                     Value::Null,
                 ),
-            });
+            };
+            requests.push((by, method, path, body));
         }
         clients.push(requests);
     }
-    let working = async {
+    let working = async || {
         loop {
             drain(&app).await;
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
     };
+    let passing = async {
+        loop {
+            // What takes a month or an hour, in the order of locks. And tokens
+            // that a change of the settings or an account has something to do with.
+            for sql in [
+                "SELECT 1 FROM projects ORDER BY id FOR NO KEY UPDATE;
+                 UPDATE pages SET deleted_at = now() - interval '1 year' WHERE trash_root_id =
+                    (SELECT id FROM pages WHERE id = trash_root_id ORDER BY random() LIMIT 1)",
+                "SELECT 1 FROM projects WHERE kind = 'personal' FOR NO KEY UPDATE;
+                 UPDATE space_access SET expires_at = now()
+                  WHERE id = (SELECT id FROM space_access WHERE expires_at > now() LIMIT 1)",
+                "UPDATE attachments SET unused_since = now() - interval '1 year'
+                  WHERE id = (SELECT id FROM attachments WHERE unused_since IS NOT NULL LIMIT 1
+                                 FOR NO KEY UPDATE SKIP LOCKED)",
+                "UPDATE api_tokens SET revoked_at = NULL, expires_at = NULL
+                  WHERE id = (SELECT id FROM api_tokens ORDER BY random() LIMIT 1)",
+            ] {
+                sqlx::raw_sql(sql).execute(app.db()).await.expect(sql);
+            }
+            for job in [trash::JOB, CLEANUP_JOB] {
+                let queued = jobs::enqueue(app.db(), job, json!({}), None).await;
+                queued.expect("queued");
+            }
+            for project in projects {
+                let path = format!("/api/v1/projects/{project}/attachments?name=a");
+                let sent = app.post(&path).token(&t.admin).body("", b"a file".to_vec());
+                let sent = sent.send().await;
+                assert!(!sent.status.is_server_error(), "{}", sent.text());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
     let faults = tokio::select! {
         faults = faults(&app, clients) => faults,
-        () = working => unreachable!(),
+        ((), ()) = async { tokio::join!(working(), working()) } => unreachable!(),
+        () = passing => unreachable!(),
     };
     assert_eq!(faults, [""; 0], "seed {seed}");
     let failed: Vec<String> =
@@ -1568,6 +1766,264 @@ async fn changes_at_the_same_time_do_not_fail(pool: PgPool) {
             .await
             .expect("jobs");
     assert_eq!(failed, [""; 0], "seed {seed}");
+    assert_eq!(
+        attachment_support::wrongly_counted(app.db()).await,
+        0,
+        "seed {seed}"
+    );
+    app.db().close().await;
+}
+
+/// Whatever changes or deletes many people's entries locks them by id, and
+/// before that what they are about. The foreign keys on their own would take
+/// them in any order.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn entries_are_locked_by_id_after_what_they_are_about(pool: PgPool) {
+    use axum::http::Method;
+    use oxidocket::pages::trash;
+    let app = TestApp::new(common::own_pool(pool).await);
+    let t = team(&app, "MEN").await;
+    let run = async |conn: &mut sqlx::PgConnection, sql: String| {
+        let done = sqlx::raw_sql(sqlx::AssertSqlSafe(sql.clone()));
+        done.execute(conn).await.expect(&sql).rows_affected()
+    };
+    for what in ["page", "purge", "issue", "comment", "job"] {
+        let mut conn = app.db().acquire().await.expect("conn");
+        let page = write_page(&app, &t.admin, "MEN", "x").await["id"].clone();
+        let page = page.as_str().expect("id");
+        let ticket = create_issue(&app, &t.admin, "MEN", json!({ "summary": "t" })).await;
+        let key = ticket["key"].as_str().expect("key");
+        let said = comment(&app, &t.admin, key, "@men_member @men_viewer").await;
+        let said = said["id"].as_str().expect("id");
+        if what != "job" {
+            drain(&app).await;
+        }
+        let issue = ticket["id"].as_str().expect("id");
+        let (about, table, subject) = match what {
+            "page" | "purge" => (format!("'{page}', NULL, NULL"), "pages", page),
+            "comment" => (format!("NULL, '{issue}', '{said}'"), "comments", said),
+            _ => (format!("NULL, '{issue}', '{said}'"), "issues", issue),
+        };
+        // The ids are in the opposite order of the persons, in which an index
+        // and a job have them.
+        run(
+            &mut conn,
+            format!(
+                "DELETE FROM notifications;
+                 INSERT INTO notifications (id, user_id, page_id, issue_id, comment_id, project_id, actor_id, reasons)
+                 SELECT lpad((100 - row_number() OVER (ORDER BY id))::text, 32, '0')::uuid, id, {about}, '{}', '{}', ARRAY['mentioned']
+                   FROM users WHERE id IN ('{}', '{}') ORDER BY id",
+                t.id(),
+                t.admin.id,
+                t.member.id,
+                t.viewer.id
+            ),
+        )
+        .await;
+        if matches!(what, "page" | "purge") {
+            let path = format!("/pages/{page}");
+            call(&app, &t.admin, Method::DELETE, &path, Value::Null).await;
+        }
+        if what == "purge" {
+            run(
+                &mut conn,
+                "UPDATE pages SET deleted_at = now() - interval '1 year' WHERE deleted_at IS NOT NULL".into(),
+            )
+            .await;
+            let queued = jobs::enqueue(app.db(), trash::JOB, json!({}), None).await;
+            queued.expect("queued");
+        }
+        let mut holder = app.db().begin().await.expect("tx");
+        let first = "SELECT id FROM notifications ORDER BY id LIMIT 1 FOR UPDATE";
+        assert_eq!(run(&mut holder, first.into()).await, 1);
+        let change = async {
+            let path = match what {
+                "page" => format!("/pages/{page}?permanent=true"),
+                "issue" => format!("/issues/{key}"),
+                "comment" => format!("/issues/{key}/comments/{said}"),
+                _ => return drain(&app).await,
+            };
+            call(&app, &t.admin, Method::DELETE, &path, Value::Null).await;
+        };
+        tokio::join!(change, async {
+            app.someone_waits_for_a_lock().await;
+            let rest = "SELECT id FROM notifications ORDER BY id OFFSET 1 FOR UPDATE NOWAIT";
+            assert_eq!(run(&mut holder, rest.into()).await, 1, "{what}");
+            let held = format!("SELECT 1 FROM {table} WHERE id = '{subject}' FOR UPDATE NOWAIT");
+            let held = sqlx::raw_sql(sqlx::AssertSqlSafe(held));
+            assert!(held.execute(&mut *conn).await.is_err(), "{what}");
+            holder.commit().await.expect("commit");
+        });
+        let left: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM notifications WHERE comment_id IS NULL")
+                .fetch_one(app.db())
+                .await
+                .expect("count");
+        assert_eq!(left, if what == "comment" { 2 } else { 0 }, "{what}");
+    }
+    app.db().close().await;
+}
+
+/// The administrator's own area and the place of the owner's notices are
+/// locked together, by person: a change of the settings takes both so too.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn opening_a_space_locks_areas_by_person(pool: PgPool) {
+    use axum::http::Method;
+    let app = TestApp::new(common::own_pool(pool).await);
+    let owner = app.user("owner").await;
+    let root = app.admin("root1").await;
+    assert!(owner.id < root.id);
+    let space = app.post("/api/v1/me/space").token(&owner).json(json!({}));
+    let space = space.send().await.json["id"].clone();
+    let space = space.as_str().expect("id");
+    let lock = async |conn: &mut sqlx::PgConnection, who: uuid::Uuid| {
+        let sql = "SELECT 1 FROM notification_areas WHERE user_id = $1 FOR UPDATE NOWAIT";
+        let done = sqlx::query(sql).bind(who).execute(conn).await;
+        assert_eq!(done.expect("free").rows_affected(), 1);
+    };
+    sqlx::query(
+        "INSERT INTO notification_areas (user_id, project_id, area, updated_at, shown, unread)
+         VALUES ($1, $3::uuid, 'notices', now(), false, false), ($2, $3::uuid, 'pages', now(), false, false)",
+    )
+    .bind(owner.id)
+    .bind(root.id)
+    .bind(space)
+    .execute(app.db())
+    .await
+    .expect("areas");
+    let mut holder = app.db().begin().await.expect("tx");
+    lock(&mut holder, owner.id).await;
+    let path = format!("/admin/spaces/{space}/access");
+    let opening = call(
+        &app,
+        &root,
+        Method::POST,
+        &path,
+        json!({ "reason": "asked" }),
+    );
+    tokio::join!(opening, async {
+        app.someone_waits_for_a_lock().await;
+        lock(&mut holder, root.id).await;
+        holder.commit().await.expect("commit");
+    });
+    assert_eq!(unread(&app, &owner).await, 1);
+    app.db().close().await;
+}
+
+/// A job holds a personal space against changes, some of which mark areas more
+/// than once: none is new in between. In a project it need not wait for them.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_job_waits_for_a_change_of_a_space_only(pool: PgPool) {
+    let app = TestApp::new(common::own_pool(pool).await);
+    let t = team(&app, "MEN").await;
+    let space = app
+        .post("/api/v1/me/space")
+        .token(&t.admin)
+        .json(json!({ "visibility": "internal" }));
+    let space = space.send().await.json["id"].clone();
+    for (project, waits) in [("MEN", false), (space.as_str().expect("id"), true)] {
+        write_page(&app, &t.admin, project, "@men_viewer").await;
+        let mut change = app.db().begin().await.expect("tx");
+        sqlx::query("SELECT 1 FROM projects FOR NO KEY UPDATE")
+            .execute(&mut *change)
+            .await
+            .expect("held");
+        if waits {
+            tokio::join!(drain(&app), async {
+                app.someone_waits_for_a_lock().await;
+                change.rollback().await.expect("rollback");
+            });
+        } else {
+            let done = tokio::time::timeout(std::time::Duration::from_secs(10), drain(&app));
+            done.await.expect("it waited");
+            change.rollback().await.expect("rollback");
+        }
+    }
+    assert_eq!(inbox(&app, &t.viewer).await.len(), 2);
+    app.db().close().await;
+}
+
+/// A job does not wait for long: whoever holds a space for minutes would have
+/// all workers wait. It comes back later, and that is not a failed attempt.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_job_that_waits_too_long_goes_back_to_the_queue(pool: PgPool) {
+    let mut config = oxidocket::config::Config::for_tests("postgres://unused");
+    config.notify_wait = std::time::Duration::from_millis(200);
+    let app = TestApp::with_config(common::own_pool(pool).await, config);
+    let t = team(&app, "MEN").await;
+    let space = app
+        .post("/api/v1/me/space")
+        .token(&t.admin)
+        .json(json!({ "visibility": "internal" }));
+    let space = space.send().await.json["id"].clone();
+    let space = space.as_str().expect("id");
+    write_page(&app, &t.admin, space, "@men_viewer").await;
+    write_page(&app, &t.admin, "MEN", "@men_viewer").await;
+    let mut change = app.db().begin().await.expect("tx");
+    sqlx::query("SELECT 1 FROM projects WHERE id = $1::uuid FOR NO KEY UPDATE")
+        .bind(space)
+        .execute(&mut *change)
+        .await
+        .expect("held");
+    let done = tokio::time::timeout(std::time::Duration::from_secs(20), drain(&app));
+    done.await.expect("it waited");
+    assert_eq!(
+        inbox(&app, &t.viewer).await.len(),
+        1,
+        "the other job is done"
+    );
+    let jobs =
+        "SELECT status, attempts, last_error, run_at > now() FROM jobs WHERE status <> 'succeeded'";
+    let left: Vec<(String, i32, Option<String>, bool)> = sqlx::query_as(jobs)
+        .fetch_all(app.db())
+        .await
+        .expect("jobs");
+    assert_eq!(left, [("queued".to_owned(), 0, None, true)]);
+    change.rollback().await.expect("rollback");
+    sqlx::query("UPDATE jobs SET run_at = now() WHERE status = 'queued'")
+        .execute(app.db())
+        .await
+        .expect("due");
+    drain(&app).await;
+    assert_eq!(inbox(&app, &t.viewer).await.len(), 2);
+    app.db().close().await;
+}
+
+/// What a job is about can change while it waits: a page that moved is found
+/// in its new project, and a comment that is gone still mentioned someone.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_job_copes_with_what_changed_meanwhile(pool: PgPool) {
+    use axum::http::Method;
+    let app = TestApp::new(common::own_pool(pool).await);
+    let t = team(&app, "OLD").await;
+    let new = work_support::create_project(&app, &t.admin, "NEW").await;
+    add_member(&app, "NEW", &t.admin, &t.outsider, "viewer").await;
+    write_page(&app, &t.admin, "OLD", "@old_outsider @old_viewer").await;
+    let mut moving = app.db().begin().await.expect("tx");
+    sqlx::query("UPDATE pages SET project_id = $1::uuid")
+        .bind(new["id"].as_str().expect("id"))
+        .execute(&mut *moving)
+        .await
+        .expect("moved");
+    tokio::join!(drain(&app), async {
+        app.someone_waits_for_a_lock().await;
+        moving.commit().await.expect("commit");
+    });
+    assert_eq!(inbox(&app, &t.viewer).await, Vec::<Value>::new());
+    assert_eq!(inbox(&app, &t.outsider).await.len(), 1);
+
+    let ticket = create_issue(&app, &t.admin, "OLD", json!({ "summary": "t" })).await;
+    let key = ticket["key"].as_str().expect("key");
+    let said = comment(&app, &t.admin, key, "@old_viewer").await["id"].clone();
+    let path = format!("/issues/{key}/comments/{}", said.as_str().expect("id"));
+    call(&app, &t.admin, Method::DELETE, &path, Value::Null).await;
+    drain(&app).await;
+    assert_eq!(inbox(&app, &t.viewer).await.len(), 1);
+    let failed: i64 = sqlx::query_scalar("SELECT count(*) FROM jobs WHERE last_error IS NOT NULL")
+        .fetch_one(app.db())
+        .await
+        .expect("jobs");
+    assert_eq!(failed, 0);
     app.db().close().await;
 }
 
@@ -1817,7 +2273,7 @@ async fn the_number_of_projects_does_not_matter(pool: PgPool) {
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn a_slow_inbox_is_not_lost_for_good(pool: PgPool) {
     use oxidocket::notifications;
-    let app = TestApp::new(pool);
+    let app = TestApp::new(common::own_pool(pool).await);
     let t = team(&app, "MEN").await;
     create_issue(&app, &t.admin, "MEN", json!({ "summary": "t" })).await;
     seed_projects(&app, &t.viewer, "SEE", "internal", 2).await;
@@ -1847,6 +2303,8 @@ async fn a_slow_inbox_is_not_lost_for_good(pool: PgPool) {
     };
     assert!(tries > 1, "not slow enough to test anything");
     assert_eq!((count, marked().await), (2, 2));
+    drop(conn);
+    app.db().close().await;
 }
 
 /// Everything that hides entries and shows them again. Each time their reader
@@ -1989,7 +2447,7 @@ async fn whatever_shows_entries_again_is_noticed_at_once(pool: PgPool) {
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn access_given_during_a_look_counts(pool: PgPool) {
     use oxidocket::notifications;
-    let app = TestApp::new(pool);
+    let app = TestApp::new(common::own_pool(pool).await);
     let t = team(&app, "MEN").await;
     let ticket = json!({ "summary": "t", "description": "@men_viewer" });
     create_issue(&app, &t.member, "MEN", ticket).await;
@@ -2044,6 +2502,7 @@ async fn access_given_during_a_look_counts(pool: PgPool) {
     looking.commit().await.expect("commit");
     giving.await.expect("joined").expect("shown");
     assert_eq!(unread(&app, &t.viewer).await, 1);
+    app.db().close().await;
 }
 
 /// Access is given while an area is only just being created: whoever gives it
@@ -2051,7 +2510,7 @@ async fn access_given_during_a_look_counts(pool: PgPool) {
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn access_given_while_an_entry_arrives_counts(pool: PgPool) {
     use oxidocket::notifications;
-    let app = TestApp::new(pool);
+    let app = TestApp::new(common::own_pool(pool).await);
     let t = team(&app, "MEN").await;
     create_issue(&app, &t.admin, "MEN", json!({ "summary": "t" })).await;
     let space = app
@@ -2127,6 +2586,7 @@ async fn access_given_while_an_entry_arrives_counts(pool: PgPool) {
         let count = notifications::unread_count(&mut conn, me).await;
         assert_eq!(count.expect("badge"), 1, "{give}");
     }
+    app.db().close().await;
 }
 
 /// Numbers below `n`, always the same for a seed: repeat a failure with it.
@@ -2600,7 +3060,7 @@ async fn notifications_about_a_page_follow_it(pool: PgPool) {
 /// job takes them in the same order, or the two could wait for each other.
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn the_job_waits_for_a_page_before_it_touches_an_entry(pool: PgPool) {
-    let app = TestApp::new(pool);
+    let app = TestApp::new(common::own_pool(pool).await);
     let t = team(&app, "MEN").await;
     let p = write_page(&app, &t.member, "MEN", "@men_viewer").await;
     drain(&app).await;
@@ -2626,6 +3086,7 @@ async fn the_job_waits_for_a_page_before_it_touches_an_entry(pool: PgPool) {
     };
     tokio::join!(drain(&app), delete);
     assert_eq!(inbox(&app, &t.viewer).await[0]["events"], 2);
+    app.db().close().await;
 }
 
 /// Administrators read jobs, also about pages that they cannot open: which one

@@ -70,6 +70,32 @@ describe('loading', () => {
     expect(await failing({ type: 'pages_disabled' })).toBe('off');
     expect(await failing({})).toBe('missing');
   });
+  it('forgets the pages of a project you may not see any more', async () => {
+    api.get.mockRejectedValue(new ApiError(404, { status: 404, type: 'not_found' }));
+    event('revoked');
+    await vi.waitFor(() => expect(store.status).toBe('missing'));
+    expect(store.nodes).toEqual([]);
+  });
+  it('asks again when that failed, whole or in part, and says so when it keeps failing', async () => {
+    vi.useFakeTimers();
+    try {
+      const works = api.get.getMockImplementation();
+      const fails = async () => { throw new ApiError(502, { status: 502 }); };
+      nodes = [...nodes, node('c', null, '30')];
+      for (const happens of [() => event('resync'), () => event('page.updated', { page_id: 'a', version: 2, fields: ['title'] })]) {
+        api.get.mockImplementation(fails);
+        happens();
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(store).toMatchObject({ stale: true, status: 'ready' });
+        api.get.mockImplementation(works);
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(store.stale).toBe(false);
+        expect(shape()).toBe('A .A1 B C');
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
   it('takes invisible direction marks out of titles', async () => {
     nodes = [node('a', null, '10', 'pay\u202Efolder')];
     await store.load({ force: true });
@@ -179,13 +205,14 @@ describe('moving to another project', () => {
   });
   it('says who may, when it was forbidden', async () => {
     api.post.mockRejectedValueOnce(new ApiError(403, { status: 403, detail: 'this action requires the Admin role in the project' }));
-    expect(await store.moveAway('a', 'OPS', null)).toBe(false);
-    expect(toasts.items[0].message).toBe(`A wasn't moved: This takes an admin of P${n} who is also a member of Operations.`);
+    const tell = vi.fn();
+    expect(await store.moveAway('a', 'OPS', null, tell)).toBe(false);
+    expect(tell).toHaveBeenCalledWith(`This takes an admin of P${n} who is also a member of Operations.`);
     expect(shape()).toBe('A .A1 B');
   });
   it('keeps it when it was refused', async () => {
     api.post.mockRejectedValueOnce(new ApiError(404, { status: 404 }));
-    expect(await store.moveAway('a', 'OPS', null)).toBe(false);
+    expect(await store.moveAway('a', 'OPS', null, vi.fn())).toBe(false);
     expect(shape()).toBe('A .A1 B');
   });
 });

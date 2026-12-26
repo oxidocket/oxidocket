@@ -12,6 +12,8 @@ vi.mock('../lib/api.js', async (original) => {
 const { api, ApiError } = await import('../lib/api.js');
 const { nav, startRouter } = await import('../state/nav.svelte.js');
 const { session } = await import('../state/session.svelte.js');
+const { setDraftOwner, saveDraft } = await import('../lib/drafts.js');
+const { answerConfirm, confirmState } = await import('../state/confirm.svelte.js');
 const { default: Invite } = await import('./Invite.svelte');
 
 const LOOKUP = '/auth/invitations/lookup';
@@ -177,6 +179,20 @@ describe('Invite', () => {
     await shows('signed on as Bob');
     [...document.querySelectorAll('a')].find((a) => a.textContent.includes('go back')).click();
     expect(nav.path).toBe('/');
+    expect(session.status).toBe('authed');
+    expect(posts('/auth/logout')).toEqual([]);
+  });
+
+  it('asks before it signs out someone with unsaved text', async () => {
+    Object.assign(session, { status: 'authed', user: ada });
+    setDraftOwner(ada.id);
+    saveDraft('OXI-1', 'comment', 'half a thought');
+    await open('/invite#odi_secret');
+    await shows('You are signed on as Ada');
+    button('Sign out').click();
+    expect(confirmState.request?.title).toBe('Sign out without saving?');
+    answerConfirm(false);
+    await tick();
     expect(session.status).toBe('authed');
     expect(posts('/auth/logout')).toEqual([]);
   });

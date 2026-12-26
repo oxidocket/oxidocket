@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 // @vitest-environment jsdom
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('../lib/api.js', async (original) => ({ ...(await original()), api: { get: vi.fn() } }));
 vi.mock('./nav.svelte.js', () => ({ correctAddress: vi.fn() }));
@@ -27,6 +27,24 @@ beforeEach(async () => {
   history.replaceState(null, '', PATH);
   open = new OpenPage();
   await open.load(PATH);
+});
+
+describe('asking again whether it is back', () => {
+  it('leaves a page alone that is there', async () => {
+    api.get.mockClear();
+    await open.recheck(PATH);
+    expect(api.get).not.toHaveBeenCalled();
+  });
+  it('shows one that went away as soon as it is', async () => {
+    answer = missing();
+    await open.refresh();
+    expect(open.status).toBe('noaccess');
+    await open.recheck(PATH);
+    expect(open.status).toBe('noaccess');
+    answer = page();
+    await open.recheck(PATH);
+    expect(open).toMatchObject({ status: 'ready', page: { title: 'Install' } });
+  });
 });
 
 describe('opening', () => {
@@ -109,7 +127,52 @@ describe('while it is open', () => {
   it('stays when the connection fails for a moment', async () => {
     answer = new ApiError(502, { status: 502 });
     await open.receive({ kind: 'resync' });
-    expect(open).toMatchObject({ status: 'ready', page: { title: 'Install' } });
+    expect(open).toMatchObject({ status: 'ready', page: { title: 'Install' }, stale: false });
+  });
+  describe('when asking for the latest fails', () => {
+    beforeEach(() => void vi.useFakeTimers());
+    afterEach(() => void vi.useRealTimers());
+    it('asks again by itself, and shows the change after all', async () => {
+      answer = new ApiError(502, { status: 502 });
+      await open.receive({ kind: 'resync' });
+      answer = page({ version: 2, body: 'newer' });
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(open).toMatchObject({ stale: false, page: { body: 'newer' } });
+    });
+    it('says that it may be out of date when that keeps failing, until it works', async () => {
+      answer = new ApiError(502, { status: 502 });
+      await open.receive({ kind: 'resync' });
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(open).toMatchObject({ stale: true, status: 'ready' });
+      answer = page({ version: 2 });
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(open).toMatchObject({ stale: false, page: { version: 2 } });
+    });
+    it('remembers that it was deleted, when it finds out only later', async () => {
+      answer = new ApiError(502, { status: 502 });
+      await event('page.deleted', { page_id: 'p' });
+      answer = missing();
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(open).toMatchObject({ status: 'deleted', by: 'ada' });
+    });
+    it('no longer asks once nobody looks at it, or at another page', async () => {
+      for (const go of [() => open.stop(), () => open.load('/p/aaaaaaa2')]) {
+        answer = new ApiError(502, { status: 502 });
+        open.adopt(page());
+        await open.receive({ kind: 'resync' });
+        await go();
+        api.get.mockClear();
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(api.get).not.toHaveBeenCalled();
+      }
+    });
+  });
+  it('goes back to a name it had before without loading it again', async () => {
+    api.get.mockClear();
+    history.replaceState(null, '', '/projects/OXI/pages/old-name-k7m2qx9a');
+    await open.load('/projects/OXI/pages/old-name-k7m2qx9a');
+    expect(api.get).not.toHaveBeenCalled();
+    expect(correctAddress).toHaveBeenLastCalledWith(PATH);
   });
   it('takes a page the screen just saved', () => {
     open.adopt(page({ version: 5, path: '/projects/OXI/pages/guides/setup-k7m2qx9a', title: 'pay\u202Efolder' }));

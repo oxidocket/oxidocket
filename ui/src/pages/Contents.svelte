@@ -29,7 +29,7 @@
   {#if label}<p class="label" aria-hidden="true">On this page</p>{/if}
   <ol role="list">
     {#each headings as h, i (h.slug)}
-      <li><a href="#{h.slug}" style:padding-left="{12 + 12 * Math.min(h.level - top, 3)}px" aria-current={i === at ? 'location' : undefined}>{h.text}</a></li>
+      <li><a href="#{h.slug}" style:padding-left="{12 + 12 * Math.min(h.level - top, 3)}px" aria-current={i === at ? 'location' : undefined} dir="auto">{h.text}</a></li>
     {/each}
   </ol>
 </nav>
@@ -55,6 +55,7 @@
     color: var(--text-muted);
     font-size: var(--text-sm);
     line-height: 1.4;
+    text-align: left;
     overflow-wrap: anywhere;
     text-decoration: none;
   }

@@ -8,13 +8,16 @@ use serde_json::json;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::{Writer, admin, names, store};
+use super::{
+    Writer, admin,
+    names::{self, Wait},
+    store,
+};
 use crate::{
     audit::Actor,
     crypto::SecretKey,
     error::{ApiError, ApiResult},
     notifications,
-    users::name::username_index,
     work::projects::Visibility,
 };
 
@@ -36,17 +39,7 @@ pub async fn name_is_free(
     name: &str,
     owner: Option<Uuid>,
 ) -> ApiResult<bool> {
-    if !names::errors(name).is_empty() {
-        return Ok(false);
-    }
-    let taken: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM space_names n WHERE name_bidx = $1 AND NOT name_open_to(n, $2))",
-    )
-    .bind(username_index(key, name).as_slice())
-    .bind(owner)
-    .fetch_one(conn)
-    .await?;
-    Ok(!taken)
+    Ok(names::errors(name).is_empty() && names::available(conn, key, owner, name).await?)
 }
 
 /// Add a space. If its name is not free, it is named after its owner.
@@ -63,9 +56,9 @@ pub async fn insert(
         ));
     }
     let named = names::errors(&s.name).is_empty()
-        && names::set(w.conn, w.secret, s.id, s.owner, &s.name).await?;
+        && names::set(w.conn, w.secret, s.id, s.owner, &s.name, Wait::AsNeeded).await?;
     if !named {
-        admin::rename_after(w, s.id, s.owner).await?;
+        admin::rename_after(w, s.id, s.owner, Wait::AsNeeded).await?;
     }
     let data = json!({ "import_id": import_id });
     w.audit(Actor::User(by), "space.import", s.id, data).await?;

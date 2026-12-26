@@ -4,7 +4,10 @@
 // page and the "expires soon" notice above every page, so a change on the
 // page shows in the notice at once.
 import { api } from '../lib/api.js';
-import { addDismissed, clockOffset, nextExpiry, parseDismissed, toWarnAbout } from '../lib/tokenExpiry.js';
+import { serverNow } from '../lib/clock.js';
+import { onForget } from '../lib/forget.js';
+import { withNew } from '../lib/lists.js';
+import { addDismissed, nextExpiry, parseDismissed, toWarnAbout } from '../lib/tokenExpiry.js';
 import { live } from './live.svelte.js';
 import { session } from './session.svelte.js';
 
@@ -25,22 +28,12 @@ export const tokens = $state({
   /** @type {string[]} */ dismissed: [],
 });
 
-/** How far the server's clock is ahead of this computer's. */
-let offset = 0;
-/** The time by the server's clock: what an expiry is counted from and judged by. */
-export const serverNow = () => Date.now() + offset;
-
-/** The policy; its response also tells the server's time. */
-async function loadPolicy() {
-  const asked = Date.now();
-  const { data, headers } = await api.get('/me/token-policy', { full: true });
-  offset = clockOffset(headers.get('date'), asked, Date.now());
-  return data;
-}
+const loadPolicy = () => api.get('/me/token-policy');
 
 /** The person this page shows, unless another tab signed on as someone else. */
 const viewer = () => (session.status === 'authed' && !session.switchedTo ? (session.user?.id ?? null) : null);
 
+// Whose tokens these are is part of the state, so nobody sees those of another.
 /** The load under way; an older one's answer is ignored. */
 let inflight = null;
 
@@ -58,6 +51,7 @@ function show(owner) {
   clearTimeout(expiring);
   Object.assign(tokens, empty(), { owner });
 }
+onForget(() => show(null));
 
 /** Load the tokens and the policy. A load under way is shared, unless `force` says its answer is out of date. */
 export function loadTokens({ force = false } = {}) {
@@ -102,7 +96,7 @@ const path = (id) => `/me/tokens/${encodeURIComponent(id)}`;
 
 /** Create a token. Its secret is only in the answer, never in the store. */
 export async function createToken(body) {
-  const { token: secret, ...info } = await change(api.post('/me/tokens', body), (items, { token: _secret, ...created }) => [created, ...items]);
+  const { token: secret, ...info } = await change(api.post('/me/tokens', body), (items, { token: _secret, ...created }) => withNew(items, created, { first: true }));
   return { secret, info };
 }
 

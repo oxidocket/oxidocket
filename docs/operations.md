@@ -781,7 +781,7 @@ its name. Entries about deleted issues keep the summary (with email addresses
 removed). Turning tickets off hides them in the project, but not here. A page is
 only named by its short id: its title, address and text are never in the log.
 Entries about a [personal space](personal-spaces.md#for-administrators) say whose it was
-and do not name its pages.
+and nothing about its pages is recorded.
 
 **Consoles**: `/admin/audit` (filters, keyset pages) and
 `/admin/audit/export?format=ndjson|csv` for compliance exports; `/admin/jobs`
@@ -810,7 +810,7 @@ limit them:
 | Setting | Default | Range | Limits |
 |---------|---------|-------|--------|
 | `max_attachment_mib` | `25` | 1 to 1024 | One file, in MiB |
-| `max_project_attachments_mib` | `5120` (5 GiB) | 1 to 1048576 (1 TiB) | All files of one project, in MiB |
+| `max_project_attachments_mib` | `5120` (5 GiB) | 1 to 1048576 (1 TiB) | All files of one project or personal space, in MiB |
 
 A lower limit deletes nothing: it only refuses new files. The first limit cannot
 be more than the second. Each person can send 4 files at a time. An
@@ -832,7 +832,9 @@ deletes nothing.
   removed from a description is gone from its history after 30 days. Uploads that never
   finished are removed within minutes after `OXIDOCKET_UPLOAD_TIMEOUT_SECS`.
 - **Unused files**, which no text refers to now, can be read only by the person
-  who uploaded them. `GET /api/v1/projects/<KEY>/attachments/unused` lists the
+  who uploaded them. People find and delete their own in their settings, under
+  Files; project administrators see everyone's, and the space in use, in the
+  project settings. `GET /api/v1/projects/<KEY>/attachments/unused` lists the
   size, uploader and date of your own, and for project administrators of
   everyone's. Delete one with
   `DELETE /api/v1/attachments/<id>?unused_only=true`: if a text uses the file by
@@ -863,6 +865,13 @@ deletes nothing.
   should pass them on without buffering. The ingress-nginx annotations are in
   [data-ownership.md](data-ownership.md); `proxy-body-size` has to be at least
   `max_attachment_mib`.
+- **Places in photos.** The editor takes the place where a photo was taken out of
+  the file before it uploads it, unless the person keeps it. If the photo has
+  Content Credentials (a signed record of its origin), they are removed with the
+  place. It finds the usual fields for a place and those of some camera makers,
+  not every note that a camera may keep. It does not check videos. The server
+  changes nothing: a photo that a program sends to the API is stored with all
+  that is in it.
 - **Scanning.** OxiDocket does not scan files for malware. It finds the type of
   a file from its content and lets browsers show only images; anything else is
   a download.
@@ -907,10 +916,11 @@ log. If you chose `keep`, you can decide again later: send
 maximum shows how many tokens are still over it.
 
 **Restoring an instance archive** also restores its maximum, and keeps the tokens
-that exist here. The import plan warns how many are over it. From the moment the
-import restores the settings until it ends, creating a token or changing its
-expiry answers `503` (`overloaded`, with `Retry-After`) after about a second: try
-again when the import is done. Everything else about tokens keeps working.
+that exist here. The import plan warns how many are over it. From the start of the
+import until it ends, creating a token, changing its expiry and changing the
+instance settings answer `503` (`overloaded`, with `Retry-After`) after about a
+second: try again when the import is done. Everything else about tokens keeps
+working.
 
 **Emails before tokens expire.** With or without a maximum, people get an email about their
 tokens that expire within 7 days: one message for all of them, once for

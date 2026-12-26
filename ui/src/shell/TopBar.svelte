@@ -7,9 +7,10 @@
   import Menu from '../components/Menu.svelte';
   import Avatar from '../components/Avatar.svelte';
   import NotificationBell from './NotificationBell.svelte';
-  import { nav, navigate, page } from '../state/nav.svelte.js';
+  import { nav, page } from '../state/nav.svelte.js';
   import { ui, toggleSidebar } from '../state/ui.svelte.js';
-  import { session, logout } from '../state/session.svelte.js';
+  import { session } from '../state/session.svelte.js';
+  import { signOut } from '../state/signOut.js';
   import { theme, setTheme, THEME_META } from '../state/theme.svelte.js';
   import { crumbsFor } from './crumbs.js';
   import ConnectionStatus from './ConnectionStatus.svelte';
@@ -36,11 +37,11 @@
     { label: 'Password and sessions', icon: 'shield', href: '/settings/security' },
     { label: 'Keyboard shortcuts', icon: 'keyboard', shortcut: '?', onSelect: () => (ui.helpOpen = true) },
     { separator: true },
-    { label: 'Sign out', icon: 'log-out', onSelect: () => logout().then(() => navigate('/login')) },
+    { label: 'Sign out', icon: 'log-out', onSelect: () => signOut('/login') },
   ]);
 </script>
 
-<header class="topbar">
+<header class="topbar stays">
   <div class="left">
     <IconButton icon="menu" label="Open navigation" class="mobile-only" onclick={toggleSidebar} />
     <nav aria-label="Breadcrumb">

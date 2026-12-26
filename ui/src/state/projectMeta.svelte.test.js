@@ -9,6 +9,7 @@ vi.mock('./live.svelte.js', () => ({ live: { subscribe: vi.fn(() => () => {}) } 
 const { api, ApiError } = await import('../lib/api.js');
 const { live } = await import('./live.svelte.js');
 const { projectMeta } = await import('./projectMeta.svelte.js');
+const { session } = await import('./session.svelte.js');
 const { projects } = await import('./projects.svelte.js');
 
 let server;
@@ -72,5 +73,64 @@ describe('a project without tickets', () => {
     event({ kind: 'project.updated' });
     await vi.waitFor(() => expect(meta.types).toEqual([{ id: 't' }]));
     expect(await meta.loadBoards()).toEqual([{ id: 'b' }]);
+  });
+});
+
+describe('access that ends and comes back', () => {
+  it('is followed again, and asked about only while a screen shows it', async () => {
+    const focus = new EventTarget();
+    vi.stubGlobal('addEventListener', focus.addEventListener.bind(focus));
+    vi.stubGlobal('removeEventListener', focus.removeEventListener.bind(focus));
+    const stopped = vi.fn();
+    live.subscribe.mockReturnValue(stopped);
+    const meta = projectMeta(server.key);
+    await meta.load();
+    const leave = meta.follow();
+    const usual = api.get.getMockImplementation();
+    const none = async () => {
+      throw new ApiError(404, { status: 404 });
+    };
+    api.get.mockImplementation(none);
+    live.subscribe.mockClear();
+    await meta.load({ force: true });
+    expect(meta).toMatchObject({ status: 'missing', project: null });
+    expect(stopped).toHaveBeenCalledTimes(1);
+    api.get.mockImplementation(usual);
+    focus.dispatchEvent(new Event('focus'));
+    await vi.waitFor(() => expect(meta.status).toBe('ready'));
+    expect(live.subscribe).toHaveBeenCalledTimes(1);
+
+    api.get.mockImplementation(none);
+    await meta.load({ force: true });
+    leave();
+    api.get.mockClear();
+    focus.dispatchEvent(new Event('focus'));
+    expect(api.get).not.toHaveBeenCalled();
+    live.subscribe.mockReturnValue(() => {});
+    vi.unstubAllGlobals();
+  });
+  // The stream ends with your access: what happens until it is back shows as a gap.
+  it.each(['member.added', 'resync'])('is found out when you are told that you are a member again (%s)', async (kind) => {
+    const heard = new Map();
+    live.subscribe.mockImplementation((topics, cb) => (heard.set(topics.join(), cb), () => heard.delete(topics.join())));
+    session.user = { id: 'me' };
+    const meta = projectMeta(server.key);
+    const leave = meta.follow();
+    await meta.load();
+    const usual = api.get.getMockImplementation();
+    api.get.mockRejectedValue(new ApiError(404, { status: 404 }));
+    await meta.load({ force: true });
+    expect([meta.status, [...heard.keys()]]).toEqual(['missing', ['user:me']]);
+    api.get.mockImplementation(usual);
+    heard.get('user:me')({ kind, data: {} });
+    await vi.waitFor(() => expect(meta.status).toBe('ready'));
+    // While you have it, the topic of the project says all there is to know.
+    api.get.mockClear();
+    heard.get('user:me')({ kind, data: {} });
+    expect(api.get).not.toHaveBeenCalled();
+    leave();
+    expect(heard.size).toBe(0);
+    session.user = null;
+    live.subscribe.mockImplementation(() => () => {});
   });
 });

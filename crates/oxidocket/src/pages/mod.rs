@@ -110,15 +110,15 @@ impl Writer<'_> {
     }
 
     /// `data` must not hold a title or a slug: administrators read the log,
-    /// also of pages they cannot open. For a page in a personal space nothing
-    /// says which one it was: with `pi::admin::find`, its id would tell whose
-    /// private page holds an address.
+    /// also of pages they cannot open. What happens to the pages of a personal
+    /// space is not for them, so it is not recorded. (A page that moves between
+    /// a space and a project leaves its entry in the log of the project.)
     async fn audit(
         &mut self,
         action: &'static str,
         project_id: Uuid,
         page_id: Uuid,
-        mut data: Value,
+        data: Value,
     ) -> ApiResult<()> {
         let in_a_space: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM projects WHERE id = $1 AND kind = 'personal')",
@@ -126,21 +126,16 @@ impl Writer<'_> {
         .bind(project_id)
         .fetch_one(&mut *self.conn)
         .await?;
-        let (target_type, target_id) = if in_a_space {
-            ("space", project_id)
-        } else {
-            ("page", page_id)
-        };
-        if let (true, Some(data)) = (in_a_space, data.as_object_mut()) {
-            data.remove("short_id");
+        if in_a_space {
+            return Ok(());
         }
         audit::record(
             &mut *self.conn,
             audit::Entry {
                 actor_id: self.actor,
                 action,
-                target_type,
-                target_id: target_id.to_string(),
+                target_type: "page",
+                target_id: page_id.to_string(),
                 project_id: Some(project_id),
                 data,
             },

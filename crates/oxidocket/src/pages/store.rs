@@ -292,7 +292,7 @@ pub async fn tree(
 }
 
 fn check_title(errors: &mut FieldErrors, title: &str) -> String {
-    errors.text("title", title, 1, MAX_TITLE)
+    errors.title("title", title, MAX_TITLE)
 }
 
 fn check_body(errors: &mut FieldErrors, body: &str) {

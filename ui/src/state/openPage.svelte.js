@@ -4,7 +4,8 @@
 // goes. Its address holds the names of the pages above it, so changes to those
 // matter as much as changes to the page itself.
 import { api } from '../lib/api.js';
-import { samePath } from '../lib/pages/paths.js';
+import { samePath, shortIdIn } from '../lib/pages/paths.js';
+import { createRetry } from '../lib/retry.js';
 import { stripBidi } from '../lib/text.js';
 import { correctAddress } from './nav.svelte.js';
 
@@ -15,6 +16,8 @@ const decoded = (path) => {
     return path;
   }
 };
+// The server reads both; decoded, a path is encoded only once here.
+const resolveUrl = (path) => `/pages/resolve?path=${encodeURIComponent(decoded(path))}`;
 const cleanTitle = (p) => ({ ...p, title: stripBidi(p.title) });
 
 export class OpenPage {
@@ -25,21 +28,32 @@ export class OpenPage {
   error = $state('');
   /** Who deleted it (a user id), when we know. */
   by = $state(/** @type {string|null} */ (null));
+  /** What is shown may be out of date: asking again keeps failing. */
+  stale = $state(false);
   #asked = 0;
+  #gone = /** @type {'deleted'|'noaccess'} */ ('noaccess');
+  #retry = createRetry(() => this.refresh(this.#gone), (on) => (this.stale = on));
 
   /** Open the page at a path. */
   async load(path) {
-    if (this.status === 'ready' && samePath(path, this.page.path)) return;
+    // Also by a name it had before: it is followed, so what we have is current.
+    if (this.status === 'ready' && shortIdIn(path) === this.page.short_id) return this.#correct();
+    this.stop();
     this.page = null;
     this.status = 'loading';
     this.by = null;
-    // The server reads both; decoded, a path is encoded only once here.
-    await this.#ask(`/pages/resolve?path=${encodeURIComponent(decoded(path))}`, 'missing');
+    await this.#ask(resolveUrl(path), 'missing');
   }
 
   /** Ask again for the page that is open. @param {'deleted'|'noaccess'} gone what it means if it is not there any more */
   refresh(gone = 'noaccess') {
+    this.#gone = gone;
     return this.page ? this.#ask(`/pages/${this.page.id}`, gone) : Promise.resolve();
+  }
+
+  /** A page that went away may be back: nothing tells us. What is shown stays until there is an answer. */
+  recheck(path) {
+    if (['missing', 'deleted', 'noaccess'].includes(this.status)) return this.#ask(resolveUrl(path), /** @type {any} */ (this.status));
   }
 
   async #ask(url, gone) {
@@ -50,12 +64,13 @@ export class OpenPage {
     } catch (e) {
       if (mine !== this.#asked) return;
       if (e?.status === 404) {
+        this.stop();
         this.status = e.problem?.type === 'pages_disabled' ? 'off' : gone;
         this.page = null;
       } else if (this.status !== 'ready') {
         this.status = 'error';
         this.error = e?.message ?? '';
-      }
+      } else this.#retry.failed(e);
     }
   }
 
@@ -65,7 +80,18 @@ export class OpenPage {
     this.#asked++;
     this.page = { ...cleanTitle(page), ancestors: page.ancestors.map(cleanTitle) };
     this.status = 'ready';
-    if (!samePath(location.pathname, page.path)) correctAddress(page.path);
+    this.#retry.worked();
+    this.#correct();
+  }
+  #correct() {
+    if (!samePath(location.pathname, this.page.path)) correctAddress(this.page.path);
+  }
+
+  /** Nobody looks at it any more. */
+  stop() {
+    this.#asked++;
+    this.#retry.stop();
+    this.stale = false;
   }
 
   /** A live event of the page's project. */

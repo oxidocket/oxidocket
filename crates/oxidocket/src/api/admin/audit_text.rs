@@ -238,6 +238,11 @@ fn about_project(c: &Context<'_>, user: &str) -> Option<String> {
     let t = |noun: &str| the(noun, c.target);
     let project = c.project.unwrap_or("a project");
     let role = c.data.get("role").and_then(Value::as_str);
+    // Set only when it is a personal space.
+    let other_side = |way: &str| {
+        let other = c.data.get("other_side").and_then(Value::as_str);
+        other.map_or_else(String::new, |o| format!("{way}{o}"))
+    };
     Some(match c.action {
         "project.create" => format!("created {}", t("project")),
         "project.update" => format!("changed {}", t("project")),
@@ -286,8 +291,8 @@ fn about_project(c: &Context<'_>, user: &str) -> Option<String> {
                 t("page")
             )
         }
-        "page.move_out" => format!("moved {} out of {project}", t("page")),
-        "page.move_in" => format!("moved {} into {project}", t("page")),
+        "page.move_out" => format!("moved {} out of {project}{}", t("page"), other_side(" to ")),
+        "page.move_in" => format!("moved {} into {project}{}", t("page"), other_side(" from ")),
         "space.create" => "created their personal space".into(),
         "space.update" => space_update(c.data),
         "space.import" => format!("imported {project}"),

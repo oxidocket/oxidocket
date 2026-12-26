@@ -56,6 +56,9 @@ pub enum ApiError {
     /// The server is temporarily out of capacity (e.g. DB pool exhausted).
     #[error("the server is busy; retry shortly")]
     Overloaded,
+    /// The same to a client, but it can take as long as an import.
+    #[error("the settings are being changed or restored; try again in a few minutes")]
+    SettingsBusy,
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
 }
@@ -91,7 +94,7 @@ impl ApiError {
             Self::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             Self::RangeNotSatisfiable => StatusCode::RANGE_NOT_SATISFIABLE,
             Self::RateLimited => StatusCode::TOO_MANY_REQUESTS,
-            Self::Overloaded => StatusCode::SERVICE_UNAVAILABLE,
+            Self::Overloaded | Self::SettingsBusy => StatusCode::SERVICE_UNAVAILABLE,
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -110,7 +113,7 @@ impl ApiError {
             Self::TooLarge(_) => "payload_too_large",
             Self::RangeNotSatisfiable => "range_not_satisfiable",
             Self::RateLimited => "rate_limited",
-            Self::Overloaded => "overloaded",
+            Self::Overloaded | Self::SettingsBusy => "overloaded",
             Self::Internal(_) => "internal",
         }
     }
@@ -158,7 +161,7 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let status = self.status();
         let code = self.code();
-        let overloaded = matches!(self, Self::Overloaded);
+        let overloaded = matches!(self, Self::Overloaded | Self::SettingsBusy);
         if let Self::Internal(err) = &self {
             tracing::error!(error = ?err, "internal error");
         }

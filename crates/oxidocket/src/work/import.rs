@@ -305,7 +305,7 @@ impl ImportedIssue {
         if self.number < 1 {
             errors.add("number", "must be positive");
         }
-        let summary = errors.text("summary", &self.summary, 1, 255);
+        let summary = errors.title("summary", &self.summary, 255);
         issues::check_description(&mut errors, &self.description);
         let labels = issues::normalize_labels(&mut errors, "labels", &self.labels);
         issues::check_estimate(&mut errors, self.estimate);

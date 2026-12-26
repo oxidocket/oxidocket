@@ -121,7 +121,7 @@
     style:top="{pos.top}px"
     style:left="{pos.left}px"
     style:width="{width}px"
-    style:visibility={placed ? null : 'hidden'}
+    style:opacity={placed ? null : 0}
     data-placement={pos.placement}
     onkeydown={onMenuKey}
   >

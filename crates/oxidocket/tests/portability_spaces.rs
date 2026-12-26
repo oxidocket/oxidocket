@@ -9,7 +9,7 @@ mod common;
 mod portability_support;
 mod work_support;
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Duration};
 
 use attachment_support::{count, done, edit, id, link, page, send, upload_bytes};
 use axum::http::Method;
@@ -902,7 +902,8 @@ async fn an_owners_archive_shares_nothing(pool: PgPool) {
     drop_instance(&pool, b, &db_b).await;
 }
 
-/// Names of the archive that are not free here.
+/// Names of the archive that are not free here. An import waits for one that is
+/// being taken, also longer than a request does (`spaces::names::Wait`).
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn a_space_with_a_taken_name_is_named_after_its_owner(pool: PgPool) {
     let a = TestApp::new(pool.clone());
@@ -910,11 +911,23 @@ async fn a_space_with_a_taken_name_is_named_after_its_owner(pool: PgPool) {
     let archive = export(&a, &w.root, INSTANCE).await;
     let (b, db_b) = fresh_instance(&pool).await;
     let importer = b.admin("importer").await;
-    let _ = (b.user("privatename").await, b.user("leftover").await);
+    let (taken, _) = (b.user("privatename").await, b.user("leftover").await);
     let p = plan(&b, &importer, RESTORE, archive).await;
     assert_eq!(codes(&p["warnings"]), ["space_renamed"; 2]);
     assert_silent(&p.to_string());
-    apply_import(&b, &importer, p["id"].as_str().unwrap(), json!({})).await;
+    let mut other = b.db().begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM space_names WHERE user_id = $1 FOR UPDATE")
+        .bind(taken.id)
+        .execute(&mut *other)
+        .await
+        .unwrap();
+    let release = async {
+        b.someone_waits_for_a_lock().await;
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        other.rollback().await.unwrap();
+    };
+    let import = p["id"].as_str().unwrap();
+    tokio::join!(apply_import(&b, &importer, import, json!({})), release);
     let ada = b.key_with(&w.ada, &[], &[]).await;
     assert_eq!(get(&b, &ada, "/me/space").await["name"], "ada");
     let all = get(&b, &importer, "/admin/spaces").await;

@@ -5,52 +5,37 @@
   import IconButton from '../components/IconButton.svelte';
   import Icon from '../components/Icon.svelte';
   import Menu from '../components/Menu.svelte';
-  import { BUTTONS, INSERT, IN_TABLE, STYLES } from './toolbar.js';
+  import { barKeys } from './barKeys.js';
+  import { BUTTONS, INSERT, IN_TABLE, STYLES, guessHint, inColumns, kindItems, orderItems } from './toolbar.js';
 
   /** `format`: what is on at the selection (rich.js). `narrow`: move the rarer buttons into the menu.
-   * @type {{ format: { on: Record<string, boolean>, style: string, inTable: boolean }, narrow: boolean, controls: string,
+   * @type {{ format: { on: Record<string, boolean>, style: string, inTable: boolean, columns: number, order: () => any }, narrow: boolean, controls: string,
    *          onaction: (id: string) => void, onleave: () => void }} */
   let { format, narrow, controls, onaction, onleave } = $props();
 
   const RARE = ['strike', 'code', 'numbers'];
   const groups = $derived(BUTTONS.map((g) => (narrow ? g.filter((b) => !RARE.includes(b.id)) : g)));
-  const item = ({ id, label, icon, shortcut, danger }) => ({ label, icon, shortcut, danger, onSelect: () => onaction(id) });
+  const item = ({ id, label, icon, shortcut, danger, checked }) => ({ label, icon, shortcut, danger, checked, onSelect: () => onaction(id) });
   const styles = $derived(STYLES.map((s) => ({ ...item(s), checked: format.style === s.id })));
+  // Found when the menu is open: it takes a look at the whole column.
+  const order = $derived(format.inTable ? format.order() : null);
   const more = $derived([
     ...(narrow ? [...BUTTONS.flat().filter((b) => RARE.includes(b.id)).map(item), { separator: true }] : []),
-    ...(format.inTable ? [{ heading: 'Table' }, ...IN_TABLE.map(item)] : INSERT.map(item)),
+    ...(format.inTable ? [{ heading: 'Table' }, ...IN_TABLE.map(item), ...(order ? [{ heading: `For readers, sort by ${order.name}` }, ...orderItems(order).map(item), ...(guessHint(order) ? [{ heading: guessHint(order) }] : []), ...(order.dir ? [{ heading: `Values in ${order.name} are` }, ...kindItems(order).map(item)] : [])] : [])] : INSERT.filter(({ id }) => id !== 'columns' || !format.columns).map(item)),
+    ...(format.columns ? [{ heading: 'Columns' }, ...inColumns(format.columns).map(item)] : []),
   ]);
 
   /** @type {HTMLElement} */ let bar;
-  const stops = () => [...bar.querySelectorAll(':scope > button, :scope > .group > button')];
-  /** Only one button is in the tab order: the one used last. */
-  let stop = $state(0);
+  const { onkeydown, onfocusin, focus, refresh } = barKeys(() => bar, () => onleave());
+  export { focus };
   $effect(() => {
     narrow;
-    const all = stops();
-    all.forEach((b, i) => (b.tabIndex = i === Math.min(stop, all.length - 1) ? 0 : -1));
+    refresh();
   });
-
-  function onkeydown(e) {
-    const all = stops();
-    const i = all.indexOf(document.activeElement);
-    if (i < 0) return;
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      e.stopPropagation();
-      return onleave();
-    }
-    const to = { ArrowRight: i + 1, ArrowLeft: i - 1, Home: 0, End: all.length - 1 }[e.key];
-    if (to === undefined) return;
-    e.preventDefault();
-    all[(to + all.length) % all.length].focus();
-  }
-
-  export const focus = () => stops()[stop]?.focus();
 </script>
 
 <!-- svelte-ignore a11y_interactive_supports_focus (its buttons take the focus) -->
-<div bind:this={bar} class="toolbar" role="toolbar" aria-label="Formatting" aria-keyshortcuts="Alt+F10" aria-controls={controls} {onkeydown} onfocusin={(e) => (stop = Math.max(0, stops().indexOf(e.target)))}>
+<div bind:this={bar} class="toolbar" role="toolbar" aria-label="Formatting" aria-keyshortcuts="Alt+F10" aria-controls={controls} {onkeydown} {onfocusin}>
   <Menu items={styles} label="Text style: {STYLES.find((s) => s.id === format.style)?.label ?? 'Heading'}" placement="bottom-start" triggerClass="text-style">
     {#snippet trigger()}
       <span class="style-name" class:short={narrow}>{narrow ? (format.style === 'text' ? 'T' : format.style.toUpperCase()) : (STYLES.find((s) => s.id === format.style)?.label ?? 'Heading')}</span>

@@ -145,4 +145,16 @@ describe('issue store', () => {
     expect(store.get('OXI-1')).toBeUndefined();
     expect(store.get('NEW-9').id).toBe('i1');
   });
+
+  it('forgets everything, also that something is on its way', async () => {
+    const { store, api } = setup();
+    store.put(base);
+    // To someone who left before the answer it never comes (lib/api.js).
+    api.get.mockReturnValueOnce(new Promise(() => {}));
+    store.refresh('OXI-1');
+    store.clear();
+    expect(store.get('OXI-1')).toBeUndefined();
+    expect(store.knownLabels()).toEqual([]);
+    expect((await store.refresh('OXI-1')).description).toBe('full');
+  });
 });

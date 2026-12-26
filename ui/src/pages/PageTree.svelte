@@ -14,6 +14,7 @@
   import Menu from '../components/Menu.svelte';
   import { createPointerDrag, scrollablesAt } from '../boards/pointerDrag.js';
   import { visibleRows } from '../lib/board/virtual.js';
+  import { giveFocus } from '../lib/a11y.js';
   import { relativeTime } from '../lib/format.js';
   import { buildPath } from '../lib/pages/paths.js';
   import { applyMove, buildTree, depthAt, describePlace, dropAt, indentOf, lineOf, placeOf, step, treeRows } from '../lib/pages/tree.js';
@@ -116,11 +117,45 @@
     const next = rows.slice(at + 1).find((r) => r.depth <= depth);
     return (next ?? rows[at - 1])?.node.id ?? null;
   }
+  // The same when someone else took it away, or its branch closed: then the
+  // page above it does.
+  let had = [];
+  $effect.pre(() => {
+    const before = had;
+    had = rows;
+    const id = document.activeElement?.closest?.('[role="treeitem"]')?.dataset.id;
+    if (!id || indexOf.has(id) || !root?.contains(document.activeElement)) return;
+    const at = before.findIndex((r) => r.node.id === id);
+    const above = lineOf(store.tree, id).findLast((n) => indexOf.has(n.id))?.id;
+    const near = [...before.slice(at + 1), ...before.slice(0, Math.max(at, 0)).reverse()].find((r) => indexOf.has(r.node.id))?.node.id;
+    tick().then(() => (above || near ? focusRow(above ?? near) : giveFocus(root)));
+  });
 
   // ---- Keyboard ----
+  // Letters lead to the next page that starts with them, so a shortcut for the
+  // open page never fires while another one has the focus.
+  let typed = '';
+  let typing = null;
+  function goToTyped(letter, at) {
+    clearTimeout(typing);
+    typing = setTimeout(() => (typed = ''), 600);
+    // The same letter again and again walks through all that start with it.
+    typed = typed === letter ? letter : typed + letter;
+    const from = typed.length > 1 ? at : at + 1;
+    const next = [...rows.slice(from), ...rows.slice(0, from)].find((r) => r.node.title.toLocaleLowerCase().startsWith(typed));
+    if (next) focusRow(next.node.id);
+  }
+  const LETTER = /^[\p{L}\p{N}]$/u;
+  $effect(() => () => clearTimeout(typing));
+
   function onKey(e, row) {
     if (e.target !== e.currentTarget || e.metaKey || e.ctrlKey || e.altKey) return;
     if (grab) return onGrabKey(e);
+    if (LETTER.test(e.key) && !e.shiftKey) {
+      e.preventDefault();
+      e.stopPropagation();
+      return goToTyped(e.key.toLocaleLowerCase(), indexOf.get(row.node.id));
+    }
     const { node } = row;
     const at = indexOf.get(node.id);
     const act = {
@@ -148,7 +183,7 @@
   }
   const STEPS = { ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left', ArrowRight: 'right', Home: 'home', End: 'end' };
   async function onGrabKey(e) {
-    if (e.key === 'Tab') return void letGo();
+    if (e.key === 'Tab') return putBack();
     const { id, place } = grab;
     e.preventDefault();
     e.stopPropagation();
@@ -166,11 +201,19 @@
     spoken = describePlace(store.tree, id, next);
     focusRow(id);
   }
-  function letGo() {
-    const { id } = grab;
+  function putBack() {
     grab = null;
     spoken = 'Back where it was.';
+  }
+  function letGo() {
+    const { id } = grab;
+    putBack();
     focusRow(id);
+  }
+  /** A click or a shortcut led elsewhere: nobody carries a page any more. */
+  function onLeave() {
+    // Placing the row again takes the focus for a moment.
+    setTimeout(() => grab && document.hasFocus() && document.activeElement?.closest?.('[role="treeitem"]')?.dataset.id !== grab.id && putBack());
   }
 
   // ---- Changes ----
@@ -243,6 +286,8 @@
     drag = null;
   }
   $effect(() => () => pointer.destroy());
+  /** The button is still down after Escape; the click it ends in is none. */
+  let givenUp = false;
   // Escape gives up a drag.
   $effect(() => {
     if (!drag) return;
@@ -252,6 +297,7 @@
       e.stopPropagation();
       pointer.destroy();
       stopDrag();
+      givenUp = true;
     };
     addEventListener('keydown', onEsc, true);
     return () => removeEventListener('keydown', onEsc, true);
@@ -259,7 +305,8 @@
 
   /** A click anywhere on the row opens the page; the title is a real link (new tab, copy address). */
   function onClick(e, node) {
-    if (pointer.swallowClick()) {
+    if (pointer.swallowClick() || givenUp) {
+      givenUp = false;
       e.preventDefault();
       e.stopPropagation();
       return;
@@ -283,7 +330,8 @@
   aria-label={label}
   style:height="{windowed.height}px"
   style:--row="{rowHeight}px"
-  onpointerdown={pointer.pointerdown}
+  onfocusout={onLeave}
+  onpointerdown={(e) => ((givenUp = false), pointer.pointerdown(e))}
   onpointerleave={() => (hovered = null)}
 >
   {#each windowed.indices as i (rows[i].node.id)}
@@ -320,14 +368,14 @@
         <span class="toggle leaf" aria-hidden="true"></span>
       {/if}
       {#if renaming === node.id}
-        <input bind:this={input} bind:value={draft} class="rename" maxlength="255" aria-label="New title of {node.title}" onkeydown={onRenameKey} onblur={() => endRename(true, false)} />
+        <input bind:this={input} bind:value={draft} class="rename" dir="auto" maxlength="255" aria-label="New title of {node.title}" onkeydown={onRenameKey} onblur={() => endRename(true, false)} />
       {:else}
-        <a class="title" href={hrefOf(node)} tabindex="-1" draggable="false" {@attach tooltip(node.title, { placement: outline ? 'top-start' : 'right', whenCut: true })}>{node.title}</a>
+        <a class="title" href={hrefOf(node)} tabindex="-1" dir="auto" draggable="false" {@attach tooltip(node.title, { placement: outline ? 'top-start' : 'right', whenCut: true })}>{node.title}</a>
         {#if outline}<time class="when" datetime={node.updated_at}>{relativeTime(node.updated_at)}</time>{/if}
         {#if active || hovered === node.id || outline}
           <span class="tools" class:shown={hovered === node.id}>
             {#if canEdit}
-              <IconButton icon="plus" size="sm" label="New page inside {node.title}" tabindex={active ? 0 : -1} onclick={() => newPage(home, { parent: node })} />
+              <IconButton icon="plus" size="sm" class="page-inside" label="New page inside {node.title}" tabindex={active ? 0 : -1} onclick={() => newPage(home, { parent: node })} />
             {/if}
             <Menu label="Actions for {node.title}" items={menuOf(node)} triggerClass="page-more" tabindex={active ? 0 : -1}>
               {#snippet trigger()}<Icon name="more" size={16} />{/snippet}
@@ -432,6 +480,7 @@
     min-width: 0;
     overflow: hidden;
     color: inherit;
+    text-align: left;
     text-decoration: none;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -501,6 +550,15 @@
     .tree.outline .tools {
       position: static;
       opacity: 1;
+    }
+    /* One button a finger can hit; what the other does is in its menu. */
+    .tree .tools :global(.page-inside) {
+      display: none;
+    }
+    .tree.outline .tools :global(.page-more) {
+      width: 44px;
+      height: 40px;
+      margin-right: calc(-1 * var(--space-2));
     }
   }
   .dragging .row:hover:not(.inside) {
