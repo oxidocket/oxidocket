@@ -24,6 +24,7 @@ use crate::{
     },
     auth::{AuthUser, authz::ProjectRole},
     error::{ApiError, ApiResult, Problem, problem_response},
+    search::guard,
     state::AppState,
     work::{
         access::{self, ProjectAccess},
@@ -266,12 +267,13 @@ const MAX_BULK: usize = 500;
 
 /// Apply the same changes to many issues (members). All or nothing. The answer
 /// has the issues without their descriptions, like lists. Calls for one project run
-/// one after another, so a call waits for those before it.
+/// one after another, so a call waits for those before it. Someone who sends many at
+/// once gets 429 for those that wait too long.
 #[utoipa::path(
     post, path = "/projects/{key}/issues/bulk-update", tag = "issues", operation_id = "bulkUpdateIssues",
     params(("key" = String, Path, description = "Project key or id")),
     request_body = BulkUpdate,
-    responses((status = 200, body = Vec<Issue>), (status = 403, body = Problem), (status = 404, body = Problem), (status = 422, body = Problem))
+    responses((status = 200, body = Vec<Issue>), (status = 403, body = Problem), (status = 404, body = Problem), (status = 422, body = Problem), (status = 429, body = Problem, description = "Too many at once; see Retry-After"))
 )]
 async fn bulk_update_issues(
     State(state): State<AppState>,
@@ -306,6 +308,8 @@ async fn bulk_update_issues(
             ids.push(id);
         }
     }
+    // Before the transaction, so that waiting takes no connection from others.
+    let _slot = guard::acquire(&state.db, user.id, guard::Class::Bulk).await?;
     let mut tx = state.db.begin().await?;
     let updated = issues::bulk_update(
         &mut tx,

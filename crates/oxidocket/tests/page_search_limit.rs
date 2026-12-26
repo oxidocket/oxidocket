@@ -1,17 +1,21 @@
 // SPDX-License-Identifier: MPL-2.0
 
-//! One person cannot run any number of page searches at once. Alone in this
-//! file: how many searches everyone may run together is settled once for each
+//! One person cannot run any number of page searches or bulk updates at once.
+//! Alone in this file: how many of them everyone may run together is settled once for each
 //! process, by the first pool, and must leave room for another person here.
 #![allow(clippy::unwrap_used)]
 
 mod common;
 mod work_support;
 
+use std::time::Duration;
+
 use common::{TestApp, TestUser};
+use futures_util::future::join_all;
 use oxidocket::search::guard::{Class, acquire, settings};
+use serde_json::json;
 use sqlx::PgPool;
-use work_support::team;
+use work_support::{issue, team};
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn page_searches_at_once_are_limited_for_each_person(pool: PgPool) {
@@ -35,4 +39,42 @@ async fn page_searches_at_once_are_limited_for_each_person(pool: PgPool) {
     assert_eq!(search(&t.viewer).await, 200, "others are not held up");
     drop(running);
     assert_eq!(search(&t.member).await, 200);
+}
+
+/// Many changes of many issues wait for each other, but not with a connection
+/// each: everyone else finds one. Who sends too many is told so.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn many_bulk_updates_leave_connections_to_others(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "BLK").await;
+    issue(&app, &t.member, "BLK", "One").await;
+    // Something else holds the project for a while.
+    let mut other = app.db().begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM projects WHERE key = 'BLK' FOR UPDATE")
+        .execute(&mut *other)
+        .await
+        .unwrap();
+    let bulk = || {
+        let body = json!({ "issues": ["BLK-1"], "changes": { "priority": "high" } });
+        let path = "/api/v1/projects/BLK/issues/bulk-update";
+        app.post(path).token(&t.member).json(body).send()
+    };
+    let others = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        for _ in 0..5 {
+            let asked = app.get("/api/v1/me").token(&t.viewer).send();
+            let res = tokio::time::timeout(Duration::from_secs(2), asked).await;
+            res.expect("a connection").assert_status(200);
+        }
+        // Longer than a bulk update waits for its turn.
+        tokio::time::sleep(Duration::from_millis(5500)).await;
+        other.rollback().await.unwrap();
+    };
+    let (done, ()) = tokio::join!(join_all((0..12).map(|_| bulk())), others);
+    let count = |status: u16| done.iter().filter(|r| r.status.as_u16() == status).count();
+    assert!(count(200) >= 1, "{}", count(200));
+    assert_eq!(count(200) + count(429), 12);
+    assert!(count(429) >= 10);
+    // And then there is room again.
+    bulk().await.assert_status(200);
 }

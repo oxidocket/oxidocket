@@ -12,7 +12,8 @@
 //!   (default half the connection pool, at least 2) run at once on the
 //!   pod, so logins and every other endpoint always find a connection.
 //!   Board scopes have a separate share of half that, so busy boards never
-//!   make searches queue (together: three quarters of the pool).
+//!   make searches queue (together: three quarters of the pool). Bulk updates
+//!   have as much, and wait up to 5 seconds.
 //! * **Slots last as long as the query**: the work runs in its own task that
 //!   holds the slots, so a client that disconnects early does not free its
 //!   slot while its statement is still running.
@@ -93,6 +94,9 @@ pub fn settings() -> Settings {
 /// How long a request waits for a per-user or global slot before 429.
 const USER_WAIT: Duration = Duration::from_millis(250);
 const GLOBAL_WAIT: Duration = Duration::from_millis(1_500);
+/// The same for a change of many issues, which takes longer. Waiting holds no
+/// connection.
+const BULK_WAIT: Duration = Duration::from_secs(5);
 
 /// Which allowance a request uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -103,6 +107,9 @@ pub enum Class {
     Interactive,
     /// Evaluating a board's OQL scope (agile boards).
     Board,
+    /// Changing many issues at once. Such changes of one project wait for each
+    /// other in the database, each with a connection.
+    Bulk,
 }
 
 /// The global cap for a pool of `pool` connections: half of it by default.
@@ -117,6 +124,8 @@ static GLOBAL: OnceLock<Arc<Semaphore>> = OnceLock::new();
 /// Board scopes have their own share (half the global cap, on top of it),
 /// so busy boards never make other people's searches queue.
 static BOARDS: OnceLock<Arc<Semaphore>> = OnceLock::new();
+/// As have changes of many issues.
+static BULK: OnceLock<Arc<Semaphore>> = OnceLock::new();
 type Slots = HashMap<(Uuid, Class), Arc<Semaphore>>;
 static USERS: LazyLock<Mutex<Slots>> = LazyLock::new(Mutex::default);
 
@@ -153,11 +162,16 @@ pub async fn acquire(db: &PgPool, user: Uuid, class: Class) -> ApiResult<Permit>
     let cap = global_cap(db.options().get_max_connections(), s.global);
     let global = match class {
         Class::Board => BOARDS.get_or_init(|| Arc::new(Semaphore::new((cap / 2).max(1)))),
+        Class::Bulk => BULK.get_or_init(|| Arc::new(Semaphore::new((cap / 2).max(1)))),
         Class::Search | Class::Interactive => GLOBAL.get_or_init(|| Arc::new(Semaphore::new(cap))),
     }
     .clone();
-    let user = wait(user_semaphore(user, class, s.per_user), USER_WAIT).await?;
-    let global = wait(global, GLOBAL_WAIT).await?;
+    let (user_wait, global_wait) = match class {
+        Class::Bulk => (BULK_WAIT, BULK_WAIT),
+        _ => (USER_WAIT, GLOBAL_WAIT),
+    };
+    let user = wait(user_semaphore(user, class, s.per_user), user_wait).await?;
+    let global = wait(global, global_wait).await?;
     Ok(Permit {
         _user: user,
         _global: global,
