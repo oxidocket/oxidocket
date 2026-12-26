@@ -127,6 +127,8 @@ pub const COLUMNS: &[(&str, &str, Class)] = &[
     ("portability_archives", "analysis", Class::Mixed),
     ("portability_archives", "failure", Class::Redacted),
     ("portability_archives", "result", Class::Mixed),
+    // Keyed: the warnings can name people.
+    ("portability_archives", "seen_risks", Class::Hashed),
     ("pi_values", "kind", Class::NotPii),
     ("pi_values", "owner_table", Class::NotPii),
     ("pi_values", "owner_id", Class::NotPii),

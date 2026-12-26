@@ -17,7 +17,6 @@ use uuid::Uuid;
 pub use super::plan_spaces::SpacePlan;
 use super::{
     analysis::{Analysis, Finding, UserSummary},
-    codec::sha256_hex,
     format::{ScopeKind, UserRecord},
     plan_spaces::plan_spaces,
 };
@@ -265,11 +264,22 @@ const HIGH_RISKS: [&str; 6] = [
     "unsafe_previews_on",
 ];
 
+/// A hash of `text` to keep with the upload `id`. It can name people, so it is
+/// keyed, for one purpose and one upload: nobody can find out what it was by
+/// trying names, or see that two uploads are alike.
+fn kept_hash(key: &SecretKey, id: Uuid, purpose: &str, text: &str) -> String {
+    hex::encode(key.mac(purpose, &[id.as_bytes(), text.as_bytes()].concat()))
+}
+
 impl Plan {
-    /// The high risks that it warns of, each as a hash (they can name people).
-    pub fn risks(&self) -> Vec<String> {
+    /// The high risks that it warns of, each as a hash ([`kept_hash`]). With
+    /// another key they are all new: then somebody has to look again.
+    pub fn risks(&self, key: &SecretKey) -> Vec<String> {
         let high = |w: &&Finding| HIGH_RISKS.contains(&w.code.as_str());
-        let hash = |w: &Finding| sha256_hex(format!("{} {}", w.code, w.message).as_bytes());
+        let hash = |w: &Finding| {
+            let text = format!("{} {}", w.code, w.message);
+            kept_hash(key, self.id, "portability.risk.v1", &text)
+        };
         self.warnings.iter().filter(high).map(hash).collect()
     }
 
@@ -426,7 +436,9 @@ pub async fn build(
     warnings.splice(0..0, privilege_notices(&privileges));
 
     let failure = upload.failure;
+    let hash = |purpose: &str, text: &str| kept_hash(key, upload.id, purpose, text);
     let fingerprint = fingerprint(
+        hash,
         options,
         &projects,
         &spaces,
@@ -1083,8 +1095,10 @@ fn plan_details(
 }
 
 /// The plan's fingerprint: a hash of the settings it would change, and one of
-/// its other decisions.
+/// its other decisions, which name the owners of spaces. A failure and the job
+/// keep it.
 fn fingerprint(
+    hash: impl Fn(&str, &str) -> String,
     options: &ImportOptions,
     projects: &[ProjectPlan],
     spaces: &[SpacePlan],
@@ -1107,9 +1121,14 @@ fn fingerprint(
         "users": users.iter().map(|u| (u.archive_id, u.action, known(u))).collect::<Vec<_>>(),
         "providers": providers.iter().collect::<BTreeSet<_>>(),
     });
-    let hash = |value: String| sha256_hex(value.as_bytes());
-    let settings = serde_json::json!(settings).to_string();
-    format!("{}-{}", hash(settings), hash(decisions.to_string()))
+    format!(
+        "{}-{}",
+        hash(
+            "portability.plan.settings.v1",
+            &serde_json::json!(settings).to_string()
+        ),
+        hash("portability.plan.decisions.v1", &decisions.to_string())
+    )
 }
 
 /// The space for attachments. A restored instance gets back what it had, also

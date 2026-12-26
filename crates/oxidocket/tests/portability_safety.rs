@@ -14,6 +14,7 @@ mod portability_support;
 mod work_support;
 
 use common::{TestApp, TestUser};
+use oxidocket::portability::codec::sha256_hex;
 use portability_support::{
     apply_import, drop_instance, export, fresh_instance, rehash, repack, run_jobs, seed_project,
     unpack, upload,
@@ -774,4 +775,43 @@ async fn the_same_plan_has_the_same_fingerprint(pool: PgPool) {
     }
     assert!(found[0].is_string());
     assert_eq!(found[0], found[1]);
+}
+
+/// Both can cover names, and are stored: a plain hash of a known sentence with
+/// a name in it could be guessed by whoever reads the database.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn what_was_reviewed_is_kept_under_the_key_of_the_instance(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    set_settings(&app, json!({ "signup": { "mode": "open" } })).await;
+    let bytes = export(&app, &root, "/api/v1/admin/export").await;
+    let mut kept = Vec::new();
+    for _ in 0..2 {
+        let plan = upload(&app, &root, "/api/v1/admin/import", bytes.clone()).await;
+        plan.assert_status(201);
+        let warnings = plan.json["warnings"].as_array().unwrap();
+        let open = warnings.iter().find(|w| w["code"] == "signup_open");
+        let sentence = format!("signup_open {}", open.unwrap()["message"].as_str().unwrap());
+        let id = Uuid::parse_str(plan.json["id"].as_str().unwrap()).unwrap();
+        let risks: Vec<String> =
+            sqlx::query_scalar("SELECT seen_risks FROM portability_archives WHERE id = $1")
+                .bind(id)
+                .fetch_one(app.db())
+                .await
+                .unwrap();
+        let hash = |context: &str, text: &str| {
+            let message = [id.as_bytes(), text.as_bytes()].concat();
+            hex::encode(app.state.config.secret_key.mac(context, &message))
+        };
+        assert_eq!(risks, [hash("portability.risk.v1", &sentence)]);
+        assert_ne!(risks, [sha256_hex(sentence.as_bytes())]);
+        // Nothing changes in the settings.
+        let fingerprint = plan.json["fingerprint"].as_str().unwrap().to_owned();
+        let (settings, decisions) = fingerprint.split_once('-').unwrap();
+        assert_eq!(settings, hash("portability.plan.settings.v1", "{}"));
+        kept.push((risks, decisions.to_owned()));
+    }
+    // Nor does it tell that two uploads are alike.
+    assert_ne!(kept[0].0, kept[1].0);
+    assert_ne!(kept[0].1, kept[1].1);
 }

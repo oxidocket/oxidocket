@@ -592,7 +592,7 @@ async fn plan_for(
         options,
     )
     .await?;
-    store::saw_risks(&mut *conn, stored.id, &plan.risks()).await?;
+    store::saw_risks(&mut *conn, stored.id, &plan.risks(&state.config.secret_key)).await?;
     Ok(plan)
 }
 
@@ -834,7 +834,9 @@ async fn apply_import(
     }
     if let Some(reviewed) = &options.fingerprint {
         plan.check_reviewed(reviewed)?;
-    } else if (plan.risks().iter()).any(|risk| !stored.seen_risks.contains(risk)) {
+    } else if (plan.risks(&state.config.secret_key).iter())
+        .any(|risk| !stored.seen_risks.contains(risk))
+    {
         return Err(ApiError::conflict(
             "There are new warnings since you looked. Review the import again.",
         ));
