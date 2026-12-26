@@ -32,7 +32,7 @@ const PRICE = {
   edge: 0.0425,
   round: 0.7,
   /** An edge along a side of the page crosses only the slanted ones. When it is filled, it costs so much by itself. */
-  level: 20,
+  level: 30,
   /** Any clip, and a pixel of the page for one that has more corners than a box: the browser makes a mask of it. */
   clip: 50,
   mask: 0.0008,

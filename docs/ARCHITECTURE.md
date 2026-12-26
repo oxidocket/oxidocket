@@ -971,7 +971,7 @@ place. On read, each reference is replaced by its address.
       | corners of an area | 0.08 µs each | 100,000 boxes | 101 ms | 42 ms |
       | edges of an area or a clip | 0.0425 µs times their number squared | 1,240 | 65 ms | 66 ms |
       | the same, curved | 1.7 times as many | 650 curves | 52 ms | 55 ms |
-      | the same of an area, along a side of the page | 20 µs each, but as much as any other where slanted ones cross it | 3,956 | 79 ms | 63 ms |
+      | the same of an area, along a side of the page | 30 µs each, but as much as any other where slanted ones cross it | 7,911 | 237 ms | 132 ms |
       | a clip with more corners than a box | 0.0008 µs per pixel of the page | 20 curves | 1.4 ms | 1.1 ms |
       | dashes on lines | 0.75 µs each, once more per 100 pixels of width | 280,000 | 212 ms | 205 ms |
       | dashes on curves | 8 times | 27,000 | 161 ms | 166 ms |
