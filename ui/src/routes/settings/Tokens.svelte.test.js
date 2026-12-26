@@ -124,6 +124,18 @@ describe('access for agents', () => {
     toggle('read');
     expect(summary()[0]).toBe('Nothing over the REST API.');
   });
+  it('is said in the list only of tokens that agents have a use for', () => {
+    const token = tokens.items.find((t) => t.name === 'Nightly backup');
+    const badges = (scopes, mcp_grants) => {
+      Object.assign(token, { scopes, mcp_grants, expires_at: null });
+      flushSync();
+      const row = [...document.querySelectorAll('li.row')].find((li) => li.querySelector('strong').textContent === token.name);
+      return [...row.querySelector('.what').children].slice(2).map((e) => e.textContent.trim());
+    };
+    expect(badges(['read'], ['spaces.include'])).toEqual(['read', 'spaces.include']);
+    expect(badges(['read'], ['pages.read', 'spaces.include'])).toEqual(['read', 'MCP', 'pages.read', 'spaces.include']);
+    expect(badges(['mcp'], ['pages.read'])).toEqual(['MCP only', 'pages.read']);
+  });
   it('is named by what it is for', () => {
     click('Create token');
     const names = [...dialog().querySelectorAll('[role="group"]')].map((g) => document.getElementById(g.getAttribute('aria-labelledby')).textContent);

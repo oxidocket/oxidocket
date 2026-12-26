@@ -17,7 +17,7 @@
   import { focusFirstInvalid, keepFocus, submitOnModEnter } from '../../lib/forms.js';
   import { copyText } from '../../lib/clipboard.js';
   import { formatDate, formatDateTime, relativeTime } from '../../lib/format.js';
-  import { GRANT_GROUPS, SPACES_GRANT, accessSummary, allowsSpaces, createPayload, mcpSnippets, missingAccess, needsReading, restScopes, settle } from '../../lib/mcpGrants.js';
+  import { GRANT_GROUPS, SPACES_GRANT, accessSummary, allowsSpaces, createPayload, mcpSnippets, missingAccess, needsReading, restScopes, toolGrants, settle } from '../../lib/mcpGrants.js';
   import { canRestore, choiceChanged, createChoices, createExpiry, customDates, defaultChoice, editExpiry, editNote, editState, expiryRefused, expiresIn, isExpired, isExpiringSoon, lifetimeText } from '../../lib/tokenExpiry.js';
   import { errorText } from '../../state/issues.svelte.js';
   import { navigate } from '../../state/nav.svelte.js';
@@ -111,7 +111,7 @@
     try {
       const created = await createToken(createPayload({ name, scopes, grants, expires_at: createExpiry(chosen, serverNow()) }));
       const { info } = created;
-      createdAccess = { scopes: restScopes(info.scopes), grants: (info.mcp_grants ?? []).filter((g) => g !== SPACES_GRANT.id) };
+      createdAccess = { scopes: restScopes(info.scopes), grants: toolGrants(info.mcp_grants) };
       secret = created.secret;
       // The form (and the focused submit button) just disappeared: put focus
       // on the one thing to do next.
@@ -258,10 +258,8 @@
               <strong>{t.name}</strong>
               {#if t.token_prefix}<span class="mono muted prefix">{t.token_prefix}…</span>{/if}
               {#each restScopes(t.scopes) as s}<Badge mono>{s}</Badge>{/each}
-              {#if t.mcp_grants?.length}
-                <Badge tone="accent" mono>{restScopes(t.scopes).length ? 'MCP' : 'MCP only'}</Badge>
-                {#each t.mcp_grants as g}<Badge mono>{g}</Badge>{/each}
-              {/if}
+              {#if toolGrants(t.mcp_grants).length}<Badge tone="accent" mono>{restScopes(t.scopes).length ? 'MCP' : 'MCP only'}</Badge>{/if}
+              {#each t.mcp_grants ?? [] as g}<Badge mono>{g}</Badge>{/each}
               {#if expired(t)}<Lozenge tone="danger">Expired</Lozenge>{:else if isExpiringSoon(t, tokens.now)}<Lozenge tone="warn">Expires {expiresIn(t, tokens.now)}</Lozenge>{/if}
             </div>
             <div class="when muted">

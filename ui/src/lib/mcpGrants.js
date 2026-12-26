@@ -67,17 +67,28 @@ const REST = {
   admin: 'Read and change everything that you can, and manage this instance, over the REST API',
 };
 
+// True with and without personal spaces: signed on as someone, all of theirs is open.
+const RESETS =
+  'It can reset the passwords of others. Whoever has the token can so sign on as them, and see all that is theirs, personal spaces included.';
+
+/** The grants of a listed key that open tools to agents. */
+export function toolGrants(grants) {
+  return (grants ?? []).filter((g) => g !== SPACES);
+}
+
 /** All that a token with this access can do, in one short list. */
 export function accessSummary(scopes, grants) {
   if (missingAccess(scopes, grants)) return [];
   const strongest = ['admin', 'write', 'read'].find((s) => scopes.includes(s));
-  const tools = MCP_GRANTS.filter((g) => g.id !== SPACES && grants.includes(g.id)).map((g) => g.label.toLowerCase());
+  const open = toolGrants(grants);
+  const tools = MCP_GRANTS.filter((g) => open.includes(g.id)).map((g) => g.label.toLowerCase());
   return [
     strongest ? `${REST[strongest]}. An agent that has the token can do this too.` : 'Nothing over the REST API.',
     tools.length ? `As an agent (MCP): ${tools.join(', ')}.` : 'No tools for agents (MCP).',
     grants.includes(SPACES)
       ? 'All of this also in your personal space, and in those of others that you can open.'
       : 'Nothing in personal spaces, not even in yours.',
+    ...(strongest === 'admin' ? [RESETS] : []),
   ];
 }
 
