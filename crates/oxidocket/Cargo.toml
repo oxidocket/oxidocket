@@ -71,4 +71,5 @@ zstd = { version = "0.14", default-features = false }
 flate2 = "1"
 oxidocket = { path = ".", features = ["testing"] }
 http-body-util = "0.1"
+tokio = { version = "1.54", features = ["test-util"] }
 tower = { version = "0.5", features = ["util"] }

@@ -35,6 +35,7 @@ use super::{
 use crate::{
     admin::settings::{self, Lock, Settings},
     agile::import::{self as agile_import, AgileData},
+    attachments::{By, Owner, sync_refs},
     auth::authz::ProjectRole,
     coord::events::Events,
     crypto::SecretKey,
@@ -619,7 +620,17 @@ impl<'a> Writer<'a> {
         }
         let first = checked.first().map(|r| (r.0, r.1.clone()));
         self.savepoint().await?;
-        let inserted = IssueColumns::of(&checked).insert(self.conn, self.key).await;
+        let inserted = async {
+            IssueColumns::of(&checked)
+                .insert(self.conn, self.key)
+                .await?;
+            for (_, _, project, issue, _, _) in &checked {
+                let (owner, by) = (Owner::Issue(issue.id), By::Import);
+                sync_refs(self.conn, *project, owner, by, &[], &issue.description).await?;
+            }
+            Ok(())
+        }
+        .await;
         let result = self.settle(inserted, first).await;
         if result.is_err() {
             // Name the row: retry one by one through the work team's insert.
@@ -673,6 +684,14 @@ impl<'a> Writer<'a> {
             Err(e) => Err(e),
             Ok(()) => insert_comments(self.conn, id, issue, author, body, created, updated).await,
         };
+        let inserted = async {
+            inserted?;
+            for (_, _, c) in &rows {
+                import::comment_refs(self.conn, c.id, c.issue_id, &c.body).await?;
+            }
+            Ok(())
+        }
+        .await;
         let result = self.settle(inserted, first).await;
         if result.is_err() {
             for (at, what, c) in rows {

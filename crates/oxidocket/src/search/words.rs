@@ -21,12 +21,17 @@
 //! **What is kept** is made from the text as stored, where an email address is
 //! a reference (`crate::pi`): it separates words, and nothing of it is kept.
 //!
+//! The addresses of files are left out as well: they are the same for every
+//! picture, and change when a page moves to another project.
+//!
 //! The words are made here rather than by `to_tsvector`, whose parser keeps
 //! `src/search` whole, drops words over 2 KB, does not split Chinese, and
 //! fails a save when a text has more than 1 MB of words. Ours go into as many
 //! vectors as they need.
 
 use std::collections::HashSet;
+
+use crate::attachments;
 
 /// Characters of a word that count.
 const MAX_WORD: usize = 64;
@@ -110,7 +115,13 @@ fn runs(text: &str) -> Vec<Run> {
     let mut gap = None;
     // Characters in the current word, and the last of them.
     let (mut length, mut last) = (0, None::<char>);
+    let mut files = attachments::addresses(text).into_iter().peekable();
     for (at, c) in text.char_indices() {
+        while files.next_if(|f| f.end <= at).is_some() {}
+        if files.peek().is_some_and(|f| f.start <= at) {
+            (gap, last) = (None, None);
+            continue;
+        }
         let dense = is_dense(c);
         let letter = c.is_alphanumeric() || (is_accent(c) && last.is_some());
         if !dense && !letter {
@@ -331,6 +342,20 @@ mod tests {
         let query = Query::new(q);
         assert!(query.find(text).is_some() || !query.matches(text));
         query.matches(text)
+    }
+
+    #[test]
+    fn the_address_of_a_file_is_not_words() {
+        let id = Uuid::from_u128(0xabcd_ef01 << 96);
+        let text = format!(
+            "before{}after trace {}",
+            attachments::content_url(id),
+            Uuid::from_u128(0x1234_5678 << 96)
+        );
+        assert!(found("before after trace 12345678-0000", &text));
+        for no in ["api", "attachments", "abcdef01", "content", "before-after"] {
+            assert!(!found(no, &text), "{no}");
+        }
     }
 
     #[test]

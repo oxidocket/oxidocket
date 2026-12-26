@@ -1486,7 +1486,7 @@ async fn hidden_and_missing_spaces_look_the_same(pool: PgPool) {
     let p = page(&app, &w.ada, id(&w.space), SENTINEL).await;
     let missing = Uuid::now_v7().to_string();
     let logs = Logs::default();
-    let _guard = logs.capture();
+    let _guard = logs.capture_statements(app.db()).await;
     let counted = async |by: &TestUser, path: &str| {
         let before = logs.statements();
         let res = get(&app, by, &path.replace(' ', "%20")).await;

@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use super::{FieldErrors, publish_issue, watchers};
 use crate::{
-    audit,
+    attachments, audit,
     coord::events::Events,
     crypto::SecretKey,
     error::{ApiError, ApiResult},
@@ -145,6 +145,22 @@ pub struct CommentBody {
     pub body: String,
 }
 
+/// Record the attachments a comment refers to.
+async fn sync_refs(
+    conn: &mut PgConnection,
+    project_id: Uuid,
+    id: Uuid,
+    author: Uuid,
+    before: Option<&str>,
+    body: &str,
+) -> sqlx::Result<()> {
+    let (owner, by) = (
+        attachments::Owner::Comment(id),
+        attachments::By::User(author),
+    );
+    attachments::sync_refs(conn, project_id, owner, by, before.as_slice(), body).await
+}
+
 fn validate(body: &str) -> ApiResult<String> {
     let mut errors = FieldErrors::default();
     let body = errors.text("body", body, 1, 50_000);
@@ -180,6 +196,7 @@ pub async fn create(
         .execute(&mut *conn)
         .await?;
     text_links::add(conn, [(Source::Comment(id), stored.as_str())]).await?;
+    sync_refs(conn, project_id, id, actor, None, &body).await?;
     sqlx::query("UPDATE issues SET updated_at = now() WHERE id = $1")
         .bind(issue_id)
         .execute(&mut *conn)
@@ -291,6 +308,7 @@ pub async fn update(
     .execute(&mut *conn)
     .await?;
     text_links::sync(conn, Source::Comment(id), &stored).await?;
+    sync_refs(conn, project_id, id, actor, Some(&before), &body).await?;
     crate::notifications::comment_written(
         conn,
         key,

@@ -13,7 +13,7 @@ use std::collections::HashSet;
 
 use axum::http::Method;
 use common::{TestApp, TestResponse, TestUser, own_pool};
-use log_support::Logs;
+use log_support::{Logs, statements};
 use oxidocket::pages::{MAX_DEPTH, MAX_PAGES, MAX_TEXT, MAX_VERSIONS, trash};
 use portability_support::run_jobs;
 use serde_json::{Value, json};
@@ -333,7 +333,7 @@ async fn every_operation_checks_the_role_in_a_space(pool: PgPool) {
         "project": { "key": null, "id": uuid::Uuid::now_v7() }
     });
     let logs = Logs::default();
-    let _guard = logs.capture();
+    let _guard = logs.capture_statements(app.db()).await;
     let counted = async |by: &TestUser, method: &Method, path: &str, body: &Value| {
         let before = logs.statements();
         let res = send(&app, by, method.clone(), path, body.clone()).await;
@@ -1190,7 +1190,7 @@ async fn a_page_moves_to_another_project_with_everything(pool: PgPool) {
         "SELECT action, project_id = $1::uuid, data FROM audit_log WHERE action LIKE 'page.move%' ORDER BY id",
     )
     .bind(t.id()).fetch_all(&pool).await.unwrap();
-    let pages = json!({ "pages": 2 });
+    let pages = json!({ "pages": 2, "files": 0, "files_copied": 0 });
     assert_eq!(
         logged,
         [
@@ -1753,30 +1753,6 @@ async fn fill(pool: &PgPool, project: &str, n: i32) {
     .execute(pool)
     .await
     .unwrap();
-}
-
-/// How many statements `work` sends to the database.
-async fn statements<T>(pool: &PgPool, work: impl Future<Output = T>) -> (usize, T) {
-    // What is logged at all is decided for the process: one at a time, and
-    // other tests may just have switched it off.
-    static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _one = ONE.lock().await;
-    for _ in 0..100 {
-        let logs = Logs::default();
-        let guard = logs.capture();
-        let count = || logs.text().matches("sqlx::query: ").count();
-        sqlx::query("SELECT 1").execute(pool).await.unwrap();
-        if count() == 0 {
-            continue;
-        }
-        let before = count();
-        let out = work.await;
-        let n = count() - before;
-        drop(guard);
-        assert!(n > 3, "statements are logged");
-        return (n, out);
-    }
-    panic!("statements are not logged");
 }
 
 /// Everyone who writes in the project waits for these: they may not take one
