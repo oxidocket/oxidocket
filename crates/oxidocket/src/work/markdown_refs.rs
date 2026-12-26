@@ -11,8 +11,9 @@ use std::collections::BTreeSet;
 use uuid::Uuid;
 
 use super::access::parse_issue_key;
-use crate::portability::text::{
-    Block, PAGE_PATH, Piece, Prose, blocks, inline, issue_key_words, target_path,
+use crate::portability::{
+    look::Look,
+    text::{Block, PAGE_PATH, Piece, Prose, blocks, inline, issue_key_words, target_path},
 };
 
 /// The references in one text (or several, see [`Refs::add`]).
@@ -47,10 +48,10 @@ impl Refs {
     /// Add the references in another text.
     pub fn add(&mut self, markdown: &str) {
         blocks(markdown, |block| match block {
-            Block::Code(_) => {}
+            Block::Code(_) | Block::Marks(_) => {}
             Block::Prose(prose) => self.add_prose(prose),
             Block::Fence(line) => match file_block(line.text) {
-                Some(id) => drop(self.attachments.insert(id)),
+                Some((id, _)) => drop(self.attachments.insert(id)),
                 None => self.add_prose(line),
             },
         });
@@ -58,9 +59,9 @@ impl Refs {
 
     fn add_prose(&mut self, prose: Prose<'_>) {
         inline(prose, |piece| match piece {
-            Piece::Prose(text) | Piece::Label(text) => self.issues.extend(
+            Piece::Prose(text) | Piece::Label(text) | Piece::Name(text) => self.issues.extend(
                 issue_key_words(text)
-                    .filter(|(_, key)| !key.contains(|c: char| c.is_ascii_lowercase()))
+                    .filter(|(_, key)| !key.has(|c: char| c.is_ascii_lowercase()))
                     .filter_map(|(_, key)| parse_issue_key(key))
                     .map(|(project, number)| format!("{project}-{number}")),
             ),
@@ -71,10 +72,7 @@ impl Refs {
 
     /// `target` is `(/path "title")` or what follows `[label]:`.
     fn add_target(&mut self, target: &str) {
-        let path = target_path(target)
-            .split(['?', '#'])
-            .next()
-            .unwrap_or_default();
+        let path = target_path(target).until(['?', '#']);
         if let Some(id) = path.strip_prefix(PAGE_PATH).filter(|id| is_short_id(id)) {
             self.pages.insert(id.to_owned());
         } else if let Some(id) = path
@@ -90,10 +88,8 @@ impl Refs {
 /// A page's short id: 8 characters without look-alikes, at least one digit.
 pub fn is_short_id(id: &str) -> bool {
     id.len() == 8
-        && id
-            .bytes()
-            .all(|b| matches!(b, b'2'..=b'9' | b'a'..=b'z') && !matches!(b, b'i' | b'l' | b'o'))
-        && id.bytes().any(|b| b.is_ascii_digit())
+        && id.run(|c| matches!(c, '2'..='9' | 'a'..='z') && !matches!(c, 'i' | 'l' | 'o')) == 8
+        && id.has(|c: char| c.is_ascii_digit())
 }
 
 /// A UUID in its hyphenated form only.
@@ -103,11 +99,12 @@ fn uuid(text: &str) -> Option<Uuid> {
         .flatten()
 }
 
-/// The attachment of a valid `::file[label]{ref=<uuid> …}` line. Any mistake
-/// in it makes the line ordinary text.
-fn file_block(line: &str) -> Option<Uuid> {
-    let line = line.trim_end_matches(['\n', '\r', ' ', '\t']);
-    let body = line.trim_start_matches(' ');
+/// The attachment and the label (as written) of a valid
+/// `::file[label]{ref=<uuid> …}` line. Any mistake in it makes the line
+/// ordinary text.
+pub(crate) fn file_block(line: &str) -> Option<(Uuid, &str)> {
+    let line = line.drop_end(['\n', '\r', ' ', '\t']);
+    let body = line.skip(' ');
     if line.len() - body.len() > 3 {
         return None;
     }
@@ -124,13 +121,14 @@ fn file_block(line: &str) -> Option<Uuid> {
         }
     };
     let attrs = rest[label + 1..].strip_prefix('{')?.strip_suffix('}')?;
-    if label == 0 || attrs.contains(['{', '}']) {
+    if label == 0 || attrs.has(['{', '}']) {
         return None;
     }
     let mut seen = BTreeSet::new();
     let mut id = None;
     for pair in attrs.split([' ', '\t']).filter(|p| !p.is_empty()) {
-        let (name, value) = pair.split_once('=')?;
+        let end = pair.to('=')?;
+        let (name, value) = (&pair[..end], &pair[end + 1..]);
         let valid = match name {
             "ref" => {
                 id = uuid(value);
@@ -145,7 +143,7 @@ fn file_block(line: &str) -> Option<Uuid> {
             return None;
         }
     }
-    id
+    Some((id?, &rest[..label]))
 }
 
 #[cfg(test)]

@@ -88,22 +88,6 @@
   border-top: 1px solid var(--text);
 }
 
-.ProseMirror .image-chip {
-  display: inline-block;
-  max-width: 100%;
-  padding: 1px var(--space-2);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-xs);
-  background: var(--surface-2);
-  color: var(--text-muted);
-  font-size: var(--text-sm);
-}
-.ProseMirror .picture .image-chip {
-  display: grid;
-  place-items: center;
-  min-height: 96px;
-  text-align: center;
-}
 .ProseMirror .md-file-card {
   display: flex;
   align-items: center;

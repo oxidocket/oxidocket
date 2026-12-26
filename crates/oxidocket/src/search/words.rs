@@ -22,8 +22,10 @@
 //! **What is kept** is made from the text as stored, where an email address is
 //! a reference (`crate::pi`): it separates words, and nothing of it is kept.
 //!
-//! The addresses of files are left out as well: they are the same for every
-//! picture, and change when a page moves to another project.
+//! Of a Markdown text only what a reader sees is kept (`search::seen`): the name
+//! of a file or image and the words of a link, not where they lead. The address
+//! of a file is left out also where it stands in the text: a move to another
+//! project changes it.
 //!
 //! The words are made here rather than by `to_tsvector`, whose parser keeps
 //! `src/search` whole, drops words over 2 KB, does not split Chinese, and

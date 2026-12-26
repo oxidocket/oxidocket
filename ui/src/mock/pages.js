@@ -2,6 +2,7 @@
 
 // The pages of the mock API. Everybody has the caller's role in a project
 // (`my_role`), as in the rest of the mock.
+import { plainText } from '../lib/markdownText.js';
 import { baseOf, buildPath, freeSlug, MAX_DEPTH, shortIdIn, slugify } from '../lib/pages/paths.js';
 import { buildTree, lineOf, subtreeOf, tooDeep } from '../lib/pages/tree.js';
 import { id as newId, userRef } from './db.js';
@@ -140,8 +141,9 @@ export function pageRoutes({ Problem, invalid, notFound, findProject, publish })
       .filter(Boolean)
       .sort((a, b) => b.score - a.score);
   }
+  /** Plain text, as the server gives it (which reads the marks better). */
   function excerpt(body, word) {
-    const line = body.replace(/\s+/g, ' ');
+    const line = plainText(body.replace(/^[\t ]*(?:#{1,6}|[-*+]|\d{1,9}[.)]|>)[\t ]+/gm, ''));
     const at = Math.max(0, line.toLowerCase().indexOf(word) - 60);
     return `${at ? '…' : ''}${line.slice(at, at + 240)}${at + 240 < line.length ? '…' : ''}`;
   }

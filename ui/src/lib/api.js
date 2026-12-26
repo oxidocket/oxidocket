@@ -174,6 +174,12 @@ export function onReachability(handler) {
   reachability = handler;
 }
 
+let answered = null;
+/** Register a handler given each successful JSON answer (what it says of files, state/references.svelte.js). */
+export function onAnswer(handler) {
+  answered = handler;
+}
+
 async function doFetch(path, init) {
   const asked = Date.now();
   try {
@@ -230,6 +236,7 @@ async function request(method, path, body, opts = {}) {
   if (res.status === 304 && opts.full) return { data: null, notModified: true, etag: res.headers.get('etag'), headers: res.headers };
   const data = await from.keep(opts.blob && res.ok ? res.blob() : readBody(res));
   if (!res.ok) throw failure(res.status, data, res.headers, opts);
+  if (!opts.blob) answered?.(data);
   return opts.full ? { data, etag: res.headers.get('etag'), headers: res.headers } : data;
 }
 

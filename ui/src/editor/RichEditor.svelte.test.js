@@ -248,6 +248,22 @@ describe('RichEditor', () => {
     expect(document.activeElement).toBe(text);
     expect(at.value).toBe('');
   });
+  it('waits with a text from outside for the end of a word that is composed', async () => {
+    const at = show('sent');
+    const text = await ready();
+    mounted.app.focus();
+    text.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+    mounted.app.insertText('に');
+    mounted.app.flush();
+    at.set('に');
+    expect(text.textContent).toBe('sentに');
+    mounted.app.insertText('ほん');
+    mounted.app.flush();
+    expect(at.value).toBe('に');
+    text.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
+    mounted.app.flush();
+    expect([surface().textContent, at.value]).toEqual(['にほん', 'にほん']);
+  });
   describe('the Markdown field', () => {
     /** As a browser: what `insertText` does can be undone, and a value from outside forgets that. */
     let undoable;
@@ -357,14 +373,100 @@ describe('RichEditor', () => {
       await vi.waitFor(() => (flushSync(), expect(parseFloat(/max-height: ([\d.]+)px/.exec(list.getAttribute('style'))[1])).toBeLessThan(200)));
       vi.unstubAllGlobals();
     });
-    it('waits for no word that was being composed in the old field', async () => {
+    it('waits with a text from outside for the end of a word that is composed, and keeps that word', async () => {
+      const ondraft = vi.fn();
+      const { at } = open('sent ', { ondraft });
+      area.focus();
+      area.setSelectionRange(5, 5);
+      area.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+      typed('に');
+      expect(at.value).toBe('sent に');
+      at.set('に');
+      await tick();
+      expect(document.querySelector('textarea')).toBe(area);
+      area.setSelectionRange(5, 6);
+      typed('にほん');
+      expect(at.value).toBe('に');
+      area.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
+      await pause(80);
+      flushSync();
+      isNew('にほん', 3);
+      expect(at.value).toBe('にほん');
+      expect(ondraft).toHaveBeenLastCalledWith('にほん');
+    });
+    it('stays at its height on the screen when another text comes', async () => {
+      const { at } = open('sent more');
+      const scrollBy = vi.fn();
+      document.documentElement.scrollBy = scrollBy;
+      vi.spyOn(HTMLTextAreaElement.prototype, 'getBoundingClientRect').mockImplementation(function () {
+        return new DOMRect(0, this === area ? 300 : 850, 500, 100);
+      });
+      area.focus();
+      at.set('more');
+      await pause(5);
+      expect(scrollBy.mock.calls).toEqual([[{ top: 550, behavior: 'instant' }]]);
+      vi.restoreAllMocks();
+      delete document.documentElement.scrollBy;
+    });
+    it('waits no longer than the focus is there', async () => {
       const { at } = open('One');
       area.focus();
       area.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
       at.set('Two');
-      await tick();
+      area.blur();
+      await pause(80);
+      flushSync();
+      expect(document.querySelector('textarea').value).toBe('Two');
       document.querySelector('button[aria-label="Edit as Markdown"]').click();
       expect((await ready()).textContent).toBe('Two');
+    });
+    it('takes back a paste that is too long to be typed, once, and never what was sent', async () => {
+      const { at } = open('ab');
+      area.focus();
+      area.setSelectionRange(1, 2);
+      const long = 'x\n'.repeat(600);
+      at.app.insertText(long);
+      await tick();
+      const undo = () => press(document.activeElement, 'z', { metaKey: true });
+      area = document.querySelector('textarea');
+      typed('!');
+      expect(undo()).toBe(true);
+      expect(at.value).toBe(`a${long}!`);
+      // The browser has taken back what was typed.
+      area.setSelectionRange(area.selectionStart - 1, area.selectionStart);
+      typed('');
+      expect(undo()).toBe(false);
+      await tick();
+      expect(at.value).toBe('ab');
+      const back = document.querySelector('textarea');
+      expect([back.value, back.selectionStart, back.selectionEnd]).toEqual(['ab', 1, 2]);
+      expect(undo()).toBe(true);
+      at.app.insertText(long);
+      await tick();
+      at.app.goOn('');
+      await tick();
+      document.activeElement.value = `a${long}`;
+      expect(undo()).toBe(true);
+    });
+    it('closes the suggestions of the text that goes, and keeps the line ends of the one that comes', async () => {
+      const { at } = open('', { project: 'OXI' });
+      area.focus();
+      typed('@gr');
+      await option();
+      at.set('one\r\ntwo');
+      await tick();
+      flushSync();
+      expect(document.querySelector('[role=option]')).toBeNull();
+      area = document.querySelector('textarea');
+      expect(area.value).toBe('one\ntwo');
+      area.setSelectionRange(7, 7);
+      typed('!');
+      expect(at.value).toBe('one\r\ntwo!');
+      at.set('');
+      await tick();
+      area = document.querySelector('textarea');
+      typed('one\ntwo');
+      expect(at.value).toBe('one\ntwo');
     });
     it('begins again when what was written is sent: undo does not bring that back', async () => {
       const { at } = open('A comment');

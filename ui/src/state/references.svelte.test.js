@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 // @vitest-environment jsdom
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 vi.mock('../lib/api.js', async (original) => ({ ...(await original()), api: { get: vi.fn(), patch: vi.fn() } }));
 
 const { api } = await import('../lib/api.js');
@@ -10,7 +10,7 @@ const { flushSync } = await import('svelte');
 const { projects } = await import('./projects.svelte.js');
 const { session } = await import('./session.svelte.js');
 const { issueStore } = await import('./issues.svelte.js');
-const { issueRef, pageRef, refsHeard, refsKnown, showRefs } = await import('./references.svelte.js');
+const { fileLost, isGone, issueRef, noteFiles, pageRef, refsHeard, refsKnown, showRefs } = await import('./references.svelte.js');
 
 const status = (name, category = 'todo') => ({ name, category });
 let issues;
@@ -179,4 +179,33 @@ it('keeps nothing for the next person, and asks for what the last one still wait
   show(refs(['A-9']));
   await pass();
   expect(asked()).toEqual(['/references?issues=A-1', '/references?issues=A-9', '/references?issues=A-9']);
+});
+
+const FILE = '0197f0a2-1111-4abc-8def-0123456789ab';
+const OTHER = '0197f0a2-2222-4abc-8def-0123456789ab';
+describe('files', () => {
+  const said = () => [isGone(FILE), isGone(OTHER)];
+  it.each([
+    ['a page, version or ticket', (attachments) => ({ id: 'p', attachments })],
+    ['a list of comments', (attachments) => ({ items: [{ id: 'c' }, { id: 'd', attachments }] })],
+  ])('are known from the answer that brought the text: %s', (_, answer) => {
+    noteFiles(answer([{ id: FILE, name: 'plan.pdf' }, { id: OTHER, available: false }]));
+    expect(said()).toEqual([false, true]);
+    noteFiles(answer([{ id: OTHER, available: true }]));
+    expect(said()).toEqual([false, false]);
+  });
+  it.each([true, false])('that are not listed are unknown, not gone (complete: %s)', (attachments_complete) => {
+    noteFiles({ items: [{ attachments: [{ id: OTHER, available: false }], attachments_complete }] });
+    expect(said()).toEqual([false, true]);
+  });
+  it('are left alone by answers that name none', () => {
+    fileLost(FILE);
+    for (const answer of [null, '', [], {}, { attachments: 3 }, { items: [null, { attachments: [null] }] }]) noteFiles(answer);
+    expect(said()).toEqual([true, false]);
+  });
+  it('are forgotten with the person', () => {
+    fileLost(FILE);
+    forgetPerson();
+    expect(said()).toEqual([false, false]);
+  });
 });

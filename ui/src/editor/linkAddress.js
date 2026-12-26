@@ -2,6 +2,8 @@
 
 import { isMacPlatform } from '../lib/keymap.js';
 import { isSafeHref, safeHref } from '../lib/markdown.js';
+import { fileInHref } from '../lib/references.js';
+import { openFile } from '../links/openFile.js';
 
 /** What a tooltip says about the way there: a click only places the caret. */
 export const howToOpen = () => `${isMacPlatform() ? '⌘' : 'Ctrl'}+click to open`;
@@ -9,6 +11,8 @@ export const howToOpen = () => `${isMacPlatform() ? '⌘' : 'Ctrl'}+click to ope
 /** Open a link of a text in another tab: the text stays. */
 export function openLink(href) {
   const to = safeHref(href);
+  const file = fileInHref(to);
+  if (file) return void openFile(file, '', { says: true });
   if (to !== null) window.open(new URL(to, location.href).href, '_blank', 'noopener,noreferrer');
 }
 

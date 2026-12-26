@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
 // Documents made of the pieces that are easy to read differently: the server
-// must find every reference that a reader can follow (generatedDocuments.test.js).
+// must find every reference that a reader can follow, and every word that a
+// reader sees (generatedDocuments.test.js).
 import { renderMarkdown } from './markdown.js';
 
 const PAGES = ['k7m2qx9a', 'p4x8w2nc', 'b3c4d5e6', 'q2w3r4t5'];
@@ -38,6 +39,23 @@ export function generate(seed) {
   }
   // So that a definition that is read as one is used.
   return `${lines.join('\n')}\n\n[r]`;
+}
+
+const WORDS = ['a', 'b', ' ', ' ', '\n', '\n\n', '*', '**', '_', '~~', '`', '``', '[', ']', '[w](/x)', '![i](/y)', '[k]', '[w][k]', '[k][]', '\n\n[k]: /z\n\n', '\\', '&amp;', '&#65;', '<b>', '<', '>', '\n> ', '\n- ', '\n1. ', '\n- [x] ', '\n  ', '\n    ', '\n# ', '\n---\n', '\n===\n', '|', '\n\n| a | b |\n|-|-|\n| c | d |\n', '!', '(', ')', ':', '.', 'https://x.io/p ', '<https://x.io>', '\n```\n', '\n\n::file[n.pdf]{ref=0197f0a2-1111-7abc-8def-0123456789ab}\n\n', '\n:::figure{align=left}\n![z](/q)\nc\n:::\n'];
+
+/** A short text of marks, for what a reader sees of them. */
+export function generateWords(seed) {
+  const pick = random(seed);
+  return Array.from({ length: 2 + pick(9) }, () => WORDS[pick(WORDS.length)]).join('');
+}
+
+/** What a reader of `markdown` sees, on one line; of an image, what it says in place of itself. */
+export function visibleText(markdown) {
+  const t = document.createElement('template');
+  t.innerHTML = renderMarkdown(markdown);
+  t.content.querySelectorAll('.md-file-type').forEach((type) => type.remove());
+  t.content.querySelectorAll('img').forEach((image) => image.replaceWith(image.alt));
+  return t.content.textContent.replace(/\s+/g, ' ').trim();
 }
 
 /** The pages a reader of `markdown` can go to, or see an image from. */

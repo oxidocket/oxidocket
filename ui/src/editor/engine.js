@@ -57,7 +57,7 @@ function samePlace({ doc: old, selection }, doc) {
   // What repeats can count for both ends.
   const over = Math.max(0, start - Math.min(a, b));
   const at = movedBy({ start, end: a + over, until: b + over }, selection.head);
-  return Selection.near(doc.resolve(Math.min(at, doc.content.size)));
+  return Selection.near(doc.resolve(at));
 }
 
 /**

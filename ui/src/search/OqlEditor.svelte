@@ -279,7 +279,7 @@
   {#snippet children(f)}
     <div class="oql" class:focused class:invalid={fieldErrors.length > 0 || (!!problem && !unfinished)} bind:this={box}>
       <div class="stack">
-        <div class="paint" class:unfinished aria-hidden="true">{#each segments as s, i (i)}<span class="t-{s.type} {s.marks.join(' ')}">{s.text}</span>{/each}{'\n'}</div>
+        <div class="paint" class:unfinished aria-hidden="true">{#if value}{#each segments as s, i (i)}<span class="t-{s.type} {s.marks.join(' ')}">{s.text}</span>{/each}{'\n'}{:else}<span class="example">{placeholder}</span>{/if}</div>
         <textarea
           bind:this={input}
           bind:value
@@ -386,6 +386,7 @@
     flex: 1;
     min-width: 0;
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
   }
   .paint,
   textarea {
@@ -414,8 +415,17 @@
     caret-color: var(--text);
     outline: none;
   }
-  textarea::placeholder {
+  /* One line, like the field. (Chromium cuts a placeholder without a sign while the field has the focus.) */
+  .example {
+    display: block;
+    overflow: hidden;
     color: var(--text-faint);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  textarea::placeholder {
+    color: transparent;
+    white-space: nowrap;
   }
   textarea::selection {
     background: var(--selection);
