@@ -61,14 +61,15 @@
   });
   /** Put the scroller where `view` says; also after it was moved in the page. */
   export function settle() {
-    if (!view.width) return;
+    if (!view.width || !scroller) return;
     scroller.scrollTop = untrack(() => view.top);
     scroller.scrollLeft = middle * spread - view.width / 2;
     expected = scroller.scrollTop;
   }
 
   function scrolled() {
-    if (!scroller.clientHeight) return;
+    // Closing a document scrolls it, and tells us when it is gone.
+    if (!scroller?.clientHeight) return;
     const top = scroller.scrollTop;
     middle = (scroller.scrollLeft + view.width / 2) / spread;
     if (Math.abs(top - expected) < 2) return;
@@ -216,6 +217,7 @@
   }
   /** Bring the words themselves into view; their page is. */
   function bring(place) {
+    if (!scroller) return;
     const box = scroller.getBoundingClientRect();
     if (place.top >= box.top + 8 && place.bottom <= box.bottom - 8 && place.left >= box.left && place.right <= box.right) return;
     scroller.scrollBy(place.left < box.left || place.right > box.right ? place.left - box.left - box.width / 3 : 0, place.top - box.top - box.height / 3);
@@ -326,7 +328,8 @@
       {/each}
     </div>
     {#if cut || count < doc.pageCount}
-      <p class="cut">The preview ends after {count} pages. <a {href} download target="_blank" rel="noopener">Download the file</a> to read the rest.</p>
+      <p class="cut">The preview ends after {count} pages. <!-- Not on the way through the page: the focus would jump to the end. The bar has the same link. -->
+        <a {href} download target="_blank" rel="noopener" tabindex={current === count - 1 ? 0 : -1}>Download the file</a> to read the rest.</p>
     {/if}
   </div>
   <p class="visually-hidden" role="status">{said}</p>
@@ -346,6 +349,9 @@
   .pages,
   .place {
     position: relative;
+    /* With reduced motion every element has a very short transition. A height
+       that is not there yet would cut off the place we scroll to. */
+    transition: none !important;
   }
   .place {
     position: absolute;
