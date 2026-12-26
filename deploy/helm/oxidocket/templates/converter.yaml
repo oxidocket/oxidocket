@@ -62,9 +62,9 @@ spec:
             # One document at a time, each with a new LibreOffice: a known
             # attack needs two in the same process.
             - {name: LIBREOFFICE_RESTART_AFTER, value: "1"}
-            # The Service may send two documents to the same pod: then one waits
-            # there instead of being refused.
-            - {name: LIBREOFFICE_MAX_QUEUE_SIZE, value: {{ .Values.converter.replicas | quote }}}
+            # Refuse a second document at once: OxiDocket then finds a free pod.
+            # If it waited here, a slow document would use up its time.
+            - {name: LIBREOFFICE_MAX_QUEUE_SIZE, value: "1"}
             - {name: LIBREOFFICE_MAX_MEMORY, value: 700MB}
             # Shorter than OxiDocket waits (90 s).
             - {name: API_TIMEOUT, value: 60s}
