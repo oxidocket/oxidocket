@@ -94,7 +94,7 @@ function lacks() {
   if (!said) self.postMessage({ lacks: drawing });
   said = true;
 }
-/** Take `price` from the budget. However quick all before it was, what is owed already is not to grow long. False: there is none left, and the page is drawn again later. */
+/** Take `price` from the budget. However quick all before it was, several orders together are not to cost more than one may. False: there is none left, and the page is drawn again later. */
 function pay(context, price) {
   spent += price;
   if (!permit && spent > CHEAP) {
@@ -102,7 +102,7 @@ function pay(context, price) {
     self.postMessage({ costly: drawing });
     return false;
   }
-  if (owed && owed + price > 1000 * LONG) catchUp(context);
+  if (owed && owed + price > MOST_AT_ONCE) catchUp(context);
   owed += price;
   orders += price / AN_ORDER;
   return true;
