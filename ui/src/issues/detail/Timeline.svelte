@@ -58,8 +58,9 @@
   });
   let posting = $state(false);
   let editing = $state(null);
-  /** The issue of the comment being edited, for its draft. */
-  let editFor = '';
+  /** The draft of the comment being edited. Not `editing`: an editor that is
+   * closed hands over its last words after that has changed. */
+  let editDraft = null;
   let editText = $state('');
   /** The text its comment has. */
   let editBase = '';
@@ -145,7 +146,7 @@ $effect(() => {
   const keepDraft = (text) => draftFor && saveDraft(draftFor, 'comment', text);
   const editField = (id) => `comment-${id}`;
   // A text that is only opened is not a draft.
-  const keepEdit = (text) => editing && saveDraft(editFor, editField(editing), text === editBase ? '' : text);
+  const keepEdit = (text) => editDraft && saveDraft(...editDraft, text === editBase ? '' : text);
   $effect(() => keepDraft(draft));
   $effect(() => keepEdit(editText));
 
@@ -202,13 +203,13 @@ $effect(() => {
     commentEditor?.flush();
     editBase = a.body;
     editText = loadDraft(key, editField(a.id)) ?? a.body;
-    editFor = key;
+    editDraft = [key, editField(a.id)];
     editing = a.id;
   }
 
   function stopEdit() {
-    clearDraft(editFor, editField(editing));
-    editing = null;
+    clearDraft(...editDraft);
+    editing = editDraft = null;
   }
 
   async function cancelEdit() {

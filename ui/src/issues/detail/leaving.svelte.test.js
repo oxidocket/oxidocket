@@ -6,6 +6,7 @@
 import { flushSync, mount, unmount } from 'svelte';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { modelModals } from '../../components/__fixtures__/modal.js';
+import { focusoutOnRemoval } from '../../components/__fixtures__/focusout.js';
 import { paste } from '../../components/__fixtures__/paste.js';
 import { fakeLayout } from '../../editor/testing.js';
 
@@ -41,6 +42,7 @@ const notFound = () => new ApiError(404, { type: 'not_found', status: 404, detai
 beforeAll(() => {
   modelModals();
   fakeLayout();
+  focusoutOnRemoval();
   Element.prototype.showPopover ??= () => {};
   Element.prototype.scrollIntoView ??= () => {};
   window.matchMedia ??= () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
@@ -734,4 +736,13 @@ it('the last words of a description stay with its issue when another one is show
   await new Promise((done) => setTimeout(done, 250));
   expect(loadBasedDraft(second(), 'description')).toBeNull();
   expect(editor('Description')).toBeNull();
+});
+it.each([['is deleted', () => ((comments = comments.slice(1)), emit('comment.deleted'))], ['may not be changed any more', () => ((project.my_role = 'viewer'), emit('member.updated'))]])('letters that only the browser has yet are kept when a comment %s', async (_, happens) => {
+  const surface = await edit('');
+  const paragraph = surface.querySelector('p');
+  paragraph.firstChild.data += ' LAST';
+  getSelection().collapse(paragraph.firstChild, paragraph.firstChild.data.length);
+  happens();
+  await shows('is kept in this tab');
+  expect(text()).toContain('Mine LAST');
 });

@@ -7,6 +7,7 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import { modelModals } from '../components/__fixtures__/modal.js';
+import { focusoutOnRemoval } from '../components/__fixtures__/focusout.js';
 import { fakeLayout } from '../editor/testing.js';
 import { writeText } from '../pages/__fixtures__/writing.js';
 
@@ -39,6 +40,7 @@ beforeAll(() => {
 });
 beforeEach(() => {
   fakeLayout();
+  focusoutOnRemoval();
   sessionStorage.clear();
   localStorage.clear();
   setDraftOwner('me');
