@@ -36,10 +36,11 @@
   </div>
   {@render under?.()}
   {#if incomplete}
-    <p class="incomplete" id={incomplete}>
+    <!-- No paragraph: those get the margins of the text around it. -->
+    <div class="incomplete" id={incomplete}>
       This preview lacks something, such as a chart or a form field.
       <a {href} download target="_blank" rel="noopener">Download the file</a> to see all of it.
-    </p>
+    </div>
   {/if}
   <div class="body" style:--tall={tall}>{@render children()}</div>
 </div>
@@ -133,6 +134,10 @@
       grid-template: 'name more' var(--control-md) 'pages pages' var(--control-md) / minmax(0, 1fr) auto;
       gap: 0;
       padding-inline: var(--space-1);
+    }
+    /* In line with the arrows below. */
+    .name {
+      padding-left: var(--space-1-5);
     }
     .name .md-file-type,
     .zoom {
