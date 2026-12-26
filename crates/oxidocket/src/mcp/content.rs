@@ -194,6 +194,11 @@ mod tests {
                 "a\u{200B}\u{200B}b".into(),
                 "a[U+200B and 1 more hidden character]b",
             ),
+            // Two of these are what they are for, but not three.
+            (
+                "❤\u{FE0F}\u{200D}\u{200D}🔥".into(),
+                "❤[U+FE0F and 2 more hidden characters]🔥",
+            ),
             (
                 format!("Hi{tags}!"),
                 "Hi[U+E006F and 3 more hidden characters]!",

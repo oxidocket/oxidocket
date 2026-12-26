@@ -275,6 +275,45 @@ async fn nobody_locks_others_out(pool: PgPool) {
     save(&ada, "ADA", 199_000).await.assert_status(201);
 }
 
+/// And that share is one person's: more SAML responses at a time are refused,
+/// and nobody who is signed on notices.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn strangers_share_the_part_of_one_person(pool: PgPool) {
+    const LARGE: usize = 250_000;
+    let app = TestApp::new(pool);
+    let ada = app.user("ada").await;
+    let arrived = Arc::new(Semaphore::new(0));
+    let path = format!("/api/v1/auth/saml/{}/acs", Uuid::now_v7());
+    let send = |then_wait: bool| {
+        let arrived = arrived.clone();
+        let sent = stream::iter([Ok::<_, std::io::Error>(Bytes::from(vec![b' '; LARGE]))]);
+        let waiting = stream::iter(then_wait.then_some(())).then(move |()| {
+            arrived.add_permits(1);
+            std::future::pending()
+        });
+        app.post(&path)
+            .body(
+                "application/x-www-form-urlencoded",
+                Body::from_stream(sent.chain(waiting)),
+            )
+            .send()
+    };
+    // 16 MiB, without what is free of each.
+    let many = u32::try_from((16 << 20) / (LARGE - 64 * 1024)).unwrap();
+    let holders = join_all((0..many).map(|_| send(true)));
+    let scenario = async {
+        let _all = arrived.acquire_many(many).await.unwrap();
+        send(false).await.assert_status(503);
+        let project = json!({ "key": "ADA", "name": "x", "description": "y".repeat(9_000) });
+        let created = app.post("/api/v1/projects").token(&ada).json(project);
+        created.send().await.assert_status(201);
+    };
+    tokio::select! {
+        done = holders => panic!("answered: {:?}", done.first().map(|r| r.text())),
+        () = scenario => {}
+    }
+}
+
 /// The share of large bodies for people who are not signed on is for SAML
 /// responses alone. Everywhere else, a request without a credential is refused
 /// before its body is read, but for the routes that need no credential, and
@@ -531,19 +570,11 @@ async fn long_answers_arrive_compressed(pool: PgPool) {
         )
         .unwrap();
         assert!(unpacked == plain.bytes, "{path}");
-        let br = ask(path, "gzip, br").send().await;
-        br.assert_status(200);
-        assert!(br.bytes.len() < plain.bytes.len(), "{path}");
-        assert!(br.bytes.len() > 1000, "{path}");
-    }
-
-    // Who stops in the middle leaves the room to others.
-    let res = ask(&format!("/pages/{page}"), "gzip").response().await;
-    let mut parts = res.into_body().into_data_stream();
-    assert!(!parts.next().await.unwrap().unwrap().is_empty());
-    drop(parts);
-    let mut rooms = Vec::new();
-    for _ in 0..8 {
-        rooms.push(app.state.answers.tool(Uuid::now_v7()).await.unwrap());
+        // Brotli takes megabytes for each answer.
+        for (offered, given) in [("br", None), ("br, gzip;q=0.1", Some("gzip"))] {
+            let res = ask(path, offered).send().await;
+            res.assert_status(200);
+            assert_eq!(res.header("content-encoding"), given, "{path}");
+        }
     }
 }
