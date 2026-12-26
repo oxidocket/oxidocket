@@ -80,24 +80,29 @@ function writable(block, parent) {
 /** The content of a cell, as it can be written. */
 const mapped = (cell) => Fragment.from(cell.content.content.map((block) => block.copy(writable(block, cell) ?? block.content)));
 
-/** The table with a cell in every place of its grid, or null if it has that already. */
-function squared(table) {
+/** The cells of a table by row and column; null in the places that a merged one covers. */
+function gridOf(table) {
   const rows = [];
-  let plain = true;
   table.forEach((row, _, y) => {
     rows[y] ??= [];
     let x = 0;
     row.forEach((cell) => {
       while (rows[y][x] !== undefined) x++;
       const { colspan, rowspan } = cell.attrs;
-      if (colspan > 1 || rowspan > 1 || cell.attrs.alignment !== table.child(0).maybeChild(x)?.attrs.alignment) plain = false;
       for (let down = 0; down < rowspan && y + down < table.childCount; down++) {
         for (let over = 0; over < colspan; over++) (rows[y + down] ??= [])[x + over] = down || over ? null : cell;
       }
     });
   });
+  return rows;
+}
+
+/** The table with a cell in every place of its grid, or null if it has that already. */
+function squared(table) {
+  const rows = gridOf(table);
   const width = Math.max(1, ...rows.map((row) => row.length));
-  if (plain && rows.length > 1 && rows.every((row) => row.length === width)) return null;
+  const plain = rows.every((row) => row.length === width && row.every((cell, x) => cell && cell.attrs.rowspan === 1 && cell.attrs.alignment === rows[0][x]?.attrs.alignment));
+  if (plain && rows.length > 1) return null;
   const { table_header: head, table_cell: body, table_row: bodyRow } = table.type.schema.nodes;
   if (rows.length === 1) rows.push([]);
   const nodes = rows.map((row, y) => {
@@ -111,32 +116,50 @@ function squared(table) {
   return table.type.create(table.attrs, nodes);
 }
 
+const BLOCKS = 'address,article,blockquote,caption,dd,div,dl,dt,h1,h2,h3,h4,h5,h6,hr,li,ol,p,pre,section,table,tbody,td,tfoot,th,thead,tr,ul';
+
 /**
- * Pasted HTML whose tables have cells in every row, and a row below the first
- * (without, the parser leaves them out), and none of absurd width.
+ * Pasted HTML with tables as the parser can read them: a row below the first
+ * (without, it leaves the table out), cells of one line and none of absurd
+ * width. A row that has to be added is of no height, and `rowsOf` knows it by
+ * that.
  */
 function wholeRows(html) {
   if (!/<table/i.test(html)) return html;
   const { body } = new DOMParser().parseFromString(html, 'text/html');
+  // Cells copied here are read like all others, not by what was around them.
+  body.querySelector(':scope > table')?.removeAttribute('data-pm-slice');
   for (const table of body.querySelectorAll('table')) {
-    for (const row of table.querySelectorAll('tr')) if (!row.cells.length) row.remove();
-    // The DOM has a limit for this, the parser has none.
-    for (const cell of table.querySelectorAll('[colspan]')) cell.setAttribute('colspan', Math.min(cell.colSpan || 1, 50));
-    if (table.rows.length === 1) table.rows[0].after(table.ownerDocument.createElement('tr'));
-    if (table.rows.length > 1 && !table.rows[1].cells.length) table.rows[1].insertCell();
+    for (const row of [...table.rows]) if (!row.cells.length) row.remove();
+    for (const row of table.rows) {
+      for (const cell of row.cells) {
+        for (const block of cell.querySelectorAll(BLOCKS)) block.replaceWith(' ', ...block.childNodes, ' ');
+        cell.normalize();
+        if (cell.firstChild?.nodeType === 3) cell.firstChild.data = cell.firstChild.data.trimStart();
+        if (cell.lastChild?.nodeType === 3) cell.lastChild.data = cell.lastChild.data.trimEnd();
+        // The DOM has a limit for these, the parser has none.
+        if (cell.hasAttribute('colspan')) cell.setAttribute('colspan', Math.min(cell.colSpan || 1, 50));
+        if (cell.hasAttribute('rowspan')) cell.setAttribute('rowspan', cell.rowSpan || 1);
+      }
+    }
+    if (table.rows.length === 1) {
+      const row = body.ownerDocument.createElement('tr');
+      row.append(body.ownerDocument.createElement('td'));
+      row.firstChild.setAttribute('rowspan', '0');
+      table.rows[0].after(row);
+    }
   }
   return body.innerHTML;
 }
 
-/** The rows of cells that are all there is in a slice, or null. */
+/** What is in each cell, row by row, if a slice is nothing but cells; or null. */
 function rowsOf({ content }) {
-  while (content.childCount === 1 && /^(?:layout_)?table$/.test(content.firstChild.type.name)) {
-    const [node] = content.content;
-    content = (node.type.name === 'table' && squared(node)?.content) || node.content;
-  }
-  const nodes = content.content;
-  const isRows = nodes.length > 0 && nodes.every((node) => /^table_(?:header_)?row$/.test(node.type.name) && node.childCount === nodes[0].childCount && node.childCount);
-  return isRows ? nodes.map((row) => row.content.content) : null;
+  while (content.childCount === 1 && content.firstChild.type.name === 'layout_table') content = content.firstChild.content;
+  if (content.childCount !== 1 || content.firstChild.type.name !== 'table') return null;
+  const rows = gridOf(content.firstChild).filter((row) => row.length);
+  const width = Math.max(...rows.map((row) => row.length));
+  const { paragraph } = content.firstChild.type.schema.nodes;
+  return rows.length ? rows.map((row) => Array.from({ length: width }, (_, x) => row[x]?.content ?? Fragment.from(paragraph.create()))) : null;
 }
 
 /** What changed between two documents, in the later one, or null. */
@@ -160,18 +183,18 @@ export function pasteWhole({ state, dispatch }, slice) {
     return true;
   }
   const rows = selection.$from.parent.type.name !== 'layout_figure' && rowsOf(slice);
-  if (rows) return pasteCells(rows)(state, dispatch);
+  // One cell at a caret is a text: nothing of what is there is lost.
+  if (rows && (rows.length > 1 || rows[0].length > 1)) return pasteCells(rows)(state, dispatch);
   let inline = slice.content.firstChild?.isInline ? slice.content : null;
   slice.content.descendants((node) => {
     if (!node.isTextblock) return !node.isInline;
-    inline = inline ? inline.addToEnd(schema.nodes.hardbreak.create()).append(node.content) : node.content;
+    if (node.content.size) inline = inline ? inline.addToEnd(schema.nodes.hardbreak.create()).append(node.content) : node.content;
     return false;
   });
   // A rule or a file: nothing that could stand here.
   if (!inline) return true;
-  const { table_cell: cell, paragraph } = schema.nodes;
-  if (selection.$anchorCell) return pasteCells([[cell.create(null, paragraph.create(null, inline))]])(state, dispatch);
-  dispatch(tr.replaceSelection(new Slice(inline, 0, 0)).scrollIntoView().setMeta('paste', true).setMeta('uiEvent', 'paste'));
+  if (selection.$anchorCell) return pasteCells([[Fragment.from(schema.nodes.paragraph.create(null, inline))]])(state, dispatch);
+  dispatch(tr.replaceSelection(new Slice(inline, 0, 0)).scrollIntoView());
   return true;
 }
 

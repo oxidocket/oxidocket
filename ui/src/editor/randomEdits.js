@@ -5,6 +5,7 @@
 import { NodeSelection, Selection, TextSelection } from '@milkdown/prose/state';
 import { CellSelection } from '@milkdown/prose/tables';
 import { random } from '../lib/generatedDocuments.js';
+import { sizeOf } from './outside.js';
 
 const REF = '0197f0a2-1111-7abc-8def-0123456789ab';
 const INLINE = [
@@ -54,7 +55,7 @@ const PASTED = [
   '::::columns\n:::column\na\n:::\n:::column\nb\n:::\n::::', '<b>x</b>', '\tcode', 'a\tb\nc\td', '[a][b]\n\n[b]: /p/k7m2qx9a', '',
 ];
 const HTML = [
-  'l1<br>l2', '<p>l1</p><p>l2</p>', '<p>a<br><br>b</p>', '<br>', '<b>b</b> <i>i</i>', '<ul><li>a</li><li>b<ul><li>c</li></ul></li></ul>', '<ol start="3"><li>a</li></ol>', '<h1>h</h1><p>t</p>', '<h4>a<br>b</h4>', '<table><tr><td>1</td><td>2</td></tr><tr><td>3</td></tr></table>', '<table><tr><th>1<br>x</th></tr><tr><td><p>a</p><p>b</p></td></tr></table>', '<table><tr><td colspan="2">w</td></tr><tr><td>1</td><td rowspan="2">2</td></tr><tr><td>3</td></tr></table>',
+  'l1<br>l2', '<p>l1</p><p>l2</p>', '<p>a<br><br>b</p>', '<br>', '<b>b</b> <i>i</i>', '<ul><li>a</li><li>b<ul><li>c</li></ul></li></ul>', '<ol start="3"><li>a</li></ol>', '<h1>h</h1><p>t</p>', '<h4>a<br>b</h4>', '<table><tr><td>1</td><td>2</td></tr><tr><td>3</td></tr></table>', '<table><tr><td>one</td></tr></table>', '<table><tr><td>1</td><td>2</td></tr></table>', '<table><tr><th>1</th></tr><tr><td></td></tr></table>', '<table><tr><th>1<br>x</th></tr><tr><td><p>a</p><p>b</p></td></tr></table>', '<table><tr><td colspan="2">w</td></tr><tr><td>1</td><td rowspan="2">2</td></tr><tr><td>3</td></tr></table>',
   '<table><tr><td><ul><li>a</li></ul></td><td><pre>x\ny</pre></td></tr></table>', '<pre>a\n\nb</pre>', '<blockquote><p>q</p></blockquote>', '<a href="https://x.io/?a=1&amp;b=(2)">l</a>', '<a href="javascript:alert(1)">bad</a>', '<img src="/b.png" alt="a] b">', '<img src="/b c.png" alt="x\ny" title="a &quot;b&quot;">', '<code>a`b</code>', '<code> a </code>', '<b> x </b>y', 'a<b>b</b>c', '<b><br>x</b>', '<i>x<br></i>y',
   '<h2></h2>', '<li>x</li>', '<div>a</div><div>b</div>', '<p>&nbsp;</p>', '<p>a</p><hr><p>b</p>', '<a href="/p/k7m2qx9a"><img src="/b.png"></a>', '<b>a<a href="/b">c</a></b>', '<del>a <code>c</code></del>', '<span data-raw-html>&lt;b&gt;</span>', '<span data-escaped-at>@</span>ada',
 ];
@@ -126,8 +127,14 @@ export function paste(view, data) {
   view.dom.dispatchEvent(event);
 }
 
-/** One random edit, noted in `done` in words. */
-export function edit(rich, pick, clipboard, done) {
+/** The size of a Markdown table without its delimiter row. */
+function markdownSize(text) {
+  const rows = text.split('\n');
+  return text.startsWith('|') ? { rows: rows.length - 1, columns: rows[0].split('|').length - 2 } : { rows: 1, columns: 1 };
+}
+
+/** One random edit, noted in `done` in words. `ready` gets what is about to be done, once the selection is where it will be. */
+export function edit(rich, pick, clipboard, done, ready = () => {}) {
   const { view } = rich;
   const one = (list) => list[pick(list.length)];
   if (pick(4)) select(view, pick);
@@ -147,6 +154,16 @@ export function edit(rich, pick, clipboard, done) {
   const what = run[kind]();
   const { from, to } = view.state.selection;
   done.push(`${kind} ${JSON.stringify(what)} @${from}-${to}${view.state.selection.$anchorCell ? ' cells' : view.state.selection.node ? ' node' : ''}`);
+  const start = (size) => ready({ kind, what, size, state: view.state });
+  if (kind === 'copy') {
+    if (view.state.selection.empty) select(view, pick);
+    start();
+    const { dom, text } = view.serializeForClipboard(view.state.selection.content());
+    clipboard.data = { 'text/html': dom.innerHTML, 'text/plain': text };
+    if (pick(2)) view.dispatch(view.state.tr.deleteSelection());
+    return;
+  }
+  start(kind === 'html' ? sizeOf(what) : kind === 'own' ? sizeOf(clipboard.data?.['text/html']) : kind === 'text' ? markdownSize(what) : { rows: 1, columns: 1 });
   if (kind === 'type') type(view, what);
   else if (kind === 'key') press(view, what);
   else if (kind === 'action') rich.run(what);
@@ -154,12 +171,7 @@ export function edit(rich, pick, clipboard, done) {
   else if (kind === 'html') paste(view, { 'text/html': what, 'text/plain': '?' });
   else if (kind === 'link') rich.setLink(what);
   else if (kind === 'insert') rich.insertText(what);
-  else if (kind === 'copy') {
-    if (view.state.selection.empty) select(view, pick);
-    const { dom, text } = view.serializeForClipboard(view.state.selection.content());
-    clipboard.data = { 'text/html': dom.innerHTML, 'text/plain': text };
-    if (pick(2)) view.dispatch(view.state.tr.deleteSelection());
-  } else if (kind === 'own') {
+  else if (kind === 'own') {
     if (clipboard.data) paste(view, clipboard.data);
   } else {
     const box = view.dom.querySelectorAll('input[type=checkbox]');

@@ -117,7 +117,8 @@ const link = linkSchema.extendSchema((prev) => (ctx) => ({
 }));
 
 const IMAGE_ATTRS = { src: { default: '', validate: 'string' }, alt: { default: '', validate: 'string' }, title: { default: '', validate: 'string' } };
-const readImage = (dom) => ({ src: dom.dataset.src ?? dom.getAttribute('src') ?? '', alt: dom.dataset.alt ?? dom.getAttribute('alt') ?? '', title: dom.getAttribute('title') ?? '' });
+const oneLine = (text) => (text ?? '').replace(/\s*\n\s*/g, ' ');
+const readImage = (dom) => ({ src: dom.dataset.src ?? dom.getAttribute('src') ?? '', alt: oneLine(dom.dataset.alt ?? dom.getAttribute('alt')), title: oneLine(dom.getAttribute('title')) });
 
 // Never an <img src> outside the node view (views.js), which decides whether to
 // load it: even a detached <img> fetches, and a remote one reveals the reader.

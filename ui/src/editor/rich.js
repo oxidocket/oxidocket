@@ -30,7 +30,7 @@ import { Fragment, Slice } from '@milkdown/prose/model';
 import { Plugin, PluginKey, Selection } from '@milkdown/prose/state';
 import { isInTable, selectedRect } from '@milkdown/prose/tables';
 import { Decoration, DecorationSet } from '@milkdown/prose/view';
-import { commandsCtx, parserCtx, serializerCtx } from '@milkdown/core';
+import { commandsCtx, inputRulesCtx, parserCtx, serializerCtx } from '@milkdown/core';
 import { $inputRule, $prose } from '@milkdown/utils';
 import { bareLinks, trimBack } from '../lib/bareLinks.js';
 import { isSafeHref } from '../lib/markdown.js';
@@ -49,18 +49,19 @@ import { nodeViews } from './views.js';
  */
 function insertRule({ tr, schema }, dispatch) {
   const { hr, paragraph } = schema.nodes;
-  tr.deleteSelection();
-  let { $from } = tr.selection;
-  let depth = $from.depth;
-  while (depth > 1 && !$from.node(depth - 1).canReplaceWith($from.indexAfter(depth - 1), $from.indexAfter(depth - 1), hr)) depth--;
-  const { parent, parentOffset } = $from;
-  if (['paragraph', 'heading'].includes(parent.type.name) && depth === $from.depth && parentOffset < parent.content.size) {
-    tr.split($from.pos);
-    $from = tr.doc.resolve($from.pos);
+  // A selected block stays as it is.
+  const { node, to } = tr.selection;
+  let at = to;
+  if (!node?.isBlock) {
+    const { $from } = tr.deleteSelection().selection;
+    const { parent, parentOffset } = $from;
+    if (['paragraph', 'heading'].includes(parent.type.name) && !$from.node(-1).type.spec.tableRole && parentOffset < parent.content.size) tr.split($from.pos);
+    at = $from.depth ? tr.doc.resolve($from.pos).after() : $from.pos;
   }
-  const after = depth ? $from.after(depth) : $from.pos;
-  tr.insert(after, [hr.create(), paragraph.create()]);
-  dispatch(tr.setSelection(Selection.near(tr.doc.resolve(after + 2))).scrollIntoView());
+  const canStand = ($at) => $at.parent.canReplaceWith($at.index(), $at.index(), hr);
+  while (!canStand(tr.doc.resolve(at))) at = tr.doc.resolve(at).after();
+  tr.insert(at, [hr.create(), paragraph.create()]);
+  dispatch(tr.setSelection(Selection.near(tr.doc.resolve(at + 2))).scrollIntoView());
 }
 
 /** Toolbar actions (toolbar.js) as Milkdown commands or ProseMirror ones. */
@@ -93,6 +94,17 @@ function formatOf(ctx, state) {
   const on = { bold: f.strong, italic: f.emphasis, strike: f.strikethrough, code: f.inlineCode, bullets: f.list === 'bullet', numbers: f.list === 'ordered', tasks: f.list === 'task', quote: f.blockquote, codeblock: f.block === 'code_block', link: !!f.link };
   return { on, style: f.headingLevel ? `h${f.headingLevel}` : 'text', href: f.link?.href ?? '', inTable: isInTable(state), empty: state.doc.childCount === 1 && state.doc.firstChild.type.name === 'paragraph' && !state.doc.content.firstChild.childCount };
 }
+
+/** `---` typed: a rule, and a line after it if no text is. (Milkdown's own selects the block below, which the next letter replaces.) */
+const ruleRule = $inputRule(
+  () =>
+    new InputRule(/^(?:---|___\s|\*\*\*\s)$/, ({ tr, schema, doc }, _, start, end) => {
+      const { hr, paragraph } = schema.nodes;
+      const goesOn = end < doc.resolve(start).end();
+      tr.replaceWith(start - 1, goesOn ? end : end + 1, goesOn ? hr.create() : [hr.create(), paragraph.create()]);
+      return tr.setSelection(Selection.near(tr.doc.resolve(start)));
+    }),
+);
 
 /** `\@` typed: an `@` that mentions nobody. */
 const escapedAtRule = $inputRule(
@@ -222,7 +234,7 @@ export async function mountRich({ root, value, attributes, remoteImages, lookup,
   engine = await createEngine({
     root,
     value,
-    extend: [expressible, watch, looksPlugin(lookup), taskCheckboxPlugin, escapedAtRule, taskRule, $prose(() => gapCursor()), ...nodeViews({ remoteImages, node: viewedNode })].flat(),
+    extend: [expressible, watch, looksPlugin(lookup), taskCheckboxPlugin, escapedAtRule, taskRule, ruleRule, $prose(() => gapCursor()), ...nodeViews({ remoteImages, node: viewedNode })].flat(),
     view: {
       attributes,
       handleKeyDown: (view, e) => onkey(e) || (e.key === 'Enter' && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey && (deleteBlocks(view) || splitDoneTask(engine.ctx, view))),
@@ -270,6 +282,14 @@ export async function mountRich({ root, value, attributes, remoteImages, lookup,
     },
   });
   const { view } = engine;
+  // A shortcut for a block (`# `, `---`) is a text in a cell or caption: it
+  // would tear the table or replace the figure. And in place of a selected
+  // block nothing is a shortcut: it would be read from the blocks before it.
+  for (const rule of engine.ctx.get(inputRulesCtx)) {
+    const { match, handler } = rule;
+    const forBlock = match.source.startsWith('^');
+    rule.handler = (state, ...matched) => ((forBlock && isWhole(state.selection)) || state.selection.node ? null : handler(state, ...matched));
+  }
   // Milkdown makes every editor a plain text box.
   const { role } = attributes();
   if (role) view.dom.setAttribute('role', role);

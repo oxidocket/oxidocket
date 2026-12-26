@@ -360,7 +360,7 @@ function blockNode(block, inner) {
     case 'table':
       return { type: 'layoutTable', attrs: block.attrs, children: inner(block.table) };
     default:
-      return { type: 'layoutColumns', children: block.columns.map((c) => ({ type: 'layoutColumn', children: c ? inner(c) : [{ type: 'paragraph', children: [] }] })) };
+      return { type: 'layoutColumns', children: block.columns.map((c) => ({ type: 'layoutColumn', children: inner(c) })) };
   }
 }
 
