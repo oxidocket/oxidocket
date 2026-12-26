@@ -33,6 +33,7 @@
   import { live } from '../state/live.svelte.js';
   import { correctAddress, nav, navigate, page as shellPage } from '../state/nav.svelte.js';
   import { OpenPage } from '../state/openPage.svelte.js';
+  import { refsHeard } from '../state/references.svelte.js';
   import { session } from '../state/session.svelte.js';
   import { adoptSpace, mySpace, spaces } from '../state/spaces.svelte.js';
   import AreaOff from './projects/AreaOff.svelte';
@@ -130,6 +131,7 @@
         const did = { 'page.updated': 'changed', 'page.moved': 'moved', 'page.deleted': 'deleted', 'page.restored': 'restored' }[ev.kind];
         if (did) announcer.say(`${who(data.actor_id)} ${did} this page`, who(data.actor_id));
       }
+      refsHeard(ev);
       open.receive(ev);
     });
   });

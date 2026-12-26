@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: MPL-2.0
+
+// @vitest-environment jsdom
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+vi.mock('../lib/api.js', async (original) => ({ ...(await original()), api: { get: vi.fn(), patch: vi.fn() } }));
+
+const { api } = await import('../lib/api.js');
+const { forgetPerson } = await import('../lib/forget.js');
+const { issueStore } = await import('./issues.svelte.js');
+const { issueRef, pageRef, refsHeard, refsKnown, showRefs } = await import('./references.svelte.js');
+
+const status = (name, category = 'todo') => ({ name, category });
+let issues;
+let pages;
+const refs = (i = [], p = []) => ({ issues: new Set(i), pages: new Set(p) });
+const asked = () => api.get.mock.calls.map(([path]) => decodeURIComponent(path));
+let stops = [];
+const show = (r) => stops.push(showRefs(r));
+beforeEach(() => {
+  vi.useFakeTimers();
+  issues = { 'A-1': { id: 'a1', key: 'A-1', summary: 'First', status: status('Open') } };
+  pages = { k7m2qx9a: { id: 'p1', short_id: 'k7m2qx9a', title: 'Install', ancestors: [{ id: 'top' }] } };
+  api.get.mockImplementation(async (path) => {
+    const q = new URL(path, 'http://x').searchParams;
+    const pick = (from, name) => (q.get(name)?.split(',') ?? []).map((id) => from[id]).filter(Boolean);
+    return { issues: pick(issues, 'issues'), pages: pick(pages, 'pages') };
+  });
+});
+afterEach(() => {
+  stops.forEach((stop) => stop());
+  stops = [];
+  forgetPerson();
+  vi.clearAllMocks();
+  vi.useRealTimers();
+});
+const pass = (ms = 1000) => vi.advanceTimersByTimeAsync(ms);
+
+it('asks once for all that the texts of a screen refer to', async () => {
+  show(refs(['A-1', 'A-2'], ['k7m2qx9a']));
+  show(refs(['A-1']));
+  await pass();
+  show(refs(['A-1']));
+  await pass();
+  expect(asked()).toEqual(['/references?issues=A-1,A-2&pages=k7m2qx9a']);
+  expect(issueRef('A-1').summary).toBe('First');
+  expect(pageRef('k7m2qx9a').title).toBe('Install');
+  // Hidden or never there: the same nothing.
+  expect(issueRef('A-2')).toBeNull();
+});
+it('asks for a hundred of each at a time', async () => {
+  show(refs(Array.from({ length: 150 }, (_, i) => `A-${i + 1}`), ['k7m2qx9a']));
+  await pass();
+  expect(asked().map((p) => p.split('&')[0].split(',').length)).toEqual([100, 50]);
+  expect(asked()[1]).not.toContain('pages');
+});
+it('says what is looked up, also without an answer', async () => {
+  api.get.mockRejectedValueOnce(new Error('offline'));
+  const r = refs(['A-1']);
+  show(r);
+  expect(refsKnown(r)).toBe(false);
+  await pass();
+  expect(refsKnown(r)).toBe(true);
+  expect(issueRef('A-1')).toBeNull();
+  // The next text tries again.
+  show(refs(['A-1']));
+  await pass();
+  expect(issueRef('A-1').summary).toBe('First');
+});
+it('looks again after a while, and shows what it knew meanwhile', async () => {
+  show(refs(['A-1']));
+  await pass(31_000);
+  issues['A-1'] = { ...issues['A-1'], summary: 'Renamed' };
+  show(refs(['A-1']));
+  expect(issueRef('A-1').summary).toBe('First');
+  await pass();
+  expect(issueRef('A-1').summary).toBe('Renamed');
+});
+it('looks again at what an event is about, if a text on the screen refers to it', async () => {
+  show(refs(['A-1', 'A-2'], ['k7m2qx9a']));
+  const gone = showRefs(refs(['A-3']));
+  await pass();
+  gone();
+  api.get.mockClear();
+  const heard = async (kind, data) => {
+    api.get.mockClear();
+    refsHeard({ kind, data });
+    refsHeard({ kind, data });
+    await pass();
+    return asked();
+  };
+  expect(await heard('issue.updated', { key: 'A-1' })).toEqual(['/references?issues=A-1']);
+  expect(await heard('issue.updated', { key: 'A-3' })).toEqual([]);
+  expect(await heard('page.updated', { page_id: 'p1', fields: ['body'] })).toEqual([]);
+  expect(await heard('page.updated', { page_id: 'p1', fields: ['title', 'body'] })).toEqual(['/references?pages=k7m2qx9a']);
+  expect(await heard('page.moved', { page_id: 'top' })).toEqual(['/references?pages=k7m2qx9a']);
+  expect(await heard('page.moved', { page_id: 'other' })).toEqual([]);
+  expect(await heard('comment.created', { issue_id: 'a1' })).toEqual([]);
+  delete issues['A-1'];
+  expect(await heard('revoked', {})).toEqual(['/references?issues=A-1,A-2&pages=k7m2qx9a']);
+  expect(issueRef('A-1')).toBeNull();
+});
+it('shows your own changes at once', async () => {
+  show(refs(['A-1']));
+  await pass();
+  issueStore.put({ id: 'a1', key: 'A-1', summary: 'Mine', status: status('Done', 'done'), updated_at: '2026-01-01T00:00:00Z' });
+  expect(issueRef('A-1')).toMatchObject({ summary: 'Mine', status: { name: 'Done' } });
+  expect(asked()).toHaveLength(1);
+});
+it('keeps nothing for the next person, not even an answer on its way', async () => {
+  show(refs(['A-1']));
+  await pass();
+  const late = Promise.withResolvers();
+  api.get.mockReturnValueOnce(late.promise);
+  show(refs(['A-9']));
+  await pass();
+  forgetPerson();
+  expect(issueRef('A-1')).toBeNull();
+  late.resolve({ issues: [{ key: 'A-9', summary: 'Secret', status: status('Open') }], pages: [] });
+  await pass();
+  expect(issueRef('A-9')).toBeNull();
+  show(refs(['A-9']));
+  await pass();
+  expect(asked().at(-1)).toBe('/references?issues=A-9');
+});

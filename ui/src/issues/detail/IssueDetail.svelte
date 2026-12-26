@@ -38,6 +38,7 @@
   import { issueUi } from '../../state/issueUi.svelte.js';
   import { live } from '../../state/live.svelte.js';
   import { nav, navigate, page } from '../../state/nav.svelte.js';
+  import { refsHeard } from '../../state/references.svelte.js';
   import { registerCommands } from '../../state/registry.svelte.js';
   import { session } from '../../state/session.svelte.js';
   import { saved, toast } from '../../state/toasts.svelte.js';
@@ -204,6 +205,7 @@
     const pid = projectId;
     if (!id || !pid) return;
     return live.subscribe([`project:${pid}`], (ev) => {
+      refsHeard(ev);
       if (ev.kind === 'resync') {
         issueStore.refresh(key).catch(() => {});
         return bump('activity', 'links', 'watchers', 'subs');
