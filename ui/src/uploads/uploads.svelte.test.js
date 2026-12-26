@@ -12,7 +12,7 @@ const PNG = '\x89PNG\r\n\x1a\n';
 const bytes = (text) => Uint8Array.from(text, (c) => c.charCodeAt(0));
 const png = (name = 'a.png') => new File([bytes(PNG)], name);
 const pdf = (name = 'r.pdf') => new File(['%PDF-1.7'], name);
-const settled = () => new Promise((done) => setTimeout(done, 5));
+const settled = () => new Promise((done) => setTimeout(done, 20));
 
 /** Loaded with the first picture. */
 beforeAll(() => import('./place.js'));

@@ -50,10 +50,19 @@ describe('a photo as other programs write it', () => {
     expect(text).not.toContain(LATITUDE);
     expect(await withoutPlace(after, kindOf(name))).toEqual({ place: 'none' });
     if (kindOf(name) !== 'png') return expect(after).toHaveLength(before.length);
+    // The packed copies of the data still name who made it, in chunks as before.
+    const kinds = (file) => chunksOf(file).map(([type, data]) => `${type} ${/t/.test(type) || type === 'zTXt' ? latin(data).split('\0')[0] : ''}`).filter((k) => !/exif:GPS(?!Version)|Iptc4xmpCore:Location/.test(k));
+    expect(kinds(after)).toEqual(kinds(before));
+    let names = 0;
     // The picture, its palette, colors and transparency.
     const kept = (file) => chunksOf(file).filter(([type]) => !/^(eXIf|tEXt|zTXt|iTXt)$/.test(type));
     expect(kept(after)).toEqual(kept(before));
-    for (const [type, data] of chunksOf(after)) if (type === 'zTXt') expect(latin(await inflated(data.subarray(data.indexOf(0) + 2)))).not.toMatch(/5175696c6c686176656e|4c616e7465726e/i);
+    for (const [type, data] of chunksOf(after)) if (type === 'zTXt') {
+      const hex = latin(await inflated(data.subarray(data.indexOf(0) + 2))).replace(/\s/g, '');
+      expect(hex).not.toMatch(/5175696c6c686176656e|4c616e7465726e/i);
+      if (/416461205175696c6c/i.test(hex)) names++;
+    }
+    expect(names).toBe(3);
   });
   it('keeps how it is turned, and who made it', async () => {
     const { bytes: after } = await withoutPlace(bytes(jpeg(segment('\xe1', `Exif\0\0${withGps()}`))), 'jpeg');

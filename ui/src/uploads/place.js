@@ -9,7 +9,7 @@
 // another. Then the result is searched again, more loosely than by structure.
 // What cannot be read or is still found is never passed over in silence.
 import { latin } from './bytes.js';
-import { crc32, inflated } from './pngChunks.js';
+import { chunkOf, crc32, deflated, inflated } from './pngChunks.js';
 
 const viewOf = (bytes) => new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 
@@ -193,8 +193,8 @@ function film(bytes) {
 
 // ---- where it stands ------------------------------------------------------------
 // Each of these lists the blocks in one kind of file: `scrub`, and `parts`, the
-// stretches [from, to] that make up the block. Or `data`, if it is packed: then
-// the chunk `drop` goes as a whole. `seal` is called after a change.
+// stretches [from, to] that make up the block; `seal` is called after a change.
+// Or `data`, if it is packed: then `pack` makes what comes in place of `chunk`.
 
 const EXIF = 'Exif\0\0';
 const XMP = 'http://ns.adobe.com/xap/1.0/\0';
@@ -257,7 +257,7 @@ async function pngBlocks(bytes) {
     const end = from + view.getUint32(at);
     need(end + 4 <= bytes.length);
     const type = latin(bytes.subarray(at + 4, from));
-    const drop = [at, end + 4];
+    const chunk = [at, end + 4];
     const seal = (all) => viewOf(all).setUint32(end, crc32(all.subarray(from - 4, end)));
     if (type === 'eXIf') blocks.push({ scrub: exifChunk, parts: [[from, end]], seal });
     else if (['tEXt', 'zTXt', 'iTXt'].includes(type)) {
@@ -271,9 +271,11 @@ async function pngBlocks(bytes) {
       const name = latin(data.subarray(0, key - 1));
       const isPacked = type === 'zTXt' || (type === 'iTXt' && data[key] === 1);
       const text = type === 'tEXt' ? key : type === 'zTXt' ? key + 1 : nul(nul(key + 2));
-      if (isPlaceName(name)) blocks.push({ scrub: () => true, data, drop });
-      else if (name.startsWith('Raw profile type ')) blocks.push({ scrub: PROFILES[name.slice(17).toLowerCase()] ?? placesInText, data: fromHex(isPacked ? await inflated(data.subarray(text)) : data.subarray(text)), drop });
-      else if (isPacked) blocks.push({ scrub: placesInText, data: await inflated(data.subarray(text)), drop });
+      const pack = async (said) => chunkOf(bytes.subarray(from - 4, from), data.subarray(0, text), isPacked ? await deflated(said) : said);
+      const content = isPacked ? await inflated(data.subarray(text)) : data.subarray(text);
+      if (isPlaceName(name)) blocks.push({ scrub: () => true, data, chunk, pack: () => new Uint8Array() });
+      else if (name.startsWith('Raw profile type ')) blocks.push({ scrub: PROFILES[name.slice(17).toLowerCase()] ?? placesInText, data: fromHex(content), chunk, pack: (clean) => pack(withHex(content, clean)) });
+      else if (isPacked) blocks.push({ scrub: placesInText, data: content, chunk, pack });
       else blocks.push({ scrub: placesInText, parts: [[from + text, end]], seal });
     }
     at = end + 4;
@@ -281,11 +283,23 @@ async function pngBlocks(bytes) {
   }
   return blocks;
 }
-/** As ImageMagick writes them: a line with the name, one with the length, then hex digits. */
+/** ImageMagick writes a line with the name, one with the length, then hex digits. */
+const HEX_HEAD = /^\s*\S+\s+\d+\s/;
 function fromHex(bytes) {
-  const digits = latin(bytes).replace(/^\s*\S+\s+\d+\s/, '').replace(/\s/g, '');
+  const digits = latin(bytes).replace(HEX_HEAD, '').replace(/\s/g, '');
   need(/^(?:[0-9a-f]{2})*$/i.test(digits));
   return Uint8Array.from({ length: digits.length / 2 }, (_, i) => parseInt(digits.slice(2 * i, 2 * i + 2), 16));
+}
+/** The same text with the digits of `data`, which is as long as it was. */
+function withHex(bytes, data) {
+  const text = latin(bytes);
+  const [head = ''] = HEX_HEAD.exec(text) ?? [];
+  let i = 0;
+  const digit = () => {
+    const byte = data[i >> 1];
+    return (i++ % 2 ? byte & 15 : byte >> 4).toString(16);
+  };
+  return new TextEncoder().encode(head + text.slice(head.length).replace(/\S/g, digit));
 }
 const PROFILES = {
   exif: exifChunk,
@@ -430,14 +444,17 @@ const BLOCKS = {
 /** Overwrite what is found. @returns {Promise<{ bytes: Uint8Array, found: boolean }>} */
 async function scrubbed(bytes, kind) {
   let found = false;
-  const dropped = [];
-  for (const { scrub, parts, data, drop, seal } of await BLOCKS[kind](bytes)) {
+  // What stays, and new chunks in between.
+  const pieces = [];
+  let done = 0;
+  for (const { scrub, parts, data, chunk, pack, seal } of await BLOCKS[kind](bytes)) {
     // One block can stand in several parts, and what we look for across them.
     const block = data?.slice() ?? joined(parts.map(([from, end]) => bytes.subarray(from, end)));
     if (!scrub(block)) continue;
     found = true;
-    if (drop) {
-      dropped.push(drop);
+    if (chunk) {
+      pieces.push(bytes.subarray(done, chunk[0]), await pack(block));
+      [, done] = chunk;
       continue;
     }
     let at = 0;
@@ -447,9 +464,7 @@ async function scrubbed(bytes, kind) {
     }
     seal?.(bytes);
   }
-  if (!dropped.length) return { bytes, found };
-  const edges = [0, ...dropped.flat(), bytes.length];
-  return { bytes: joined(edges.flatMap((from, i) => (i % 2 ? [] : [bytes.subarray(from, edges[i + 1])]))), found };
+  return { bytes: done ? joined([...pieces, bytes.subarray(done)]) : bytes, found };
 }
 function joined(parts) {
   const all = new Uint8Array(parts.reduce((sum, p) => sum + p.length, 0));

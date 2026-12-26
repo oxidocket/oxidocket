@@ -109,7 +109,7 @@ it('waits for files before it saves', async () => {
   await vi.waitFor(() => expect(api.upload).toHaveBeenCalled());
   await shows('a.txt');
   cmdEnter();
-  await shows('Not saved yet: waiting for a.txt.');
+  await shows('Not saved yet. Waiting for a.txt.');
   expect(api.patch).not.toHaveBeenCalled();
   arrive();
   await vi.waitFor(() => expect(api.patch).toHaveBeenCalled());
@@ -127,7 +127,7 @@ it('asks before a file that was not uploaded is lost, and names it', async () =>
   [...document.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Cancel').click();
   await vi.waitFor(() => expect(confirmState.request?.body).toBe('What you wrote will be gone. a.txt is not uploaded and will be gone.'));
   cmdEnter();
-  await shows('Not saved yet: a.txt could not be uploaded.');
+  await shows('Not saved yet. a.txt could not be uploaded.');
   expect(api.patch).not.toHaveBeenCalled();
 });
 

@@ -392,6 +392,10 @@
     padding: var(--space-3) 0;
     background: var(--bg);
   }
+  /* A save that waits says why in a line of its own. */
+  .bar:has(> :global(.hold)) {
+    flex-wrap: wrap;
+  }
   .what {
     font-family: var(--font-sans);
     font-size: var(--text-md);

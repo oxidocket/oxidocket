@@ -16,26 +16,25 @@
   const busy = $derived(missing.filter((u) => u.isUnderWay));
   const names = (list) => inWords(list.map((u) => u.name));
   const it = (list) => (list.length === 1 ? 'it' : 'them');
-  const reason = $derived(
-    asking.length
-      ? `${names(asking)} may say where ${asking.length === 1 ? 'it was' : 'they were'} taken.`
-      : busy.length
-        ? `waiting for ${names(busy)}.`
-        : `${names(missing)} could not be uploaded.`,
-  );
+  const failed = $derived(missing.filter((u) => !u.isUnderWay && u.state !== 'asking'));
+  const reasons = $derived([
+    asking.length && `${names(asking)} may say where ${asking.length === 1 ? 'it was' : 'they were'} taken.`,
+    failed.length && `${names(failed)} could not be uploaded.`,
+    busy.length && `Waiting for ${names(busy)}.`,
+  ].filter(Boolean));
   /** The second half of a double click on the button that saves is no answer. */
   const once = (run) => (e) => e.detail < 2 && run();
-  // Again when it was asked for again: then it was not seen.
+  // Again when it was asked for again: then it was not seen. At once: a page
+  // that is still moving, or that moves for something else, would not get here.
   const show = (node) => {
-    const still = matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-    requestAnimationFrame(() => node.scrollIntoView?.({ block: 'nearest', behavior: still ? 'instant' : 'smooth' }));
+    requestAnimationFrame(() => node.scrollIntoView?.({ block: 'nearest', behavior: 'instant' }));
   };
 </script>
 
 {#if held && missing.length}
   {#key held.times}
     <div class="hold" role="alert" {@attach show}>
-      <p>Not saved yet: {reason}</p>
+      <p>Not saved yet. {reasons.join(' ')}</p>
       <div class="do">
         {#if asking.length}<Button size="sm" onclick={once(() => asking.forEach((u) => u.keepPlace()))}>Upload {it(asking)} as {asking.length === 1 ? 'it is' : 'they are'}</Button>{/if}
         <Button size="sm" onclick={once(held.skip)}>{held.saveLabel} without {it(missing)}</Button>

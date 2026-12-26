@@ -286,7 +286,7 @@
   /** Not there yet, or failed, or waiting for an answer. */
   const coming = $derived(uploads.filter((u) => u.state !== 'done'));
   /** The names of the files that are not uploaded: a draft cannot keep them. */
-  export const missing = () => coming.map((u) => u.name);
+  export const missing = () => [...toPut, ...coming].map((u) => u.name);
   // What was saved with the text is known to be fine; the rest may come from anywhere.
   const known = new Set(untrack(() => ids));
   const there = $derived(ids.filter((id) => !moved.has(id)));
@@ -300,7 +300,7 @@
     askAbout(there.filter((id) => !known.has(id)), project);
   });
   // The draft is kept without them, so leaving would lose them.
-  const isLosing = $derived(coming.length > 0);
+  const isLosing = $derived(coming.length > 0 || isAdding);
   /** A link to a place on this very screen takes nobody away. */
   const isHere = (href) => !!href && new URL(href, location.href).href.split('#')[0] === location.href.split('#')[0];
   $effect(() => {
@@ -332,11 +332,15 @@
   }
 
   /** Files that wait for the editor to load. */
-  let toPut = [];
+  let toPut = $state.raw([]);
+  /** How many times files are being looked at, before they are in the text. */
+  let looking = $state(0);
+  const isAdding = $derived(looking > 0 || toPut.length > 0);
   let dragging = $state(false);
   /** @type {HTMLInputElement} */ let picker = $state();
   async function add(list, point) {
-    const taken = await take(list, project);
+    looking++;
+    const taken = await take(list, project).finally(() => looking--);
     if (!taken.length || !editor) return;
     queue(taken);
     if (rich || plain) putHeld(point);
@@ -345,7 +349,7 @@
       load();
     }
   }
-  const queue = (uploads) => toPut.push(...uploads.map(({ id, name, isImage }) => ({ id, name, isImage })));
+  const queue = (uploads) => (toPut = [...toPut, ...uploads.map(({ id, name, isImage }) => ({ id, name, isImage }))]);
   /** The text is saved: go on with `rest`, and with the files that were added since. */
   export async function goOn(rest) {
     const since = coming;
@@ -475,6 +479,9 @@
     flush();
     times++;
     if (holding) return false;
+    // Chosen a moment ago, and not in the text yet.
+    while (isAdding && editor) await new Promise((done) => setTimeout(done, 20));
+    if (holding || !editor) return false;
     if (!coming.length) return true;
     return new Promise((resolve) => (holding = resolve));
   }
@@ -567,7 +574,7 @@
   async function save() {
     flush();
     // Nothing to wait for: at once.
-    if (!hideActions && (holding || coming.length) && !(await ready())) return;
+    if (!hideActions && (holding || isLosing) && !(await ready())) return;
     onsave?.(value);
   }
 
@@ -739,6 +746,8 @@
 <style>
   .editor {
     position: relative;
+    /* A long name must not widen what this stands in. */
+    min-width: 0;
     border: 1px solid var(--control-border);
     border-radius: var(--radius-md);
     background: var(--surface);

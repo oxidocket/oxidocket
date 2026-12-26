@@ -224,7 +224,7 @@ describe.each(['rich', 'source'])('%s', (mode) => {
     button('Save').click();
     await settled();
     expect(onsave).not.toHaveBeenCalled();
-    expect(held()).toContain('Not saved yet: waiting for a.png.');
+    expect(held()).toContain('Not saved yet. Waiting for a.png.');
     sent[0].done();
     await settled();
     expect(onsave).toHaveBeenCalledOnce();
@@ -240,7 +240,7 @@ describe.each(['rich', 'source'])('%s', (mode) => {
     await settled();
     sent[0].refuse(500, {});
     await settled();
-    expect(held()).toContain('Not saved yet: a.png could not be uploaded.');
+    expect(held()).toContain('Not saved yet. a.png could not be uploaded.');
     // Asked for once more: it says so once more.
     const said = document.querySelector('.hold');
     button('Save').click();
@@ -375,6 +375,20 @@ it('leaves the text of an office program alone, and takes the pictures in it', a
   expect(at.value).not.toContain('data:');
 });
 
+it('does not save before a file that was just added is in the text', async () => {
+  const onsave = vi.fn();
+  const { at, field } = await open('source', 'Hello', { onsave });
+  send('paste', field(), { files: [png()] });
+  // In the same moment.
+  button('Save').click();
+  expect(at.app.isWaiting()).toBe(true);
+  await settled();
+  expect(onsave).not.toHaveBeenCalled();
+  sent[0].done();
+  await settled();
+  expect(onsave.mock.calls[0][0]).toContain(IMG(1));
+});
+
 it('says how many pictures of a paste it could not reach', async () => {
   const error = vi.spyOn(toast, 'error').mockReturnValue(undefined);
   const { field } = await open('rich', 'x');
@@ -396,7 +410,7 @@ it('asks about a photo that cannot be checked, and saves it only with an answer'
   expect(list()).toContain('It may say where it was taken: that could not be checked or removed.');
   button('Save').click();
   await settled();
-  expect(held()).toBe('Not saved yet: odd.jpg may say where it was taken. Upload it as it is Save without it Keep editing');
+  expect(held()).toBe('Not saved yet. odd.jpg may say where it was taken. Upload it as it is Save without it Keep editing');
   button('Upload it as it is').click();
   await settled();
   sent[0].done();
