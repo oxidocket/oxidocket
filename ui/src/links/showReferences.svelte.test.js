@@ -63,6 +63,18 @@ describe('a text shows what it refers to', () => {
     expect(a.title).toBe('Install guide (Operations / Runbooks)');
     expect(a.hasAttribute('target')).toBe(false);
   });
+  it('a table is sorted by the titles that it shows, also when they change', async () => {
+    pages.a2345678 = { ...card('Alpha'), id: 'p2', short_id: 'a2345678' };
+    await show('| Page | x |\n|---|---|\n| [a](/p/k7m2qx9a) | 1 |\n| [z](/p/a2345678) | 2 |\n| Beta | 3 |');
+    await vi.waitFor(() => expect(document.querySelector('.md-sort')).not.toBeNull());
+    const names = () => (flushSync(), [...box().querySelectorAll('tbody tr')].map((r) => r.cells[0].textContent.trim()));
+    document.querySelector('.md-sort').click();
+    expect(names()).toEqual(['Alpha', 'Beta', 'Install guide']);
+    pages.a2345678.title = 'Zulu';
+    refsHeard({ kind: 'page.updated', data: { id: 'p2' }, page_id: 'p2', id: 'p2' });
+    refsHeard({ kind: 'resync' });
+    await vi.waitFor(() => expect(names()).toEqual(['Beta', 'Install guide', 'Zulu']));
+  });
   it('leaves everything else as it was written', async () => {
     const before = await show(['`OXI-4` OXI-5 [gone](/p/zzzzzzz2) [OXI-4](https://x.example) https://x.example/OXI-4', '', '```', 'OXI-4', '```'].join('\n'));
     expect(box().innerHTML).toBe(before);

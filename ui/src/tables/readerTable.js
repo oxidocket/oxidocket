@@ -139,6 +139,12 @@ export class ReaderTable {
     return column;
   }
 
+  /** Its cells say something else now, such as the title a page has. */
+  reread() {
+    for (const column of this.#columns) column.texts = undefined;
+    if (this.isChosen) this.#show();
+  }
+
   /** The different values of a column with their number of rows, in order; null when there are too many to pick from. */
   valuesOf(i) {
     const { texts, kind } = this.column(i);
