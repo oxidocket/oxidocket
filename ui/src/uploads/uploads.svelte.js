@@ -44,6 +44,8 @@ export class Upload {
   attachment = $state.raw(null);
   /** The place where a photo was taken (photos.js); 'kept': the person wants it to stay. Null until someone looked. @type {import('./photos.js').Place | 'kept' | null} */
   place = $state(null);
+  /** Its Content Credentials went with the place. */
+  unsigned = $state(false);
   /** A copy for the screen is worth offering. */
   isLarge = $state(false);
   /** A copy for the screen can be made. */
@@ -61,7 +63,7 @@ export class Upload {
     Object.assign(this, { id, project, file, kind });
     this.#original = file;
     if (!like) return;
-    Object.assign(this, { place: like.place, isLarge: like.isLarge, canShrink: like.canShrink });
+    Object.assign(this, { place: like.place, unsigned: like.unsigned, isLarge: like.isLarge, canShrink: like.canShrink });
     this.#original = like.#original;
     this.#clean = like.#clean;
   }
@@ -118,11 +120,11 @@ export class Upload {
 
   /** A photo loses the place where it was taken before anything is sent. */
   async #look(signal) {
-    const { file, place } = await withoutItsPlace(this.file);
+    const { file, place, unsigned = false } = await withoutItsPlace(this.file, signal);
     const shrinks = await canShrink(file, this.kind);
     signal.throwIfAborted();
     if (place === 'removed') this.#clean = file;
-    Object.assign(this, { file, place, canShrink: shrinks, isLarge: shrinks && isLarge(file) });
+    Object.assign(this, { file, place, unsigned, canShrink: shrinks, isLarge: shrinks && isLarge(file) });
   }
 
   async #send(signal) {

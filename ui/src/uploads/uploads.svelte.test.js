@@ -3,14 +3,14 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 import { api, ApiError } from '../lib/api.js';
 import { smallerCopy } from './photos.js';
 import { contentUrl } from '../lib/attachments.js';
+import { bytes, chunk, credentials, png } from './testFiles.js';
 import { testPhotos } from './testPhotos.js';
 import { cleanText, follow, forgetUploads, take, uploadOf, uploadsIn, watchUploads } from './uploads.svelte.js';
 
 vi.mock('./photos.js', async (original) => ({ ...(await original()), smallerCopy: vi.fn() }));
 
 const PNG = '\x89PNG\r\n\x1a\n';
-const bytes = (text) => Uint8Array.from(text, (c) => c.charCodeAt(0));
-const png = (name = 'a.png') => new File([bytes(PNG)], name);
+const picture = (name = 'a.png') => new File([bytes(PNG)], name);
 const pdf = (name = 'r.pdf') => new File(['%PDF-1.7'], name);
 const settled = () => new Promise((done) => setTimeout(done, 20));
 
@@ -42,7 +42,7 @@ const id = (n) => `0197f0a2-0000-4abc-8def-${String(n).padStart(12, '0')}`;
 
 describe('when the person signs out', () => {
   it('stops what runs, and starts afresh for the next one', async () => {
-    const mine = await take([png(), png(), png(), png()], 'OXI');
+    const mine = await take([picture(), picture(), picture(), picture()], 'OXI');
     await settled();
     expect(sent).toHaveLength(3);
     const text = `![](${contentUrl(mine[0].id)})`;
@@ -54,12 +54,12 @@ describe('when the person signs out', () => {
     expect(uploadOf(mine[0].id, 'OXI')).toBeNull();
     expect(cleanText(text, 'OXI')).toBe(text);
     // Three at once again, and no more.
-    await take([png(), png(), png(), png()], 'OXI');
+    await take([picture(), picture(), picture(), picture()], 'OXI');
     await settled();
     expect(sent).toHaveLength(6);
   });
   it('drops files that were being looked at', async () => {
-    const taking = take([png()], 'OXI');
+    const taking = take([picture()], 'OXI');
     forgetUploads();
     expect(await taking).toEqual([]);
     await settled();
@@ -71,7 +71,7 @@ describe('an upload', () => {
   it('goes from start to end, and tells of each step', async () => {
     const seen = [];
     const stop = watchUploads((u) => seen.push([u.state, u.progress]));
-    const [upload] = await take([png('Größe.png')], 'OXI');
+    const [upload] = await take([picture('Größe.png')], 'OXI');
     await settled();
     expect([sent[0].path, sent[0].headers['Content-Disposition']]).toEqual(['/projects/OXI/attachments', "attachment; filename*=UTF-8''Gr%C3%B6%C3%9Fe.png"]);
     sent[0].onProgress(0.5);
@@ -145,7 +145,7 @@ describe('an upload', () => {
   });
 
   it('fails when a picture turns out to be none', async () => {
-    const [upload] = await take([png()], 'OXI');
+    const [upload] = await take([picture()], 'OXI');
     await settled();
     sent[0].done(id(1), { inline: false });
     await settled();
@@ -155,7 +155,7 @@ describe('an upload', () => {
 
 describe('the text to save', () => {
   it('has what has arrived, by the id of the server, and nothing else', async () => {
-    const [a, b] = await take([png(), pdf()], 'OXI');
+    const [a, b] = await take([picture(), pdf()], 'OXI');
     const text = `x\n\n![](${contentUrl(a.id)})\n\n::file[r.pdf]{ref=${b.id}}\n\ny`;
     await settled();
     expect(cleanText(text, 'OXI')).toBe('x\n\ny');
@@ -172,7 +172,7 @@ describe('the text to save', () => {
   });
 
   it('gets the files again when it goes to another project', async () => {
-    const [a] = await take([png()], 'OXI');
+    const [a] = await take([picture()], 'OXI');
     await settled();
     sent[0].done(id(1));
     await settled();
@@ -232,6 +232,20 @@ describe('the place in a photo', () => {
     await settled();
     expect([u.state, u.place, u.canRemovePlace, sent.length]).toEqual(['running', 'kept', false, 1]);
   });
+  it('knows that the Content Credentials went too, also in another project and after a change of mind', async () => {
+    const signed = png(chunk('caBX', credentials('{"exif:GPSLatitude":"48,8.25N"}')));
+    const [u] = await take([new File([signed], 'signed.png')], 'OXI');
+    await settled();
+    expect([u.place, u.unsigned, sent[0].file.size]).toEqual(['removed', true, png().length]);
+    follow([u.id], 'OTH');
+    expect(uploadOf(u.id, 'OTH').unsigned).toBe(true);
+    u.keepPlace();
+    await settled();
+    expect(sent.at(-1).file.size).toBe(signed.length);
+    u.keepPlace(false);
+    await settled();
+    expect([u.place, u.unsigned, sent.at(-1).file.size]).toEqual(['removed', true, png().length]);
+  });
   it('is not sent when it is canceled while it is looked at', async () => {
     const taking = take([photo()], 'OXI');
     const [u] = await taking;
@@ -249,7 +263,7 @@ it('has a name without characters that nobody sees', async () => {
 
 describe('a smaller copy', () => {
   const start = async () => {
-    const [u] = await take([png()], 'OXI');
+    const [u] = await take([picture()], 'OXI');
     await settled();
     sent[0].done(id(1));
     await settled();
@@ -264,7 +278,7 @@ describe('a smaller copy', () => {
     expect(u.isUnderWay).toBe(true);
     expect(cleanText(text, 'OXI')).not.toContain(id(1));
     expect(api.delete).toHaveBeenCalledWith(`/attachments/${id(1)}?unused_only=true`);
-    copy.resolve(png('small.png'));
+    copy.resolve(picture('small.png'));
     await settled();
     sent[1].done(id(2));
     await settled();
@@ -282,7 +296,7 @@ describe('a smaller copy', () => {
     smallerCopy.mockReturnValueOnce(again.promise);
     u.useSmaller();
     u.stop();
-    again.resolve(png());
+    again.resolve(picture());
     await settled();
     expect([u.state, sent.length]).toEqual(['canceled', 1]);
   });

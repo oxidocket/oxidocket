@@ -4,6 +4,7 @@
 // that a text can show (the types of the server, attachments/media.rs), and
 // whether a photo says where it was taken (place.js).
 import { latin } from './bytes.js';
+import { checkedPlace } from './checkPlace.js';
 
 const read = async (blob) => new Uint8Array(await new Response(blob).arrayBuffer());
 
@@ -39,15 +40,15 @@ const mayBePhoto = ({ type, name }) => /^image\/(?!svg|bmp|x-ms-bmp|x-icon|vnd\.
  * The file as it may be uploaded without a question: a photo without the place
  * where it was taken. The picture in it is not touched.
  * @param {File} file
- * @returns {Promise<{ file: File, place: Place }>}
+ * @param {AbortSignal} [signal]
+ * @returns {Promise<{ file: File, place: Place, unsigned?: boolean }>} `unsigned`: its Content Credentials are gone, too
  */
-export async function withoutItsPlace(file) {
+export async function withoutItsPlace(file, signal) {
   const head = await read(file.slice(0, 512));
   const kind = photoKind(head);
   if (!kind) return { file, place: isVideo(head) ? 'unchecked' : mayBePhoto(file) ? 'unsure' : 'none' };
-  const { withoutPlace } = await import('./place.js');
-  const { place, bytes } = await withoutPlace(await read(file), kind);
-  return { file: bytes ? new File([bytes], file.name, { type: file.type, lastModified: file.lastModified }) : file, place };
+  const { place, bytes, unsigned } = await checkedPlace(() => read(file), kind, signal);
+  return { file: bytes ? new File([bytes], file.name, { type: file.type, lastModified: file.lastModified }) : file, place, unsigned };
 }
 
 /** Longer sides than this are of no use on a screen. */

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 // What the text chunks of a PNG need: its checksum, unpacking and packing.
+import { joined, need } from './bytes.js';
 
 const TABLE = Uint32Array.from({ length: 256 }, (_, n) => {
   for (let k = 0; k < 8; k++) n = n & 1 ? 0xedb88320 ^ (n >>> 1) : n >>> 1;
@@ -9,23 +10,22 @@ const TABLE = Uint32Array.from({ length: 256 }, (_, n) => {
 /** @param {Uint8Array} bytes the type of a chunk and its data */
 export const crc32 = (bytes) => (bytes.reduce((crc, b) => TABLE[(crc ^ b) & 255] ^ (crc >>> 8), 0xffffffff) ^ 0xffffffff) >>> 0;
 
-/** No text about a photo is larger. A small chunk could unpack to gigabytes. */
-const MOST = 32 * 2 ** 20;
-/** @param {Uint8Array} bytes data in the zlib format */
-export async function inflated(bytes) {
+/** All text about a photo together is not larger. A small chunk could unpack to gigabytes. */
+export const MOST = 32 * 2 ** 20;
+/** @param {Uint8Array} bytes data in the zlib format @param {number} [most] */
+export async function inflated(bytes, most = MOST) {
   const reader = new Response(bytes).body.pipeThrough(new DecompressionStream('deflate')).getReader();
   const parts = [];
   let size = 0;
   for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
+    // What is not packed as it says ends with an error.
+    const { done, value } = await reader.read().catch(() => need(false));
+    if (done) return joined(parts);
     parts.push(value);
-    if ((size += value.length) > MOST) {
-      reader.cancel().catch(() => {});
-      throw new Error('This is too large when it is unpacked.');
-    }
+    size += value.length;
+    if (size > most) reader.cancel().catch(() => {});
+    need(size <= most);
   }
-  return new Uint8Array(await new Response(new Blob(parts)).arrayBuffer());
 }
 /** @param {Uint8Array} bytes */
 export const deflated = async (bytes) => new Uint8Array(await new Response(new Response(bytes).body.pipeThrough(new CompressionStream('deflate'))).arrayBuffer());

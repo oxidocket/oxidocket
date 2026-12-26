@@ -35,6 +35,8 @@ const NOT_PERSONAL = {
   'state/session.svelte.js': 'who is signed on: this is what decides',
   'state/theme.svelte.js': 'the theme of this device',
   'state/ui.svelte.js': 'what is open in the shell',
+  'uploads/checkPlace.js': 'a queue: forgetting the uploads cancels all that is in it',
+  'uploads/placeData.js': 'how much was read of a photo, as long as it is there',
 };
 
 const SRC = join(import.meta.dirname, '..');

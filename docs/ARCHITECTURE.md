@@ -659,11 +659,24 @@ place. On read, each reference is replaced by its address.
   structure of JPEG, PNG, WebP, GIF, HEIC, AVIF, JPEG XL and TIFF. The picture is
   not drawn anew, so pixels, transparency, orientation, colors and author stay.
   The editor says so and offers to keep the place. If a photo cannot be read, or
-  still seems to hold a place, nothing is sent before the person decides. Videos
-  are not checked, and the editor says that. Notes in a camera's own format, and
-  what someone wrote in a title or keyword, are not checked either. A smaller copy
-  of a large photo is an offer of its own. All of this happens in the browser:
+  still seems to hold a place, nothing is sent before the person decides. A smaller
+  copy of a large photo is an offer of its own. All of this happens in the browser:
   the server stores what it gets.
+  - Content Credentials (C2PA) are signed, so they are removed as a whole or not
+    at all. They go if they may name a place, or if a place was removed elsewhere
+    in the photo, because their signature no longer fits then. The editor says so.
+    In a TIFF they cannot be cut out, so the editor asks.
+  - Photos come from strangers. The check runs in a worker (`uploads/checkPlace.js`),
+    one photo at a time and for 20 seconds at most; after that the editor asks.
+    Its code reads each part of a file once: write no pattern there that can start
+    anywhere and run on without a limit.
+  - Not checked, and not mentioned to the person: notes in a camera's own format
+    (maker notes, and the blocks of GoPro, DJI and FLIR cameras); a place that
+    someone wrote in a title, keyword or comment; credentials that are kept on a
+    server, to which the photo only has a link; IPTC data where no program puts it;
+    and what the picture itself shows. Videos are not checked, and the editor says
+    that. The film behind a motion photo is searched for the usual forms of a place,
+    but none is removed there: the editor asks.
 - **Addresses in Markdown** are judged by `lib/markdown.js` by where the
   browser would go, after its own cleanup of the address. Use that one check
   for links and images; do not match addresses with patterns.

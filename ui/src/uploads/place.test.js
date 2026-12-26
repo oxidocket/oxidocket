@@ -2,19 +2,18 @@
 import { deflateSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
 import { latin } from './bytes.js';
-import { withoutPlace } from './place.js';
-import { crc32, inflated } from './pngChunks.js';
+import { expectLinear } from '../lib/testing.js';
+import { Unreadable } from './bytes.js';
+import { placeTakenOut, withoutPlace } from './place.js';
+import { crc32, inflated, MOST } from './pngChunks.js';
+import { be, box, bytes, chunk, credentials, credentialsBox, directory, exif, gpsAt, inSegments, jpeg, png, segment, uuid, wideBox, withGps, XMP } from './testFiles.js';
 import { testPhotos } from './testPhotos.js';
 
-const bytes = (text) => Uint8Array.from(text, (c) => c.charCodeAt(0));
-const be = (n, size = 4) => Array.from({ length: size }, (_, i) => String.fromCharCode(Math.floor(n / 256 ** (size - 1 - i)) % 256)).join('');
 const kindOf = (name) => ({ clearWebp: 'webp', clearPng: 'png' })[name] ?? name;
 const PLACE = /Quillhaven|Lantern|Fernland|12,34|12\/1,34/;
 /** The degrees and minutes of the latitude, as Exif has them. */
 const LATITUDE = '\x0c\0\0\0\x01\0\0\0\x22\0\0\0';
 
-const chunk = (type, data) => be(data.length) + type + data + be(crc32(bytes(type + data)));
-const png = (...chunks) => bytes(`\x89PNG\r\n\x1a\n${chunks.join('')}${chunk('IEND', '')}`);
 /** The chunks of a PNG: type and data. */
 function chunksOf(file) {
   const view = new DataView(file.buffer, file.byteOffset);
@@ -28,13 +27,6 @@ function chunksOf(file) {
   return out;
 }
 
-const segment = (marker, data) => `\xff${marker}${be(data.length + 2, 2)}${data}`;
-const jpeg = (...segments) => `\xff\xd8${segments.join('')}${segment('\xda', '\0')}abc\xff\0d\xff\xd0e\xff\xd9`;
-const XMP = 'http://ns.adobe.com/xap/1.0/\0';
-/** Exif with entries of `[tag, type, count, value]`, big endian. */
-const exif = (entries, behind = '', next = 0) => `MM\0*${be(8)}${be(entries.length, 2)}${entries.map(([tag, type, count, value]) => be(tag, 2) + be(type, 2) + be(count) + (typeof value === 'string' ? value.padEnd(4, '\0') : be(value))).join('')}${be(next)}${behind}`;
-const GPS = `${be(1, 2)}${be(2, 2)}${be(5, 2)}${be(1)}${be(56)}${be(0)}${be(12)}${be(1)}`;
-const withGps = (next) => exif([[0x0112, 3, 1, '\0\x06'], [0x8825, 4, 1, 38], [0xc4a5, 1, 1, '\x07']].slice(0, 2), GPS, next);
 
 describe('a photo as other programs write it', () => {
   it.each(Object.keys(testPhotos()))('%s: loses the place, and nothing else', async (name) => {
@@ -161,10 +153,228 @@ describe('what cannot be read', () => {
       for (let i = 0; i < 150; i++) {
         const broken = photo.slice(0, next(3) ? photo.length : next(photo.length));
         for (let k = next(4); k >= 0; k--) broken[next(broken.length)] = next(256);
+        // Any other error would be ours.
+        await placeTakenOut(broken, kindOf(name)).catch((e) => expect(e).toBeInstanceOf(Unreadable));
         const { place, bytes: after } = await withoutPlace(broken, kindOf(name));
         expect(['none', 'removed', 'unsure']).toContain(place);
         if (place === 'removed') expect((await withoutPlace(after, kindOf(name))).place).toBe('none');
       }
     }
   }, 60_000);
+});
+
+/** What is left of a photo that loses its place, as text. An error, if it cannot be read. */
+async function left(photo, kind) {
+  const { place, bytes: after, unsigned } = await placeTakenOut(typeof photo === 'string' ? bytes(photo) : photo, kind);
+  expect(place).toBe('removed');
+  return { text: Buffer.from(after).toString('latin1'), unsigned };
+}
+const placeOf = async (photo, kind) => (await withoutPlace(typeof photo === 'string' ? bytes(photo) : photo, kind)).place;
+const CITY = '<a x:City="Quillhaven" y:Name="Ada"/>';
+const IPTC_CITY = `\x1c\x02\x50${be(3, 2)}Ada\x1c\x02\x5a${be(10, 2)}Quillhaven`;
+
+describe('every way to a place in Exif', () => {
+  const photo = (tiff) => jpeg(segment('\xe1', `Exif\0\0${tiff}`));
+  const VALUE = `${be(5, 2)}${be(1)}`;
+  it.each([
+    ['a directory of its parts', exif([[0x014a, 4, 1, 26]], directory([[0x8825, 4, 1, 44]]) + gpsAt(44))],
+    ['one of many parts', exif([[0x014a, 4, 2, 26]], be(0) + be(34) + directory([[0x8825, 4, 1, 52]]) + gpsAt(52))],
+    ['the next directory', exif([[0x0112, 3, 1, '\0\x06']], directory([[0x8825, 4, 1, 44]]) + gpsAt(44), 26)],
+    ['the Exif directory', exif([[0x8769, 4, 1, 26]], directory([[0x8825, 4, 1, 44]]) + gpsAt(44))],
+  ])('%s', async (_, tiff) => {
+    const { text } = await left(photo(tiff), 'jpeg');
+    expect(text).not.toContain(be(0x8825, 2));
+    // Nothing of the GPS data is left: not its entries, and not what they name.
+    expect(tiff).toContain(gpsAt(0).slice(0, 10));
+    expect(text).not.toContain(`${be(2, 2)}${VALUE}`);
+    expect(text).not.toContain(`${be(12)}${be(1)}`);
+  });
+  it('IPTC and XMP inside of it', async () => {
+    const inside = (tag, data) => photo(exif([[tag, 7, data.length, 26]], data));
+    expect((await left(inside(0x83bb, IPTC_CITY), 'jpeg')).text).toMatch(/^(?!.*Quillhaven).*Ada/s);
+    expect((await left(inside(0x02bc, CITY), 'jpeg')).text).toMatch(/^(?!.*Quillhaven).*Ada/s);
+  });
+  it('is asked about in a map, whose picture is the place', async () => {
+    expect(await placeOf(exif([[33922, 12, 0, 0]]), 'tiff')).toBe('unsure');
+  });
+});
+
+describe('the blocks of Photoshop', () => {
+  const block = (id, data) => `8BIM${be(id, 2)}\0\0${be(data.length)}${data}${data.length % 2 ? '\0' : ''}`;
+  const photo = (...blocks) => jpeg(segment('\xed', `Photoshop 3.0\0${blocks.join('')}`));
+  it.each([['Exif', 0x0422], ['more Exif', 0x0423]])('%s', async (_, id) => {
+    const { text } = await left(photo(block(1, 'odd'), block(id, withGps())), 'jpeg');
+    expect(text).not.toContain(`${be(12)}${be(1)}`);
+    expect(text).toContain(be(0x0112, 2));
+  });
+  it('XMP and IPTC', async () => {
+    expect((await left(photo(block(0x0424, CITY)), 'jpeg')).text).toMatch(/^(?!.*Quillhaven).*Ada/s);
+    expect((await left(photo(block(0x0404, IPTC_CITY)), 'jpeg')).text).toMatch(/^(?!.*Quillhaven).*Ada/s);
+  });
+  it('IPTC with a long size', async () => {
+    const long = (tag, data) => `\x1c\x02${tag}${be(0x8004, 2)}${be(data.length)}${data}`;
+    expect((await left(photo(block(0x0404, long('\x50', 'Ada') + long('\x5a', 'Quillhaven') + long('\x74', 'free'))), 'jpeg')).text).toMatch(/^(?!.*Quillhaven).*Ada.*free/s);
+    expect(await placeOf(photo(block(0x0404, `\x1c\x02\x5a${be(0x8002, 2)}ab`)), 'jpeg')).toBe('unsure');
+  });
+});
+
+describe('boxes', () => {
+  const HEIC = box('ftyp', 'heic\0\0\0\0mif1heic');
+  const entry = (id, kind, wide) => box('infe', `${wide ? '\x03' : '\x02'}\0\0\0${be(id, wide ? 4 : 2)}\0\0${kind}\0`);
+  /** @param {Array<{ id: number, kind: string, parts: [number, number][] }>} items `parts`: where from, and how long */
+  const meta = ({ id, kind, parts }, { wide = false, method = 0, idat = '' } = {}) =>
+    box('meta', `\0\0\0\0${box('iinf', `\0\0\0\0${be(1, 2)}${entry(id, kind, wide)}`)}${box('iloc', `${wide ? '\x02' : '\x01'}\0\0\0\x44\0${be(1, wide ? 4 : 2)}${be(id, wide ? 4 : 2)}${be(method, 2)}\0\0${be(parts.length, 2)}${parts.map(([from, size]) => be(from) + be(size)).join('')}`)}${idat && box('idat', idat)}`);
+  const ITEM = be(0) + withGps();
+  const isClean = ({ text }) => {
+    expect(text).toContain(be(0x0112, 2));
+    expect(text).not.toContain(be(0x8825, 2));
+    expect(text).not.toContain(`${be(12)}${be(1)}`);
+  };
+  it('hold it inside of the table, also in parts', async () => {
+    isClean(await left(HEIC + meta({ id: 1, kind: 'Exif', parts: [[0, ITEM.length]] }, { method: 1, idat: ITEM }), 'heic'));
+    // The end comes first in the file.
+    const parts = [[ITEM.length - 40, 40], [0, ITEM.length - 40]];
+    isClean(await left(HEIC + meta({ id: 1, kind: 'Exif', parts }, { method: 1, idat: ITEM.slice(40) + ITEM.slice(0, 40) }), 'heic'));
+  });
+  it('have long ids, and lengths of 64 bits', async () => {
+    const table = (at) => meta({ id: 70_000, kind: 'Exif', parts: [[at, ITEM.length]] }, { wide: true });
+    isClean(await left(HEIC + table(HEIC.length + table(0).length + 16) + wideBox('mdat', ITEM), 'heic'));
+  });
+  it('hold XMP under an id, and in a box of its own', async () => {
+    expect((await left(HEIC + box('uuid', uuid('be7acfcb-97a9-42e8-9c71-999491e3afac') + CITY), 'heic')).text).toMatch(/^(?!.*Quillhaven).*Ada/s);
+    expect((await left(box('JXL ', '\r\n\x87\n') + wideBox('xml ', CITY), 'jxl')).text).toMatch(/^(?!.*Quillhaven).*Ada/s);
+  });
+  it.each(['Exif', 'xml ', 'jumb'])('are asked about when they are packed: %s', async (type) => {
+    expect(await placeOf(box('JXL ', '\r\n\x87\n') + box('brob', `${type}packed`), 'jxl')).toBe('unsure');
+    expect(await placeOf(box('JXL ', '\r\n\x87\n') + box('brob', 'abcdpacked'), 'jxl')).toBe('none');
+  });
+});
+
+describe('Content Credentials', () => {
+  const GPS = '{"@context":{},"exif:GPSLatitude":"48,8.25N"}';
+  const HEIC = box('ftyp', 'heic\0\0\0\0mif1heic');
+  const pieces = (store) => (store.match(/[^]{1,255}/g) ?? []).map((p) => be(p.length, 1) + p).join('');
+  const FILES = {
+    jpeg: (store) => jpeg(...inSegments(store, 100)),
+    png: (store) => png(chunk('tEXt', 'Author\0Ada'), chunk('caBX', store), chunk('tEXt', 'Title\0Tea')),
+    webp: (store) => `RIFF${be(0)}WEBPC2PA${[...be(store.length)].reverse().join('')}${store}${store.length % 2 ? '\0' : ''}`,
+    gif: (store) => `GIF89a\0!\xff\x0bC2PA_GIF\x01\0\0${pieces(store)}\0;`,
+    heic: (store) => HEIC + credentialsBox(store) + box('mdat', 'abc'),
+    avif: (store) => HEIC + credentialsBox(store) + box('mdat', 'abc'),
+    jxl: (store) => box('JXL ', '\r\n\x87\n') + store + box('jxlc', 'abc'),
+  };
+  it.each(Object.keys(FILES))('%s: go as a whole when they name a place, and are no longer found', async (kind) => {
+    const before = FILES[kind](credentials(GPS));
+    const { text, unsigned } = await left(before, kind);
+    expect(unsigned).toBe(true);
+    expect(text).not.toMatch(/GPSLatitude|48,8|jumb|c2pa/i);
+    if (kind === 'png') expect(chunksOf(bytes(text)).map(([type, data]) => type + latin(data))).toEqual(['tEXtAuthor\0Ada', 'tEXtTitle\0Tea', 'IEND']);
+    else expect(text).toHaveLength(before.length);
+    if (kind === 'jpeg') expect(text.endsWith(jpeg().slice(2))).toBe(true);
+    if (/heic|avif/.test(kind)) expect(text.endsWith(box('mdat', 'abc'))).toBe(true);
+  });
+  it.each(Object.keys(FILES))('%s: stay when they name none', async (kind) => {
+    expect(await placeOf(FILES[kind](credentials('{"dc:creator":"Ada Quill","label":"adobe.crypto.addresses"}')), kind)).toBe('none');
+  });
+  it.each(Object.keys(FILES))('%s: are asked about when nobody knows where they are', async (kind) => {
+    const photo = FILES[kind](credentials(GPS));
+    const [from, to] = { jpeg: ['JP\x02', 'XX\x02'], gif: ['C2PA_GIF', 'C3PA_GIF'], webp: ['C2PA', 'C3PA'], png: ['caBX', 'caCX'], jxl: ['jumb', 'jamb'] }[kind] ?? ['\xd8\xfe\xc3', '\xd8\xfe\xc4'];
+    const text = typeof photo === 'string' ? photo : Buffer.from(photo).toString('latin1');
+    expect(await placeOf(text.replaceAll(from, to), kind)).toBe('unsure');
+  });
+  it('go with a place that stands elsewhere: they are signed for the photo as it was', async () => {
+    const { text, unsigned } = await left(jpeg(segment('\xe1', `Exif\0\0${withGps()}`), ...inSegments(credentials('{"dc:creator":"Ada"}'))), 'jpeg');
+    expect([unsigned, text.includes('c2pa')]).toEqual([true, false]);
+    expect((await left(jpeg(segment('\xe1', `Exif\0\0${withGps()}`)), 'jpeg')).unsigned).toBe(false);
+  });
+  it.each([
+    ['a field of CBOR', credentials('\xa1\x70exif:GPSLatitude\x68' + '48,8.25N', 'cbor')],
+    ['an address', credentials('{"@type":"Place","addressCountry":"Fernland"}')],
+    ['a small photo with data of its own', credentials(`\xff\xd8\xff\xe1\0\x10Exif\0\0`, 'bidb')],
+    ['what is packed', credentials('??', 'brob')],
+    ['what breaks off', `${credentials('{}')}abc`],
+  ])('may name one in %s', async (_, store) => expect((await left(FILES.png(store), 'png')).unsigned).toBe(true));
+  it('are asked about in a TIFF, where they cannot be cut out', async () => {
+    const photo = (...entries) => exif([...entries, [0xcd41, 7, 0, 0]]);
+    expect(await placeOf(photo(), 'tiff')).toBe('none');
+    const store = credentials(GPS);
+    expect(await placeOf(exif([[0xcd41, 7, store.length, 26]], store), 'tiff')).toBe('unsure');
+    expect(await placeOf(exif([[0x8825, 4, 1, 38], [0xcd41, 7, 0, 0]], gpsAt(38)), 'tiff')).toBe('unsure');
+  });
+  it('are found in segments out of order', async () => {
+    const { text } = await left(jpeg(...inSegments(credentials(GPS), 100).reverse()), 'jpeg');
+    expect(text).not.toMatch(/GPSLatitude|jumb|c2pa/);
+  });
+  it('are not taken for others that JPEG keeps in the same kind of box', async () => {
+    const other = (said) => jpeg(segment('\xeb', `JP\0\x01${be(1)}${box('jumb', box('jumd', 'other') + box('json', said))}`));
+    expect(await placeOf(other('{"country":"Fernland"}'), 'jpeg')).toBe('none');
+    // Those cannot be cut out, but what they say is seen.
+    expect(await placeOf(other('{"photoshop:City":"Quillhaven"}'), 'jpeg')).toBe('unsure');
+    expect(await placeOf(other('{"photoshop:City":""}'), 'jpeg')).toBe('none');
+  });
+});
+
+describe('a film behind a photo', () => {
+  const film = (moov, data = 'abc') => box('ftyp', 'mp42\0\0\0\0mp42') + box('mdat', data) + box('moov', moov);
+  it('is asked about when it says a place', async () => {
+    for (const place of [box('\xa9xyz', `${be(18, 2)}\x15\xc7+12.3456-098.7654/`), box('loci', `${be(0)}\x15\xc7Lantern Row\0\0${be(1)}`), 'com.apple.quicktime.location.ISO6709', credentialsBox(credentials('{"exif:GPSLatitude":"48,8.25N"}'))]) {
+      expect(await placeOf(jpeg() + film(box('udta', place)), 'jpeg')).toBe('unsure');
+      expect(await placeOf(box('ftyp', 'heic\0\0\0\0mif1heic') + box('mpvd', film(box('udta', place))), 'heic')).toBe('unsure');
+    }
+    expect(await placeOf(jpeg() + film(box('udta', 'abc')), 'jpeg')).toBe('none');
+  });
+  // The same data each time, in which every few hundred bytes look like a picture.
+  const data = () => {
+    let x = 5;
+    const noise = new Uint8Array(3e5).map(() => (x = (x * 1103515245 + 12345) % 2 ** 31) >> 16);
+    for (let at = 100; at < noise.length - 3; at += 300) noise.set([0xff, 0xd8, 0xff], at);
+    return Buffer.from(noise).toString('latin1');
+  };
+  it('is no reason to ask when its data looks like a picture by chance', async () => {
+    const photo = jpeg() + film('', data());
+    expect(await placeOf(photo, 'jpeg')).toBe('none');
+    // Cut off, or behind a note of its maker.
+    expect(await placeOf(photo.slice(0, -5000), 'jpeg')).toBe('none');
+    expect(await placeOf(jpeg() + `\0\0\x30\x0a${data()}`, 'jpeg')).toBe('none');
+  });
+  it('does not hide a picture after it, or before', async () => {
+    const second = jpeg(segment('\xe1', `Exif\0\0${withGps()}`));
+    for (const photo of [jpeg() + film('') + second, jpeg() + second + film('', data()), `${jpeg()}\0\0\0${second}`]) expect((await left(photo, 'jpeg')).text).not.toContain(be(0x8825, 2));
+    // One that is broken is asked about behind another, whatever is in it. Elsewhere one can still see Exif.
+    const broken = jpeg(segment('\xed', 'Photoshop 3.0\x008BIM')).replace('\xff\xda', '\0\xda');
+    expect(await placeOf(jpeg() + broken, 'jpeg')).toBe('unsure');
+    expect(await placeOf(`${jpeg()}\0${second.replace('\xff\xda', '\0\xda')}`, 'jpeg')).toBe('unsure');
+    expect(await placeOf(jpeg() + second.replace('\xff\xda', '\0\xda'), 'jpeg')).toBe('unsure');
+  });
+});
+
+describe('a photo made to keep the check busy', () => {
+  const said = (text) => png(chunk('tEXt', `Comment\0${text}`));
+  it.each([
+    ['tags that do not end', 'png', (n) => said('<a:City '.repeat(n)), 4000],
+    ['rows of <', 'png', (n) => said(`<a:City>${'<'.repeat(n)}</a:City>`), 20_000],
+    ['tags in tags', 'png', (n) => said(`${'<a:City>'.repeat(n)}${'</a:City>'.repeat(n)}`), 4000],
+    ['quotes that do not end', 'png', (n) => said(' a:City="'.repeat(n)), 20_000],
+    ['names with much space', 'png', (n) => said(` a:City${' '.repeat(n)}`), 50_000],
+    ['names in quotes', 'png', (n) => said('"a:City":'.repeat(n)), 20_000],
+    ['marks of Exif', 'jpeg', (n) => bytes(jpeg() + 'Exif\0\0'.repeat(n)), 10_000],
+    ['beginnings of Exif', 'jpeg', (n) => bytes(jpeg() + `Exif\0\0${exif([])}`.repeat(n)), 10_000],
+    ['beginnings of pictures', 'jpeg', (n) => bytes(jpeg() + '\xff\xd8\xff'.repeat(n)), 20_000],
+    ['many parts of long XMP', 'jpeg', (n) => bytes(jpeg(...Array(n).fill(segment('\xe1', `http://ns.adobe.com/xmp/extension/\0${'A'.repeat(32)}${be(9)}${be(0)}ab`)))), 3000],
+    ['the same data again and again', 'tiff', (n) => bytes(exif(Array(n / 8).fill([0x02bc, 7, n * 8, 6 + 1.5 * n + 8]), ' '.repeat(n * 8))), 4000],
+    ['items without size', 'heic', (n) => bytes(box('ftyp', 'heic\0\0\0\0mif1heic') + box('meta', `\0\0\0\0${box('iinf', `\0\0\0\0${be(1, 2)}${box('infe', `\x02\0\0\0${be(1, 2)}\0\0Exif\0`)}`)}${box('iloc', `\0\0\0\0\0\0${be(n, 2)}${`\0\x02\0\0${be(65_535, 2)}`.repeat(n)}`)}`)), 2000],
+  ])('%s', async (_, kind, make, n) => {
+    await expectLinear(make, (photo) => withoutPlace(photo, kind), n);
+  }, 60_000);
+  it('has more parts than any photo', async () => {
+    const parts = (n) => jpeg(segment('\xe5', '').repeat(n));
+    expect(await placeOf(parts(40_000), 'jpeg')).toBe('none');
+    expect(await placeOf(parts(50_001), 'jpeg')).toBe('unsure');
+  });
+  it('unpacks no more than there can be, in one chunk or in many', async () => {
+    const zeros = (n) => chunk('zTXt', `Comment\0\0${Buffer.from(deflateSync(Buffer.alloc(n))).toString('latin1')}`);
+    expect(await placeOf(png(zeros(MOST)), 'png')).toBe('none');
+    expect(await placeOf(png(zeros(MOST + 1)), 'png')).toBe('unsure');
+    expect(await placeOf(png(zeros(MOST - 9), zeros(10)), 'png')).toBe('unsure');
+  });
 });
