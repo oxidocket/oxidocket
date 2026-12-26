@@ -9,35 +9,77 @@
 /** More than this nobody goes through one by one. */
 export const MAX_HITS = 1000;
 
-/** Join the pieces of a page's text. A line end is a space: words are searched for, not lines. */
+/** Join the pieces of a page's text, with a line feed at each line end. */
 export function joinText(items) {
   const starts = [];
   let text = '';
   for (const { str, hasEOL } of items) {
     starts.push(text.length);
-    text += hasEOL ? `${str} ` : str;
+    text += hasEOL ? `${str}\n` : str;
   }
   return { text, starts };
 }
 
-/** Lower case, letter for letter, so that places stay true (`İ` would become two). */
-const fold = (s) => {
-  const lower = s.toLowerCase();
-  return lower.length === s.length ? lower : [...s].map((c) => (c.toLowerCase().length === c.length ? c.toLowerCase() : c)).join('');
-};
+// The same letter can be written in many ways, and PDFs use them all: with the
+// accent apart, as a ligature, or as the radical that looks the same (Chrome
+// on a Mac). Both sides are brought to one form (NFKC, lower case).
+
+/** Simplified and Japanese radicals that Unicode itself does not equate with their letters. */
+const RADICALS = new Map([...'⺠民⻁虎⻄西⻅见⻆角⻉贝⻋车⻑長⻓长⻔门⻘青⻙韦⻚页⻛风⻜飞⻝食⻢马⻣骨⻤鬼⻥鱼⻦鸟⻧卤⻨麦⻩黄⻪黾⻫斉⻬齐⻭歯⻮齿⻯竜⻰龙⻲亀'].reduce((pairs, c, i) => (i % 2 ? pairs.at(-1).push(c) : pairs.push([c]), pairs), []));
+/** Stands for a hyphen at a line end: it may divide a word or belong to it. */
+const DIVIDED = '\u0001';
+const ASIAN = String.raw`[\p{scx=Han}\p{scx=Hira}\p{scx=Kana}]`;
+/**
+ * A hyphen that ends a line, a line end where no space belongs, or a letter
+ * with all that belongs to it: its accents, or the parts of a Korean syllable.
+ */
+const LETTERS = new RegExp(
+  [
+    String.raw`(?<hyphen>(?<=\p{L}\p{M}*)[-\u2010\u00AD][^\S\n]*\n\s*(?=\p{L}))`,
+    `(?<nothing>(?<=${ASIAN})\\n+(?=${ASIAN}))`,
+    String.raw`[\u1100-\u115F]+[\u1160-\u11FF]*`,
+    String.raw`[^][\p{M}\uFF9E\uFF9F]*`,
+  ].join('|'),
+  'gu',
+);
+const foldLetter = (s) =>
+  (RADICALS.get(s) ?? s)
+    .normalize('NFKC')
+    .replace(/[\u00AD\u200B-\u200D\u2060\uFEFF]/g, '')
+    .replace('\u2010', '-')
+    .toLowerCase();
+
+/** `text` in the form to compare, and where the letter behind each place in it begins and ends. */
+function fold(text) {
+  let folded = '';
+  const begins = [];
+  const ends = [];
+  for (const m of text.matchAll(LETTERS)) {
+    const letter = m.groups.hyphen ? DIVIDED : m.groups.nothing ? '' : foldLetter(m[0]);
+    folded += letter;
+    for (let i = 0; i < letter.length; i++) {
+      begins.push(m.index);
+      ends.push(m.index + m[0].length);
+    }
+  }
+  return { folded, begins, ends };
+}
+
+const wordPattern = (word) => [...word].map((c) => (c === '-' ? `[-${DIVIDED}]` : c.replace(/[\\^$.*+?()[\]{}|/]/, '\\$&'))).join(`${DIVIDED}?`);
 
 /** The words of a query, for `hitsIn`; null if there are none. */
 export function readQuery(query) {
-  const words = fold(query).split(/\s+/).filter(Boolean);
-  return words.length ? new RegExp(words.map((w) => w.replace(/[\\^$.*+?()[\]{}|/]/g, '\\$&')).join('\\s+'), 'gu') : null;
+  const words = fold(query).folded.split(/\s+/).filter(Boolean);
+  return words.length ? new RegExp(words.map(wordPattern).join('\\s+'), 'gu') : null;
 }
 
 /** Where a page has the words. @returns {Hit[]} */
 export function hitsIn({ text }, words, page, most = MAX_HITS) {
+  const { folded, begins, ends } = fold(text);
   const hits = [];
-  for (const m of fold(text).matchAll(words)) {
+  for (const m of folded.matchAll(words)) {
     if (hits.length === most) break;
-    hits.push({ page, from: m.index, to: m.index + m[0].length });
+    hits.push({ page, from: begins[m.index], to: ends[m.index + m[0].length - 1] });
   }
   return hits;
 }
