@@ -316,6 +316,25 @@ Guidance:
   `shared_buffers`. Add read replicas only once a future release supports
   them.
 
+### Large requests
+
+A request to the API can have 2 MiB, one that writes a page or goes to `/mcp` 3 MiB, and its
+JSON at most 20,000 values (400 otherwise). Archives are not held in memory and have [limits of
+their own](#configuration-reference).
+
+So that large requests cannot use up the memory of a pod, each pod holds at most 64 MiB of
+them at once, and 16 MiB for one person. The first 64 KiB of each request do not count, so
+ordinary requests, signing on and health checks always pass. Whoever is over the limit
+gets `503` with `Retry-After` at once. A request that counts must arrive within 20 seconds, or
+it gets `408`. The limits are per pod and cannot be configured.
+
+Someone who is not signed on can send at most 64 KiB (`413` otherwise). The one exception is a
+SAML response from your identity provider, which can have 256 KiB. Ordinary ones are far
+smaller than 64 KiB and always pass. Those over 64 KiB, for example with many hundreds of
+groups, share 16 MiB per pod. Anyone can send such requests, so under
+an attack these sign-ons can get `503`. To avoid that, let the provider send only the groups
+that OxiDocket needs.
+
 ## Backup and restore
 
 Your data lives entirely in PostgreSQL. Back up the database together with
@@ -490,8 +509,12 @@ known gaps are in [ARCHITECTURE.md](ARCHITECTURE.md#personal-data-in-free-text-d
   ```json
   {"kind":"email","count":3,"exact":2,"aliases":1,"owners":[{"owner_table":"issues",
     "owner_id":"...","owner_column":"description","project_key":"OXI",
-    "issue_key":"OXI-12","match":"exact"}, ...],"invitations":1}
+    "issue_key":"OXI-12","match":"exact"}, ...],"invitations":1,
+    "personal_spaces_included":true}
   ```
+
+  `"personal_spaces_included": false` means that you used an API token that [does not include
+  personal spaces](personal-spaces.md#api-tokens-of-administrators), so there may be more.
 
   ```sh
   oxi -s -X POST "$OXI/admin/pi/erase" \
@@ -499,8 +522,12 @@ known gaps are in [ARCHITECTURE.md](ARCHITECTURE.md#personal-data-in-free-text-d
   ```
 
   ```json
-  {"kind":"email","erased":2,"exact":2,"aliases":0,"aliases_kept":1,"invitations":1}
+  {"kind":"email","erased":2,"exact":2,"aliases":0,"aliases_kept":1,"invitations":1,
+    "personal_spaces_erased":true,"personal_spaces_counted":true}
   ```
+
+  `erase` always covers personal spaces. With a token that does not include them, the numbers
+  leave out what was in them, and `personal_spaces_counted` is `false`.
 
   `match` is `exact` where the text holds the address and `alias` where it holds
   something that reads as it with a word glued to it (`ada@example.com.Thanks`,
@@ -757,7 +784,8 @@ its name. Entries about deleted issues keep the summary (with email addresses
 removed). Turning tickets off hides them in the project, but not here. A page is
 only named by its short id: its title, address and text are never in the log.
 Entries about a [personal space](personal-spaces.md#for-administrators) say whose it was
-and nothing about its pages is recorded.
+and nothing about its pages is recorded. An API token sees them only [if it includes personal
+spaces](personal-spaces.md#api-tokens-of-administrators).
 
 **Consoles**: `/admin/audit` (filters, keyset pages) and
 `/admin/audit/export?format=ndjson|csv` for compliance exports; `/admin/jobs`

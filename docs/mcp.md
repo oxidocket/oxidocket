@@ -61,6 +61,11 @@ lists, searches, notifications and events. The grant needs a REST scope or a pag
 beside it. An administrator's hour in someone's space never counts for a token, whatever it
 may do.
 
+**A token with the REST scope `admin` can open accounts.** It can reset the password of
+anyone, so whoever has the token can sign on as that person and see everything of theirs,
+also their personal space, whether the token has `spaces.include` or not. Give this scope only to
+what you trust as much as an administrator.
+
 The token is shown **once**. Treat it like a password and give it an expiry
 (`"expires_at": "2027-01-31T00:00:00Z"`). Your instance may have a [maximum
 lifetime](operations.md#maximum-api-token-lifetime) for tokens, and then an expiry is
@@ -193,10 +198,17 @@ needs, and think twice before one agent both reads what others write and may del
 **Hidden characters are shown.** A text can have characters that people do not see, such as
 those of no width, those that turn the direction of text, or Unicode tags, and orders can
 hide in them. The tools return marks in their place: `[U+202E]`, or `[U+E0049 and 12 more
-hidden characters]`. Those that emoji and some scripts need stay. The page or issue itself
+hidden characters]`. The page or issue itself
 is not changed, and the REST API returns it as it is. An agent that writes a text back with
 such marks stores them as plain text, and the hidden characters are gone. `offset` and
 `body_length` count the characters of the stored text.
+
+Characters that do in their place what they are for stay as they are, so an agent can read
+such a text and write it back unchanged: those that join emoji, or the letters of Persian,
+Hindi or Mongolian; those that choose how an emoji or a Chinese, Japanese or Mongolian
+character is drawn; direction marks close to Hebrew or Arabic; line break marks in Thai or Khmer;
+and the flags of England, Scotland and Wales. In other places, or several in a row, they are
+shown.
 
 ### Naming people
 
@@ -254,7 +266,8 @@ the agent can retry with the exact username.
 * Requests are limited to 3 MiB and 60 seconds, so the longest text of a page fits in any
   script. A longer text gets a tool error. A request over 3 MiB gets `413` and a JSON-RPC error
   without its id, because the server does not read it to the end. Nothing of a request is
-  read before the token is checked.
+  read before the token is checked. A request can have at most 20,000 values, and large ones
+  share a [limit](operations.md#large-requests) with those to the REST API.
 * All REST calls made by one tool call share 45 seconds, and each may take at most 25 seconds. So a slow
   `update_issue` can still report what it saved. Audit entries do not yet show
   that a change came through MCP: they record the token's owner as the actor.

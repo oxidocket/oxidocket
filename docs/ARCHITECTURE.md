@@ -61,6 +61,7 @@ crates/oxidocket/
     app.rs               router assembly, middleware, health, static UI, job registry
     config.rs            OXIDOCKET_* env configuration
     error.rs             ApiError -> RFC 9457 problem+json
+    bodies.rs            what request bodies may cost: size, values, places for large ones
     state.rs             AppState { db, config, events, jobs }
     audit.rs             audit::record(tx, Entry { .. })
     auth/                AuthUser/AdminUser extractors, sessions, tokens, passwords, authz
@@ -93,6 +94,15 @@ docs/                    this file, API and admin guides
 - Errors: return `ApiError`. Validation errors use
   `ApiError::Validation(field -> messages)` with status 422, which the UI maps
   to inline field errors.
+- Bodies: take JSON with `JsonBody<T>`, which checks its shape and reads it straight into
+  `T`. Never read a body into a `Value` first: small values take about 100 times the memory of
+  their text. The limit is `app::MAX_BODY_BYTES`; a route with longer texts gets a
+  `DefaultBodyLimit::max` of its own. `bodies::limit` counts what the server holds of large
+  bodies. A route that streams its body instead of holding it (archives) says so with two
+  layers, `DefaultBodyLimit::disable()` and `axum::middleware::from_fn(bodies::streamed)`, and
+  enforces a limit itself. A body over 64 KiB is only read for someone who is signed on, so take
+  the caller (`AuthUser`, `AdminUser`) before the body; the route for SAML responses is the
+  exception (`bodies::from_anyone`).
 - Lists: `PageParams` (`?limit&cursor`) and `Page<T>` (`{items, next_cursor}`)
   from `api::pagination`. Use keyset pagination, never OFFSET.
 - Partial updates use `PATCH` with every field optional. Use
@@ -122,7 +132,10 @@ docs/                    this file, API and admin guides
   `InPerson` (a session, with an administrator's hour), `Token` (a key with
   `spaces.include`, without the hour) or `None`. It is set once, where the credential becomes
   a user. Pass `user.viewer()` (id and reach) to what reads, never the id alone, and
-  bind the reach where SQL asks for a role. `tests/token_reach.rs` tries the routes.
+  bind the reach where SQL asks for a role. What an administrator reads has no role to ask
+  for: use `admin.knows_spaces()`, and say in the answer if something may be missing
+  (`personal_spaces_included`). `tests/token_reach.rs` calls every operation, and fails for a new
+  one that changes something until it is declared there.
 - Do not give a grant a route that shows issues and pages together (backlinks, references,
   quick search), or one that deletes for good. Results of tools go through
   `mcp::tool_result`, which marks them as content and shows hidden characters.
@@ -243,10 +256,10 @@ scopes, token names) goes through `crate::pi`.
   issue lists.
 
 **Project access in SQL**: the SQL function `project_role_of(user_id, project_id, reach)`
-(migration 1003) returns `admin`, `member`, `viewer` or NULL. It covers personal
+(migration 1006) returns `admin`, `member`, `viewer` or NULL. It covers personal
 spaces, where administrators have no role of their own: never replace it by a
 check of `is_admin`. It runs for every project in lists and searches, so the rule
-for spaces is in `space_role_of` (migration 1006), which also takes the reach of the
+for spaces is in `space_role_of` (the same migration), which also takes the reach of the
 caller (`auth::Reach`; `'none'` for what has nothing to do with spaces). `auth::authz` and
 every query that filters by visibility use it, so the rule lives in one place.
 A query that shows ticket content of several projects uses `ticket_role_of`
@@ -470,14 +483,18 @@ place. On read, each reference is replaced by its address.
 - **Erasure (right to be forgotten).** `POST /api/v1/admin/pi/find` lists where
   an address is written (the first 500 owners, project and issue key or the
   short id of the page, and the
-  total; never the text, and the lookup itself is audited);
+  total; never the text, and the lookup itself is audited; a token that does not
+  include personal spaces is told so, and nothing of what is in them);
   `POST /api/v1/admin/pi/erase` deletes every stored value of that address by
   blind index. This is crypto-shredding: the encrypted value is deleted, so
   the references that remain read `[removed]`. Both also cover the
   invitations sent to the address (found by `invitations.email_bidx`, in any
   state): `find` counts them and `erase` deletes them, reported as
   `invitations`. Erase returns the counts, is idempotent, and audits the counts
-  and the kind, never the address. For aliases (`match: exact` versus `match: alias`, and `include_aliases`), see
+  and the kind, never the address. Personal spaces are always erased too; what was counted in
+  them is apart in the entry (`audit::IN_SPACES`), and a token that does not include
+  spaces gets neither that nor numbers with them in it.
+  For aliases (`match: exact` versus `match: alias`, and `include_aliases`), see
   "Words attached to an address" under "What is detected". Board views
   include the count of a project's values in their `ETag`, so cached views do
   not outlive an erasure.

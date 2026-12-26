@@ -86,7 +86,8 @@ when we measured it), which someone who is signed on can notice with some dozens
 **Administration > Settings**. In the API:
 
 - `GET /admin/spaces` lists the spaces with their names and owners, not how they are
-  shared. For an API token without `spaces.include` the list is empty.
+  shared. For an API token without `spaces.include` the list is empty, and entries about
+  spaces are left out of the audit log: see [below](#api-tokens-of-administrators).
 - `POST /admin/spaces/{id}/access` with a `reason` opens one for an hour. Only an
   administrator who is signed on can do this: no API token, and not the master admin API key.
 - `POST /admin/spaces/{id}/owner` with a `user_id` gives away the space of someone who
@@ -118,3 +119,25 @@ personal spaces, because an address must be erased everywhere. It gives the shor
 such a page, but not its title, or whose space it is in. The audit log does not
 name the page either. The exception is a page that was ever in a project: the entries of
 that project have its id.
+
+### API tokens of administrators
+
+A token without `spaces.include` is not shown that anyone has a space. So `GET /admin/audit`,
+its export and its filter values leave out every entry about a space, also those of pages that
+moved between a space and a project, and `POST /admin/pi/find` leaves out what is written in
+spaces. Because something may be missing, these answers always say
+`"personal_spaces_included": false` for such a token, whether there is anything or not. An export
+says it in the file: as the first line of NDJSON, or as a column in CSV. Someone who is signed on, a
+token with `spaces.include` and the master admin API key get everything, and `true`.
+
+**Do not rely on such a token to find all places of an address.** `POST /admin/pi/erase` erases an
+address everywhere, also in personal spaces, whatever the token. For a token without
+`spaces.include` its numbers leave spaces out. The answer always says
+`"personal_spaces_erased": true`, and for such a token `"personal_spaces_counted": false`, whether
+there was anything in a space or not. The audit log keeps all numbers: those of personal spaces are
+under `in_personal_spaces` in the entry, which such a token is not shown.
+
+**Resetting a password opens a space.** Any token with the scope `admin` can reset the password
+of the owner. Whoever has the token can then sign on as the owner and read the space. The
+owner is signed out by that and has to ask for a new password, and the audit log has an entry,
+but no notice says that their space was opened.
