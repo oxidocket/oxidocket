@@ -645,14 +645,25 @@ place. On read, each reference is replaced by its address.
   way out. It puts in the ids of the server and takes out files that are not
   there yet, so `value`, `ondraft` and the clipboard never hold an id that only
   this tab knows. A screen with its own save button calls `await editor.ready()`
-  first. It waits for the files, says so, and is false if the person goes on
-  writing. After a page moved to another project, `moveFiles` takes the new ids;
+  first, and shows `<HeldSave held={editor.held()} />` by that button. It waits
+  for the files, says so, and is false if the person goes on writing. A file
+  that is running, failed or canceled is not saved: `missing()` names those of an
+  editor, `askDiscard` and `guardUnsaved` say them, and a copy carries their
+  names (`editor/copying.js`). After a page moved to another project, `moveFiles` takes the new ids;
   undo cannot bring the old ones back. Uploads belong to the person who is
   signed on (`onForget`). Controls for a block are in `editor/BlockBar.svelte`,
   their commands in `editor/blockCommands.js`.
-- **Photos** are uploaded as they are. If one says where it was taken, or is
-  large, the editor says so and offers a smaller copy without that data, made in
-  the browser. Nothing is changed unless the person asks.
+- **Photos** lose the place where they were taken before their upload starts
+  (`uploads/place.js`): GPS data in Exif, and coordinates, streets, cities and
+  countries in XMP and IPTC. It is overwritten where it stands in the file, by the
+  structure of JPEG, PNG, WebP, GIF, HEIC, AVIF, JPEG XL and TIFF. The picture is
+  not drawn anew, so pixels, transparency, orientation, colors and author stay.
+  The editor says so and offers to keep the place. If a photo cannot be read, or
+  still seems to hold a place, nothing is sent before the person decides. Videos
+  are not checked, and the editor says that. Notes in a camera's own format, and
+  what someone wrote in a title or keyword, are not checked either. A smaller copy
+  of a large photo is an offer of its own. All of this happens in the browser:
+  the server stores what it gets.
 - **Addresses in Markdown** are judged by `lib/markdown.js` by where the
   browser would go, after its own cleanup of the address. Use that one check
   for links and images; do not match addresses with patterns.

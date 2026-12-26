@@ -6,11 +6,11 @@
   import Button from '../components/Button.svelte';
   import Icon from '../components/Icon.svelte';
   import { sizeText } from '../lib/attachments.js';
+  import { visibleName } from '../lib/fileNames.js';
+  import { inWords } from '../lib/text.js';
 
-  /** `hold`: saving was asked for, and waits. `saveLabel`: what saving is called here.
-   * @type {{ uploads: import('./uploads.svelte.js').Upload[], strangers: Array<{ id: string, name: string, elsewhere: boolean }>, hold: boolean, saveLabel: string,
-   *          onshow?: (id: string) => void, onremove: (id: string) => void, onbring: (stranger: any) => void, onskip: () => void, onstay: () => void }} */
-  let { uploads, strangers, hold, saveLabel, onshow, onremove, onbring, onskip, onstay } = $props();
+  /** @type {{ uploads: import('./uploads.svelte.js').Upload[], strangers: Array<{ id: string, name: string, elsewhere: boolean }>, onshow?: (id: string) => void, onremove: (id: string) => void, onbring: (stranger: any) => void }} */
+  let { uploads, strangers, onshow, onremove, onbring } = $props();
 
   const missing = $derived(uploads.filter((u) => u.state !== 'done'));
   const busy = $derived(missing.filter((u) => u.isUnderWay));
@@ -19,32 +19,43 @@
   let pressed = $state(false);
   const release = () => setTimeout(() => (pressed = false));
   /** @type {typeof uploads} */ let listed = [];
-  const rows = $derived.by(() => (listed = uploads.filter((u) => u.state !== 'done' || u.about || ((busy.length || pressed) && listed.includes(u)))));
+  const rows = $derived.by(() => (listed = uploads.filter((u) => u.state !== 'done' || u.isLarge || saysPlace(u) || ((busy.length || pressed) && listed.includes(u)))));
   const isNew = $derived(uploads.some((u) => u.state === 'done'));
+  const removed = $derived(uploads.filter((u) => u.state === 'done' && u.place === 'removed'));
+  const asking = $derived(missing.filter((u) => u.state === 'asking'));
   const files = (n) => (n === 1 ? '1 file' : `${n} files`);
-  const spoken = $derived(busy.length ? `Uploading ${files(busy.length)}` : missing.length ? `${files(missing.length)} not uploaded` : isNew ? 'All files are uploaded' : '');
+  const spoken = $derived(
+    [
+      busy.length ? `Uploading ${files(busy.length)}.` : asking.length ? `${files(asking.length)} not uploaded yet: there is a question about where ${asking.length === 1 ? 'it was' : 'they were'} taken.` : missing.length ? `${files(missing.length)} not uploaded.` : isNew ? 'All files are uploaded.' : '',
+      !busy.length && removed.length ? `The place was removed from ${inWords(removed.map((u) => u.name))}.` : '',
+    ].join(' ').trim(),
+  );
 
   /** Trying the same file again would not help. */
   const HOPELESS = ['empty', 'payload_too_large', 'not_an_image'];
 
-  function aboutText({ file, about }) {
-    if (!about) return 'Uploaded.';
-    const { place, large } = about;
-    const parts = [];
-    if (large) parts.push(`${sizeText(file.size)}, kept as it is.`);
-    if (place) parts.push('This photo says where it was taken, and everyone who can open it can read that.');
-    return parts.join(' ');
-  }
+  /** What to say about the place where a photo or video was taken. */
+  const PLACES = {
+    removed: 'The place where it was taken was removed.',
+    kept: 'It may say where it was taken, and everyone who can open it can read that.',
+    unchecked: 'Videos are not checked: it may say where it was taken.',
+  };
+  const saysPlace = (u) => u.place in PLACES;
+  const said = (u) => [u.isLarge ? `${sizeText(u.file.size)}, kept as it is.` : '', PLACES[u.place] ?? ''].filter(Boolean).join(' ') || 'Uploaded.';
 </script>
 
 {#snippet title(id, name)}
   {#if onshow}<button type="button" class="name" title="Show in the text" onclick={() => onshow(id)}>{name}</button>{:else}<span class="name">{name}</span>{/if}
 {/snippet}
 
+{#snippet smaller(u)}
+  <Button size="sm" aria-label="Use a smaller copy of {u.name}" onclick={() => u.useSmaller()}>Use a smaller copy</Button>
+{/snippet}
+
 <svelte:window onpointerdown={() => (pressed = true)} onpointerup={release} onpointercancel={release} />
 
 <div class="visually-hidden" role="status">{spoken}</div>
-{#if uploads.length || strangers.length || hold}
+{#if uploads.length || strangers.length}
   <div class="uploads" role="group" aria-label="Files in this text">
     {#if rows.length || strangers.length}
       <ul role="list">
@@ -55,26 +66,39 @@
               {@render title(u.id, u.name)}
               {#if u.isUnderWay}
                 <progress value={u.progress} max="1" aria-label="Upload of {u.name}"></progress>
+                {#if u.place === 'unchecked'}<p>{PLACES.unchecked}</p>{/if}
               {:else if u.state === 'failed'}
                 <p>{u.problem.text}{#if u.problem.code === 'unused_quota_exceeded'}{' '}<a href="/settings/files" target="_blank">See your unused files</a>{/if}</p>
               {:else if u.state === 'canceled'}
                 <p>Not uploaded.</p>
+              {:else if u.state === 'asking'}
+                <p>It may say where it was taken: that could not be checked or removed.{#if u.canShrink}{' '}A smaller copy does not say it.{/if}</p>
               {:else}
-                <p>{aboutText(u)}</p>
+                <p>{said(u)}</p>
               {/if}
             </div>
             <div class="do">
               {#if u.isUnderWay}
                 <span class="percent">{u.state === 'running' ? `${Math.floor(u.progress * 100)}%` : 'Waiting'}</span>
                 <Button size="sm" variant="ghost" aria-label="Cancel the upload of {u.name}" onclick={() => u.stop()}>Cancel</Button>
-              {:else if u.state === 'done' && u.about}
-                <Button size="sm" aria-label="{u.about.large ? 'Use a smaller copy' : 'Remove the place'} of {u.name}" onclick={() => u.useSmaller()}>{u.about.large ? 'Use a smaller copy' : 'Remove the place'}</Button>
-                <Button size="sm" variant="ghost" aria-label="Keep {u.name} as it is" onclick={() => u.keepAsIs()}>Keep</Button>
-              {:else if u.state !== 'done'}
-                {#if u.kind === 'jpeg' && u.problem?.code === 'payload_too_large'}
-                  <Button size="sm" onclick={() => u.useSmaller()}>Use a smaller copy</Button>
+              {:else if u.state === 'done'}
+                {#if u.isLarge}
+                  {@render smaller(u)}
+                  <Button size="sm" variant="ghost" aria-label="Keep {u.name} as it is" onclick={() => u.keepLarge()}>Keep</Button>
+                {/if}
+                {#if u.place === 'removed'}
+                  <Button size="sm" variant="ghost" aria-label="Keep the place in {u.name}" onclick={() => u.keepPlace()}>Keep the place</Button>
+                {:else if u.place === 'kept' && u.canRemovePlace}
+                  <Button size="sm" aria-label="Remove the place from {u.name}" onclick={() => u.keepPlace(false)}>Remove the place</Button>
+                {/if}
+              {:else}
+                {#if u.state === 'asking'}
+                  {#if u.canShrink}{@render smaller(u)}{/if}
+                  <Button size="sm" aria-label="Upload as it is: {u.name}" onclick={() => u.keepPlace()}>Upload as it is</Button>
+                {:else if u.canShrink && u.problem?.code === 'payload_too_large'}
+                  {@render smaller(u)}
                 {:else if !HOPELESS.includes(u.problem?.code)}
-                  <Button size="sm" aria-label="Try to upload {u.name} again" onclick={() => u.start()}>Try again</Button>
+                  <Button size="sm" aria-label="Try again to upload {u.name}" onclick={() => u.start()}>Try again</Button>
                 {/if}
                 <Button size="sm" variant="ghost" aria-label="Remove {u.name} from the text" onclick={() => onremove(u.id)}>Remove</Button>
               {/if}
@@ -85,7 +109,7 @@
           <li class="bad">
             <span class="icon"><Icon name="alert" size={16} /></span>
             <div class="what">
-              {@render title(s.id, s.name || 'A file')}
+              {@render title(s.id, visibleName(s.name) || 'A file')}
               <p>
                 {s.elsewhere
                   ? 'This file belongs to another project, so it does not work here.'
@@ -94,21 +118,13 @@
             </div>
             <div class="do">
               {#if s.elsewhere}<Button size="sm" onclick={() => onbring(s)}>Upload it here</Button>{/if}
-              <Button size="sm" variant="ghost" aria-label="Remove {s.name || 'the file'} from the text" onclick={() => onremove(s.id)}>Remove</Button>
+              <Button size="sm" variant="ghost" aria-label="Remove {visibleName(s.name) || 'the file'} from the text" onclick={() => onremove(s.id)}>Remove</Button>
             </div>
           </li>
         {/each}
       </ul>
     {/if}
-    {#if hold}
-      <div class="hold" role="alert">
-        <p>{busy.length ? `Not saved yet: waiting for ${files(busy.length)}.` : `Not saved yet: ${files(missing.length)} could not be uploaded.`}</p>
-        <div class="do">
-          <Button size="sm" onclick={onskip}>{saveLabel} without {missing.length === 1 ? 'it' : 'them'}</Button>
-          <Button size="sm" variant="ghost" onclick={onstay}>Keep editing</Button>
-        </div>
-      </div>
-    {:else if uploads.length}
+    {#if uploads.length}
       <p class="note"><Icon name="lock" size={14} /> Only you can open new files until the text is saved.</p>
     {/if}
   </div>
@@ -124,8 +140,7 @@
     padding: 0;
     list-style: none;
   }
-  li,
-  .hold {
+  li {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
@@ -133,7 +148,7 @@
     padding: var(--space-1-5) var(--space-2) var(--space-1-5) var(--space-3);
   }
   li + li,
-  ul + :is(.note, .hold) {
+  ul + .note {
     border-top: 1px solid var(--border);
   }
   .icon {
@@ -200,13 +215,6 @@
   .percent {
     color: var(--text-muted);
     font-variant-numeric: tabular-nums;
-  }
-  .hold {
-    background: var(--accent-soft);
-  }
-  .hold p {
-    flex: 1 1 180px;
-    color: var(--accent-soft-text);
   }
   .note {
     display: flex;

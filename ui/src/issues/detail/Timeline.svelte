@@ -204,7 +204,9 @@ $effect(() => {
   function posted(c, text) {
     composer?.flush();
     const writing = !!document.activeElement?.closest('.composer');
-    draft = restAfter(text, draft);
+    const rest = restAfter(text, draft);
+    if (composer) composer.goOn(rest);
+    else draft = rest;
     // Another text takes the caret away.
     if (draft && writing) tick().then(() => composer?.focus());
     // The live update may have brought it already.
@@ -228,7 +230,8 @@ $effect(() => {
 
   async function cancelEdit() {
     const id = editing;
-    if (editText !== editBase && !(await askDiscard({ sent: id in sent }))) return commentEditor?.focus();
+    const files = commentEditor?.missing() ?? [];
+    if ((editText !== editBase || files.length) && !(await askDiscard({ sent: id in sent, files }))) return commentEditor?.focus();
     if (editing === id) stopEdit();
   }
 
@@ -247,7 +250,7 @@ $effect(() => {
         return;
       }
       commentEditor?.flush();
-      if (editText === text) return stopEdit();
+      if (editText === text && !commentEditor?.isWaiting()) return stopEdit();
       editBase = text;
       keepEdit(editText);
       saved('Comment', { detail: STILL_UNSAVED });

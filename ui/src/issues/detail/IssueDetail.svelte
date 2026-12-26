@@ -387,7 +387,7 @@ $effect(() =>
   guardUnsaved('Your description is not saved yet.', (href) => {
     if (href && showsIssue(href, issueKey)) return false;
     descEditor?.flush();
-    return editingDesc && descDraft !== descBaseText;
+    return editingDesc && (descDraft !== descBaseText || descEditor?.isWaiting());
   }),
 );
 
@@ -400,7 +400,8 @@ function stopDesc() {
 
 async function cancelDesc() {
   const at = descFor;
-  if (descDraft !== descBaseText && !(await askDiscard({ sent: savingDesc === at }))) return descEditor?.focus();
+  const files = descEditor?.missing() ?? [];
+  if ((descDraft !== descBaseText || files.length) && !(await askDiscard({ sent: savingDesc === at, files }))) return descEditor?.focus();
   if (descFor === at) stopDesc();
 }
 
@@ -440,7 +441,7 @@ async function saveDesc(text) {
       return;
     }
     descEditor?.flush();
-    if (descDraft === text) return stopDesc();
+    if (descDraft === text && !descEditor?.isWaiting()) return stopDesc();
     // What was written since is not saved: go on from what is.
     if ((now.description ?? '').trimEnd() === text.trimEnd()) {
       descBase = now.updated_at;

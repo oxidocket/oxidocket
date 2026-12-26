@@ -4,11 +4,16 @@
 // Files in the editor: from the paste to the text that is saved.
 import { Blob, File } from 'node:buffer';
 import { flushSync, mount, unmount } from 'svelte';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { api, ApiError } from '../lib/api.js';
 import { contentUrl } from '../lib/attachments.js';
 import { forgetPerson } from '../lib/forget.js';
+import { answerConfirm, confirmState } from '../state/confirm.svelte.js';
 import { anythingUnsaved } from '../state/leaveGuard.js';
+import { navigate } from '../state/nav.svelte.js';
+import { toast } from '../state/toasts.svelte.js';
+import { testPhotos } from '../uploads/testPhotos.js';
+import { watchUploads } from '../uploads/uploads.svelte.js';
 import RichEditor from './RichEditor.svelte';
 import { rememberMode } from './mode.js';
 import { fakeLayout } from './testing.js';
@@ -74,7 +79,8 @@ function show(value, more = {}) {
   flushSync();
   return { app, drafts, set: (v) => ((current = v), flushSync()), move: (p) => ((project = p), flushSync()), get value() { return current; } };
 }
-const settled = async (ms = 20) => {
+// Longer than it takes to look at a picture.
+const settled = async (ms = 40) => {
   await new Promise((done) => setTimeout(done, ms));
   flushSync();
 };
@@ -91,6 +97,7 @@ function send(type, target, data) {
 }
 const button = (name, among = document) => [...among.querySelectorAll('button')].find((b) => (b.getAttribute('aria-label') ?? b.textContent).trim() === name);
 const list = () => document.querySelector('.uploads')?.textContent.replace(/\s+/g, ' ').trim() ?? '';
+const held = () => document.querySelector('.actions .hold')?.textContent.replace(/\s+/g, ' ').trim() ?? '';
 const IMG = (n) => `![](${contentUrl(id(n))})`;
 
 /** Both modes, with text in them. */
@@ -102,23 +109,27 @@ async function open(mode, value, more) {
   return { at, field: () => (mode === 'rich' ? surface() : area()) };
 }
 
+/** Loaded with the first picture. */
+beforeAll(() => import('../uploads/place.js'));
+
 describe.each(['rich', 'source'])('%s', (mode) => {
   it('takes pasted files, and saves them only once they are there', async () => {
     const { at, field } = await open(mode, 'Hello');
     expect(send('paste', field(), { files: [png(), pdf('My report.pdf')] }).defaultPrevented).toBe(true);
-    await settled();
-    expect(sent).toHaveLength(2);
+    // A picture is looked at first.
+    await vi.waitFor(() => expect(sent.map((s) => s.file.name)).toEqual(['My report.pdf', 'a.png']));
+    sent.reverse();
     at.app.flush();
     expect(at.value.trim()).toBe('Hello');
     expect(at.drafts.join()).not.toContain('/attachments/');
     sent[0].done();
     await settled();
     expect(at.value.trim()).toMatch(mode === 'rich' ? /Hello/ : /^Hello/);
-    expect(at.value).toContain(IMG(1));
+    expect(at.value).toContain(IMG(2));
     expect(at.value).not.toContain('::file');
     sent[1].done();
     await settled();
-    expect(at.value).toContain(`::file[My report.pdf]{ref=${id(2)}}`);
+    expect(at.value).toContain(`::file[My report.pdf]{ref=${id(1)}}`);
     expect(list()).toBe('Only you can open new files until the text is saved.');
   });
 
@@ -134,7 +145,7 @@ describe.each(['rich', 'source'])('%s', (mode) => {
     Object.defineProperty(input, 'files', { value: [pdf()] });
     input.dispatchEvent(new Event('change', { bubbles: true }));
     await settled();
-    expect(sent.map((s) => s.file.name)).toEqual(['a.png', 'r.pdf']);
+    expect(sent.map((s) => s.file.name).sort()).toEqual(['a.png', 'r.pdf']);
   });
 
   it('can be canceled, tried again and removed', async () => {
@@ -145,7 +156,7 @@ describe.each(['rich', 'source'])('%s', (mode) => {
     await settled();
     expect(sent[0].signal.aborted).toBe(true);
     expect(list()).toContain('Not uploaded.');
-    button('Try to upload a.png again').click();
+    button('Try again to upload a.png').click();
     await settled();
     sent[1].refuse(409, { type: 'attachment_quota_exceeded' });
     await settled();
@@ -157,6 +168,54 @@ describe.each(['rich', 'source'])('%s', (mode) => {
     expect(document.querySelector('.uploads')).toBeNull();
   });
 
+  it('does not let a file that failed get lost without a question that names it', async () => {
+    const oncancel = vi.fn();
+    const { at, field } = await open(mode, 'Hello', { oncancel });
+    send('paste', field(), { files: [png('diagram.png')] });
+    await settled();
+    sent[0].refuse(500, {});
+    await settled();
+    expect(at.app.isWaiting()).toBe(true);
+    expect(at.app.missing()).toEqual(['diagram.png']);
+    expect(anythingUnsaved()).toBe(true);
+    navigate('/projects');
+    await settled();
+    expect(confirmState.request.body).toBe('diagram.png is not uploaded and will be gone.');
+    answerConfirm(false);
+    // A place on this screen is no way out.
+    navigate(`${location.pathname}${location.search}#there`);
+    await settled();
+    expect(confirmState.request).toBeNull();
+    button('Remove diagram.png from the text').click();
+    await settled();
+    expect(anythingUnsaved()).toBe(false);
+  });
+
+  it('copies no id that only this tab knows, and takes the file back in the same text', async () => {
+    const ids = new Set();
+    const stop = watchUploads((u) => ids.add(u.id));
+    const { at, field } = await open(mode, 'Hello');
+    send('paste', field(), { files: [png('diagram.png'), pdf('plan.pdf')] });
+    await settled();
+    sent.find((s) => s.file.name === 'diagram.png').refuse(500, {});
+    await settled();
+    const temporary = [...ids];
+    expect(temporary).toHaveLength(2);
+    if (mode === 'source') field().setSelectionRange(0, field().value.length);
+    else field().dispatchEvent(new KeyboardEvent('keydown', { key: 'a', keyCode: 65, ctrlKey: true, bubbles: true }));
+    const data = {};
+    const copy = new Event('copy', { bubbles: true, cancelable: true });
+    copy.clipboardData = { clearData() {}, setData: (type, text) => (data[type] = text) };
+    field().dispatchEvent(copy);
+    for (const text of Object.values(data)) for (const id of temporary) expect(text).not.toContain(id);
+    expect(data['text/plain']).toContain('Hello');
+    if (mode === 'rich') expect(data['text/plain']).toContain('diagram.png');
+    send('paste', field(), { files: [], types: Object.keys(data), getData: (type) => data[type] ?? '' });
+    await settled();
+    expect(at.app.missing().sort()).toEqual(['diagram.png', 'plan.pdf']);
+    stop();
+  });
+
   it('waits with saving, says so, and saves by itself', async () => {
     const onsave = vi.fn();
     const { field } = await open(mode, 'Hello', { onsave });
@@ -165,7 +224,7 @@ describe.each(['rich', 'source'])('%s', (mode) => {
     button('Save').click();
     await settled();
     expect(onsave).not.toHaveBeenCalled();
-    expect(list()).toContain('Not saved yet: waiting for 1 file.');
+    expect(held()).toContain('Not saved yet: waiting for a.png.');
     sent[0].done();
     await settled();
     expect(onsave).toHaveBeenCalledOnce();
@@ -181,7 +240,16 @@ describe.each(['rich', 'source'])('%s', (mode) => {
     await settled();
     sent[0].refuse(500, {});
     await settled();
-    expect(list()).toContain('Not saved yet: 1 file could not be uploaded.');
+    expect(held()).toContain('Not saved yet: a.png could not be uploaded.');
+    // Asked for once more: it says so once more.
+    const said = document.querySelector('.hold');
+    button('Save').click();
+    await settled();
+    expect(document.querySelector('.hold')).not.toBe(said);
+    // The second half of a double click is no answer.
+    button('Save without it').dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 2 }));
+    await settled();
+    expect(onsave).not.toHaveBeenCalled();
     button('Keep editing').click();
     await settled();
     expect(onsave).not.toHaveBeenCalled();
@@ -305,6 +373,64 @@ it('leaves the text of an office program alone, and takes the pictures in it', a
   expect(at.value).toContain(`![Chart](${contentUrl(id(1))})`);
   expect(at.value).toContain('https://img.example/y.png');
   expect(at.value).not.toContain('data:');
+});
+
+it('says how many pictures of a paste it could not reach', async () => {
+  const error = vi.spyOn(toast, 'error').mockReturnValue(undefined);
+  const { field } = await open('rich', 'x');
+  const pasted = (html) => send('paste', field(), { types: ['text/html'], getData: (t) => (t === 'text/html' ? html : '') });
+  pasted('<p>a</p><img src="https://img.example/y.png">');
+  expect(error).not.toHaveBeenCalled();
+  pasted('<p>a</p><img src="file:///tmp/x.png">');
+  expect(error).toHaveBeenLastCalledWith('A picture could not be pasted. Copy it one by one, or add the file.');
+  pasted('<p>a</p><img src="file:///tmp/x.png"><img src="file:///tmp/y.png">');
+  expect(error).toHaveBeenLastCalledWith('2 pictures could not be pasted. Copy them one by one, or add the file.');
+});
+
+it('asks about a photo that cannot be checked, and saves it only with an answer', async () => {
+  const onsave = vi.fn();
+  const { field } = await open('source', 'Hello', { onsave });
+  send('paste', field(), { files: [new File([Uint8Array.from([0xff, 0xd8, 0xff, 0xe1, 0xff, 0xff])], 'odd.jpg')] });
+  await settled();
+  expect(sent).toEqual([]);
+  expect(list()).toContain('It may say where it was taken: that could not be checked or removed.');
+  button('Save').click();
+  await settled();
+  expect(held()).toBe('Not saved yet: odd.jpg may say where it was taken. Upload it as it is Save without it Keep editing');
+  button('Upload it as it is').click();
+  await settled();
+  sent[0].done();
+  await settled();
+  expect(onsave.mock.calls[0][0]).toContain(IMG(1));
+});
+
+it('says that the place was removed, and can keep it', async () => {
+  const { at, field } = await open('source', 'Hello');
+  send('paste', field(), { files: [new File([testPhotos().jpeg], 'garden.jpg')] });
+  await vi.waitFor(() => expect(sent).toHaveLength(1));
+  sent[0].done();
+  await settled();
+  expect(list()).toContain('garden.jpg The place where it was taken was removed. Keep the place');
+  expect(document.querySelector('[role=status].visually-hidden').textContent).toContain('The place was removed from garden.jpg.');
+  button('Keep the place in garden.jpg').click();
+  await settled();
+  expect(at.value).not.toContain('attachments');
+  sent[1].done();
+  await settled();
+  expect(at.value).toContain(IMG(2));
+  expect(list()).toContain('Remove the place');
+});
+
+it('goes on after posting with a file that was added since', async () => {
+  const { at, field } = await open('source', 'Hello');
+  send('paste', field(), { files: [png()] });
+  await settled();
+  at.app.goOn('');
+  await settled();
+  expect(at.value).toBe('');
+  sent[0].done();
+  await settled();
+  expect(at.value.trim()).toBe(IMG(1));
 });
 
 it('stops its uploads when it goes, and the draft does not name them', async () => {

@@ -77,13 +77,22 @@
     area.focus();
     area.setSelectionRange(from, end < 0 ? area.value.length : end);
   }
+  /** What was copied last, and what it became outside. */
+  let copied = null;
   function oncopy(e) {
     const selected = area.value.slice(area.selectionStart, area.selectionEnd);
     const real = outside(selected);
-    if (real === selected) return;
+    copied = real === selected ? null : { selected, real };
+    if (!copied) return;
     e.preventDefault();
     e.clipboardData.setData('text/plain', real);
     if (e.type === 'cut') insertText('');
+  }
+  /** Back in the text it was copied from, a file is that file again. */
+  function onpaste(e) {
+    if (!copied || e.clipboardData.getData('text/plain').replace(/\r\n/g, '\n') !== copied.real) return;
+    e.preventDefault();
+    insertText(copied.selected);
   }
   /** Insert text at the caret as if typed: one undoable insertion. */
   export function insertText(text) {
@@ -111,6 +120,7 @@
   onclick={check}
   {oncopy}
   oncut={oncopy}
+  {onpaste}
   onkeyup={(e) => (e.key.startsWith('Arrow') || e.key === 'Home' || e.key === 'End') && !suggest.open && check()}
   onblur={() => setTimeout(suggest.close, 150)}
   oncompositionstart={() => (composing = true)}

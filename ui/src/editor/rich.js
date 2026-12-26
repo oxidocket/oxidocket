@@ -38,6 +38,7 @@ import { bareLinks, trimBack } from '../lib/bareLinks.js';
 import { isSafeHref } from '../lib/markdown.js';
 import { findMentions } from '../lib/mentions.js';
 import { addColumn, arrangedAt, arrangementOf, beside, columnsAt, deleteColumns, insertColumns, insertFiles, moveBlock, moveColumn, naturalSize, placeForBlocks, removeBlock, removeFile, setBlock, stackColumns, widthFor, writeCaption } from './blockCommands.js';
+import { namedFiles } from './copying.js';
 import { createEngine } from './engine.js';
 import { expressible, isWhole, pasteWhole } from './expressible.js';
 import { plainEnds } from './keepSource.js';
@@ -220,7 +221,7 @@ function typeBelow(view) {
 }
 
 /**
- * @param {{ root: HTMLElement, value: string, attributes: () => Record<string, string>, files?: import('./views.js').Files & { ofData?: (html: string) => string, outside?: (text: string) => string },
+ * @param {{ root: HTMLElement, value: string, attributes: () => Record<string, string>, files?: import('./views.js').Files & { ofData?: (html: string) => string, outside?: (text: string) => string, missing?: (id: string) => string },
  *   remoteImages: () => boolean, lookup: (name: string) => any,
  *   onkey: (e: KeyboardEvent) => boolean, onchange: () => void, onselect: (format: any) => void }} options
  */
@@ -255,6 +256,21 @@ export async function mountRich({ root, value, attributes, remoteImages, lookup,
       }),
   );
 
+  /** What is copied, as Markdown. */
+  function asMarkdown(slice) {
+    const { schema } = engine.view.state;
+    // From inside one text: that, without the cell or item it is in.
+    let { content, openStart } = slice;
+    for (; openStart > 1 && content.childCount === 1 && !content.firstChild.inlineContent; openStart--) content = content.firstChild.content;
+    if (openStart && content.childCount === 1 && content.firstChild.inlineContent) {
+      return engine.ctx.get(serializerCtx)(schema.node('doc', null, [schema.node('paragraph', null, content.firstChild.content)])).trimEnd();
+    }
+    const doc = schema.topNodeType.createAndFill(null, slice.content);
+    return doc ? engine.ctx.get(serializerCtx)(doc).trimEnd() : slice.content.textBetween(0, slice.content.size, '\n\n');
+  }
+  /** What was copied or dragged last, as it stands here, if it left without some of its files. */
+  let copied = null;
+
   engine = await createEngine({
     root,
     value,
@@ -264,18 +280,14 @@ export async function mountRich({ root, value, attributes, remoteImages, lookup,
       handleKeyDown: (view, e) => onkey(e) || (e.key === 'Enter' && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey && (deleteBlocks(view) || splitDoneTask(engine.ctx, view))),
       clipboardTextParser: (text, $context, plain) => (plain ? undefined : markdownSlice(text)),
       clipboardTextSerializer: (slice) => {
-        const { schema } = engine.view.state;
-        // From inside one text: that, without the cell or item it is in.
-        let { content, openStart } = slice;
-        for (; openStart > 1 && content.childCount === 1 && !content.firstChild.inlineContent; openStart--) content = content.firstChild.content;
-        if (openStart && content.childCount === 1 && content.firstChild.inlineContent) {
-          return engine.ctx.get(serializerCtx)(schema.node('doc', null, [schema.node('paragraph', null, content.firstChild.content)])).trimEnd();
-        }
-        const doc = schema.topNodeType.createAndFill(null, slice.content);
-        return doc ? engine.ctx.get(serializerCtx)(doc).trimEnd() : slice.content.textBetween(0, slice.content.size, '\n\n');
+        const text = asMarkdown(slice);
+        if (copied) copied.text = text;
+        return text;
       },
       transformPastedHTML: (html) => files?.ofData?.(html) ?? html,
-      transformCopied: (slice) => {
+      transformCopied: (whole) => {
+        const slice = files?.missing ? namedFiles(whole, files.missing) : whole;
+        copied = slice === whole ? null : { whole };
         const text = files?.outside ? JSON.stringify(slice.toJSON()) : '';
         const real = text && files.outside(text);
         return real === text ? slice : Slice.fromJSON(engine.view.state.schema, JSON.parse(real));
@@ -283,6 +295,8 @@ export async function mountRich({ root, value, attributes, remoteImages, lookup,
       handlePaste: (view, e, slice) => {
         const data = e.clipboardData;
         const text = data?.getData('text/plain') ?? '';
+        // Back in the text it was copied from, a file is that file again.
+        if (copied && text.replace(/\r\n/g, '\n') === copied.text && data.getData('text/html').includes('data-pm-slice')) slice = copied.whole;
         const { selection } = view.state;
         if (selection.$from.parent.type.spec.code) return false;
         // An address pasted over text links it.
@@ -315,6 +329,9 @@ export async function mountRich({ root, value, attributes, remoteImages, lookup,
     },
   });
   const { view } = engine;
+  // What is dragged within the text moves as it is.
+  const ondragstart = () => copied && view.dragging && (view.dragging.slice = copied.whole);
+  root.addEventListener('dragstart', ondragstart);
   // A shortcut for a block (`# `, `---`) is a text in a cell or caption: it
   // would tear the table or replace the figure. And in place of a selected
   // block nothing is a shortcut: it would be read from the blocks before it.
@@ -338,7 +355,10 @@ export async function mountRich({ root, value, attributes, remoteImages, lookup,
       view.domObserver?.flush();
     },
     setMarkdown: engine.setMarkdown,
-    destroy: engine.destroy,
+    destroy() {
+      root.removeEventListener('dragstart', ondragstart);
+      return engine.destroy();
+    },
     /** Focus, by default with the caret at the end. */
     focus(where = 'end') {
       if (where === 'end') view.dispatch(view.state.tr.setSelection(Selection.atEnd(view.state.doc)));

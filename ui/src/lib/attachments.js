@@ -102,7 +102,7 @@ export const disposition = (name) => `attachment; filename*=UTF-8''${encodeURICo
 
 /** "6.2 MB": as the limits are set, 1 MB is 1024 × 1024 bytes. */
 export function sizeText(bytes) {
-  if (bytes < 1024) return `${bytes} bytes`;
+  if (bytes < 1024) return `${bytes} ${bytes === 1 ? 'byte' : 'bytes'}`;
   const unit = bytes < 2 ** 20 ? 1 : bytes < 2 ** 30 ? 2 : 3;
   const n = bytes / 1024 ** unit;
   return `${n >= 10 || unit === 1 ? Math.round(n) : Math.round(n * 10) / 10} ${['KB', 'MB', 'GB'][unit - 1]}`;

@@ -15,9 +15,11 @@
   import PickButton from './PickButton.svelte';
   import KeptDraft from '../components/KeptDraft.svelte';
   import RichEditor from '../editor/RichEditor.svelte';
+  import HeldSave from '../uploads/HeldSave.svelte';
   import TypeIcon from './TypeIcon.svelte';
   import PriorityIcon from './PriorityIcon.svelte';
   import { api, ApiError } from '../lib/api.js';
+  import { inWords } from '../lib/text.js';
   import { STILL_UNSAVED, saveBasedDraft } from '../lib/drafts.js';
   import { focusFirstInvalid } from '../lib/forms.js';
   import { pickCreateProject } from '../lib/home.js';
@@ -114,7 +116,7 @@
 
   async function requestClose() {
     editor?.flush();
-    if (dirty && !(await askDiscard({ title: 'Discard this issue?', sent: busy }))) return;
+    if (dirty && !(await askDiscard({ title: 'Discard this issue?', sent: busy, files: editor?.missing() }))) return;
     turn++;
     busy = false;
     summary = description = '';
@@ -157,7 +159,8 @@
       editor?.flush();
       const more = description.trim() && description.trimEnd() !== body.description.trimEnd();
       if (more) saveBasedDraft(issue.key, 'description', description, { updatedAt: issue.updated_at, text: issue.description ?? '' });
-      toast.success(`Created ${issue.key}${more ? `. ${STILL_UNSAVED}` : ''}`, toOpen);
+      const late = editor?.missing() ?? [];
+      toast.success(`Created ${issue.key}${more ? `. ${STILL_UNSAVED}` : ''}${late.length ? `. Without ${inWords(late)}: add ${late.length === 1 ? 'it' : 'them'} there.` : ''}`, toOpen);
       if (another) {
         summary = description = '';
         summaryInput?.focus();
@@ -183,7 +186,8 @@
     } else if (open && e.key === 'Escape' && !e.defaultPrevented && !confirmState.request && (editor?.flush(), dirty)) {
       // Pickers and editors handle their own Escape first.
       e.preventDefault();
-      requestClose();
+      if (editor?.held()) editor.held().stay();
+      else requestClose();
     }
   }}
 />
@@ -258,7 +262,7 @@
         <p class="error" role="alert">{[errors.labels, errors.assignee_id, errors.type_id, errors.status_id, errors.parent].flat().filter(Boolean).join(' ')}</p>
       {/if}
 
-      <RichEditor bind:this={editor} project={projectKey} bind:value={description} label="Description" hideActions minRows={5} error={errors.description?.join(' ')} />
+      <RichEditor bind:this={editor} project={projectKey} bind:value={description} label="Description" saveLabel="Create" hideActions minRows={5} error={errors.description?.join(' ')} />
     {/if}
   </form>
   {#snippet footer()}
@@ -269,6 +273,7 @@
     </label>
     <Button variant="ghost" onclick={requestClose}>Cancel</Button>
     <Button variant="primary" type="submit" form="create-issue" loading={busy} disabled={!meta || !creatable.length || writesPaused()}>Create issue</Button>
+    <HeldSave held={editor?.held() ?? null} />
   {/snippet}
 </Dialog>
 

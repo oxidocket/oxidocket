@@ -109,11 +109,26 @@ it('waits for files before it saves', async () => {
   await vi.waitFor(() => expect(api.upload).toHaveBeenCalled());
   await shows('a.txt');
   cmdEnter();
-  await shows('Not saved yet: waiting for 1 file.');
+  await shows('Not saved yet: waiting for a.txt.');
   expect(api.patch).not.toHaveBeenCalled();
   arrive();
   await vi.waitFor(() => expect(api.patch).toHaveBeenCalled());
   expect(api.patch.mock.calls[0][1].body).toContain('::file[a.txt]{ref=0197f0a2-9999-4abc-8def-0123456789ab}');
+});
+
+it('asks before a file that was not uploaded is lost, and names it', async () => {
+  api.upload = vi.fn(async () => Promise.reject(new Error('offline')));
+  api.get.mockResolvedValue({ max_file_bytes: 1e6 });
+  edit();
+  const input = document.querySelector('input[type=file]');
+  Object.defineProperty(input, 'files', { value: [new File(['abc'], 'a.txt')] });
+  input.dispatchEvent(new Event('change', { bubbles: true }));
+  await shows('Try again');
+  [...document.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Cancel').click();
+  await vi.waitFor(() => expect(confirmState.request?.body).toBe('What you wrote will be gone. a.txt is not uploaded and will be gone.'));
+  cmdEnter();
+  await shows('Not saved yet: a.txt could not be uploaded.');
+  expect(api.patch).not.toHaveBeenCalled();
 });
 
 it('goes on when the page moves to another project, where its files have other ids', async () => {

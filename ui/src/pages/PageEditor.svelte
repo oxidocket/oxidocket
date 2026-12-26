@@ -11,6 +11,7 @@
   import Kbd from '../components/Kbd.svelte';
   import PausedNote from '../components/PausedNote.svelte';
   import RichEditor from '../editor/RichEditor.svelte';
+  import HeldSave from '../uploads/HeldSave.svelte';
   import { api } from '../lib/api.js';
   import { movedFiles, replaceIds } from '../lib/attachments.js';
   import { STILL_UNSAVED } from '../lib/drafts.js';
@@ -103,7 +104,7 @@
   let gone = false;
   onDestroy(() => (gone = true));
   // Only known on the way out: a word may still be on its way from the editor.
-  const unsaved = () => !discarded && changed(base, settle());
+  const unsaved = () => !discarded && (changed(base, settle()) || !!editor?.isWaiting());
   $effect(() => guardUnsaved(page ? 'Your changes to this page are not saved yet.' : 'This page is not saved yet.', unsaved));
 
   onMount(() => {
@@ -181,7 +182,7 @@
     }
     const typed = settle();
     const from = { ...sent, title: sent.title.trim(), version: now.version };
-    const more = changed(from, typed);
+    const more = changed(from, typed) || !!editor?.isWaiting();
     goOn(rebase(from, typed, now), typed);
     restored = false;
     if (!more) {
@@ -278,7 +279,8 @@
   });
 
   async function cancel() {
-    if (changed(base, settle()) && !(await askDiscard({ title: page ? undefined : 'Discard this page?', sent: saving }))) return void editor?.focus();
+    const files = editor?.missing() ?? [];
+    if ((changed(base, settle()) || files.length) && !(await askDiscard({ title: page ? undefined : 'Discard this page?', sent: saving, files }))) return void editor?.focus();
     discarded = true;
     clearPageDraft(key);
     leave(page ? page.path : place ? backTo(place) : pagesHref(home.base));
@@ -310,7 +312,8 @@
       save();
     } else if (e.key === 'Escape' && !e.target.closest?.('[role="menu"], [popover]')) {
       e.preventDefault();
-      cancel();
+      if (editor?.held()) editor.held().stay();
+      else cancel();
     }
   }
   function onTitleKey(e) {
@@ -342,6 +345,7 @@
     {#if writesPaused()}<PausedNote />{:else}<span class="keys"><Kbd keys="mod+enter" subtle /> to {page ? 'save' : 'create'}</span>{/if}
     <Button variant="ghost" onclick={cancel}>Cancel</Button>
     <Button type="submit" variant="primary" loading={saving} disabled={writesPaused()}>{page ? 'Save' : 'Create'}</Button>
+    <HeldSave held={editor?.held() ?? null} />
   </div>
 
   {#if both.length}
@@ -369,7 +373,7 @@
   {#if titleError}<p class="error" id="page-title-error" role="alert">{titleError}</p>{/if}
 
   <div class="page-text writing" bind:this={writing}>
-    <RichEditor bind:this={editor} bind:value={body} ondraft={keep} label="Text of the page" placeholder="Write something…" project={home.project} minRows={14} hideActions {saving} onsave={save} oncancel={cancel} />
+    <RichEditor bind:this={editor} bind:value={body} ondraft={keep} label="Text of the page" placeholder="Write something…" project={home.project} minRows={14} saveLabel={page ? 'Save' : 'Create'} hideActions {saving} onsave={save} oncancel={cancel} />
   </div>
 </form>
 

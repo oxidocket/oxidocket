@@ -167,7 +167,7 @@ it('waits for files before it creates the issue', async () => {
   await vi.waitFor(() => expect(api.upload).toHaveBeenCalled());
   await vi.waitFor(() => expect(dialog().querySelector('.uploads').textContent).toContain('a.txt'));
   button('Create issue').click();
-  await vi.waitFor(() => expect(dialog().textContent).toContain('Not saved yet: waiting for 1 file.'));
+  await vi.waitFor(() => expect(dialog().textContent).toContain('Not saved yet: waiting for a.txt.'));
   expect(api.post).not.toHaveBeenCalled();
   arrive();
   await vi.waitFor(() => expect(api.post).toHaveBeenCalled());

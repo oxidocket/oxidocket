@@ -8,9 +8,9 @@
 // colors, orientation, author, and every offset from one part of the file to
 // another. Then the result is searched again, more loosely than by structure.
 // What cannot be read or is still found is never passed over in silence.
+import { latin } from './bytes.js';
 import { crc32, inflated } from './pngChunks.js';
 
-export const latin = (bytes) => new TextDecoder('latin1').decode(bytes);
 const viewOf = (bytes) => new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 
 /** The file is not as its kind says, or in a way that is not known here. */
@@ -489,4 +489,3 @@ export async function withoutPlace(original, kind) {
     return { place: 'unsure' };
   }
 }
-export const canRead = (kind) => Object.hasOwn(BLOCKS, kind);

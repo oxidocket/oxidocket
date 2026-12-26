@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { api, ApiError } from '../lib/api.js';
 import { smallerCopy } from './photos.js';
 import { contentUrl } from '../lib/attachments.js';
+import { testPhotos } from './testPhotos.js';
 import { cleanText, follow, forgetUploads, take, uploadOf, uploadsIn, watchUploads } from './uploads.svelte.js';
 
 vi.mock('./photos.js', async (original) => ({ ...(await original()), smallerCopy: vi.fn() }));
@@ -12,6 +13,9 @@ const bytes = (text) => Uint8Array.from(text, (c) => c.charCodeAt(0));
 const png = (name = 'a.png') => new File([bytes(PNG)], name);
 const pdf = (name = 'r.pdf') => new File(['%PDF-1.7'], name);
 const settled = () => new Promise((done) => setTimeout(done, 5));
+
+/** Loaded with the first picture. */
+beforeAll(() => import('./place.js'));
 
 /** What was sent, to be answered by the test. */
 let sent;
@@ -155,10 +159,12 @@ describe('the text to save', () => {
     const text = `x\n\n![](${contentUrl(a.id)})\n\n::file[r.pdf]{ref=${b.id}}\n\ny`;
     await settled();
     expect(cleanText(text, 'OXI')).toBe('x\n\ny');
-    sent[1].done(id(2), { inline: false });
+    // A picture is looked at first.
+    await vi.waitFor(() => expect(sent.map((s) => s.file.name)).toEqual(['r.pdf', 'a.png']));
+    sent[0].done(id(2), { inline: false });
     await settled();
     expect(cleanText(text, 'OXI')).toBe(`x\n\n::file[r.pdf]{ref=${id(2)}}\n\ny`);
-    sent[0].refuse(500, {});
+    sent[1].refuse(500, {});
     await settled();
     expect(cleanText(text, 'OXI')).not.toContain(a.id);
     expect(uploadsIn([a.id, id(9), b.id], 'OXI')).toEqual([a, b]);
@@ -186,7 +192,62 @@ describe('the text to save', () => {
   });
 });
 
-describe('a copy without the place', () => {
+describe('the place in a photo', () => {
+  const photo = () => new File([testPhotos().jpeg], 'garden.jpg', { type: 'image/jpeg' });
+  const says = async (s) => Buffer.from(await s.file.arrayBuffer()).includes('Quillhaven');
+  it('is gone before anything is sent', async () => {
+    const [u] = await take([photo()], 'OXI');
+    await vi.waitFor(() => expect(sent).toHaveLength(1));
+    expect([u.place, await says(sent[0])]).toEqual(['removed', false]);
+  });
+  it('stays if the person wants it, and goes again', async () => {
+    const [u] = await take([photo()], 'OXI');
+    await vi.waitFor(() => expect(sent).toHaveLength(1));
+    sent[0].done(id(1));
+    await settled();
+    const text = `![](${contentUrl(u.id)})`;
+    u.keepPlace();
+    expect(cleanText(text, 'OXI')).not.toContain('attachments');
+    expect(api.delete).toHaveBeenCalledWith(`/attachments/${id(1)}?unused_only=true`);
+    await settled();
+    expect([u.place, await says(sent[1])]).toEqual(['kept', true]);
+    sent[1].done(id(2));
+    await settled();
+    // In another project it is the same photo, with what was decided.
+    follow([u.id], 'WEB');
+    await settled();
+    expect([uploadOf(u.id, 'WEB').place, await says(sent[2])]).toEqual(['kept', true]);
+    u.keepPlace(false);
+    await settled();
+    expect([u.place, await says(sent[3])]).toEqual(['removed', false]);
+  });
+  it('is asked about if it cannot be read, and nothing is sent before', async () => {
+    const [u] = await take([new File([bytes('\xff\xd8\xff\xe1\xff\xff')], 'odd.jpg')], 'OXI');
+    await settled();
+    expect([u.state, u.isUnderWay, sent.length]).toEqual(['asking', false, 0]);
+    u.start();
+    await settled();
+    expect([u.state, sent.length]).toEqual(['asking', 0]);
+    u.keepPlace();
+    await settled();
+    expect([u.state, u.place, u.canRemovePlace, sent.length]).toEqual(['running', 'kept', false, 1]);
+  });
+  it('is not sent when it is canceled while it is looked at', async () => {
+    const taking = take([photo()], 'OXI');
+    const [u] = await taking;
+    u.stop();
+    await settled();
+    expect([u.state, sent.length]).toEqual(['canceled', 0]);
+  });
+});
+
+it('has a name without characters that nobody sees', async () => {
+  const [u] = await take([new File(['x'], 'invoice\u202egnp.exe'), new File(['x'], '\u200b')], 'OXI');
+  expect(u.name).toBe('invoicegnp.exe');
+  expect(uploadsIn([u.id], 'OXI')[0].name).toBe('invoicegnp.exe');
+});
+
+describe('a smaller copy', () => {
   const start = async () => {
     const [u] = await take([png()], 'OXI');
     await settled();

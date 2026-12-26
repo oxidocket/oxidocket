@@ -10,7 +10,7 @@
   //
   // `text` is what is edited. It names files that are still on their way by an
   // id of this tab (uploads/uploads.svelte.js); `value` never does.
-  import { onDestroy, untrack } from 'svelte';
+  import { onDestroy, tick, untrack } from 'svelte';
   import Button from '../components/Button.svelte';
   import IconButton from '../components/IconButton.svelte';
   import Kbd from '../components/Kbd.svelte';
@@ -22,12 +22,13 @@
   import { typedText } from '../lib/typeahead.js';
   import { writesPaused } from '../state/instance.svelte.js';
   import { mentionResolver, requestMentions } from '../state/mentions.svelte.js';
-  import { guardUnsaved, watchUnsaved } from '../state/leaveGuard.js';
+  import { guardUnsaved, watchFiles, watchUnsaved } from '../state/leaveGuard.js';
   import { session } from '../state/session.svelte.js';
   import { errorText } from '../state/issues.svelte.js';
   import { toast } from '../state/toasts.svelte.js';
   import { holdsFiles, pastedFiles, takePictures } from '../uploads/fromClipboard.js';
   import { askAbout, bringHere, strangersIn } from '../uploads/strangers.svelte.js';
+  import HeldSave from '../uploads/HeldSave.svelte';
   import UploadList from '../uploads/UploadList.svelte';
   import { cleanText, follow, take, takeKnown, uploadOf, uploadedAs, uploadsIn, watchUploads, withRealIds } from '../uploads/uploads.svelte.js';
   import BlockBar from './BlockBar.svelte';
@@ -45,7 +46,7 @@
    *           autofocus?: boolean, minRows?: number, onsave?: (text: string) => void, oncancel?: () => void,
    *           hideActions?: boolean, error?: string, project?: string, ondraft?: (text: string) => void }}
    * `project` (key or id) turns on files, and @mention suggestions for people who can see it.
-   * `hideActions`: whoever saves asks `ready()` first.
+   * `hideActions`: whoever saves asks `ready()` first, and shows `held()` by the button.
    * `ondraft` gets each text as it is written, at once: on the way out, the effects of a
    * parent no longer run, so a draft kept by one would lack the last words. */
   let {
@@ -282,9 +283,10 @@
   // ---- files --------------------------------------------------------------
   const ids = $derived(project ? fileIds(text) : []);
   const uploads = $derived(uploadsIn(ids, project));
-  /** Not there yet, or failed. */
+  /** Not there yet, or failed, or waiting for an answer. */
   const coming = $derived(uploads.filter((u) => u.state !== 'done'));
-  const isBusy = $derived(coming.some((u) => u.isUnderWay));
+  /** The names of the files that are not uploaded: a draft cannot keep them. */
+  export const missing = () => coming.map((u) => u.name);
   // What was saved with the text is known to be fine; the rest may come from anywhere.
   const known = new Set(untrack(() => ids));
   const there = $derived(ids.filter((id) => !moved.has(id)));
@@ -298,9 +300,14 @@
     askAbout(there.filter((id) => !known.has(id)), project);
   });
   // The draft is kept without them, so leaving would lose them.
+  const isLosing = $derived(coming.length > 0);
+  /** A link to a place on this very screen takes nobody away. */
+  const isHere = (href) => !!href && new URL(href, location.href).href.split('#')[0] === location.href.split('#')[0];
   $effect(() => {
-    if (!isBusy) return;
-    return hideActions ? watchUnsaved(() => isBusy) : guardUnsaved('Files are still being uploaded.', () => isBusy);
+    if (!isLosing) return;
+    const forget = watchFiles(missing);
+    const stop = hideActions ? watchUnsaved(() => isLosing) : guardUnsaved('', (href) => isLosing && !isHere(href));
+    return () => (forget(), stop());
   });
   /** What rich.js and its views need to know of files. */
   const files = {
@@ -309,6 +316,7 @@
     onalt: () => ask('alt'),
     now: (address) => replaceIds(address, moved),
     outside: (copied) => replaceIds(withRealIds(copied, project), moved),
+    missing: (id) => coming.find((u) => u.id === id)?.name ?? '',
     ofData(html) {
       if (!project) return html;
       const took = takePictures(html, (file, kind) => takeKnown(file, kind, project).id);
@@ -317,24 +325,40 @@
     },
   };
 
+  /** Markdown as it is copied: without files that are not uploaded. Alone, they leave their names. */
+  function copiedText(copied) {
+    const said = clean(copied, project);
+    return said.trim() || said === copied ? said : uploadsIn(fileIds(copied), project).map((u) => u.name).join('\n');
+  }
+
   /** Files that wait for the editor to load. */
-  let held = [];
+  let toPut = [];
   let dragging = $state(false);
   /** @type {HTMLInputElement} */ let picker = $state();
   async function add(list, point) {
     const taken = await take(list, project);
     if (!taken.length || !editor) return;
-    held.push(...taken.map(({ id, name, isImage }) => ({ id, name, isImage })));
+    queue(taken);
     if (rich || plain) putHeld(point);
     if (!rich && mode === RICH && !unavailable) {
       wantsFocus = true;
       load();
     }
   }
+  const queue = (uploads) => toPut.push(...uploads.map(({ id, name, isImage }) => ({ id, name, isImage })));
+  /** The text is saved: go on with `rest`, and with the files that were added since. */
+  export async function goOn(rest) {
+    const since = coming;
+    value = rest;
+    if (!since.length) return;
+    await tick();
+    queue(since);
+    putHeld();
+  }
   function putHeld(point) {
-    if (!held.length) return;
-    const now = held;
-    held = [];
+    if (!toPut.length) return;
+    const now = toPut;
+    toPut = [];
     if (rich) rich.insertFiles(now, point);
     else source.insertFiles(now);
     flush();
@@ -425,7 +449,11 @@
     // A picture between paragraphs becomes a figure: about as large as it was.
     if (format.block.kind === 'image' && id === 'caption') payload = rich.fittingWidth();
     if (format.block.kind === 'image' && payload?.align && payload.align !== 'full') payload = { width: rich.fittingWidth(), ...payload };
+    const chosen = document.activeElement;
     rich.run(id, payload);
+    // The next change is made from the same place, unless the text is wanted now.
+    if (['caption', 'removeBlock'].includes(id)) return;
+    tick().then(() => (chosen?.isConnected && editor.contains(chosen) && !holder.contains(chosen) ? chosen : blockBar)?.focus());
   }
   function ask(what) {
     linking = false;
@@ -436,6 +464,8 @@
   // ---- saving while files are on their way -------------------------------------
   /** Saving was asked for and waits: how it goes on. @type {null | ((go: boolean) => void)} */
   let holding = $state.raw(null);
+  /** How often it was asked for: each time says why again. */
+  let times = $state(0);
   /**
    * Whether to save now. While files are on their way it waits for them, says
    * so, and lets the person decide; false if they want to go on writing, or
@@ -443,6 +473,7 @@
    */
   export async function ready() {
     flush();
+    times++;
     if (holding) return false;
     if (!coming.length) return true;
     return new Promise((resolve) => (holding = resolve));
@@ -460,7 +491,17 @@
     });
   });
   /** Whether files of this text are not there yet. */
-  export const isWaiting = () => coming.length > 0;
+  export const isWaiting = () => isLosing;
+  /** For HeldSave.svelte. */
+  export const held = () =>
+    holding && {
+      missing: coming,
+      saveLabel,
+      times,
+      // Without them in the text nothing is missing, and saving goes on.
+      skip: () => coming.forEach((u) => remove(u.id)),
+      stay: () => (settleSave(false), focus()),
+    };
 
   function selected(next) {
     format = next;
@@ -632,7 +673,7 @@
 
   {#if plain}
     <div class="text" class:as-rich={mode === RICH && !unavailable}>
-      <SourceArea bind:this={source} bind:value={() => text, write} id="{uid}-text" rows={minRows} {project} {placeholder} {field} {onkey} outside={files.outside} />
+      <SourceArea bind:this={source} bind:value={() => text, write} id="{uid}-text" rows={minRows} {project} {placeholder} {field} {onkey} outside={copiedText} />
     </div>
   {:else if phase !== 'ready'}
     <!-- svelte-ignore a11y_no_noninteractive_tabindex (it takes the typing until the editor is there) -->
@@ -672,7 +713,7 @@
           value={format.block[asking]}
           action="Set"
           style={spot}
-          onset={(said) => (rich.run('set', { [asking]: said }), (asking = ''))}
+          onset={(said) => (arrange('set', { [asking]: said }), (asking = ''))}
           onclose={() => ((asking = ''), rich?.focus('here'))}
         />
       {/if}
@@ -682,14 +723,15 @@
   {#if dragging}<p class="drop" aria-hidden="true">Drop files to add them</p>{/if}
 
   {#if uploads.length || strangers.length}
-    <UploadList {uploads} {strangers} hold={!!holding} {saveLabel} onshow={show} onremove={remove} onbring={bring} onskip={() => settleSave(true)} onstay={() => (settleSave(false), focus())} />
+    <UploadList {uploads} {strangers} onshow={show} onremove={remove} onbring={bring} />
   {/if}
   {#if error}<p class="error" id="{uid}-err" role="alert">{error}</p>{/if}
   {#if !hideActions}
     <div class="actions">
       {#if writesPaused()}<PausedNote />{:else}<span class="keys"><Kbd keys="mod+enter" subtle /> to {saveLabel.toLowerCase()}</span>{/if}
       {#if oncancel}<Button size="sm" variant="ghost" onclick={cancel}>Cancel</Button>{/if}
-      <Button size="sm" variant="primary" loading={saving} disabled={writesPaused() || !!holding} onclick={save}>{saveLabel}</Button>
+      <Button size="sm" variant="primary" loading={saving} disabled={writesPaused()} onclick={save}>{saveLabel}</Button>
+      <HeldSave held={held()} />
     </div>
   {/if}
 </div>
@@ -793,6 +835,7 @@
   }
   .actions {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: flex-end;
     gap: var(--space-2);

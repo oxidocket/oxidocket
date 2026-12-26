@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 import { deflateSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
-import { latin, withoutPlace } from './place.js';
+import { latin } from './bytes.js';
+import { withoutPlace } from './place.js';
 import { crc32, inflated } from './pngChunks.js';
 import { testPhotos } from './testPhotos.js';
 

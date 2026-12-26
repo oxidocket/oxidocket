@@ -74,5 +74,5 @@ it('sends any name in a header', () => {
 });
 
 it('says sizes as people do', () => {
-  expect([0, 900, 2048, 6_500_000, 25 * 2 ** 20, 3.2 * 2 ** 30].map(sizeText)).toEqual(['0 bytes', '900 bytes', '2 KB', '6.2 MB', '25 MB', '3.2 GB']);
+  expect([0, 1, 900, 2048, 6_500_000, 25 * 2 ** 20, 3.2 * 2 ** 30].map(sizeText)).toEqual(['0 bytes', '1 byte', '900 bytes', '2 KB', '6.2 MB', '25 MB', '3.2 GB']);
 });

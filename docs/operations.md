@@ -845,6 +845,10 @@ deletes nothing.
   should pass them on without buffering. The ingress-nginx annotations are in
   [data-ownership.md](data-ownership.md); `proxy-body-size` has to be at least
   `max_attachment_mib`.
+- **Places in photos.** The editor takes the place where a photo was taken out of
+  the file before it uploads it, unless the person keeps it. It does not check
+  videos. The server changes nothing: a photo that a program sends to the API is
+  stored with all that is in it.
 - **Scanning.** OxiDocket does not scan files for malware. It finds the type of
   a file from its content and lets browsers show only images; anything else is
   a download.

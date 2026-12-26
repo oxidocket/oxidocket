@@ -10,7 +10,7 @@ import '../styles/editor.css';
 import { $view } from '@milkdown/utils';
 import { NodeSelection } from '@milkdown/prose/state';
 import { fileIdIn } from '../lib/attachments.js';
-import { extensionOf } from '../lib/fileNames.js';
+import { extensionOf, visibleName } from '../lib/fileNames.js';
 import { imagePolicy } from '../lib/markdown.js';
 import { orderInWords } from '../lib/tableSort.js';
 import { columnName } from './tableCommands.js';
@@ -47,7 +47,7 @@ const placed = ({ align, width }) => `md-align-${align} md-w-${width}`;
 const sameMarkup = (a, b) => a.type === b.type && JSON.stringify(a.attrs) === JSON.stringify(b.attrs);
 
 /** What is said over a block while its file is not there. */
-const STATES = { waiting: () => 'Waiting', running: ({ progress }) => `${Math.floor(progress * 100)}%`, failed: () => 'Not uploaded', canceled: () => 'Not uploaded' };
+const STATES = { waiting: () => 'Waiting', running: ({ progress }) => `${Math.floor(progress * 100)}%`, asking: () => 'Not uploaded yet', failed: () => 'Not uploaded', canceled: () => 'Not uploaded' };
 
 /** The state of an upload, with the one thing to do about it. The list below the text (UploadList.svelte) has the same for the keyboard. */
 function uploadState(upload) {
@@ -63,6 +63,8 @@ function uploadState(upload) {
     state.className = `upload is-${upload.state}`;
     words.textContent = STATES[upload.state]?.(upload) ?? '';
     bar.style.setProperty('--done', upload.progress);
+    // The question is in the list.
+    button.hidden = upload.state === 'asking';
     button.textContent = upload.isUnderWay ? 'Cancel' : 'Try again';
   };
   refresh();
@@ -141,7 +143,7 @@ export function nodeViews({ remoteImages, node, files }) {
       dom.contentEditable = 'false';
       const card = el('div', 'md-file-card');
       dom.append(card);
-      const destroy = follow(card, attrs.ref, () => [el('span', 'md-file-type', extensionOf(attrs.label)), el('span', 'md-file-name', attrs.label)]);
+      const destroy = follow(card, attrs.ref, () => [el('span', 'md-file-type', extensionOf(attrs.label)), el('span', 'md-file-name', visibleName(attrs.label))]);
       return { dom, destroy };
     }),
     layout_table: block(({ attrs }) => {

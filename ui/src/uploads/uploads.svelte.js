@@ -11,14 +11,15 @@
 import { api } from '../lib/api.js';
 import { onForget } from '../lib/forget.js';
 import { disposition, newFileId, replaceIds, sizeText, withoutFiles } from '../lib/attachments.js';
+import { visibleName } from '../lib/fileNames.js';
 import { errorText } from '../state/issues.svelte.js';
-import { aboutPhoto, kindOfFile, smallerCopy } from './photos.js';
+import { canShrink, isLarge, kindOfFile, smallerCopy, withoutItsPlace } from './photos.js';
 
 /** The server takes four at a time from one person. One stays free for another tab. */
 const AT_ONCE = 3;
 const TRIES = 6;
 
-/** @typedef {'waiting'|'running'|'done'|'failed'|'canceled'} State */
+/** @typedef {'waiting'|'running'|'done'|'asking'|'failed'|'canceled'} State 'asking': nothing is sent before the person has decided about the place in a photo */
 
 /** @type {Upload[]} */
 let all = $state.raw([]);
@@ -41,18 +42,31 @@ export class Upload {
   problem = $state.raw(null);
   /** What the server made of it. */
   attachment = $state.raw(null);
-  /** What to know about a photo (photos.js), until the person has decided. */
-  about = $state.raw(null);
+  /** The place where a photo was taken (photos.js); 'kept': the person wants it to stay. Null until someone looked. @type {import('./photos.js').Place | 'kept' | null} */
+  place = $state(null);
+  /** A copy for the screen is worth offering. */
+  isLarge = $state(false);
+  /** A copy for the screen can be made. */
+  canShrink = $state(false);
+  /** What is sent. */
   file = $state.raw(null);
+  /** With the place, and without it. */
+  #original = null;
+  #clean = null;
   #abort = null;
   #preview = '';
 
-  /** @param {{ id: string, project: string, file: File, kind: string|null }} what `kind`: of image, if a text can show it */
-  constructor({ id, project, file, kind }) {
+  /** @param {{ id: string, project: string, file: File, kind: string|null, like?: Upload }} what `kind`: of image, if a text can show it; `like`: the same file, with what was decided about it */
+  constructor({ id, project, file, kind, like }) {
     Object.assign(this, { id, project, file, kind });
+    this.#original = file;
+    if (!like) return;
+    Object.assign(this, { place: like.place, isLarge: like.isLarge, canShrink: like.canShrink });
+    this.#original = like.#original;
+    this.#clean = like.#clean;
   }
   get name() {
-    return this.file.name || (this.kind ? `Picture.${this.kind}` : 'File');
+    return visibleName(this.file.name) || (this.kind ? `Picture.${this.kind}` : 'File');
   }
   get isImage() {
     return !!this.kind;
@@ -79,6 +93,9 @@ export class Upload {
     this.#set('waiting', { progress: 0, problem: null, attachment: null });
     try {
       await this.#check();
+      if (this.place === null) await this.#look(signal);
+      // Nobody may read it before the person has decided.
+      if (this.place === 'unsure') return this.#set('asking');
       const attachment = await inTurn(signal, () => this.#send(signal));
       if (signal.aborted) return;
       if (this.kind && !attachment.inline) throw Object.assign(new Error('The server does not know this picture as an image it can show.'), { code: 'not_an_image' });
@@ -93,7 +110,19 @@ export class Upload {
   async #check() {
     if (!this.file.size) throw Object.assign(new Error('The file is empty.'), { code: 'empty' });
     const max = (await usageOf(this.project).catch(() => null))?.max_file_bytes;
-    if (max && this.file.size > max) throw Object.assign(new Error(tooLarge(this, max)), { code: 'payload_too_large' });
+    if (max && this.file.size > max) {
+      this.canShrink = await canShrink(this.file, this.kind);
+      throw Object.assign(new Error(tooLarge(this, max)), { code: 'payload_too_large' });
+    }
+  }
+
+  /** A photo loses the place where it was taken before anything is sent. */
+  async #look(signal) {
+    const { file, place } = await withoutItsPlace(this.file);
+    const shrinks = await canShrink(file, this.kind);
+    signal.throwIfAborted();
+    if (place === 'removed') this.#clean = file;
+    Object.assign(this, { file, place, canShrink: shrinks, isLarge: shrinks && isLarge(file) });
   }
 
   async #send(signal) {
@@ -119,39 +148,47 @@ export class Upload {
     if (this.isUnderWay) this.#set('canceled', { progress: 0 });
   }
 
-  /**
-   * Go on with a copy for the screen, without the place it was taken. From now
-   * on the file as it was must not be saved: it is on its way again.
-   */
-  async useSmaller() {
+  /** From now on the file as it was must not be saved: another is on its way. */
+  #startOver() {
     const before = this.attachment;
     this.#abort?.abort();
-    const { signal } = (this.#abort = new AbortController());
+    this.#abort = new AbortController();
     this.#set('waiting', { progress: 0, problem: null, attachment: null });
     if (before) discard(before);
+    return this.#abort.signal;
+  }
+
+  /** Upload a photo with its place after all, or again without. */
+  async keepPlace(keep = true) {
+    this.#startOver();
+    this.#set('waiting', { file: keep || !this.#clean ? this.#original : this.#clean, place: keep ? 'kept' : 'removed' });
+    await this.start();
+  }
+  get canRemovePlace() {
+    return !!this.#clean;
+  }
+
+  /** Go on with a copy for the screen. It holds nothing but the picture. */
+  async useSmaller() {
+    const signal = this.#startOver();
     let copy;
     try {
-      copy = await smallerCopy(this.file);
+      copy = await smallerCopy(this.file, this.kind);
     } catch (e) {
-      if (!signal.aborted) this.#set('failed', { about: null, problem: { code: 'no_copy', text: `The copy could not be made, so nothing was uploaded. “Try again” uploads the photo as it is. (${errorText(e)})` } });
+      if (!signal.aborted) this.#set('failed', { isLarge: false, canShrink: false, problem: { code: 'no_copy', text: `The copy could not be made, so nothing was uploaded. “Try again” goes on with the photo as it is. (${errorText(e)})` } });
       return;
     }
     // Canceled meanwhile, or the person has signed out.
     if (signal.aborted) return;
-    this.file = copy;
-    URL.revokeObjectURL(this.#preview);
-    this.#preview = '';
-    this.about = null;
+    this.#original = copy;
+    this.#clean = null;
+    this.#set('waiting', { file: copy, place: 'none', isLarge: false, canShrink: false });
     await this.start();
   }
-  keepAsIs() {
-    this.#set(this.state, { about: null });
+  keepLarge() {
+    this.#set(this.state, { isLarge: false });
   }
 
-  async lookAt() {
-    const about = this.kind && (await aboutPhoto(this.file, this.kind).catch(() => null));
-    if (about) this.#set(this.state, { about });
-  }
   forget() {
     this.stop();
     URL.revokeObjectURL(this.#preview);
@@ -245,11 +282,7 @@ export async function take(files, project) {
   return kinds.map(({ file, kind }) => takeKnown(file, kind, project));
 }
 /** The same for one file whose kind is known. */
-export function takeKnown(file, kind, project) {
-  const upload = add({ id: newFileId(), project, file, kind });
-  upload.lookAt();
-  return upload;
-}
+export const takeKnown = (file, kind, project) => add({ id: newFileId(), project, file, kind });
 
 /**
  * Files of this tab that a text in another project names now: the text was
@@ -261,7 +294,7 @@ export function follow(ids, project) {
     const known = all.find((u) => u.id === id || u.attachment?.id === id);
     if (!known || !project) continue;
     if (known.isUnderWay) known.stop();
-    add({ id, project, file: known.file, kind: known.kind });
+    add({ id, project, file: known.file, kind: known.kind, like: known });
   }
 }
 

@@ -2,9 +2,9 @@
 
 // What the bytes of a picture say, before it is uploaded: whether it is one
 // that a text can show (the types of the server, attachments/media.rs), and
-// whether a photo says where it was taken.
+// whether a photo says where it was taken (place.js).
+import { latin } from './bytes.js';
 
-const latin = (bytes) => new TextDecoder('latin1').decode(bytes);
 const read = async (blob) => new Uint8Array(await new Response(blob).arrayBuffer());
 
 /** 'png' and so on for an image that a text can show, else null. @param {Uint8Array} head the first bytes */
@@ -22,52 +22,49 @@ export function imageKind(head) {
 /** @param {Blob} file */
 export const kindOfFile = async (file) => imageKind(await read(file.slice(0, 512)));
 
-const GPS = 0x8825;
-/** Whether the photo holds the place where it was taken, in its Exif data or its XMP text. */
-export function hasPlace(bytes) {
-  const text = latin(bytes);
-  if (/exif:GPSLatitude/.test(text)) return true;
-  for (let at = text.search(/Exif\0\0|eXIf|EXIF/); at >= 0 && at < text.length; ) {
-    const tiff = text.slice(at, at + 24).search(/II\*\0|MM\0\*/);
-    if (tiff >= 0 && placeInTiff(bytes.subarray(at + tiff))) return true;
-    const next = text.slice(at + 4).search(/Exif\0\0|eXIf|EXIF/);
-    if (next < 0) return false;
-    at += 4 + next;
-  }
-  return false;
+/** 'heic' and so on for a photo that no text can show, but that can hold a place. Else as `imageKind`. */
+function photoKind(head) {
+  const text = latin(head);
+  if (/^(II\*\0|MM\0\*)/.test(text)) return 'tiff';
+  if (text.startsWith('\0\0\0\x0cJXL ')) return 'jxl';
+  return imageKind(head) ?? (/^[^]{4}ftyp(hei[cxms]|hev[cxms]|mif[12]|msf1)/.test(text) ? 'heic' : null);
 }
+/** A video: MP4 and QuickTime by their brand, WebM, and AVI. (`crx`: a raw photo; `M4A`, `M4B`: only sound.) */
+const isVideo = (head) => /^([^]{4}ftyp(?!crx |M4[AB] )|\x1aEß£|RIFF[^]{4}AVI )/.test(latin(head));
+/** What says it is a picture that can hold a place, by its type or as a raw photo by its name. Enough to ask, not to know. */
+const mayBePhoto = ({ type, name }) => /^image\/(?!svg|bmp|x-ms-bmp|x-icon|vnd\.microsoft\.icon)/.test(type) || /\.(cr3|crw|raf|rw2|orf|x3f|mrw|3fr|iiq|jp2|jxr)$/i.test(name);
 
-/** Whether the first directory of a TIFF block has a pointer to a GPS one with something in it. */
-function placeInTiff(bytes) {
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const little = bytes[0] === 0x49;
-  try {
-    const start = view.getUint32(4, little);
-    const count = view.getUint16(start, little);
-    for (let i = 0; i < count; i++) {
-      const entry = start + 2 + 12 * i;
-      if (view.getUint16(entry, little) === GPS) return view.getUint16(view.getUint32(entry + 8, little), little) > 0;
-    }
-  } catch {
-    /* cut off: nothing to find */
-  }
-  return false;
+/** @typedef {'none'|'removed'|'unsure'|'unchecked'} Place 'unsure': it may still be there; 'unchecked': a video, where nobody looked */
+/**
+ * The file as it may be uploaded without a question: a photo without the place
+ * where it was taken. The picture in it is not touched.
+ * @param {File} file
+ * @returns {Promise<{ file: File, place: Place }>}
+ */
+export async function withoutItsPlace(file) {
+  const head = await read(file.slice(0, 512));
+  const kind = photoKind(head);
+  if (!kind) return { file, place: isVideo(head) ? 'unchecked' : mayBePhoto(file) ? 'unsure' : 'none' };
+  const { withoutPlace } = await import('./place.js');
+  const { place, bytes } = await withoutPlace(await read(file), kind);
+  return { file: bytes ? new File([bytes], file.name, { type: file.type, lastModified: file.lastModified }) : file, place };
 }
 
 /** Longer sides than this are of no use on a screen. */
 export const LONG_SIDE = 2560;
 const LARGE = 3 * 2 ** 20;
 
-/** What people may want to know of a photo before others see it, or null. @returns {Promise<{ place: boolean, large: boolean }|null>} */
-export async function aboutPhoto(file, kind) {
-  const place = hasPlace(await read(file));
-  // Only a JPEG is a photo for sure, and one picture: the others can be animated or a drawing.
-  const large = kind === 'jpeg' && file.size > LARGE;
-  return place || large ? { place, large } : null;
+/** Whether a copy for the screen (`smallerCopy`) can be made: of a photo, or of a PNG that does not move and is larger than a screen. */
+export async function canShrink(file, kind) {
+  if (kind !== 'png') return kind === 'jpeg';
+  const head = await read(file.slice(0, 4096));
+  const view = new DataView(head.buffer);
+  return head.length > 24 && Math.max(view.getUint32(16), view.getUint32(20)) > LONG_SIDE && !latin(head).includes('acTL');
 }
+export const isLarge = (file) => file.size > LARGE;
 
-/** A copy of a photo with sides of at most LONG_SIDE, upright, and nothing in it but the picture. @returns {Promise<File>} */
-export async function smallerCopy(file) {
+/** A copy with sides of at most LONG_SIDE, upright, and nothing in it but the picture. What can be transparent stays it. @returns {Promise<File>} */
+export async function smallerCopy(file, kind) {
   const picture = await createImageBitmap(file, { imageOrientation: 'from-image' });
   const scale = Math.min(1, LONG_SIDE / Math.max(picture.width, picture.height));
   const canvas = document.createElement('canvas');
@@ -75,9 +72,10 @@ export async function smallerCopy(file) {
   canvas.height = Math.round(picture.height * scale);
   canvas.getContext('2d').drawImage(picture, 0, 0, canvas.width, canvas.height);
   picture.close();
-  const blob = await new Promise((done) => canvas.toBlob(done, 'image/jpeg', 0.85));
-  if (!blob) throw new Error('The browser could not make a copy of this photo.');
-  return new File([blob], file.name, { type: 'image/jpeg' });
+  const type = `image/${kind}`;
+  const blob = await new Promise((done) => canvas.toBlob(done, type, 0.85));
+  if (blob?.type !== type) throw new Error('The browser could not make a copy of this photo.');
+  return new File([blob], file.name, { type });
 }
 
 /** A picture written into an address (`data:image/png;base64,…`) as a file, or null if a text could not show it. */

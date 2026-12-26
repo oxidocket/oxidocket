@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { confirmAction } from './confirm.svelte.js';
-import { anythingUnsaved } from './leaveGuard.js';
+import { anythingUnsaved, lostFiles } from './leaveGuard.js';
 import { navigate } from './nav.svelte.js';
 import { logout } from './session.svelte.js';
 
@@ -14,7 +14,7 @@ import { logout } from './session.svelte.js';
  */
 export async function signOut(to) {
   if (anythingUnsaved()) {
-    const yes = await confirmAction({ title: 'Sign out without saving?', body: 'What you wrote in this tab and did not save will be deleted.', confirmLabel: 'Sign out', cancelLabel: 'Stay signed on', danger: true });
+    const yes = await confirmAction({ title: 'Sign out without saving?', body: `What you wrote in this tab and did not save will be deleted. ${lostFiles()}`.trim(), confirmLabel: 'Sign out', cancelLabel: 'Stay signed on', danger: true });
     if (!yes) return false;
   }
   // Signed out here either way (see logout).

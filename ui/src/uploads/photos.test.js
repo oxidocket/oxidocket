@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 import { describe, expect, it } from 'vitest';
-import { aboutPhoto, fileFromData, hasPlace, imageKind, kindOfFile } from './photos.js';
+import { canShrink, fileFromData, imageKind, isLarge, withoutItsPlace } from './photos.js';
+import { testPhotos } from './testPhotos.js';
 
 const bytes = (text) => Uint8Array.from(text, (c) => c.charCodeAt(0));
 
@@ -20,41 +21,32 @@ it.each([
   expect(imageKind(bytes(text))).toBe(kind);
 });
 
-/** Exif data with a directory of `tags`; a GPS one points to a directory with `gps` entries. */
-function exif(tags, gps = 1, little = true) {
-  const out = new DataView(new ArrayBuffer(200));
-  const put = (at, text) => [...text].forEach((c, i) => out.setUint8(at + i, c.charCodeAt(0)));
-  put(0, `\xff\xd8\xff\xe1\0\x90Exif\0\0${little ? 'II*\0' : 'MM\0*'}`);
-  const tiff = 12;
-  out.setUint32(tiff + 4, 8, little);
-  out.setUint16(tiff + 8, tags.length, little);
-  tags.forEach((tag, i) => {
-    out.setUint16(tiff + 10 + 12 * i, tag, little);
-    out.setUint32(tiff + 18 + 12 * i, 100, little);
+describe('a photo before it is uploaded', () => {
+  const file = (parts, name = 'garden.jpg', type = 'image/jpeg') => new File([parts], name, { type, lastModified: 5 });
+  it.each(['jpeg', 'heic', 'avif', 'webp', 'png'])('is without its place, and otherwise the same: %s', async (kind) => {
+    const photo = file(testPhotos()[kind], 'garden.x', `image/${kind}`);
+    const { file: sent, place } = await withoutItsPlace(photo);
+    expect(place).toBe('removed');
+    expect([sent.name, sent.type, sent.lastModified]).toEqual(['garden.x', `image/${kind}`, 5]);
+    expect((await withoutItsPlace(sent)).place).toBe('none');
   });
-  out.setUint16(tiff + 100, gps, little);
-  return new Uint8Array(out.buffer);
-}
-
-describe('the place in a photo', () => {
-  it('is found in either byte order, and in XMP', () => {
-    expect(hasPlace(exif([0x010f, 0x8825]))).toBe(true);
-    expect(hasPlace(exif([0x8825], 1, false))).toBe(true);
-    expect(hasPlace(bytes('…<rdf:Description exif:GPSLatitude="1,2N"/>'))).toBe(true);
+  it('is asked about when nobody can tell, and a video is not checked', async () => {
+    const place = async (text, name = 'x', type = '') => (await withoutItsPlace(file(bytes(text), name, type))).place;
+    expect(await place('\xff\xd8\xff\xe1\xff\xff', 'a.jpg')).toBe('unsure');
+    expect(await place('something', 'a.jp2', 'image/jp2')).toBe('unsure');
+    expect(await place('\0\0\0\x18ftypcrx \0\0\0\0crx isom', 'IMG_1.CR3')).toBe('unsure');
+    expect(await place('\0\0\0\x14ftypqt  \0\0\0\0qt  ', 'a.mov')).toBe('unchecked');
+    expect(await place('\x1a\x45\xdf\xa3', 'a.webm')).toBe('unchecked');
+    for (const other of [['%PDF-1.7', 'a.pdf'], ['<svg/>', 'a.svg', 'image/svg+xml'], ['BM', 'a.bmp', 'image/bmp'], ['\0\0\0\x14ftypM4A \0\0\0\0', 'a.m4a'], ['', 'empty']]) expect(await place(...other)).toBe('none');
   });
-  it('is not there without a directory for it, in an empty one or in broken data', () => {
-    expect(hasPlace(exif([0x010f]))).toBe(false);
-    expect(hasPlace(exif([0x8825], 0))).toBe(false);
-    expect(hasPlace(exif([0x8825]).slice(0, 26))).toBe(false);
-    expect(hasPlace(bytes('Exif\0\0Exif\0\0II*\0\xff\xff\xff\xff'))).toBe(false);
-  });
-  it('is worth a word, and so is a large photo', async () => {
-    const file = (part) => new File([part], 'a.jpg');
-    expect(await kindOfFile(file(exif([])))).toBe('jpeg');
-    expect(await aboutPhoto(file(exif([0x8825])), 'jpeg')).toEqual({ place: true, large: false });
-    expect(await aboutPhoto(file(exif([])), 'jpeg')).toBeNull();
-    expect(await aboutPhoto(file(new Uint8Array(4 * 2 ** 20)), 'jpeg')).toEqual({ place: false, large: true });
-    expect(await aboutPhoto(file(new Uint8Array(4 * 2 ** 20)), 'png')).toBeNull();
+  it('can be made smaller if it is a photo, or a large still PNG', async () => {
+    const png = (width, more = '') => file(bytes(`\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0${String.fromCharCode(width >> 8, width & 255)}\0\0\0\x05\x08\x06\0\0\0${more}`));
+    expect(await canShrink(file(bytes('')), 'jpeg')).toBe(true);
+    expect(await canShrink(png(3000), 'png')).toBe(true);
+    expect(await canShrink(png(800), 'png')).toBe(false);
+    expect(await canShrink(png(3000, 'acTL'), 'png')).toBe(false);
+    expect(await canShrink(file(bytes('')), 'gif')).toBe(false);
+    expect([isLarge({ size: 4 * 2 ** 20 }), isLarge({ size: 2 ** 20 })]).toEqual([true, false]);
   });
 });
 
