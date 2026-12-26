@@ -708,7 +708,7 @@ async fn the_log_of_a_project_does_not_name_the_space(pool: PgPool) {
     .await
     .unwrap();
     let doc = Some(id(&project.json).to_owned());
-    let pages = json!({ "pages": 1 });
+    let pages = json!({ "pages": 1, "other_side": "a personal space" });
     let moved = |way: &str| (format!("page.{way}"), doc.clone(), pages.clone());
     assert_eq!(logged, [moved("move_out"), moved("move_in")]);
 }
@@ -794,6 +794,13 @@ async fn a_name_goes_to_one_of_two(pool: PgPool) {
     let app = TestApp::new(own_pool(pool).await);
     let root = app.admin("root1").await;
     let mut people = Vec::new();
+    let read = get(&app, &w.root, "/admin/audit").await.text();
+    for told in [
+        "out of DOC to a personal space",
+        "into DOC from a personal space",
+    ] {
+        assert!(read.contains(told), "{read}");
+    }
     for n in 0..6 {
         people.push(app.user(&format!("u{n}")).await);
     }
@@ -1661,7 +1668,8 @@ async fn the_internal_key_shows_nowhere(pool: PgPool) {
             .await
             .unwrap();
     assert_eq!(of_pages, 0);
-    for page in [id(&p.json), text(&p.json, "short_id")] {
+    let pages = [&p.json, &second];
+    for page in pages.map(|p| [id(p), text(p, "short_id")]).concat() {
         assert!(!audit.contains(page), "{audit}");
     }
     let mut seen = 0;
@@ -1679,3 +1687,11 @@ async fn the_internal_key_shows_nowhere(pool: PgPool) {
         "{logged}"
     );
 }
+    // The one entry that would have named a page is of a deletion for good.
+    let second = page(&app, &w.ada, id(s), "Gone").await;
+    let gone = format!("/pages/{}", id(&second));
+    for path in [gone.clone(), format!("{gone}?permanent=true")] {
+        send(&app, &w.ada, Method::DELETE, &path, Value::Null)
+            .await
+            .assert_status(204);
+    }

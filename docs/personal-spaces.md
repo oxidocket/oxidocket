@@ -84,7 +84,8 @@ Nothing is deleted, also not from the trash. Switch it on again, and everything 
 
 What happens to the pages in a space is not in it: not when one is written, moved within
 the space, put in the trash or deleted. A page that moves between a space and a project
-leaves an entry in the log of the project, which does not say where it came from or went.
+leaves an entry in the log of the project, which says that it went to or came from "a personal
+space", but not whose.
 
 **Finding an email address** (`POST /admin/pi/find`, see
 [Personal data at rest](operations.md#personal-data-at-rest)) also searches the pages in
