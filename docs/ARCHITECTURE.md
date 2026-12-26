@@ -641,6 +641,9 @@ place. On read, each reference is replaced by its address.
   leaving, another item in the same editor, lost access, a deleted item and
   signing out (`issues/detail/leaving.svelte.test.js`), with
   `focusoutOnRemoval`: a browser takes the focus from an editor while it closes.
+- **A comment without an answer** may have arrived. It has a time limit, the screen says
+  that nobody knows, and the same text is only sent again after a look at the issue's
+  activity (`sendOnce` in `issues/detail/Timeline.svelte`), also after a reload.
 - An answer and its live event come in any order, and a list asked for before a
   change can arrive after it. Add to lists with `lib/lists.js`, which takes
   each thing once, and ask again when a request was under way. Every kind of
@@ -654,6 +657,8 @@ place. On read, each reference is replaced by its address.
   written: never hint that there is something hidden, also not in "Mentioned in"
   (`links/MentionedIn.svelte`). In headings and table cells an issue key keeps its bare
   words, as do links in headings. What arrives late keeps the reader’s place (`lib/keepPlace.js`).
+  A text whose words change this way fires `reworded`: tables sort and filter by what
+  is shown.
 - **Picking while writing** (people, pages, issues) is one mechanism for both editor
   modes: `editor/suggest.svelte.js`, with a source for each kind in `editor/suggestions.js`.
   Titles go into Markdown through `lib/asMarkdown.js`.
