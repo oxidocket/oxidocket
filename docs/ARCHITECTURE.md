@@ -643,7 +643,8 @@ place. On read, each reference is replaced by its address.
   `focusoutOnRemoval`: a browser takes the focus from an editor while it closes.
 - **A comment without an answer** may have arrived. It has a time limit, the screen says
   that nobody knows, and the same text is only sent again after a look at the issue's
-  activity (`sendOnce` in `issues/detail/Timeline.svelte`), also after a reload.
+  activity (`sendOnce` in `issues/detail/Timeline.svelte`), also after a reload. Once the
+  list has the comment, it is posted, whatever becomes of the answer.
 - An answer and its live event come in any order, and a list asked for before a
   change can arrive after it. Add to lists with `lib/lists.js`, which takes
   each thing once, and ask again when a request was under way. Every kind of
@@ -655,10 +656,20 @@ place. On read, each reference is replaced by its address.
   editor (`editor/references.svelte.js`). `state/references.svelte.js` looks it up in
   batches. The Markdown stays plain links and keys. What the server leaves out stays as
   written: never hint that there is something hidden, also not in "Mentioned in"
-  (`links/MentionedIn.svelte`). In headings and table cells an issue key keeps its bare
-  words, as do links in headings. What arrives late keeps the reader’s place (`lib/keepPlace.js`).
-  A text whose words change this way fires `reworded`: tables sort and filter by what
-  is shown.
+  (`links/MentionedIn.svelte`). What arrives late keeps the reader’s place (`lib/keepPlace.js`),
+  and what someone loses access to goes from the screen (`state/access.svelte.js`).
+- **Others never change an author’s sentence.** The words of a link stand; the title and
+  place that a page has now are in its tooltip. Only a bare address shows the title, and
+  an issue key keeps its place before title and status. In headings and table cells a key
+  or an address stands alone, as they are linked and sorted by it. Quotes and copies
+  (`links/copying.js`) are what was written, and pasting (`editor/pastedHtml.js`) takes out
+  what chips show, so nothing of it is ever saved.
+- A click on a link in an editor puts the caret there (`lib/router.js`). ⌘/Ctrl+click and
+  “Open in a new tab” in the link panel follow it.
+- Text that goes to other readers names them first: `openCreateIssue({ from })` lets the
+  person choose the project, and no single Enter sends it.
+- Titles of issues and pages have no hidden characters, and something to see: `cleanTitle`
+  (`lib/text.js`) and `FieldErrors::title` (`work/mod.rs`) are one rule, with shared vectors.
 - **Picking while writing** (people, pages, issues) is one mechanism for both editor
   modes: `editor/suggest.svelte.js`, with a source for each kind in `editor/suggestions.js`.
   Titles go into Markdown through `lib/asMarkdown.js`.

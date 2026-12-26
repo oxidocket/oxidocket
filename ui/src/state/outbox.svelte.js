@@ -7,7 +7,7 @@
 
 import { onForget } from '../lib/forget.js';
 
-/** What is on its way, by the key of its draft. @type {Record<string, { what: any }>} */
+/** What is on its way, by the key of its draft. @type {Record<string, { what: any, tell: (made: any) => void }>} */
 let out = $state.raw({});
 /** The screens that show a draft. @type {Map<string, (made: any, what: any) => void>} */
 const screens = new Map();
@@ -22,16 +22,26 @@ export function takeAnswers(draft, take) {
 }
 
 /**
+ * What was sent from this draft is there, though the answer is not: nobody waits for it any more.
+ * @returns {boolean} whether something was on its way
+ */
+export function hasArrived(draft, made) {
+  out[draft]?.tell(made);
+  return !!out[draft];
+}
+
+/**
  * Send something new, once per draft. Rejects as `request` does.
  * @param {string} draft @param {any} what @param {() => Promise<any>} request
  * @param {(made: any, what: any) => void} otherwise takes the answer when no screen shows the draft
  */
 export async function sendNew(draft, what, request, otherwise) {
   if (out[draft]) return;
-  const mine = { what };
+  const arrival = Promise.withResolvers();
+  const mine = { what, tell: arrival.resolve };
   out = { ...out, [draft]: mine };
   try {
-    const made = await request();
+    const made = await Promise.race([request(), arrival.promise]);
     // Another person signed in: this is not theirs.
     if (out[draft] === mine) (screens.get(draft) ?? otherwise)(made, what);
   } finally {

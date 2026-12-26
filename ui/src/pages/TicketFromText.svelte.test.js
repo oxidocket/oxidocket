@@ -145,6 +145,19 @@ it('goes into the text of someone who saved meanwhile', async () => {
   await settle(20);
   expect(api.patch).toHaveBeenLastCalledWith('/pages/x', { version: 7, body: 'New. Restart the server. OPS-9 Then wait.' });
 });
+it.each([
+  ['any other refusal', 422, 1],
+  ['others who save all the time', 409, 4],
+])('gives up on %s', async (_, status, times) => {
+  start();
+  await make();
+  const { ApiError } = await vi.importActual('../lib/api.js');
+  api.patch.mockRejectedValue(Object.assign(new ApiError(status, {}), { status, problem: { current: page } }));
+  button('Add').click();
+  await settle(20);
+  expect(api.patch).toHaveBeenCalledTimes(times);
+  expect(button('Add')).toBeDefined();
+});
 it('keeps the offer when it could not be saved', async () => {
   start();
   await make();

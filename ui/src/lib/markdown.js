@@ -232,7 +232,11 @@ function purifier() {
     } else if (tag === 'INPUT') {
       // Only GFM task-list checkboxes, and never interactive.
       if (node.getAttribute('type') !== 'checkbox') node.remove();
-      else node.setAttribute('disabled', '');
+      else {
+        node.setAttribute('disabled', '');
+        // Its text comes next, and is not read twice.
+        node.setAttribute('aria-label', node.hasAttribute('checked') ? 'Done' : 'To do');
+      }
     }
   });
   return purify;

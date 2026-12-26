@@ -277,13 +277,42 @@ describe('a comment without an answer', () => {
     lost();
     await send('my comment');
     await vi.waitFor(() => expect(said()).toContain('may or may not'));
-    arrived();
     await leave();
     app = mount(IssueDetail, { target: document.body, props });
     await vi.waitFor(() => (flushSync(), expect(editor('Add a comment')?.textContent).toContain('my comment')));
+    arrived();
     await send();
     await vi.waitFor(() => expect(loadDraft(issue.key, 'comment')).toBeNull());
     expect(commented()).toHaveLength(1);
+  });
+  const inBox = () => (flushSync(), editor('Add a comment')?.textContent ?? '');
+  it('is posted as soon as the list has it, whatever becomes of the answer', async () => {
+    const answer = slow(api.post);
+    await send('my comment');
+    arrived();
+    emit('comment.created');
+    await vi.waitFor(() => expect(loadDraft(issue.key, 'comment')).toBeNull());
+    await vi.waitFor(() => expect(inBox()).not.toContain('my comment'));
+    // The next one is sent meanwhile, and waits by itself.
+    const next = slow(api.post);
+    await send('another one');
+    answer.reject(new ApiError(0, {}));
+    await settle();
+    expect(said()).not.toMatch(/may or may not|wasn't posted/);
+    next.reject(new ApiError(0, {}));
+    await vi.waitFor(() => expect(said()).toContain('may or may not'));
+    expect(commented()).toHaveLength(2);
+  });
+  it('leaves the box when the list has it after all', async () => {
+    lost();
+    await send('my comment');
+    await vi.waitFor(() => expect(said()).toContain('may or may not'));
+    arrived();
+    emit('comment.created');
+    await vi.waitFor(() => expect(said()).toContain('was posted'));
+    expect(inBox()).not.toContain('my comment');
+    expect(loadDraft(issue.key, 'comment')).toBeNull();
+    expect(document.querySelectorAll('#comment-c9')).toHaveLength(1);
   });
   it.each([
     ['nothing arrived', null],

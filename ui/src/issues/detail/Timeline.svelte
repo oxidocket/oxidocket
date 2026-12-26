@@ -20,7 +20,7 @@
   import { takeStrayKeys } from '../../lib/strayKeys.js';
   import { showsIssue } from '../../lib/issueKeys.js';
   import { askDiscard, guardUnsaved } from '../../state/leaveGuard.js';
-  import { onItsWay, sendNew, takeAnswers } from '../../state/outbox.svelte.js';
+  import { hasArrived, onItsWay, sendNew, takeAnswers } from '../../state/outbox.svelte.js';
   import { withNew } from '../../lib/lists.js';
   import { STILL_UNSAVED, clearDraft, clearSent, keptText, loadDraft, loadSent, noteSent, restAfter, saveDraft } from '../../lib/drafts.js';
   import { writesPaused } from '../../state/instance.svelte.js';
@@ -130,10 +130,11 @@ $effect(() => {
   let loadSeq = 0;
   let loading = false;
   async function load() {
+    let list;
     const mine = ++loadSeq;
     loading = true;
     try {
-      const list = await activityOf(key);
+      list = await activityOf(key);
       if (mine !== loadSeq) return;
       // Someone deleted the comment that is being edited.
       if (editing && !list.some((a) => a.id === editing)) {
@@ -152,6 +153,7 @@ $effect(() => {
     } finally {
       if (mine === loadSeq) loading = false;
     }
+    if (list && mine === loadSeq) noticeSent(list);
   }
   /** Show a change that the server has. A list asked for before it may lack it. */
   function change(next) {
@@ -211,6 +213,21 @@ $effect(() => {
   const PATIENCE = 30_000;
   /** Not when nothing answered, or only something in between: then it may have arrived. */
   const isAnswer = (e) => e instanceof ApiError && (e.blocked || ![0, 502, 504].includes(e.status));
+  /** The comment that `sent` became, if it is in the list. */
+  const madeFrom = (sent, list) => {
+    const a = list.find((x) => x.kind === 'comment' && x.actor?.id === session.user?.id && x.body.trim() === sent.text.trim() && Date.parse(x.at) >= sent.since);
+    return a && { id: a.id, created_at: a.at, author: a.actor, body: a.body };
+  };
+  /** The list can have a comment before its answer comes, or without one. */
+  function noticeSent(list) {
+    const sent = loadSent(key, 'comment');
+    const made = sent && madeFrom(sent, list);
+    if (!made) return;
+    clearSent(key, 'comment');
+    if (hasArrived(outgoing(key), made)) return;
+    posted(made, sent.text);
+    toast.success('Your comment was posted');
+  }
   /** Post a comment, unless it turns out that it arrived the last time. */
   async function sendOnce(at, text) {
     const path = `/issues/${encodeURIComponent(at)}/comments`;
@@ -218,20 +235,23 @@ $effect(() => {
     const before = sentBefore?.text === text ? sentBefore : null;
     if (before) {
       const list = await activityOf(at, (first) => api.get(first, { signal: AbortSignal.timeout(PATIENCE) }));
-      const mine = list.find((a) => a.kind === 'comment' && a.actor?.id === session.user?.id && a.body.trim() === text.trim() && Date.parse(a.at) >= before.since);
-      if (mine) {
+      const made = madeFrom(before, list);
+      if (made) {
         clearSent(at, 'comment');
-        return { id: mine.id, created_at: mine.at, author: mine.actor, body: mine.body };
+        return made;
       }
     }
     // The clock of the server, give or take a little.
-    noteSent(at, 'comment', before ?? { text, since: serverNow() - 5000 });
+    const note = before ?? { text, since: serverNow() - 5000 };
+    noteSent(at, 'comment', note);
+    // Another comment may be on its way by the time this one is answered.
+    const settled = () => loadSent(at, 'comment')?.since === note.since && clearSent(at, 'comment');
     try {
       const made = await api.post(path, { body: text }, { signal: AbortSignal.timeout(PATIENCE) });
-      clearSent(at, 'comment');
+      settled();
       return made;
     } catch (e) {
-      if (isAnswer(e)) clearSent(at, 'comment');
+      if (isAnswer(e)) settled();
       throw e;
     }
   }

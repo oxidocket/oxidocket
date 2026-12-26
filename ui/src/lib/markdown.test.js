@@ -39,6 +39,7 @@ describe('renderMarkdown', () => {
     expect(boxes).toHaveLength(2);
     expect(boxes[0].checked).toBe(true);
     expect(boxes[0].disabled).toBe(true);
+    expect([...boxes].map((b) => b.getAttribute('aria-label'))).toEqual(['Done', 'To do']);
   });
 
   it('keeps dates and issue keys in a table on one line', () => {
