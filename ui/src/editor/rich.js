@@ -39,6 +39,7 @@ import { createEngine } from './engine.js';
 import { expressible, isWhole, pasteWhole } from './expressible.js';
 import { plainEnds } from './keepSource.js';
 import { addColumnAfter, deleteColumn, deleteRow, deleteTable } from './tableCommands.js';
+import { referenceChips } from './references.svelte.js';
 import { viewedNode } from './schema.js';
 import { nodeViews } from './views.js';
 
@@ -234,7 +235,7 @@ export async function mountRich({ root, value, attributes, remoteImages, lookup,
   engine = await createEngine({
     root,
     value,
-    extend: [expressible, watch, looksPlugin(lookup), taskCheckboxPlugin, escapedAtRule, taskRule, ruleRule, $prose(() => gapCursor()), ...nodeViews({ remoteImages, node: viewedNode })].flat(),
+    extend: [expressible, watch, looksPlugin(lookup), $prose(referenceChips), taskCheckboxPlugin, escapedAtRule, taskRule, ruleRule, $prose(() => gapCursor()), ...nodeViews({ remoteImages, node: viewedNode })].flat(),
     view: {
       attributes,
       handleKeyDown: (view, e) => onkey(e) || (e.key === 'Enter' && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey && (deleteBlocks(view) || splitDoneTask(engine.ctx, view))),

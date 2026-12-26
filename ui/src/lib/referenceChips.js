@@ -13,21 +13,22 @@ const MOST = 80;
 /** Where the words must stay as they are: headings are linked by them, and columns sorted. */
 const KEEPS_WORDS = 'h1, h2, h3, h4, h5, h6, th, td';
 
-const el = (tag, className, ...inside) => {
+export const el = (tag, className, ...inside) => {
   const node = document.createElement(tag);
   node.className = className;
   node.append(...inside);
   return node;
 };
 
-function icon() {
+export function pageIcon() {
   const box = document.createElement('template');
   // Our own markup, not a text's.
   box.innerHTML = `<svg class="ref-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">${icons.page}</svg>`;
   return box.content.firstChild;
 }
 
-const cut = (title) => {
+/** A title as a chip shows it. */
+export const refTitle = (title) => {
   const letters = [...title];
   return letters.length > MOST ? `${letters.slice(0, MOST - 1).join('').trimEnd()}…` : title;
 };
@@ -35,6 +36,9 @@ const STATUS = { todo: 'todo', in_progress: 'doing', done: 'done' };
 export const statusClass = (issue) => `is-${STATUS[issue.status.category] ?? 'todo'}`;
 /** What a tooltip says about an issue. */
 export const issueInWords = (issue) => `${issue.key} ${stripBidi(issue.summary)} (${issue.status.name})`;
+
+/** What a chip says after the key. */
+export const issueNow = (issue) => [el('span', 'ref-title', refTitle(stripBidi(issue.summary))), ' ', el('span', 'ref-status', issue.status.name)];
 
 /** An issue key as a link; with its title unless the words around it must stay. */
 function issueChip(written, issue, bare) {
@@ -45,7 +49,7 @@ function issueChip(written, issue, bare) {
   if (bare) {
     a.classList.add('ref-bare');
     a.append(written);
-  } else a.append(el('span', 'ref-key', issue.key), ' ', el('span', 'ref-title', cut(stripBidi(issue.summary))), ' ', el('span', 'ref-status', issue.status.name));
+  } else a.append(el('span', 'ref-key', issue.key), ' ', ...issueNow(issue));
   return a;
 }
 
@@ -109,7 +113,7 @@ class PageLink {
         return a.replaceChildren(...this.#before.inside);
       }
       const title = stripBidi(card.title);
-      a.replaceChildren(icon(), el('span', 'ref-title', cut(title)));
+      a.replaceChildren(pageIcon(), el('span', 'ref-title', refTitle(title)));
       a.title = `${title} (${place(card)})`;
       // It is a place in this app.
       a.removeAttribute('target');

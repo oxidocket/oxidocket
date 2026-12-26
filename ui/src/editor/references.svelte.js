@@ -1,0 +1,130 @@
+// SPDX-License-Identifier: MPL-2.0
+
+// Page links and issue keys in the rich editor show what they lead to, as in
+// the reading view (lib/referenceChips.js). Only decorations: the document,
+// and with it the Markdown, never knows of them.
+import { untrack } from 'svelte';
+import { Plugin, PluginKey } from '@milkdown/prose/state';
+import { Decoration, DecorationSet } from '@milkdown/prose/view';
+import { keepPlace } from '../lib/keepPlace.js';
+import { el, issueInWords, issueNow, pageIcon, refTitle, statusClass } from '../lib/referenceChips.js';
+import { findIssueKeys, pageInHref } from '../lib/references.js';
+import { stripBidi } from '../lib/text.js';
+import { placeOf } from '../pages/cards.js';
+import { issueRef, pageRef, showRefs } from '../state/references.svelte.js';
+
+/** @typedef {{ kind: 'issues'|'pages', id: string, start: number, end: number, text?: string }} Found */
+
+/** What a paragraph, heading or cell refers to, from its start. Nodes never change. @type {WeakMap<import('@milkdown/prose/model').Node, Found[]>} */
+const readings = new WeakMap();
+function readBlock(block) {
+  let found = readings.get(block);
+  if (found) return found;
+  found = [];
+  let link = null;
+  block.forEach((node, start) => {
+    const mark = node.marks.find((m) => m.type.name === 'link');
+    const end = start + node.nodeSize;
+    // One link can be several texts, some of them bold.
+    if (link && mark && link.end === start && mark.eq(link.mark)) {
+      link.end = end;
+      link.text += node.text ?? '';
+      link.whole &&= node.isText && !isCode(node);
+    } else if (mark) {
+      const id = pageInHref(mark.attrs.href);
+      link = { mark, kind: 'pages', id, start, end, text: node.text ?? '', whole: node.isText && !isCode(node) && !mark.attrs.href.includes('#') };
+      if (id) found.push(link);
+    } else link = null;
+    if (!node.isText || mark || isCode(node)) return;
+    for (const k of findIssueKeys(node.text)) found.push({ kind: 'issues', id: k.key, start: start + k.start, end: start + k.end });
+  });
+  readings.set(block, found);
+  return found;
+}
+const isCode = (node) => node.marks.some((m) => ['inlineCode', 'raw_html'].includes(m.type.name));
+
+/** All of them, where they are in the document. */
+function readDoc(doc) {
+  const all = [];
+  doc.descendants((node, pos) => {
+    if (!node.isTextblock) return true;
+    if (!node.type.spec.code) for (const f of readBlock(node)) all.push({ ...f, from: pos + 1 + f.start, to: pos + 1 + f.end, heading: node.type.name === 'heading' });
+    return false;
+  });
+  return all;
+}
+
+const beside = (at, key, make, side = 1) => Decoration.widget(at, make, { key, side, ignoreSelection: true, marks: [] });
+
+function decorate(doc, all, typing) {
+  const shown = [];
+  for (const f of all) {
+    if (f.kind === 'issues') {
+      const issue = issueRef(f.id);
+      if (!issue) continue;
+      shown.push(Decoration.inline(f.from, f.to, { class: `ref ref-issue ${f.heading ? 'ref-bare' : 'ref-key'}`, title: issueInWords(issue) }));
+      if (f.heading || f.from === typing) continue;
+      shown.push(beside(f.to, `${f.id} ${issue.summary} ${issue.status.name}`, () => el('span', `ref ref-now ${statusClass(issue)}`, ...issueNow(issue))));
+    } else {
+      const card = pageRef(f.id);
+      if (!card) continue;
+      const title = stripBidi(card.title);
+      shown.push(Decoration.inline(f.from, f.to, { class: 'ref-page', title: `${title} (${placeOf(card)})` }));
+      if (!f.whole || f.heading) continue;
+      shown.push(beside(f.from, `page ${f.id}`, pageIcon, -1));
+      // Readers see the title it has now.
+      if (f.text.trim() !== title.trim() && f.from !== typing) shown.push(beside(f.to, `now ${title}`, () => el('span', 'ref ref-now ref-renamed', refTitle(title))));
+    }
+  }
+  return DecorationSet.create(doc, shown);
+}
+
+/** Where what the caret touches starts, if any. */
+const touched = (all, { empty, from }) => (empty ? (all.find((f) => f.from <= from && from <= f.to)?.from ?? null) : null);
+
+const key = new PluginKey('REFERENCES');
+
+/** The plugin, one for each editor. */
+export const referenceChips = () =>
+  new Plugin({
+    key,
+    state: {
+      init: (_, { doc }) => {
+        const all = readDoc(doc);
+        return { all, typing: null, set: decorate(doc, all, null) };
+      },
+      apply(tr, was) {
+        const all = tr.docChanged ? readDoc(tr.doc) : was.all;
+        // Nothing pops up beside the word you are writing, until you leave it.
+        const at = touched(all, tr.selection);
+        const typing = tr.docChanged || was.typing === at ? at : null;
+        if (all === was.all && typing === was.typing && !tr.getMeta(key)) return was;
+        return { all, typing, set: untrack(() => decorate(tr.doc, all, typing)) };
+      },
+    },
+    props: { decorations: (state) => key.getState(state).set },
+    view(view) {
+      let all = $state.raw(key.getState(view.state).all);
+      const names = $derived([...new Set(all.map((f) => `${f.kind} ${f.id}`))].sort().join('\n'));
+      const stop = $effect.root(() => {
+        $effect(() => {
+          void names;
+          const ids = (kind) => new Set(untrack(() => all).filter((f) => f.kind === kind).map((f) => f.id));
+          const refs = { issues: ids('issues'), pages: ids('pages') };
+          if (refs.issues.size || refs.pages.size) return showRefs(refs);
+        });
+        let was = null;
+        $effect(() => {
+          void names;
+          const now = JSON.stringify(untrack(() => all).map((f) => (f.kind === 'issues' ? issueRef(f.id) : pageRef(f.id))));
+          if (now === was) return;
+          was = now;
+          untrack(() => keepPlace(view.dom, () => view.dispatch(view.state.tr.setMeta(key, true))));
+        });
+      });
+      return {
+        update: (v) => (all = key.getState(v.state).all),
+        destroy: stop,
+      };
+    },
+  });

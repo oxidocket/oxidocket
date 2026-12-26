@@ -184,6 +184,20 @@
 .markdown .ref-bare.is-done {
   color: var(--text-muted);
 }
+/* In the editor, what is not in the text itself. */
+.markdown .ref-now {
+  margin-left: 0.3em;
+  user-select: none;
+}
+.markdown .ref-now .ref-title {
+  text-decoration: none;
+}
+.markdown .ref-renamed {
+  color: var(--text-muted);
+}
+.markdown .ref-renamed::before {
+  content: '→ ' / '';
+}
 .markdown-empty {
   color: var(--text-faint);
   font-style: italic;
