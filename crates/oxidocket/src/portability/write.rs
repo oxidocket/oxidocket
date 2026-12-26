@@ -419,8 +419,9 @@ impl<'a> Writer<'a> {
 
     /// Whether the archive's member of a personal space becomes one here: its
     /// owner is none, and a backup does not share a space with another account
-    /// than its owner chose, or with an account that only has their id. The archive of one space is not sealed, so nothing
-    /// proves that its owner chose anyone.
+    /// than its owner chose, or with an account that only has their id. The
+    /// archive of one space is not sealed, so nothing proves that its owner
+    /// chose anyone.
     fn may_share(&self, m: &MemberRecord) -> bool {
         let Some((_, owner)) = self.space_owner.filter(|(id, _)| *id == m.project_id) else {
             return true;

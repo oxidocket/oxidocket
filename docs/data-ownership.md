@@ -430,6 +430,12 @@ Guidance:
     2.7 GB. The export took 88 s, the upload with its check 65 s, and the import 64 s.
     The memory of the process peaked at 441, 119 and 215 MB. The database grew by the size
     of the archive while it was kept.
+  - In a Linux container of 512 MiB, with the variable above, 45 files of 20 MiB and 750
+    pages (an archive of 976 MB) peaked at 119 MB for the export, 62 MB for the upload and
+    220 MB for the import. A second export right after the import reached 266 MB.
+    Eight people who opened lists, pages and searches all the while got every answer, the
+    slowest after 0.4 s. The server had been built with fewer optimizations, so its times
+    say nothing.
 - **Ingress.** Reverse proxies have their own limits, and ingress-nginx
   allows only 1 MB bodies by default. For uploads, set for example
   `nginx.ingress.kubernetes.io/proxy-body-size: "16g"`,
@@ -448,7 +454,7 @@ Guidance:
    - So your own personal space, if you have one, is left out: your account here has
      another id. To keep it, create the first administrator of the new instance with a
      username and email address that are not in the archive. The import then restores your
-     own account too, and you can delete the other one.
+     own account too, and you can deactivate the other one.
    - The plan warns that the instance settings will be replaced, and that
      each SSO provider arrives disabled: review it, enter its secret if it
      needs one (Admin → Authentication), then enable it.
