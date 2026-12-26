@@ -99,6 +99,37 @@ describe('an upload', () => {
     expect([upload.state, sent.length]).toEqual(['running', 2]);
   });
 
+  it('gives up when it is told to wait again and again', async () => {
+    const [upload] = await take([pdf()], 'OXI');
+    await settled();
+    for (let i = 0; i < 6; i++) {
+      sent[i].refuse(429, { title: 'x' }, new Headers({ 'retry-after': '0' }));
+      await settled();
+    }
+    expect([upload.state, sent.length]).toEqual(['failed', 6]);
+    expect(upload.problem.text).toContain('Try again in a moment');
+  });
+
+  it('stays canceled when the answer comes after that', async () => {
+    const late = Promise.withResolvers();
+    api.upload.mockReturnValueOnce(late.promise);
+    const [upload] = await take([pdf()], 'OXI');
+    await vi.waitFor(() => expect(api.upload).toHaveBeenCalled());
+    upload.stop();
+    late.resolve({ id: id(1), inline: false });
+    await settled();
+    expect([upload.state, upload.attachment]).toEqual(['canceled', null]);
+  });
+
+  it('is stopped when it starts a second time', async () => {
+    const [upload] = await take([pdf()], 'OXI');
+    await settled();
+    upload.start();
+    expect(sent[0].signal.aborted).toBe(true);
+    await settled();
+    expect([upload.state, sent.map((s) => s.open)]).toEqual(['running', [false, true]]);
+  });
+
   it('starts again after a cancel or a failure', async () => {
     const [upload] = await take([pdf()], 'OXI');
     await settled();
