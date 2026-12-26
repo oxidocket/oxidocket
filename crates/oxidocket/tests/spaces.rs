@@ -920,6 +920,35 @@ async fn an_administrator_reads_a_space_for_an_hour(pool: PgPool) {
 }
 
 /// Their own space needs no permission, and the master key opens none.
+/// Twice at the same time: the second request sees the access of the first, and
+/// the owner is told once.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn an_administrator_opens_a_space_once(pool: PgPool) {
+    let app = TestApp::new(own_pool(pool).await);
+    let w = world(&app).await;
+    let s = &w.space;
+    let mut held = app.db().begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM projects WHERE id = $1::uuid FOR UPDATE")
+        .bind(id(s))
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let (one, two, ()) = tokio::join!(ask(&app, &w.root, s), ask(&app, &w.root, s), async {
+        app.waiting_for_a_lock(2).await;
+        held.rollback().await.unwrap();
+    });
+    let (first, second) = if one.status == 201 {
+        (one, two)
+    } else {
+        (two, one)
+    };
+    first.assert_status(201);
+    assert_code(&second, 409, "space_open");
+    let inbox = get(&app, &w.ada, "/notifications").await.json;
+    assert_eq!(inbox["items"].as_array().unwrap().len(), 1, "{inbox}");
+    app.db().close().await;
+}
+
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn an_administrator_has_a_space_too(pool: PgPool) {
     let app = TestApp::new(pool);
