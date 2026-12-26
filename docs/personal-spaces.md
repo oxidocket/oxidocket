@@ -66,7 +66,12 @@ encrypted with the secret key of the server.
 | that a space exists, and whose it is | its name |
 | how much it holds in total | how many pages or files it has, or how large each is |
 | by comparing two backups, whether it changed, by how much it grew, and roughly where in the data the first change is | what changed |
-| the accounts of everyone on the instance | whom the space is shared with, or whether everyone can read it |
+| the accounts of everyone on the instance | whom the space is shared with, or whether everyone can read it (but see below) |
+
+**Two backups together can show who reads a space.** The encrypted data also changes when
+the owner or someone it is shared with changes their password, email address or username, or
+is deactivated. Someone who knows of such a change, and has a backup from before and one from after it, can
+conclude which spaces that person can read.
 
 Someone who also has the secret key can decrypt it, just as they could read the database.
 

@@ -482,7 +482,7 @@ async fn an_account_from_another_import_gets_no_space(pool: PgPool) {
         |u| u["email"] = json!("mallory2@example.com"),
         |u| {
             u["account"]["password_hash"] =
-                json!("$argon2id$v=19$m=19456,t=2,p=1$bWFsbG9yeQ$bWFsbG9yeW1hbGxvcnk")
+                json!("$argon2id$v=19$m=19456,t=2,p=1$bWFsbG9yeQ$bWFsbG9yeW1hbGxvcnk");
         },
         |u| {
             u["auth_source"] = json!("oidc");
@@ -543,10 +543,58 @@ async fn an_account_from_another_import_gets_no_space(pool: PgPool) {
         .await
         .unwrap();
     let map = json!({ "project_keys": { "OPS": "OPS2" } });
-    let p = plan(&a, &w.root, RESTORE, archive).await;
+    let p = plan(&a, &w.root, RESTORE, archive.clone()).await;
     assert!(spaces_of(&p).contains(&(Some("ada"), true)), "{p}");
     apply_import(&a, &w.root, p["id"].as_str().unwrap(), map).await;
     assert!(sees(&a, &w.ada, &w.page).await && sees(&a, &w.bob, &w.page).await);
+
+    // But not once the account is gone, and an import brings it back.
+    sqlx::query("DELETE FROM projects WHERE id = $1")
+        .bind(w.space)
+        .execute(a.db())
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(w.ada.id)
+        .execute(a.db())
+        .await
+        .unwrap();
+    import(&a, &w.root, only_accounts(&archive, &[w.ada.id], ways[1])).await;
+    let map = json!({ "project_keys": { "OPS": "OPS3" } });
+    let p = plan(&a, &w.root, RESTORE, archive).await;
+    assert!(
+        codes(&p["warnings"]).contains(&"space_account_differs"),
+        "{p}"
+    );
+    apply_import(&a, &w.root, p["id"].as_str().unwrap(), map).await;
+    let ada = a.key_with(&w.ada, &[], &[]).await;
+    assert!(!sees(&a, &ada, &w.page).await);
+}
+
+/// The accounts are compared when the archive is applied, whatever the plan said.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn an_account_imported_after_the_plan_gets_no_space(pool: PgPool) {
+    let a = TestApp::new(pool.clone());
+    let w = world(&a).await;
+    let archive = export(&a, &w.root, WHOLE).await;
+    let forged = only_accounts(&archive, &[w.ada.id], |u| {
+        u["account"]["password_hash"] = json!("another");
+    });
+    let (b, db_b) = fresh_instance(&pool).await;
+    let mallory = b.admin("mallory").await;
+    let genuine = plan(&b, &mallory, RESTORE, archive).await;
+    assert!(spaces_of(&genuine).contains(&(Some("ada"), true)));
+    let p = plan(&b, &mallory, RESTORE, forged).await;
+    for p in [p, genuine] {
+        let path = format!("/api/v1/imports/{}/apply", p["id"].as_str().unwrap());
+        b.post(&path).token(&mallory).json(json!({})).send().await;
+        run_jobs(&b).await;
+    }
+    let here = format!("users WHERE id = '{}' AND imported", w.ada.id);
+    assert_eq!(count(b.db(), &here).await, 1);
+    let ada = b.key_with(&w.ada, &[], &[]).await;
+    assert!(!sees(&b, &ada, &w.page).await);
+    drop_instance(&pool, b, &db_b).await;
 }
 
 /// What a space holds is nowhere else in the archive: it would be written twice.
@@ -779,7 +827,9 @@ async fn owners_export_their_own_space(pool: PgPool) {
     });
     let p = plan(&b, &importer, IMPORT, more).await;
     assert_eq!(p["errors"], json!([]), "{p}");
-    apply_import(&b, &importer, p["id"].as_str().unwrap(), json!({})).await;
+    let result = apply_import(&b, &importer, p["id"].as_str().unwrap(), json!({})).await;
+    assert_eq!(result["counts"]["members"], Value::Null);
+    assert!(result["counts"]["pages"].as_i64() > Some(0), "{result}");
     let spare = format!("attachments WHERE id = '{spare}'");
     assert_eq!(count(b.db(), &spare).await, 0);
     assert!(sees(&b, &ada, &w.page).await && !sees(&b, &importer, &w.page).await);
