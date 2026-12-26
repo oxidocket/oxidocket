@@ -375,6 +375,22 @@ describe('the clipboard', () => {
     numbered.rich.insertText('x');
     expect(numbered.rich.getMarkdown()).toMatch(/^1\. a\n\n {3}bx\n2\. two/);
   });
+  it('keeps the ticks of tasks that get numbers', async () => {
+    const { rich } = await mount('- [x] a\n- [ ] b\n  - [x] c\n');
+    rich.focus('start');
+    rich.run('numbers');
+    expect(rich.getMarkdown().trimEnd()).toBe('1. [x] a\n2. [ ] b\n   - [x] c');
+    undo(rich.view.state, rich.view.dispatch);
+    expect(rich.getMarkdown()).toBe('- [x] a\n- [ ] b\n  - [x] c\n');
+  });
+  it.each([['bullets', '- [x] a\n- [ ] b\n'], ['numbers', '1. [x] a\n2. [ ] b\n']])('takes the ticks off with %s, and one undo brings them back', async (action, text) => {
+    const { rich } = await mount(text);
+    rich.focus('start');
+    rich.run(action);
+    expect(rich.getMarkdown()).not.toContain('[x]');
+    undo(rich.view.state, rich.view.dispatch);
+    expect(rich.getMarkdown()).toBe(text);
+  });
   it('can undo a tick right after a paste into a numbered list', async () => {
     const { rich, root } = await mount('1. one');
     rich.focus();
