@@ -46,10 +46,10 @@
       </li>
     {/each}
   </ul>
-{:else if suggest.none}
-  <p class="suggest none" aria-hidden="true" {style}>{suggest.none}</p>
+{:else if suggest.says}
+  <p class="suggest none" aria-hidden="true" {style}>{suggest.says}</p>
 {/if}
-<span class="visually-hidden" aria-live="polite">{suggest.open ? `${count} ${count === 1 ? source.one : source.many}. Up and down to choose, Enter to insert.` : suggest.none}</span>
+<span class="visually-hidden" aria-live="polite">{suggest.open ? `${count} ${count === 1 ? source.one : source.many}. Up and down to choose, Enter to insert.` : suggest.says}</span>
 
 <style>
   .suggest {
@@ -116,5 +116,32 @@
   li > :global(.lozenge) {
     flex: none;
     margin-left: auto;
+  }
+  /* Phones: the title has a line of its own, and rows are high enough for a finger. */
+  @media (max-width: 560px) {
+    li {
+      min-height: 44px;
+    }
+    .wide {
+      width: calc(100% - var(--space-4));
+    }
+    .wide li {
+      flex-wrap: wrap;
+      gap: 0 var(--space-2);
+      padding-left: 32px;
+    }
+    .wide li > :global(svg) {
+      margin-left: -24px;
+    }
+    .wide .name {
+      flex: 1 1 calc(100% - 24px);
+    }
+    .wide .more {
+      flex: 1 1 100%;
+    }
+    .wide .key ~ .name {
+      order: 1;
+      flex-basis: 100%;
+    }
   }
 </style>

@@ -6,10 +6,12 @@
 import { api } from '../lib/api.js';
 import { linkTo } from '../lib/asMarkdown.js';
 import { mentionAtCaret } from '../lib/mentions.js';
+import { shortIdIn } from '../lib/pages/paths.js';
 import { titleOf } from '../pages/cards.js';
 import { loadViewed } from '../search/recent.js';
 import { issueStore } from '../state/issues.svelte.js';
 import { suggestMentions } from '../state/mentions.svelte.js';
+import { nav } from '../state/nav.svelte.js';
 import { projects } from '../state/projects.svelte.js';
 
 /**
@@ -22,8 +24,9 @@ import { projects } from '../state/projects.svelte.js';
  *   look: (query: string) => Promise<Item[]>,
  *   write: (item: Item) => Picked,
  *   isWhole?: (query: string) => boolean,
+ *   sure?: boolean,
  * }} Source
- *   `none`: said when nothing fits, if anything. `isWhole`: this may be all there is to write, so nothing is marked until someone chooses.
+ *   `none`: said when nothing fits, if anything. `sure`: its sign means nothing else, so it says that it is looking, and Enter waits for the answer. `isWhole`: this may be all there is to write, so nothing is marked until someone chooses.
  */
 
 const MOST = 8;
@@ -49,6 +52,7 @@ const pages = (viewed) => ({
   one: 'page or issue',
   many: 'pages and issues',
   none: 'No page or issue by that name',
+  sure: true,
   at(before) {
     const start = before.lastIndexOf('[[');
     const query = before.slice(start + 2);
@@ -56,7 +60,10 @@ const pages = (viewed) => ({
   },
   async look(query) {
     const q = query.trim();
-    const listed = (items) => items.slice(0, MOST).map((i) => ({ ...i, id: (i.page ?? i.issue).id }));
+    // Few link a page to itself.
+    const here = shortIdIn(nav.path ?? '');
+    const isHere = (i) => !!here && i.page?.short_id === here;
+    const listed = (items) => [...items.filter((i) => !isHere(i)), ...items.filter(isHere)].slice(0, MOST).map((i) => ({ ...i, id: (i.page ?? i.issue).id }));
     // Too little to search for: what you had open last.
     if (q.length < 2) return listed((await viewed()).filter(({ page, issue }) => (page ? page.title : `${issue.key} ${issue.summary}`).toLowerCase().includes(q.toLowerCase())));
     const { pages: found, issues } = await api.get(`/search?q=${encodeURIComponent(q)}&limit=${MOST}&kinds=pages,issues`);

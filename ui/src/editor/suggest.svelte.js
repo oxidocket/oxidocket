@@ -8,22 +8,35 @@ import { sourcesFor } from './suggestions.js';
 
 /** After the last key (ms). */
 const PAUSE = 120;
+/** Longer (ms), and we say that we are looking. */
+const SLOW = 400;
+
+const NOTHING = { query: null, items: [] };
 
 export class Suggest {
   /** What is being written, and which of the items is marked (-1: none). @type {(import('./suggestions.js').At & { source: import('./suggestions.js').Source, active: number }) | null} */
   current = $state.raw(null);
-  /** The last answer for it, perhaps from before the last letters. @type {{ query: string, items: import('./suggestions.js').Item[] }} */
-  #found = $state.raw({ query: '', items: [] });
+  /** The last answer for it, perhaps from before the last letters. @type {{ query: string|null, items: import('./suggestions.js').Item[], failed?: boolean }} */
+  #found = $state.raw(NOTHING);
   items = $derived(this.current ? this.#found.items : []);
   open = $derived(this.items.length > 0);
-  /** What to say if nothing fits. */
-  none = $derived(this.current?.query && this.#isFresh() && !this.items.length ? this.current.source.none : '');
+  /** Nothing is listed yet, and something will be. */
+  #looking = $derived(!!this.current?.source.sure && !this.#isFresh() && !this.open);
+  #slow = $state(false);
+  /** What to say while nothing is listed. */
+  says = $derived.by(() => {
+    if (!this.current || this.open) return '';
+    if (!this.#isFresh()) return this.#looking && this.#slow ? 'Looking…' : '';
+    if (this.#found.failed) return this.current.source.sure ? 'The search didn’t work' : '';
+    return this.current.query && this.current.source.none;
+  });
 
   #sources;
   #lookups;
   #onpick;
   #onclose;
   #timer = null;
+  #slowTimer = null;
   /** Enter came before the answer. */
   #eager = false;
   /** Closed with Escape: it stays so for this one. */
@@ -57,9 +70,10 @@ export class Suggest {
 
   close = () => {
     clearTimeout(this.#timer);
-    this.#eager = false;
+    clearTimeout(this.#slowTimer);
+    this.#eager = this.#slow = false;
     this.current = null;
-    this.#found = { query: '', items: [] };
+    this.#found = NOTHING;
   };
 
   /** Look at the text before the caret (null: nothing can be picked here). */
@@ -72,7 +86,10 @@ export class Suggest {
     const was = this.current;
     const same = was?.source === source && was.start === at.start;
     if (same && was.query === at.query) return;
-    if (!same) this.close();
+    if (!same) {
+      this.close();
+      this.#slowTimer = setTimeout(() => (this.#slow = true), SLOW);
+    }
     this.#eager = false;
     this.current = { ...at, source, active: source.isWhole?.(at.query) ? -1 : 0, length: before.length - at.start };
     clearTimeout(this.#timer);
@@ -82,9 +99,9 @@ export class Suggest {
   // One at a time, and the newest waits: see Lookup.
   async #look(source, at) {
     const items = await this.#lookups.get(source).get(at.query);
-    if (!items || this.current?.source !== source || this.current.start !== at.start || this.current.query !== at.query) return;
-    this.#found = { query: at.query, items };
-    if (this.#eager && items.length) this.pick(items[0]);
+    if (this.current?.source !== source || this.current.start !== at.start || this.current.query !== at.query) return;
+    this.#found = { query: at.query, items: items ?? [], failed: !items };
+    if (this.#eager && items?.length) this.pick(items[0]);
     this.#eager = false;
   }
 
@@ -97,7 +114,7 @@ export class Suggest {
 
   /** Whether the list used the key. */
   key(e) {
-    if (!this.open || e.isComposing) return false;
+    if (e.isComposing || !(this.open || (this.#looking && ['Enter', 'Escape'].includes(e.key)))) return false;
     const { active, source } = this.current;
     const { items } = this;
     const to = { ArrowDown: active + 1, ArrowUp: active < 1 ? items.length - 1 : active - 1 }[e.key];

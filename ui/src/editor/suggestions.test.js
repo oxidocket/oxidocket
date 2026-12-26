@@ -7,6 +7,7 @@ vi.mock('../lib/api.js', async (original) => ({ ...(await original()), api: { ge
 
 const { api } = await import('../lib/api.js');
 const { renderMarkdown } = await import('../lib/markdown.js');
+const { nav } = await import('../state/nav.svelte.js');
 const { projects } = await import('../state/projects.svelte.js');
 const { Suggest } = await import('./suggest.svelte.js');
 const { markdownOf, putIn } = await import('./suggestions.js');
@@ -88,7 +89,45 @@ describe('pages after [[', () => {
   it('says when there is none', async () => {
     answers['/search?'] = { issues: [], pages: [] };
     await type('[[nowhere');
-    expect(suggest.none).toBe('No page or issue by that name');
+    expect(suggest.says).toBe('No page or issue by that name');
+  });
+  it('has the page you are on last, where it was the first you had open', async () => {
+    nav.path = '/projects/OPS/pages/notes-aaaa2222';
+    await type('see [[');
+    expect(listed()).toEqual(['OXI-7', 'Notes']);
+    nav.path = '/';
+  });
+  it.each(['[[', '[[slow'])('says that it is looking when that takes a while, and Enter waits for it (%s)', async (text) => {
+    const late = Promise.withResolvers();
+    api.get.mockReturnValueOnce(late.promise);
+    suggest.check(text);
+    await pass(150);
+    expect(suggest.says).toBe('');
+    await pass(400);
+    expect(suggest.says).toBe('Looking…');
+    expect(press('Enter')).toEqual([true, true]);
+    late.resolve(text === '[[' ? answers['/search/recent'] : answers['/search?']);
+    await pass();
+    expect(picked).toHaveLength(1);
+    expect(suggest.says).toBe('');
+  });
+  it('Escape ends the looking, and only that', async () => {
+    api.get.mockReturnValueOnce(new Promise(() => {}));
+    await type('[[slow');
+    expect(press('Escape')).toEqual([true, true]);
+    expect(suggest.current).toBeNull();
+    expect(press('Escape')).toEqual([false, false]);
+  });
+  it('says when it could not look, and then Enter is an Enter', async () => {
+    api.get.mockRejectedValueOnce(new Error('offline'));
+    await type('[[slow');
+    expect(suggest.says).toBe('The search didn’t work');
+    expect(press('Enter')).toEqual([false, false]);
+  });
+  it('Enter is an Enter when nothing fits', async () => {
+    answers['/search?'] = { issues: [], pages: [] };
+    await type('[[nowhere');
+    expect(press('Enter')).toEqual([false, false]);
   });
 });
 
@@ -133,6 +172,13 @@ describe('issues while a key is typed', () => {
 });
 
 describe('the keys', () => {
+  it('belong to the input method while a word is composed', async () => {
+    await type('[[');
+    const e = new KeyboardEvent('keydown', { key: 'Enter', cancelable: true, isComposing: true });
+    expect(suggest.key(e)).toBe(false);
+    expect(e.defaultPrevented).toBe(false);
+    expect(picked).toEqual([]);
+  });
   it('Enter before the answer waits for it, and takes the best for all you typed', async () => {
     await type('[[');
     suggest.check('[[inst');
