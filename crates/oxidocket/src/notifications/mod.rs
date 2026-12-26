@@ -246,6 +246,10 @@ async fn new_mentions(
     before: Option<&str>,
     after: &str,
 ) -> sqlx::Result<Vec<Uuid>> {
+    // Most changes are not to the text, and reading a long one takes a while.
+    if before == Some(after) {
+        return Ok(Vec::new());
+    }
     let old = before.map(mentions::usernames).unwrap_or_default();
     let fresh: Vec<Vec<u8>> = mentions::usernames(after)
         .into_iter()

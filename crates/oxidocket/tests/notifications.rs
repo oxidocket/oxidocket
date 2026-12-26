@@ -106,6 +106,50 @@ async fn mentions_reach_people_who_can_see_the_project_only(pool: PgPool) {
     assert!(reasons(&inbox(&app, &t.admin).await[0]).contains(&"mentioned".to_owned()));
 }
 
+/// A change of something else mentions nobody again; a change of the text tells
+/// only those who are new in it.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn only_a_changed_description_mentions_people(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "MEN").await;
+    let new = json!({ "summary": "Plan", "description": "@men_viewer, look" });
+    create_issue(&app, &t.admin, "MEN", new).await;
+    drain(&app).await;
+    let told = async |user: &TestUser| {
+        let all = inbox(&app, user).await;
+        let mentions = all
+            .iter()
+            .filter(|n| reasons(n).contains(&"mentioned".into()));
+        mentions.map(|n| n["events"].as_i64()).collect::<Vec<_>>()
+    };
+    assert_eq!(told(&t.viewer).await, [Some(1)]);
+    let change = async |changes: Value| {
+        app.patch("/api/v1/issues/MEN-1")
+            .token(&t.admin)
+            .json(changes)
+            .send()
+            .await
+            .assert_status(200);
+        drain(&app).await;
+    };
+
+    change(json!({ "priority": "high" })).await;
+    change(json!({ "summary": "Plans", "description": "@men_viewer, look" })).await;
+    app.post("/api/v1/projects/MEN/issues/bulk-update")
+        .token(&t.admin)
+        .json(json!({ "issues": ["MEN-1"], "changes": { "priority": "low" } }))
+        .send()
+        .await
+        .assert_status(200);
+    drain(&app).await;
+    assert_eq!(told(&t.viewer).await, [Some(1)]);
+    assert_eq!(told(&t.member).await, []);
+
+    change(json!({ "description": "@men_viewer and @men_member, look" })).await;
+    assert_eq!(told(&t.viewer).await, [Some(1)]);
+    assert_eq!(told(&t.member).await, [Some(1)]);
+}
+
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn mentionable_people_respect_visibility(pool: PgPool) {
     let app = TestApp::new(pool);

@@ -265,7 +265,8 @@ struct BulkUpdate {
 const MAX_BULK: usize = 500;
 
 /// Apply the same changes to many issues (members). All or nothing. The answer
-/// has the issues without their descriptions, like lists.
+/// has the issues without their descriptions, like lists. Calls for one project run
+/// one after another, so a call waits for those before it.
 #[utoipa::path(
     post, path = "/projects/{key}/issues/bulk-update", tag = "issues", operation_id = "bulkUpdateIssues",
     params(("key" = String, Path, description = "Project key or id")),
