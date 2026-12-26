@@ -183,3 +183,15 @@ it('keeps what was asked before anyone signed on, and what is the same for every
   expect(early).toHaveBeenCalled();
   expect(shared).toHaveBeenCalled();
 });
+
+it('reads with a signal of its own in a browser that cannot join signals', async () => {
+  vi.stubGlobal('fetch', async () => new Response('{"ok":true}', { headers: { 'content-type': 'application/json' } }));
+  const any = AbortSignal.any;
+  AbortSignal.any = undefined;
+  try {
+    setDisplayedUser('u1');
+    await expect(api.get('/me', { signal: new AbortController().signal })).resolves.toEqual({ ok: true });
+  } finally {
+    AbortSignal.any = any;
+  }
+});
