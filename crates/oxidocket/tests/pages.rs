@@ -201,6 +201,8 @@ fn operations(p: &Value) -> Vec<(Method, String, Value, &'static str)> {
     let of_project = |rest: &str| format!("/projects/{}/pages{rest}", project.unwrap_or("SEC"));
     vec![
         (Method::GET, of_project(""), Value::Null, "viewer"),
+        (Method::GET, of_project("/top"), Value::Null, "viewer"),
+        (Method::GET, at("/children"), Value::Null, "viewer"),
         (Method::GET, at(""), Value::Null, "viewer"),
         (Method::GET, at("/versions"), Value::Null, "viewer"),
         (Method::GET, at("/versions/1"), Value::Null, "viewer"),
@@ -387,7 +389,7 @@ async fn hidden_and_missing_pages_look_the_same(pool: PgPool) {
             );
             compared += 1;
         }
-        assert_eq!(compared, 11);
+        assert_eq!(compared, 12);
         // By path: with the id, without it, and by the short id.
         let path = text(hidden, "path");
         for p in [path, &path[..path.len() - 9], text(hidden, "short_id")] {

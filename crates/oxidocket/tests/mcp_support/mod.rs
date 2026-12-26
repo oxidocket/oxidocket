@@ -7,13 +7,20 @@ use serde_json::{Value, json};
 
 use crate::common::{TestApp, TestResponse, TestUser};
 
-pub const ALL_GRANTS: [&str; 6] = [
+/// Those for tickets and people first.
+pub const ALL_GRANTS: [&str; 12] = [
     "issues.search",
     "issues.read",
     "issues.create",
     "issues.update",
     "issues.delete",
     "users.find",
+    "pages.search",
+    "pages.read",
+    "pages.create",
+    "pages.update",
+    "pages.delete",
+    "spaces.include",
 ];
 
 /// `POST /mcp` with a JSON-RPC request, as a Streamable-HTTP client sends it.

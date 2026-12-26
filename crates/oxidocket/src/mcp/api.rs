@@ -91,6 +91,10 @@ fn tool_field(rest_field: &str) -> &str {
         "assignee_id" => "assignee",
         "type_id" => "type",
         "status_id" => "status",
+        "parent_id" => "parent",
+        "before_id" => "before",
+        "after_id" => "after",
+        "q" => "query",
         other => other,
     }
 }

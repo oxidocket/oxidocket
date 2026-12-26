@@ -105,7 +105,7 @@ async fn authorize(db: &PgPool, user: &AuthUser, kind: &str, id: Uuid) -> ApiRes
             .map(drop),
         "page" => {
             let mut conn = db.acquire().await?;
-            pages::access::page(&mut conn, user.id, &id.to_string(), ProjectRole::Viewer)
+            pages::access::page(&mut conn, user, &id.to_string(), ProjectRole::Viewer)
                 .await
                 .map(drop)
         }

@@ -31,7 +31,7 @@ use crate::{
 
 /// Shortest query that searches text (trigrams need three characters).
 pub const MIN_TEXT_LEN: usize = 3;
-const MAX_QUERY_LEN: usize = 200;
+pub const MAX_QUERY_LEN: usize = 200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -129,7 +129,8 @@ pub async fn search(
     }
     // Last: it may only add restrictions.
     if kinds.contains(&Kind::Pages) {
-        let pages = pages::search(&mut tx, key, user_id, &q, limit).await?;
+        let scope = guard::page_scope(&mut tx, user_id).await?;
+        let pages = pages::search(&mut tx, key, user_id, scope, &q, limit).await?;
         (found.pages, found.pages_incomplete) = (pages.hits, pages.incomplete);
     }
     tx.commit().await?;

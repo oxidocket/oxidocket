@@ -50,6 +50,12 @@ pub const DISPLAYED_USER_HEADER: &str = "x-oxidocket-user";
 pub enum Credential {
     Session,
     ApiToken,
+    /// A tool of the `/mcp` endpoint, with an API token that has the grant
+    /// for it.
+    Tool {
+        /// The token may also use the personal spaces its owner can open.
+        spaces: bool,
+    },
 }
 
 /// The authenticated caller. Add it as a handler argument to require auth;
@@ -67,6 +73,11 @@ pub struct AuthUser {
 }
 
 impl AuthUser {
+    /// An agent acts for the user, not the user in person.
+    pub fn is_tool(&self) -> bool {
+        matches!(self.credential, Credential::Tool { .. })
+    }
+
     pub fn require_admin(&self) -> Result<(), ApiError> {
         if self.is_admin {
             Ok(())
@@ -201,6 +212,9 @@ impl TokenIdentity {
             ));
         }
         Ok(AuthUser {
+            credential: Credential::Tool {
+                spaces: self.grants.contains(&grants::Grant::SpacesInclude),
+            },
             scopes: vec![grants::MCP_ONLY_SCOPE.to_owned()],
             ..self.user
         })

@@ -650,11 +650,16 @@ fn effective_grants(requested: &[String]) -> Result<Vec<String>, Vec<String>> {
     if !unknown.is_empty() {
         return Err(unknown);
     }
-    Ok(Grant::ALL
+    let grants: Vec<Grant> = Grant::ALL
         .into_iter()
         .filter(|g| requested.iter().any(|r| r == g.as_str()))
-        .map(|g| g.as_str().to_owned())
-        .collect())
+        .collect();
+    if grants.contains(&Grant::SpacesInclude) && !grants.iter().any(|g| g.is_for_pages()) {
+        return Err(vec![
+            "spaces.include only widens the grants for pages; add one of those".into(),
+        ]);
+    }
+    Ok(grants.iter().map(|g| g.as_str().to_owned()).collect())
 }
 
 /// Validate requested scopes and expand implied ones. A caller can never mint
@@ -1327,6 +1332,8 @@ mod tests {
             ["issues.read", "users.find"]
         );
         assert_eq!(effective_grants(&req(&[])).unwrap(), Vec::<String>::new());
+        assert!(effective_grants(&req(&["spaces.include", "issues.read"])).is_err());
+        assert!(effective_grants(&req(&["spaces.include", "pages.read"])).is_ok());
         let errs = effective_grants(&req(&["issues.read", "issues.*", "admin"])).unwrap_err();
         assert_eq!(errs.len(), 2);
         assert!(errs[0].contains("issues.*"));

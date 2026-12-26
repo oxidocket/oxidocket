@@ -9,6 +9,11 @@
 //!
 //! The role is always `project_role_of`'s, through [`find_project`], so a
 //! change to that rule covers pages.
+//!
+//! A tool that acts for someone (see `crate::mcp`) reaches less than they do:
+//! personal spaces only if its token includes them, and never by the hour an
+//! administrator has in a space ([`as_tool`]; for a search,
+//! `search::guard::page_scope`).
 
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
@@ -18,12 +23,15 @@ use super::{
     tree,
 };
 use crate::{
-    auth::authz::ProjectRole,
+    auth::{AuthUser, Credential, authz::ProjectRole},
     crypto::SecretKey,
     error::{ApiError, ApiResult},
     work::{
         self,
-        access::{ProjectAccess, find_project, find_space, project_access_columns},
+        access::{
+            ProjectAccess, ProjectKind, find_own_space, find_project, find_space,
+            project_access_columns,
+        },
     },
 };
 
@@ -65,15 +73,48 @@ fn ensure_pages(project: &ProjectAccess) -> ApiResult<()> {
     }
 }
 
-/// The project (by key or id) whose pages the user reads or, with a higher
-/// `min`, changes.
+/// `found` as far as the caller may reach it. A person: as it is. A tool that
+/// acts for them: not a personal space, unless its token includes those, and
+/// then with the role they have without an administrator's hour.
+async fn as_tool(
+    conn: &mut PgConnection,
+    user: &AuthUser,
+    found: Option<ProjectAccess>,
+) -> ApiResult<Option<ProjectAccess>> {
+    let (Credential::Tool { spaces }, Some(p)) = (user.credential, &found) else {
+        return Ok(found);
+    };
+    if p.kind == ProjectKind::Team {
+        return Ok(found);
+    }
+    if !spaces {
+        return Ok(None);
+    }
+    let role: Option<ProjectRole> = sqlx::query_scalar("SELECT space_role_of($1, $2, false)")
+        .bind(user.id)
+        .bind(p.id)
+        .fetch_one(conn)
+        .await?;
+    Ok(found.zip(role).map(|(p, role)| ProjectAccess { role, ..p }))
+}
+
+/// The project whose pages the user reads or, with a higher `min`, changes:
+/// by key or id, or a personal space as `~<name>`, `~me` for their own.
 pub async fn project(
     conn: &mut PgConnection,
-    user: Uuid,
+    secret: &SecretKey,
+    user: &AuthUser,
     ident: &str,
     min: ProjectRole,
 ) -> ApiResult<ProjectAccess> {
-    let p = find_project(&mut *conn, user, ident)
+    let found = match ident.strip_prefix('~') {
+        Some(name) if name.eq_ignore_ascii_case("me") => {
+            find_own_space(&mut *conn, user.id).await?
+        }
+        Some(name) => find_space(&mut *conn, secret, user.id, name).await?,
+        None => find_project(&mut *conn, user.id, ident).await?,
+    };
+    let p = as_tool(conn, user, found)
         .await?
         .ok_or_else(|| ApiError::not_found("project"))?;
     ensure_pages(&p)?;
@@ -84,11 +125,12 @@ pub async fn project(
 /// Same as [`project`] for writes: also rejects archived projects.
 pub async fn active_project(
     conn: &mut PgConnection,
-    user: Uuid,
+    secret: &SecretKey,
+    user: &AuthUser,
     ident: &str,
     min: ProjectRole,
 ) -> ApiResult<ProjectAccess> {
-    let p = project(conn, user, ident, min).await?;
+    let p = project(conn, secret, user, ident, min).await?;
     p.ensure_active()?;
     Ok(p)
 }
@@ -96,7 +138,7 @@ pub async fn active_project(
 /// Look up a page by UUID or short id and require `min` in its project.
 pub async fn page(
     conn: &mut PgConnection,
-    user: Uuid,
+    user: &AuthUser,
     ident: &str,
     min: ProjectRole,
 ) -> ApiResult<PageAccess> {
@@ -114,7 +156,7 @@ pub async fn page(
         " FROM pages g JOIN projects p ON p.id = g.project_id
            WHERE g.id = $2 OR g.short_id = $3) p WHERE role IS NOT NULL"
     ))
-    .bind(user)
+    .bind(user.id)
     .bind(Uuid::try_parse(ident).ok())
     .bind(Some(ident).filter(|i| paths::is_short_id(i)))
     .fetch_optional(&mut *conn)
@@ -124,6 +166,9 @@ pub async fn page(
         is_trashed,
         project,
     } = row.ok_or_else(not_found)?;
+    let project = as_tool(conn, user, Some(project))
+        .await?
+        .ok_or_else(not_found)?;
     ensure_pages(&project)?;
     if is_trashed && project.role < ProjectRole::Member {
         return Err(not_found());
@@ -141,15 +186,16 @@ pub async fn page(
 /// user, archived the project or switched its pages off).
 pub async fn begin_in_project(
     db: &PgPool,
-    user: Uuid,
+    secret: &SecretKey,
+    user: &AuthUser,
     ident: &str,
     min: ProjectRole,
 ) -> ApiResult<(Transaction<'static, Postgres>, ProjectAccess)> {
     let mut tx = db.begin().await?;
     // Nobody without access takes the lock.
-    let p = active_project(&mut tx, user, ident, min).await?;
+    let p = active_project(&mut tx, secret, user, ident, min).await?;
     work::lock_project(&mut tx, p.id).await?;
-    let p = active_project(&mut tx, user, &p.id.to_string(), min).await?;
+    let p = active_project(&mut tx, secret, user, &p.id.to_string(), min).await?;
     Ok((tx, p))
 }
 
@@ -158,7 +204,7 @@ pub async fn begin_in_project(
 /// lock.
 pub async fn begin(
     db: &PgPool,
-    user: Uuid,
+    user: &AuthUser,
     ident: &str,
     min: ProjectRole,
     also: Option<Uuid>,
@@ -194,7 +240,7 @@ pub async fn begin(
 pub async fn resolve(
     conn: &mut PgConnection,
     secret: &SecretKey,
-    user: Uuid,
+    user: &AuthUser,
     path: &str,
 ) -> ApiResult<PageAccess> {
     let (base, mut slugs) = match paths::parse(path).ok_or_else(not_found)? {
@@ -209,9 +255,8 @@ pub async fn resolve(
             found => return found,
         }
     }
-    let Some(project) = base_project(conn, secret, user, &base).await? else {
-        return Err(not_found());
-    };
+    let found = base_project(conn, secret, user.id, &base).await?;
+    let project = as_tool(conn, user, found).await?.ok_or_else(not_found)?;
     ensure_pages(&project)?;
     // The last segment as it is, or as the slug of a page that is gone and
     // was written again.

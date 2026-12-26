@@ -22,11 +22,12 @@ use crate::{
         pagination::{Page as ListPage, PageParams},
     },
     auth::{AuthUser, authz::ProjectRole},
+    crypto::SecretKey,
     error::{ApiError, ApiResult, Problem, problem_response},
     pages::{
         Writer, access,
         moves::{self, MovePage},
-        store::{self, Edited, NewPage, Page, PageNode, PagePatch, Tell},
+        store::{self, ChildPage, Edited, NewPage, Page, PageNode, PagePatch, Tell},
         trash::{self, TrashedPage},
         versions::{self, PageVersion, PageVersionInfo},
     },
@@ -60,9 +61,65 @@ async fn list_pages(
     Path(key): Path<String>,
 ) -> ApiResult<Json<Vec<PageNode>>> {
     let mut conn = state.db.acquire().await?;
-    let p = access::project(&mut conn, user.id, &key, ProjectRole::Viewer).await?;
+    let p = access::project(
+        &mut conn,
+        &state.config.secret_key,
+        &user,
+        &key,
+        ProjectRole::Viewer,
+    )
+    .await?;
     let nodes = store::tree(&mut conn, &state.config.secret_key, p.id).await?;
     Ok(Json(nodes))
+}
+
+/// List the pages at the top level of a project, in order.
+#[utoipa::path(
+    get, path = "/projects/{key}/pages/top", tag = "pages", operation_id = "listTopPages",
+    params(("key" = String, Path, description = "Project key or id, or a personal space as `~<name>` (`~me`: your own)"), PageParams),
+    responses((status = 200, body = ListPage<ChildPage>), (status = 404, body = Problem), (status = 422, body = Problem))
+)]
+async fn list_top_pages(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(key): Path<String>,
+    QueryParams(params): QueryParams<PageParams>,
+) -> ApiResult<Json<ListPage<ChildPage>>> {
+    let mut conn = state.db.acquire().await?;
+    let secret = &state.config.secret_key;
+    let p = access::project(&mut conn, secret, &user, &key, ProjectRole::Viewer).await?;
+    Ok(Json(children(&mut conn, secret, p.id, &params).await?))
+}
+
+/// List the pages directly below a page, in order.
+#[utoipa::path(
+    get, path = "/pages/{page}/children", tag = "pages", operation_id = "listChildPages",
+    params(("page" = String, Path, description = "Page id or short id"), PageParams),
+    responses((status = 200, body = ListPage<ChildPage>), (status = 404, body = Problem), (status = 422, body = Problem))
+)]
+async fn list_child_pages(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(page): Path<String>,
+    QueryParams(params): QueryParams<PageParams>,
+) -> ApiResult<Json<ListPage<ChildPage>>> {
+    let mut conn = state.db.acquire().await?;
+    let p = access::page(&mut conn, &user, &page, ProjectRole::Viewer).await?;
+    let secret = &state.config.secret_key;
+    Ok(Json(children(&mut conn, secret, p.id, &params).await?))
+}
+
+/// The live pages of `list`: a page, or a project for its top level.
+async fn children(
+    conn: &mut PgConnection,
+    secret: &SecretKey,
+    list: Uuid,
+    params: &PageParams,
+) -> ApiResult<ListPage<ChildPage>> {
+    let rows = store::children(conn, secret, list, params.after()?, params.limit()).await?;
+    Ok(ListPage::from_rows(rows, params.limit(), |c| {
+        (c.page.rank.clone(), c.page.id)
+    }))
 }
 
 /// Create a page (members).
@@ -78,8 +135,14 @@ async fn create_page(
     Path(key): Path<String>,
     JsonBody(body): JsonBody<NewPage>,
 ) -> ApiResult<(StatusCode, Json<Page>)> {
-    let (mut tx, p) =
-        access::begin_in_project(&state.db, user.id, &key, ProjectRole::Member).await?;
+    let (mut tx, p) = access::begin_in_project(
+        &state.db,
+        &state.config.secret_key,
+        &user,
+        &key,
+        ProjectRole::Member,
+    )
+    .await?;
     let id = store::create(&mut writer(&state, &mut tx, &user), p.id, body).await?;
     let page = store::get(&mut tx, &state.config.secret_key, user.id, id).await?;
     tx.commit().await?;
@@ -99,7 +162,7 @@ async fn get_page(
     Path(page): Path<String>,
 ) -> ApiResult<Json<Page>> {
     let mut conn = state.db.acquire().await?;
-    let p = access::page(&mut conn, user.id, &page, ProjectRole::Viewer).await?;
+    let p = access::page(&mut conn, &user, &page, ProjectRole::Viewer).await?;
     let page = store::get(&mut conn, &state.config.secret_key, user.id, p.id).await?;
     Ok(Json(page))
 }
@@ -126,7 +189,7 @@ async fn resolve_page(
     QueryParams(params): QueryParams<ResolveParams>,
 ) -> ApiResult<Json<Page>> {
     let mut conn = state.db.acquire().await?;
-    let p = access::resolve(&mut conn, &state.config.secret_key, user.id, &params.path).await?;
+    let p = access::resolve(&mut conn, &state.config.secret_key, &user, &params.path).await?;
     let page = store::get(&mut conn, &state.config.secret_key, user.id, p.id).await?;
     Ok(Json(page))
 }
@@ -155,7 +218,7 @@ async fn update_page(
     Path(page): Path<String>,
     JsonBody(body): JsonBody<PagePatch>,
 ) -> ApiResult<Response> {
-    let (mut tx, p) = access::begin(&state.db, user.id, &page, ProjectRole::Member, None).await?;
+    let (mut tx, p) = access::begin(&state.db, &user, &page, ProjectRole::Member, None).await?;
     p.ensure_live()?;
     let edited = store::update(
         &mut writer(&state, &mut tx, &user),
@@ -192,21 +255,27 @@ async fn move_page(
     Path(page): Path<String>,
     JsonBody(to): JsonBody<MovePage>,
 ) -> ApiResult<Json<Page>> {
+    let secret = &state.config.secret_key;
     let other = match &to.project {
+        Some(_) if user.is_tool() => {
+            return Err(ApiError::forbidden(
+                "a tool can move a page only within its project",
+            ));
+        }
         Some(ident) => {
             let mut conn = state.db.acquire().await?;
             // Nothing about the target before the page itself is known to be
             // the caller's to move.
-            access::page(&mut conn, user.id, &page, ProjectRole::Member).await?;
-            Some(target_project(&mut conn, &user, ident).await?.id)
+            access::page(&mut conn, &user, &page, ProjectRole::Member).await?;
+            Some(target_project(&mut conn, secret, &user, ident).await?.id)
         }
         None => None,
     };
-    let (mut tx, p) = access::begin(&state.db, user.id, &page, ProjectRole::Member, other).await?;
+    let (mut tx, p) = access::begin(&state.db, &user, &page, ProjectRole::Member, other).await?;
     p.ensure_live()?;
     // Again, under its lock.
     let target = match other {
-        Some(id) => target_project(&mut tx, &user, &id.to_string()).await?,
+        Some(id) => target_project(&mut tx, secret, &user, &id.to_string()).await?,
         None => p.project.clone(),
     };
     moves::move_page(&mut writer(&state, &mut tx, &user), &p, &target, &to).await?;
@@ -219,10 +288,11 @@ async fn move_page(
 /// value of `project`, like one that does not exist.
 async fn target_project(
     conn: &mut PgConnection,
+    secret: &SecretKey,
     user: &AuthUser,
     ident: &str,
 ) -> ApiResult<work::access::ProjectAccess> {
-    access::active_project(conn, user.id, ident, ProjectRole::Member)
+    access::active_project(conn, secret, user, ident, ProjectRole::Member)
         .await
         .map_err(|e| match e {
             ApiError::NotFound(_) => ApiError::invalid("project", "no such project"),
@@ -253,12 +323,15 @@ async fn delete_page(
     Path(page): Path<String>,
     QueryParams(params): QueryParams<DeleteParams>,
 ) -> ApiResult<StatusCode> {
+    if params.permanent && user.is_tool() {
+        return Err(ApiError::forbidden("a tool cannot delete a page for good"));
+    }
     let min = if params.permanent {
         ProjectRole::Admin
     } else {
         ProjectRole::Member
     };
-    let (mut tx, p) = access::begin(&state.db, user.id, &page, min, None).await?;
+    let (mut tx, p) = access::begin(&state.db, &user, &page, min, None).await?;
     let mut writer = writer(&state, &mut tx, &user);
     if params.permanent {
         trash::delete(&mut writer, &p).await?;
@@ -283,7 +356,14 @@ async fn list_trash(
     QueryParams(params): QueryParams<PageParams>,
 ) -> ApiResult<Json<ListPage<TrashedPage>>> {
     let mut conn = state.db.acquire().await?;
-    let p = access::project(&mut conn, user.id, &key, ProjectRole::Member).await?;
+    let p = access::project(
+        &mut conn,
+        &state.config.secret_key,
+        &user,
+        &key,
+        ProjectRole::Member,
+    )
+    .await?;
     let after: Option<(DateTime<Utc>, Uuid)> = params.after()?;
     let secret = &state.config.secret_key;
     let rows = trash::list(&mut conn, secret, p.id, after, params.limit()).await?;
@@ -305,7 +385,7 @@ async fn restore_page(
     user: AuthUser,
     Path(page): Path<String>,
 ) -> ApiResult<Json<Page>> {
-    let (mut tx, p) = access::begin(&state.db, user.id, &page, ProjectRole::Member, None).await?;
+    let (mut tx, p) = access::begin(&state.db, &user, &page, ProjectRole::Member, None).await?;
     trash::restore(&mut writer(&state, &mut tx, &user), &p).await?;
     let page = store::get(&mut tx, &state.config.secret_key, user.id, p.id).await?;
     tx.commit().await?;
@@ -326,7 +406,7 @@ async fn list_versions(
     QueryParams(params): QueryParams<PageParams>,
 ) -> ApiResult<Json<ListPage<PageVersionInfo>>> {
     let mut conn = state.db.acquire().await?;
-    let p = access::page(&mut conn, user.id, &page, ProjectRole::Viewer).await?;
+    let p = access::page(&mut conn, &user, &page, ProjectRole::Viewer).await?;
     let secret = &state.config.secret_key;
     let rows = versions::list(&mut conn, secret, p.id, params.after()?, params.limit()).await?;
     Ok(Json(ListPage::from_rows(rows, params.limit(), |v| {
@@ -346,7 +426,7 @@ async fn get_version(
     Path((page, version)): Path<(String, i32)>,
 ) -> ApiResult<Json<PageVersion>> {
     let mut conn = state.db.acquire().await?;
-    let p = access::page(&mut conn, user.id, &page, ProjectRole::Viewer).await?;
+    let p = access::page(&mut conn, &user, &page, ProjectRole::Viewer).await?;
     let version = versions::get(&mut conn, &state.config.secret_key, p.id, version).await?;
     Ok(Json(version))
 }
@@ -362,7 +442,7 @@ async fn restore_version(
     user: AuthUser,
     Path((page, version)): Path<(String, i32)>,
 ) -> ApiResult<Json<Page>> {
-    let (mut tx, p) = access::begin(&state.db, user.id, &page, ProjectRole::Member, None).await?;
+    let (mut tx, p) = access::begin(&state.db, &user, &page, ProjectRole::Member, None).await?;
     p.ensure_live()?;
     let page =
         versions::restore(&mut writer(&state, &mut tx, &user), user.id, p.id, version).await?;
@@ -373,6 +453,8 @@ async fn restore_version(
 pub fn router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(list_pages, create_page))
+        .routes(routes!(list_top_pages))
+        .routes(routes!(list_child_pages))
         .routes(routes!(list_trash))
         .routes(routes!(resolve_page))
         .routes(routes!(get_page, update_page, delete_page))

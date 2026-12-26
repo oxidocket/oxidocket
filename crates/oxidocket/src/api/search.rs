@@ -36,6 +36,7 @@ use crate::{
             OqlError,
             compile::{self, Ctx},
         },
+        pages::{self, PageHit},
         quick::{self, Kind, QuickResults},
         recent::{self, Recent, Viewed},
         suggest::{self, Suggestions},
@@ -331,6 +332,74 @@ async fn quick_search(
     Ok(Json(found))
 }
 
+#[derive(Debug, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+struct PageQuery {
+    /// Words, 3 to 200 characters in all, or the short id of a page.
+    #[serde(default)]
+    q: String,
+    /// Only in this project (key or id) or personal space (id, `~<name>`, or
+    /// `~me` for your own).
+    project: Option<String>,
+    /// Results, 1..=50 (default 10).
+    limit: Option<u32>,
+}
+
+/// The pages a search found.
+#[derive(Debug, Serialize, ToSchema)]
+struct PageResults {
+    /// Best first.
+    items: Vec<PageHit>,
+    /// Looking through the texts took too long: `items` has only the pages
+    /// found by their title or id.
+    incomplete: bool,
+}
+
+/// Search pages, and nothing else. Finds pages whose title or text has words
+/// that begin like each of yours.
+#[utoipa::path(
+    get, path = "/search/pages", tag = "search", operation_id = "searchPages",
+    params(PageQuery),
+    responses(
+        (status = 200, body = PageResults), (status = 401, body = Problem), (status = 404, body = Problem),
+        (status = 422, body = Problem),
+        (status = 429, body = Problem, description = "Too many of your searches at once; see Retry-After")
+    )
+)]
+async fn search_pages(
+    State(state): State<AppState>,
+    user: AuthUser,
+    QueryParams(query): QueryParams<PageQuery>,
+) -> SearchResult<Json<PageResults>> {
+    let q = pages::check_query(&query.q)?;
+    let limit = query.limit.unwrap_or(10).clamp(1, 50);
+    let shared = state.clone();
+    let found = guard::run(&state.db, user.id, Class::Search, async move {
+        let secret = &shared.config.secret_key;
+        let mut tx = guard::timed(&shared.db).await?;
+        let only = match &query.project {
+            Some(ident) => {
+                let min = ProjectRole::Viewer;
+                Some(
+                    page_access::project(&mut tx, secret, &user, ident, min)
+                        .await?
+                        .id,
+                )
+            }
+            None => None,
+        };
+        let scope = guard::page_scope_of(&mut tx, &user, only).await?;
+        let found = pages::search(&mut tx, secret, user.id, scope, &q, limit).await?;
+        tx.commit().await?;
+        Ok(found)
+    })
+    .await?;
+    Ok(Json(PageResults {
+        items: found.hits,
+        incomplete: found.incomplete,
+    }))
+}
+
 // ------------------------------------------------------------------ filters
 
 fn filter_id(id: &str) -> ApiResult<Uuid> {
@@ -615,7 +684,7 @@ async fn record_recent_issue(
         }
         (None, Some(page)) => {
             let mut conn = state.db.acquire().await?;
-            let page = page_access::page(&mut conn, user.id, page, ProjectRole::Viewer).await?;
+            let page = page_access::page(&mut conn, &user, page, ProjectRole::Viewer).await?;
             Viewed::Page(page.id)
         }
         _ => return Err(ApiError::invalid("issue", "give either issue or page")),
@@ -669,6 +738,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(validate))
         .routes(routes!(suggest_oql))
         .routes(routes!(quick_search))
+        .routes(routes!(search_pages))
         .routes(routes!(list_filters, create_filter))
         .routes(routes!(get_filter, update_filter, delete_filter))
         .routes(routes!(star_filter, unstar_filter))

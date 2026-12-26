@@ -41,7 +41,7 @@ async fn page_backlinks(
     QueryParams(params): QueryParams<PageParams>,
 ) -> ApiResult<Json<Page<Backlink>>> {
     let mut conn = state.db.acquire().await?;
-    let page = page_access::page(&mut conn, user.id, &page, ProjectRole::Viewer).await?;
+    let page = page_access::page(&mut conn, &user, &page, ProjectRole::Viewer).await?;
     let short_id = sqlx::query_scalar("SELECT short_id FROM pages WHERE id = $1")
         .bind(page.id)
         .fetch_one(&mut *conn)

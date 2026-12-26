@@ -79,6 +79,17 @@ async fn grant_validation(pool: PgPool) {
     .await;
     work_support::assert_invalid(&res, "mcp_grants");
 
+    // Personal spaces widen the grants for pages, and are nothing alone.
+    let alone = json!({ "name": "x", "mcp_grants": ["issues.read", "spaces.include"] });
+    work_support::assert_invalid(&create_key(&app, &cookie, alone).await, "mcp_grants");
+    let with = json!({ "name": "x", "mcp_grants": ["spaces.include", "pages.read"] });
+    let res = create_key(&app, &cookie, with).await;
+    res.assert_status(201);
+    assert_eq!(
+        res.json["mcp_grants"],
+        json!(["pages.read", "spaces.include"])
+    );
+
     // `mcp` is not a scope a client can ask for.
     let res = create_key(&app, &cookie, json!({ "name": "x", "scopes": ["mcp"] })).await;
     work_support::assert_invalid(&res, "scopes");
@@ -106,7 +117,13 @@ async fn grant_validation(pool: PgPool) {
             "issues.create",
             "issues.update",
             "issues.delete",
-            "users.find"
+            "users.find",
+            "pages.search",
+            "pages.read",
+            "pages.create",
+            "pages.update",
+            "pages.delete",
+            "spaces.include"
         ])
     );
 }

@@ -31,12 +31,12 @@ use super::{
     issues::bind_all,
     oql::compile::{Param, Sql, text_match},
     prefix_pattern,
-    quick::MIN_TEXT_LEN,
+    quick::{MAX_QUERY_LEN, MIN_TEXT_LEN},
     words,
 };
 use crate::{
     crypto::SecretKey,
-    error::ApiResult,
+    error::{ApiError, ApiResult},
     pages::{
         cards::{self, PageCard},
         paths, store,
@@ -185,6 +185,21 @@ fn is_text(q: &str) -> bool {
     q.chars().count() >= MIN_TEXT_LEN || words::has_dense(q)
 }
 
+/// The query as it is searched for, or a 422 on `q` that says what is wrong.
+pub fn check_query(q: &str) -> ApiResult<String> {
+    let q = q.trim();
+    let wrong = if q.contains('\0') {
+        "must not contain NUL characters"
+    } else if q.chars().count() > MAX_QUERY_LEN {
+        "must be at most 200 characters"
+    } else if !is_text(q) {
+        "must have at least 3 characters"
+    } else {
+        return Ok(q.to_owned());
+    };
+    Err(ApiError::invalid("q", wrong))
+}
+
 /// The addresses in a query, and its words.
 fn split(key: &SecretKey, q: &str) -> (String, words::Query) {
     let (addresses, words): (Vec<&str>, Vec<&str>) = q
@@ -206,17 +221,17 @@ async fn run(
         .await
 }
 
-/// The best pages for `q`, best first. In the transaction of a search, which
-/// goes on if this takes too long.
+/// The best pages of `scope` for `q`, best first. In the transaction of a
+/// search, which goes on if this takes too long.
 pub async fn search(
     conn: &mut PgConnection,
     key: &SecretKey,
     user: Uuid,
+    scope: Scope,
     q: &str,
     limit: u32,
 ) -> ApiResult<Found> {
     let limit = usize::try_from(limit).unwrap_or(usize::MAX);
-    let scope = guard::page_scope(conn, user).await?;
     if scope.is_empty() {
         return Ok(Found::default());
     }

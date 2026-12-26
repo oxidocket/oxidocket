@@ -160,6 +160,17 @@ pub async fn find_space(
     .await?)
 }
 
+/// The personal space of a user, if they have one.
+pub async fn find_own_space(
+    db: impl sqlx::PgExecutor<'_>,
+    user_id: Uuid,
+) -> ApiResult<Option<ProjectAccess>> {
+    Ok(sqlx::query_as(select!("p.owner_id = $1"))
+        .bind(user_id)
+        .fetch_optional(db)
+        .await?)
+}
+
 /// Look up a project by key (case-insensitive) or UUID and require `min`.
 /// For the project itself (settings, exports); its tickets are behind
 /// [`ticket_project`]. A personal space is none, also for its owner.

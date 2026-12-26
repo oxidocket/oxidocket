@@ -75,7 +75,7 @@ async fn initialize_then_list_then_call(pool: PgPool) {
 
     let list = rpc(&app, &key, "tools/list", json!({})).await;
     let tools = list.json["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 6);
+    assert_eq!(tools.len(), 13);
     for t in tools {
         assert!(t["description"].as_str().unwrap().len() > 40);
         assert_eq!(t["inputSchema"]["type"], "object");
@@ -532,7 +532,7 @@ async fn the_protocol_works_over_a_real_socket(pool: PgPool) {
         &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
     )
     .await;
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 6);
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 13);
     let (_, called) = http(
         addr,
         &key.token,

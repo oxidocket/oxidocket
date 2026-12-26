@@ -57,7 +57,10 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
 use super::error::SearchResult;
-use crate::error::{ApiError, ApiResult};
+use crate::{
+    auth::{AuthUser, Credential},
+    error::{ApiError, ApiResult},
+};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Settings {
@@ -323,6 +326,37 @@ pub async fn page_scope(conn: &mut PgConnection, user: Uuid) -> ApiResult<Scope>
         projects: readable.pages,
         restricted: readable.restricted,
     })
+}
+
+/// As [`page_scope`], for a caller who may be a tool: what is hidden from it is
+/// hidden here too (see `pages::access`, which has the same rule for one page).
+/// `only` narrows the search to one project, which the caller can see.
+pub async fn page_scope_of(
+    conn: &mut PgConnection,
+    user: &AuthUser,
+    only: Option<Uuid>,
+) -> ApiResult<Scope> {
+    let mut scope = page_scope(conn, user.id).await?;
+    if let Credential::Tool { spaces } = user.credential {
+        let hidden: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM projects WHERE id = ANY($1) AND kind = 'personal'
+                AND NOT ($3 AND space_role_of($2, id, false) IS NOT NULL)",
+        )
+        .bind(&scope.projects)
+        .bind(user.id)
+        .bind(spaces)
+        .fetch_all(&mut *conn)
+        .await?;
+        if !hidden.is_empty() {
+            scope.projects.retain(|id| !hidden.contains(id));
+            scope.restricted = true;
+            restrict(conn).await?;
+        }
+    }
+    if let Some(only) = only {
+        scope.projects.retain(|id| *id == only);
+    }
+    Ok(scope)
 }
 
 /// Whether a statement was cancelled because it took too long.

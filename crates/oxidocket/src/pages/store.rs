@@ -268,6 +268,48 @@ pub struct PageNode {
     pub updated_at: DateTime<Utc>,
 }
 
+/// A page in a list of siblings.
+#[derive(Debug, Clone, Serialize, ToSchema, sqlx::FromRow)]
+pub struct ChildPage {
+    #[serde(flatten)]
+    #[sqlx(flatten)]
+    pub page: PageNode,
+    /// Pages directly below it.
+    pub children: i64,
+}
+
+/// The live pages of one list (see `pages.list_id`) after the given rank and
+/// id, in their order: at most `limit + 1`.
+pub async fn children(
+    conn: &mut PgConnection,
+    secret: &SecretKey,
+    list: Uuid,
+    after: Option<(String, Uuid)>,
+    limit: u32,
+) -> ApiResult<Vec<ChildPage>> {
+    let (after_rank, after_id) = after.unzip();
+    let mut found: Vec<ChildPage> = sqlx::query_as(
+        "SELECT g.id, g.short_id, g.parent_id, g.title, g.slug, g.rank, g.updated_at,
+                (SELECT count(*) FROM pages c WHERE c.list_id = g.id AND c.deleted_at IS NULL) AS children
+           FROM pages g
+          WHERE g.list_id = $1 AND g.deleted_at IS NULL
+            AND ($2::text IS NULL OR (g.rank, g.id) > ($2 COLLATE \"C\", $3))
+          ORDER BY g.rank, g.id LIMIT $4",
+    )
+    .bind(list)
+    .bind(after_rank)
+    .bind(after_id)
+    .bind(i64::from(limit) + 1)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut batch = pi::Batch::new();
+    for c in &mut found {
+        batch.text(owner(c.page.id, "title"), &mut c.page.title);
+    }
+    batch.resolve(conn, secret).await?;
+    Ok(found)
+}
+
 /// Every live page of a project, siblings in their order.
 pub async fn tree(
     conn: &mut PgConnection,
