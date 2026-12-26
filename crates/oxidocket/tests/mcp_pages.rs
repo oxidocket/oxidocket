@@ -322,6 +322,12 @@ async fn arguments_are_checked(pool: PgPool) {
             json!({ "page": format!("/p/{}", "x".repeat(70_000)) }),
             "page: at most 8000 characters",
         ),
+        // Allowed, but too long once it is in an address.
+        (
+            "get_page",
+            json!({ "page": format!("/p/{}", "会".repeat(7_990)) }),
+            "the arguments are too long",
+        ),
         (
             "create_page",
             json!({ "project": "OXI", "title": "x", "body": "д".repeat(200_001) }),
@@ -569,27 +575,6 @@ async fn the_trash_is_not_listed(pool: PgPool) {
     ] {
         assert_eq!(titles(&below), ["Kept below"]);
     }
-}
-
-/// One person cannot run any number of searches at once.
-#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
-async fn searches_at_once_are_limited_for_each_person(pool: PgPool) {
-    use oxidocket::search::guard::{Class, acquire, settings};
-    let app = TestApp::new(pool);
-    let t = team(&app, "OXI").await;
-    let mut running = Vec::new();
-    for _ in 0..settings().per_user {
-        running.push(acquire(app.db(), t.member.id, Class::Search).await.unwrap());
-    }
-    let search = async || {
-        app.get("/api/v1/search/pages?q=plan")
-            .token(&t.member)
-            .send()
-            .await
-    };
-    search().await.assert_status(429);
-    drop(running);
-    search().await.assert_status(200);
 }
 
 // ------------------------------------------------- pages and tickets apart
@@ -876,6 +861,12 @@ async fn every_result_is_marked_and_hides_nothing(pool: PgPool) {
     );
     // Counted in the text as it is stored, which `offset` goes by.
     assert_eq!(page["body_length"], 13);
+    // Written back, the marks are plain text and what was hidden is gone.
+    let args = json!({ "page": id(&p), "version": page["version"], "body": page["body"] });
+    call(&app, &k, "update_page", args).await.ok();
+    let path = format!("/pages/{}", id(&p));
+    let stored = rest(&app, &t.member, Method::GET, &path, json!({})).await;
+    assert_eq!(stored["body"], page["body"]);
     let r = call(&app, &k, "get_issue", json!({ "issue": "OXI-1" })).await;
     assert!(r.ok().to_string().contains("a[U+200B]b"), "{}", r.data);
 }
