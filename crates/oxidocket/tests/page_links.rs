@@ -9,6 +9,7 @@ mod portability_support;
 mod work_support;
 
 use common::{TestApp, TestUser};
+use oxidocket::auth::Viewer;
 use portability_support::{apply_import, drop_instance, export, fresh_instance, upload};
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -856,15 +857,15 @@ async fn the_guard_agrees_with_the_roles(pool: PgPool) {
     let root = app.admin("root").await;
     let mut conn = app.db().acquire().await.unwrap();
     for u in [&a.admin, &a.member, &a.outsider, &b.member, &b.admin, &root] {
-        let mut found = oxidocket::search::guard::readable(&mut conn, u.id)
+        let mut found = oxidocket::search::guard::readable(&mut conn, Viewer::in_person(u.id))
             .await
             .unwrap();
         found.tickets.sort();
         found.pages.sort();
         let (tickets, pages, hidden): (Vec<uuid::Uuid>, Vec<uuid::Uuid>, bool) = sqlx::query_as(
             "SELECT ARRAY(SELECT id FROM projects WHERE ticket_role_of($1, id) IS NOT NULL ORDER BY id),
-                    ARRAY(SELECT id FROM projects WHERE page_role_of($1, id) IS NOT NULL ORDER BY id),
-                    EXISTS (SELECT 1 FROM projects WHERE project_role_of($1, id) IS NULL)",
+                    ARRAY(SELECT id FROM projects WHERE page_role_of($1, id, 'in_person') IS NOT NULL ORDER BY id),
+                    EXISTS (SELECT 1 FROM projects WHERE project_role_of($1, id, 'in_person') IS NULL)",
         )
         .bind(u.id)
         .fetch_one(&mut *conn)
@@ -959,7 +960,9 @@ async fn page_plan(app: &TestApp, user: &TestUser, q: &str, how: &str) -> (bool,
     use oxidocket::search::{guard, issues::bind_all, oql::compile::Sql, pages};
     let key = &app.state.config.secret_key;
     let mut tx = app.db().begin().await.unwrap();
-    let scope = guard::page_scope(&mut tx, user.id).await.unwrap();
+    let scope = guard::page_scope(&mut tx, Viewer::in_person(user.id), None)
+        .await
+        .unwrap();
     let mut sql = Sql::new(user.id).with_key(key);
     let text = pages::texts(&mut sql, key, &scope, q, Vec::new(), 10).unwrap();
     let query = format!("{how} {}", scope.sql(&text));

@@ -233,7 +233,7 @@
     applying = true;
     applyError = '';
     try {
-      const started = await api.post(`/imports/${plan.id}/apply`, optionsFor(choices, plan.projects.length, { retry }));
+      const started = await api.post(`/imports/${plan.id}/apply`, optionsFor(choices, plan.projects.length, { retry, seen: plan }));
       follow(started.job_id);
       go(`/admin/data/${plan.id}?job=${started.job_id}`, { replace: true });
       focusHeading();
@@ -244,6 +244,8 @@
         applyError = e.status === 409 ? errorText(e) : 'Not imported: something changed here since you reviewed the plan. The problems are listed below.';
         await replan();
       } else ((authFailed = e?.status === 401), (applyError = errorText(e)));
+      // The message and the new plan are up there, not at the button.
+      if (!authFailed) focusHeading();
     } finally {
       applying = false;
     }
@@ -319,9 +321,9 @@
     {:else if !plan}
       <Skeleton lines={8} />
     {:else}
+      {#if applyError}<p class="error" role="alert">{applyError}</p>{/if}
       <PlanReview {plan} base={basePlan?.id === plan.id ? basePlan : plan} bind:choices {checking} onchange={replan} />
       {#if optionError}<p class="error" role="alert">{optionError}</p>{/if}
-      {#if applyError}<p class="error" role="alert">{applyError}</p>{/if}
       <div class="actions sticky">
         <Button variant="ghost" icon="trash" onclick={discard} disabled={applying}>Discard upload</Button>
         <span class="grow muted" role="status">{checking || unchecked ? 'Checking your changes…' : gate?.reason}</span>

@@ -201,6 +201,8 @@ fn operations(p: &Value) -> Vec<(Method, String, Value, &'static str)> {
     let of_project = |rest: &str| format!("/projects/{}/pages{rest}", project.unwrap_or("SEC"));
     vec![
         (Method::GET, of_project(""), Value::Null, "viewer"),
+        (Method::GET, of_project("/top"), Value::Null, "viewer"),
+        (Method::GET, at("/children"), Value::Null, "viewer"),
         (Method::GET, at(""), Value::Null, "viewer"),
         (Method::GET, at("/versions"), Value::Null, "viewer"),
         (Method::GET, at("/versions/1"), Value::Null, "viewer"),
@@ -317,7 +319,7 @@ async fn every_operation_checks_the_role_in_a_space(pool: PgPool) {
     let app = TestApp::new(pool);
     let t = team(&app, "SEC").await;
     let root = app.admin("root1").await;
-    let visitor = app.admin("root2").await;
+    let visitor = app.in_person(&app.admin("root2").await).await;
     let space = post(&app, &t.admin, "/me/space", json!({})).await.json;
     let space = id(&space);
     add_member(&app, space, &t.admin, &t.member, "member").await;
@@ -387,7 +389,7 @@ async fn hidden_and_missing_pages_look_the_same(pool: PgPool) {
             );
             compared += 1;
         }
-        assert_eq!(compared, 11);
+        assert_eq!(compared, 12);
         // By path: with the id, without it, and by the short id.
         let path = text(hidden, "path");
         for p in [path, &path[..path.len() - 9], text(hidden, "short_id")] {
@@ -527,6 +529,8 @@ async fn a_page_has_everything_the_contract_names(pool: PgPool) {
         "updated_at",
         "deleted_at",
         "my_role",
+        "attachments",
+        "attachments_complete",
     ];
     expected.sort_unstable();
     assert_eq!(keys, expected);

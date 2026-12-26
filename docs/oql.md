@@ -40,7 +40,8 @@ only those you can still see are returned. The issue screens record a view
 when you open an issue. Recording an issue you cannot see is a 404.
 
 `include` accepts `description` (left out of results by default). `limit` is
-1 to 200 (default 50). Pass a page's `next_cursor` to get the next page of the
+1 to 200 (default 50). With long descriptions a page ends earlier, so go on
+until `next_cursor` is `null`. Pass a page's `next_cursor` to get the next page of the
 *same* query; a cursor from a query with another `ORDER BY` is rejected (422).
 
 ## Conditions

@@ -6,10 +6,11 @@
 //! recomputes the plan inside its transaction and refuses to run while it
 //! has errors.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
 use sqlx::PgConnection;
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -86,6 +87,11 @@ pub struct ImportOptions {
     #[serde(default, deserialize_with = "crate::api::body::null_as_default")]
     #[schema(nullable)]
     pub retry: bool,
+    /// Only to apply: the `fingerprint` of the plan that was reviewed. If the
+    /// import would do something else by now, it is refused (409). Without it,
+    /// it is refused if there is a new warning of a high risk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
 }
 
 /// A project's name and colour here, instead of the archive's.
@@ -222,6 +228,9 @@ pub struct Plan {
     pub projects: Vec<ProjectPlan>,
     /// Personal spaces: whose they are, and which are left out.
     pub spaces: Vec<SpacePlan>,
+    /// False for a token that does not include personal spaces: nothing here says
+    /// whether the archive has any. They are imported all the same.
+    pub personal_spaces_included: bool,
     pub users: Vec<UserPlan>,
     /// What the import grants: review before applying.
     pub privileges: Privileges,
@@ -242,9 +251,115 @@ pub struct Plan {
     /// Instance settings the import changes: setting -> `{before, after}`.
     #[schema(value_type = Object)]
     pub settings_changes: serde_json::Map<String, serde_json::Value>,
-    /// Identifies this plan's decisions; an apply that failed with the same
-    /// fingerprint is not retried without `retry: true`.
+    /// Identifies this plan's decisions: send it with the apply, so that
+    /// nothing else is imported than what was reviewed. An apply that failed
+    /// with the same fingerprint is not retried without `retry: true`.
     pub fingerprint: String,
+}
+
+/// Said to a token that does not include personal spaces, whatever went wrong: the reason
+/// could tell that there is one.
+pub const ERROR_NOT_SHOWN: &str =
+    "it failed, and this token is not shown why: sign on, or use one that includes personal spaces";
+/// The same, of what keeps an archive from being imported.
+const NOT_SHOWN: &str = "there is an error that this token is not shown: sign on to see it";
+
+/// Whether a finding with this code is about a personal space.
+fn is_about_spaces(code: &str) -> bool {
+    code.starts_with("space_") || code == "personal_spaces_off"
+}
+
+/// Take what tells of personal spaces out of the result of an export or import.
+pub(crate) fn without_spaces(result: &mut Value) {
+    if let Some(result) = result.as_object_mut() {
+        result.remove("spaces");
+        result.insert("personal_spaces_included".into(), false.into());
+    }
+    if let Some(counts) = result.get_mut("counts").and_then(Value::as_object_mut) {
+        for kind in COUNTED_SPACES {
+            counts.remove(kind);
+        }
+    }
+    if let Some(warnings) = result.get_mut("warnings").and_then(Value::as_array_mut) {
+        warnings.retain(|w| !w["code"].as_str().is_some_and(is_about_spaces));
+    }
+}
+
+/// The records of personal spaces among those that are counted.
+const COUNTED_SPACES: [&str; 2] = ["spaces", "sealed_spaces"];
+
+/// Leave personal spaces out of the numbers of records.
+pub(super) fn uncount_spaces<T>(counts: &mut BTreeMap<String, T>) {
+    counts.retain(|kind, _| !COUNTED_SPACES.contains(&kind.as_str()));
+}
+
+impl Plan {
+    /// The plan as a token reads it that does not include personal spaces.
+    #[must_use]
+    pub fn without_spaces(mut self) -> Self {
+        self.personal_spaces_included = false;
+        self.spaces.clear();
+        uncount_spaces(&mut self.counts);
+        self.warnings.retain(|w| !is_about_spaces(&w.code));
+        let all = self.errors.len();
+        self.errors.retain(|e| !is_about_spaces(&e.code));
+        if self.errors.len() < all {
+            self.errors
+                .push(Finding::new("not_shown", NOT_SHOWN.to_owned()));
+        }
+        if let Some(failure) = &mut self.last_failure {
+            ERROR_NOT_SHOWN.clone_into(&mut failure.message);
+            (failure.file, failure.line, failure.record) = (None, None, None);
+        }
+        self
+    }
+}
+
+/// Warnings of what nobody should apply without having read it. The review
+/// shows them first (`HIGH` in `ui/src/lib/portability/plan.js`).
+const HIGH_RISKS: [&str; 6] = [
+    "creates_administrators",
+    "creates_password_logins",
+    "provider_review",
+    "signup_open",
+    "space_other_key",
+    "unsafe_previews_on",
+];
+
+/// A hash of `text` to keep with the upload `id`. It can name people, so it is
+/// keyed, for one purpose and one upload: nobody can find out what it was by
+/// trying names, or see that two uploads are alike.
+fn kept_hash(key: &SecretKey, id: Uuid, purpose: &str, text: &str) -> String {
+    hex::encode(key.mac(purpose, &[id.as_bytes(), text.as_bytes()].concat()))
+}
+
+impl Plan {
+    /// The high risks that it warns of, each as a hash ([`kept_hash`]). With
+    /// another key they are all new: then somebody has to look again.
+    pub fn risks(&self, key: &SecretKey) -> Vec<String> {
+        let high = |w: &&Finding| HIGH_RISKS.contains(&w.code.as_str());
+        let hash = |w: &Finding| {
+            let text = format!("{} {}", w.code, w.message);
+            kept_hash(key, self.id, "portability.risk.v1", &text)
+        };
+        self.warnings.iter().filter(high).map(hash).collect()
+    }
+
+    /// Refuse to apply it if `reviewed`, a fingerprint, is that of another one.
+    pub fn check_reviewed(&self, reviewed: &str) -> ApiResult<()> {
+        if self.fingerprint == reviewed {
+            return Ok(());
+        }
+        let settings = |fingerprint: &str| fingerprint.split('-').next().map(str::to_owned);
+        let what = if settings(&self.fingerprint) == settings(reviewed) {
+            "Something"
+        } else {
+            "The settings"
+        };
+        Err(ApiError::conflict(format!(
+            "{what} changed since you looked. Review the import again."
+        )))
+    }
 }
 
 /// What [`apply`](super::apply) needs beyond the plan.
@@ -383,7 +498,16 @@ pub async fn build(
     warnings.splice(0..0, privilege_notices(&privileges));
 
     let failure = upload.failure;
-    let fingerprint = fingerprint(options, &projects, &spaces, &users, &settings_changes);
+    let hash = |purpose: &str, text: &str| kept_hash(key, upload.id, purpose, text);
+    let fingerprint = fingerprint(
+        hash,
+        options,
+        &projects,
+        &spaces,
+        &users,
+        &settings_changes,
+        &res.providers,
+    );
     let blocked_by_failure = failure.as_ref().is_some_and(|f| {
         f.permanent && f.fingerprint.as_deref() == Some(fingerprint.as_str()) && !options.retry
     });
@@ -398,6 +522,7 @@ pub async fn build(
         counts: analysis.counts.clone(),
         projects,
         spaces,
+        personal_spaces_included: true,
         users,
         privileges,
         ready: errors.is_empty() && !blocked_by_failure && upload.applied_at.is_none(),
@@ -1032,16 +1157,23 @@ fn plan_details(
     }
 }
 
-/// Instance-wide parts: providers to add, and what their admins must redo.
-/// The plan's fingerprint: a hash of the decisions it would carry out.
+/// The plan's fingerprint: a hash of the settings it would change, and one of
+/// its other decisions, which name the owners of spaces. A failure and the job
+/// keep it.
 fn fingerprint(
+    hash: impl Fn(&str, &str) -> String,
     options: &ImportOptions,
     projects: &[ProjectPlan],
     spaces: &[SpacePlan],
     users: &[UserPlan],
     settings: &serde_json::Map<String, serde_json::Value>,
+    providers: &HashSet<Uuid>,
 ) -> String {
-    use sha2::{Digest, Sha256};
+    // An account whose id is taken here gets another one in each plan.
+    let known = |u: &UserPlan| match u.action {
+        UserAction::Match | UserAction::NeedsReview => Some(u.local_id),
+        _ => Some(u.local_id).filter(|id| *id == u.archive_id),
+    };
     let decisions = serde_json::json!({
         "project_key": options.project_key,
         "project_keys": options.project_keys,
@@ -1049,10 +1181,17 @@ fn fingerprint(
         "user_mapping": options.user_mapping,
         "projects": projects.iter().map(|p| (&p.key, p.ids_preserved)).collect::<Vec<_>>(),
         "spaces": spaces.iter().map(|s| (&s.owner, s.imported)).collect::<Vec<_>>(),
-        "users": users.iter().map(|u| (u.archive_id, u.action, u.local_id)).collect::<Vec<_>>(),
-        "settings": settings,
+        "users": users.iter().map(|u| (u.archive_id, u.action, known(u))).collect::<Vec<_>>(),
+        "providers": providers.iter().collect::<BTreeSet<_>>(),
     });
-    hex::encode(Sha256::digest(decisions.to_string()))
+    format!(
+        "{}-{}",
+        hash(
+            "portability.plan.settings.v1",
+            &serde_json::json!(settings).to_string()
+        ),
+        hash("portability.plan.decisions.v1", &decisions.to_string())
+    )
 }
 
 /// The space for attachments. A restored instance gets back what it had, also
@@ -1203,6 +1342,7 @@ async fn plan_settings(
 
 /// Instance-wide parts: providers to add (always disabled, for review), and
 /// what an administrator must check before enabling them.
+/// Instance-wide parts: providers to add, and what their admins must redo.
 async fn plan_instance(
     conn: &mut PgConnection,
     analysis: &Analysis,
@@ -1306,4 +1446,18 @@ async fn plan_instance(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_review_shows_every_high_risk_first() {
+        let ui = include_str!("../../../../ui/src/lib/portability/plan.js");
+        let high = ui.lines().find(|l| l.starts_with("const HIGH = ")).unwrap();
+        for code in HIGH_RISKS {
+            assert!(high.contains(&format!("'{code}'")), "{code}");
+        }
+    }
 }

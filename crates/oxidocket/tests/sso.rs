@@ -646,6 +646,8 @@ fn form(saml_response: &str, relay: &str) -> String {
 }
 
 async fn post_acs(app: &TestApp, s: &Saml, b: &Browser, saml_response: &str) -> TestResponse {
+    // Ordinary responses take no place among the large bodies.
+    assert!(form(saml_response, &b.relay).len() < oxidocket::bodies::SMALL / 2);
     // A cross-site POST: the browser sends no SameSite=Lax cookie here.
     app.post(&format!("/api/v1/auth/saml/{}/acs", s.id))
         .body(
@@ -1432,7 +1434,7 @@ async fn a_first_login_finds_its_name_taken_by_a_space(pool: PgPool) {
         secret: &key,
     };
     let new = serde_json::from_value(json!({ "name": "finn" })).unwrap();
-    oxidocket::spaces::store::create(&mut writer, zed.id, new)
+    oxidocket::spaces::store::create(&mut writer, oxidocket::auth::Viewer::in_person(zed.id), new)
         .await
         .unwrap();
     let commit = async {

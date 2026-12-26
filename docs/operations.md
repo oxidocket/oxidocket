@@ -323,6 +323,47 @@ Guidance:
   `shared_buffers`. Add read replicas only once a future release supports
   them.
 
+### Large requests
+
+A request to the API can have 2 MiB, one that writes a page or goes to `/mcp` 3 MiB, and its
+JSON at most 20,000 values (400 otherwise). Archives are not held in memory and have [limits of
+their own](#configuration-reference). An answer about wrong values has at most 20 messages for
+one field.
+
+So that large requests cannot use up the memory of a pod, each pod holds at most 48 MiB of
+them at once, and 16 MiB for one person. The first 64 KiB of each request do not count, so
+ordinary requests, signing on and health checks always pass. Whoever is over the limit
+gets `503` with `Retry-After` at once. A request that counts must arrive within 20 seconds, or
+it gets `408`. The limits are per pod and cannot be configured.
+
+Long answers are limited as well. A list ends early at 512 KiB of texts, with a `next_cursor` for the
+rest. The long answers that a pod builds or sends at once take at most 36 MiB, and 12 MiB for one
+person; answers to changes that the client has not read yet take at most 24 MiB more, and 10 MiB for one
+person. Whoever is over the limit waits for up to 2 seconds (agents: 10). Then a list comes in
+shorter pages, and a single text over 64 KiB gets `503` with `Retry-After`, as does a list that
+begins with a very long one. A slow client gets its whole answer, but one that takes nothing of
+it for a minute is disconnected. So is one that reads for longer than a minute while there is no
+room for the answers of others.
+
+Each pod also limits what is not finished: 256 requests at once (64 for one person, of which 8 always
+pass and do not count), changes on three quarters of its database connections (a quarter of those for
+one person), 2 archives that are uploaded (1 for one person), 20 files that are uploaded (4 for one
+person), and 4,096 live-update streams (32 for one person). A request counts from when all of it has
+arrived until the client has read its answer; 64 more can be on their way, on the same terms.
+Over a limit it gets `503` with `Retry-After` (a file that is uploaded `429`, and the UI tries again), and
+nothing was changed. Files that are opened are sent in small pieces that take turns, those who have
+the least first. If a pod has nothing left for someone, it disconnects a client that takes more than 5
+seconds for a piece (64 KiB if it is slow); it can go on with `Range`. Health checks, signing on
+and the files of the UI do not count. Limit the number of connections and the size of request
+headers in your Ingress.
+
+Someone who is not signed on can send at most 64 KiB (`413` otherwise). The one exception is a
+SAML response from your identity provider, which can have 256 KiB. Ordinary ones are far
+smaller than 64 KiB and always pass. Those over 64 KiB, for example with many hundreds of
+groups, share 16 MiB per pod. Anyone can send such requests, so under
+an attack these sign-ons can get `503`. To avoid that, let the provider send only the groups
+that OxiDocket needs.
+
 ## Backup and restore
 
 Your data lives entirely in PostgreSQL. Back up the database together with
@@ -411,7 +452,7 @@ usernames, display names and avatar URLs (`users.username_ct`,
 (`email_settings.from_address_ct`, `from_name_ct`, `reply_to_ct`), the addresses of
 invitations (`invitations.email_ct`), the personal values in audit payloads and
 import results, and the staged export and import archives. Email addresses that
-people write into free text (descriptions, comments, history, filter queries,
+people write into free text (descriptions, comments, history, pages, filter queries,
 token names) are sealed too, see [Free text and erasure](#free-text-and-erasure).
 [Attached files](#attachments), their names and their [previews](#office-previews)
 are sealed whole.
@@ -493,7 +534,7 @@ generates one if you leave it empty.
 ### Free text and erasure
 
 Email addresses written into summaries, descriptions, comments, issue history,
-project descriptions, sprint goals, saved filters, board scopes and token names
+pages and their versions, project descriptions, sprint goals, saved filters, board scopes and token names
 are found when the text is saved, sealed in the `pi_values` table, and replaced
 in the text by an opaque reference; reading interpolates them back, so nothing
 changes for users. The database holds no readable address (a database dump shows
@@ -512,8 +553,11 @@ known gaps are in [ARCHITECTURE.md](ARCHITECTURE.md#personal-data-in-free-text-d
   {"kind":"email","count":3,"exact":2,"aliases":1,"owners":[{"owner_table":"issues",
     "owner_id":"...","owner_column":"description","project_key":"OXI",
     "issue_key":"OXI-12","match":"exact"}, ...],"invitations":1,
-    "attachments_not_searched":12}
+    "personal_spaces_included":true,"attachments_not_searched":12}
   ```
+
+  `"personal_spaces_included": false` means that you used an API token that [does not include
+  personal spaces](personal-spaces.md#api-tokens-of-administrators), so there may be more.
 
   ```sh
   oxi -s -X POST "$OXI/admin/pi/erase" \
@@ -522,8 +566,11 @@ known gaps are in [ARCHITECTURE.md](ARCHITECTURE.md#personal-data-in-free-text-d
 
   ```json
   {"kind":"email","erased":2,"exact":2,"aliases":0,"aliases_kept":1,"invitations":1,
-    "attachments_not_searched":12}
+    "personal_spaces_erased":true,"personal_spaces_counted":true,"attachments_not_searched":12}
   ```
+
+  `erase` always covers personal spaces. With a token that does not include them, the numbers
+  leave out what was in them, and `personal_spaces_counted` is `false`.
 
   `match` is `exact` where the text holds the address and `alias` where it holds
   something that reads as it with a word glued to it (`ada@example.com.Thanks`,
@@ -541,6 +588,9 @@ known gaps are in [ARCHITECTURE.md](ARCHITECTURE.md#personal-data-in-free-text-d
   kind and count, never the address. A lookup lists at most 500 places (and
   the total). It does not touch the account of a user with that address, also
   one created with an invitation: deactivate or delete the user separately.
+- **Pages** are named in `find` by their `page_short_id`, so open `/p/<short id>`.
+  A page in someone's personal space is
+  [counted, but not shown](personal-spaces.md#for-administrators).
 - **Attachments are not covered.** Neither the names nor the contents of
   [attached files](#attachments) are searched or erased;
   `attachments_not_searched` says how many there are. To remove an address from
@@ -678,7 +728,8 @@ known gaps are in [ARCHITECTURE.md](ARCHITECTURE.md#personal-data-in-free-text-d
   after two full 60-second rescans. A rename updates one entry, so the
   directory is not rebuilt; the full rescan is the only time two copies exist.
 - **Logs** never contain names, addresses or user agents at info level or above
-  (request logs show `/users/:username`, `/spaces/:name` and `/u/:path` instead).
+  (request logs show `/users/:username`, `/spaces/:name`, `/projects/:name` and
+  `/u/:path` instead).
 
 ## Upgrading
 
@@ -790,7 +841,8 @@ its name. Entries about deleted issues keep the summary (with email addresses
 removed). Turning tickets off hides them in the project, but not here. A page is
 only named by its short id: its title, address and text are never in the log.
 Entries about a [personal space](personal-spaces.md#for-administrators) say whose it was
-and nothing about its pages is recorded.
+and nothing about its pages is recorded. An API token sees them only [if it includes personal
+spaces](personal-spaces.md#api-tokens-of-administrators).
 
 **Consoles**: `/admin/audit` (filters, keyset pages) and
 `/admin/audit/export?format=ndjson|csv` for compliance exports; `/admin/jobs`
@@ -1376,6 +1428,14 @@ user's password changes have their own limit and are never blocked by
 anonymous failures. If the only administrator is locked out and has no open
 session, wait for the window to pass, or as a last resort clear the lockout
 in the database: `DELETE FROM login_attempts WHERE key = 'user:<user id>';`.
+
+Checking a password takes about 19 MiB of memory, so each pod checks at most 3 at a time for
+people who sign on, sign up or accept an invitation, and 1 for those who are signed on. The
+others wait. Whoever waits for 10 seconds gets `503` with `Retry-After`, and that does not count
+as a failed attempt. The turns are fair: at most 2 passwords from a client IP address (IPv6: /64),
+and 1 of them for the same account, are in the queue at a time, whether they are right or wrong, so
+nobody can fill it alone. An attack from very many addresses can still make it long. If all clients
+seem to have one address, because `OXIDOCKET_TRUSTED_PROXY_HOPS` is not set, they share those 2.
 
 ### Temporary passwords
 

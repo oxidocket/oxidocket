@@ -51,7 +51,7 @@ async fn list_notifications(
     let rows = notifications::list(
         &mut *state.db.acquire().await?,
         &state.config.secret_key,
-        user.id,
+        user.viewer(),
         filter.unread,
         after,
         page.limit(),
@@ -78,7 +78,7 @@ async fn unread_count(
     user: AuthUser,
 ) -> ApiResult<Json<UnreadNotificationCount>> {
     Ok(Json(UnreadNotificationCount {
-        unread: notifications::unread_count(&mut *state.db.acquire().await?, user.id).await?,
+        unread: notifications::unread_count(&mut *state.db.acquire().await?, user.viewer()).await?,
     }))
 }
 
@@ -120,18 +120,19 @@ async fn mark_read(
     };
     let marked = if let Some(ids) = ids {
         let mut tx = state.db.begin().await?;
-        let marked = notifications::mark_read(&mut tx, &state.events, user.id, &ids).await?;
+        let marked = notifications::mark_read(&mut tx, &state.events, user.viewer(), &ids).await?;
         tx.commit().await?;
         marked
     } else {
-        notifications::mark_all_read(&state.db, &state.events, user.id).await?
+        notifications::mark_all_read(&state.db, &state.events, user.viewer()).await?
     };
     // They are marked already, whether or not this works.
-    let unread = match notifications::unread_count(&mut *state.db.acquire().await?, user.id).await {
-        Ok(unread) => Some(unread),
-        Err(ApiError::Overloaded) => None,
-        Err(e) => return Err(e),
-    };
+    let unread =
+        match notifications::unread_count(&mut *state.db.acquire().await?, user.viewer()).await {
+            Ok(unread) => Some(unread),
+            Err(ApiError::Overloaded) => None,
+            Err(e) => return Err(e),
+        };
     Ok(Json(MarkedRead { marked, unread }))
 }
 

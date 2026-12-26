@@ -12,6 +12,9 @@
 // Framework-free: Svelte screens subscribe and copy views into their state.
 import { stripBidi } from './text.js';
 
+/** Fields that the copies in lists do not have. */
+const ONLY_ALONE = ['description', 'attachments', 'attachments_complete'];
+
 /** Summaries display as written: no invisible bidi controls (lib/text.js). */
 function clean(issue) {
   const summary = stripBidi(issue.summary);
@@ -45,14 +48,15 @@ export function createIssueStore({ api, now = () => Date.now() }) {
     for (const fn of listeners) fn(id, v);
   }
 
-  /** Store a server copy. Slim list copies keep a known description if the issue hasn't changed since. */
+  /** Store a server copy. Slim list copies keep a known description, and what is known of its files, if the issue hasn't changed since. */
   function put(raw) {
     if (!raw?.id) return raw;
     const issue = clean(raw);
     const prev = entries.get(issue.id);
     let server = issue;
-    if (prev && !('description' in issue) && 'description' in prev.server && prev.server.updated_at === issue.updated_at) {
-      server = { ...issue, description: prev.server.description };
+    if (prev?.server.updated_at === issue.updated_at) {
+      const kept = ONLY_ALONE.filter((field) => !(field in issue) && field in prev.server);
+      server = { ...issue, ...Object.fromEntries(kept.map((field) => [field, prev.server[field]])) };
     }
     // Ignore copies older than what we have (a slow response racing a live refresh).
     if (prev && prev.server.updated_at > server.updated_at) return view(prev);
@@ -103,6 +107,23 @@ export function createIssueStore({ api, now = () => Date.now() }) {
   }
 
   /**
+   * The issue with its description. Copies from lists have none, so whoever edits it
+   * asks here first: an unknown text is not an empty one.
+   * @param {string} ref
+   */
+  async function full(ref) {
+    // A copy without the text can arrive once more while we ask.
+    for (let tries = 0; tries < 3; tries++) {
+      const issue = view(entries.get(idOf(ref)));
+      if (issue && issue.description !== undefined) return issue;
+      await refresh(ref, { since: now() });
+    }
+    const issue = view(entries.get(idOf(ref)));
+    if (issue?.description === undefined) throw new Error('The description did not load.');
+    return issue;
+  }
+
+  /**
    * Optimistically apply `optimistic` (fields as the API returns them), send
    * `changes` (the PATCH body), and reconcile. Rejects with the API error
    * after rolling back only this edit.
@@ -150,6 +171,7 @@ export function createIssueStore({ api, now = () => Date.now() }) {
     merge,
     remove,
     refresh,
+    full,
     update,
     stage,
     /** @param {(id: string, view: any|null) => void} fn */

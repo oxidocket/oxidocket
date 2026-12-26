@@ -41,15 +41,16 @@ impl ProjectRole {
 
 /// The caller's effective role in a project, or `None` if they cannot see it.
 /// The rule lives in one place, the SQL function `project_role_of` (migration
-/// 1003), which queries embedding visibility checks reuse too.
+/// 1006), which queries embedding visibility checks reuse too.
 pub async fn project_role(
     db: &PgPool,
     user: &AuthUser,
     project_id: Uuid,
 ) -> ApiResult<Option<ProjectRole>> {
-    Ok(sqlx::query_scalar("SELECT project_role_of($1, $2)")
+    Ok(sqlx::query_scalar("SELECT project_role_of($1, $2, $3)")
         .bind(user.id)
         .bind(project_id)
+        .bind(user.reach)
         .fetch_one(db)
         .await?)
 }

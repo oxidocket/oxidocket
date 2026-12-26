@@ -17,7 +17,7 @@ use super::{
 };
 use crate::{
     audit::Actor,
-    auth::authz::ProjectRole,
+    auth::{Reach, Viewer, authz::ProjectRole},
     crypto::SecretKey,
     error::{ApiError, ApiResult},
     user_ref_columns,
@@ -112,7 +112,7 @@ impl Row {
     }
 }
 
-/// Spaces as the user `$1` (perhaps nobody) sees them, whether or not they may.
+/// Spaces as the viewer `$1`, `$2` (perhaps nobody) sees them, whether or not they may.
 macro_rules! select {
     ($where:literal) => {
         concat!(
@@ -120,12 +120,12 @@ macro_rules! select {
             user_ref_columns!("o", "owner"),
             ", COALESCE(o.is_active, false) AS owner_is_active, o.deactivated_at AS owner_deactivated_at,
                     o.id IS NULL OR COALESCE(o.deactivated_at <= now() - interval '7 days', false) AS can_reassign,
-                    project_role_of($1, p.id) AS my_role,
+                    project_role_of($1, p.id, $2) AS my_role,
                     EXISTS (SELECT 1 FROM project_members m
                              WHERE m.project_id = p.id AND m.user_id = $1) AS shared_with_me,
                     personal_spaces_on() AS spaces_on,
                     (SELECT max(a.expires_at) FROM space_access a JOIN users me ON me.id = a.user_id
-                      WHERE a.project_id = p.id AND a.user_id = $1 AND me.is_admin
+                      WHERE a.project_id = p.id AND a.user_id = $1 AND me.is_admin AND $2 = 'in_person'
                         AND a.expires_at > statement_timestamp()) AS access_expires_at,
                     p.created_at, p.updated_at
                FROM projects p
@@ -146,11 +146,12 @@ pub fn not_found() -> ApiError {
 pub async fn get(
     conn: &mut PgConnection,
     key: &SecretKey,
-    user: Uuid,
+    viewer: Viewer,
     id: Uuid,
 ) -> ApiResult<Space> {
-    let row: Option<Row> = sqlx::query_as(select!("p.id = $2"))
-        .bind(user)
+    let row: Option<Row> = sqlx::query_as(select!("p.id = $3"))
+        .bind(viewer.user_id)
+        .bind(viewer.reach)
         .bind(id)
         .fetch_optional(&mut *conn)
         .await?;
@@ -162,13 +163,14 @@ pub async fn get(
 pub async fn by_name(
     conn: &mut PgConnection,
     key: &SecretKey,
-    user: Uuid,
+    viewer: Viewer,
     name: &str,
 ) -> ApiResult<Space> {
     let row: Option<Row> = sqlx::query_as(select!(
-        "p.id = (SELECT project_id FROM space_names WHERE name_bidx = $2)"
+        "p.id = (SELECT project_id FROM space_names WHERE name_bidx = $3)"
     ))
-    .bind(user)
+    .bind(viewer.user_id)
+    .bind(viewer.reach)
     .bind(username_index(key, name).as_slice())
     .fetch_optional(&mut *conn)
     .await?;
@@ -181,20 +183,23 @@ fn visible(row: Option<Row>, key: &SecretKey) -> ApiResult<Space> {
         .ok_or_else(not_found)
 }
 
-pub async fn own_id(conn: &mut PgConnection, user: Uuid) -> ApiResult<Uuid> {
-    sqlx::query_scalar("SELECT id FROM projects WHERE owner_id = $1")
-        .bind(user)
-        .fetch_optional(&mut *conn)
-        .await?
-        .ok_or_else(|| {
-            ApiError::NotFoundOf("no_space", "you do not have a personal space yet".into())
-        })
+/// The viewer's own space, also while spaces are switched off. Not for a token that does
+/// not include them.
+pub async fn own_id(conn: &mut PgConnection, viewer: Viewer) -> ApiResult<Uuid> {
+    sqlx::query_scalar(
+        "SELECT id FROM projects WHERE owner_id = $1 AND project_role_of($1, id, $2) IS NOT NULL",
+    )
+    .bind(viewer.user_id)
+    .bind(viewer.reach)
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or_else(|| ApiError::NotFoundOf("no_space", "you do not have a personal space yet".into()))
 }
 
-/// The user's own space, or 404 `no_space`.
-pub async fn own(conn: &mut PgConnection, key: &SecretKey, user: Uuid) -> ApiResult<Space> {
-    let id = own_id(conn, user).await?;
-    get(conn, key, user, id).await
+/// The viewer's own space, or 404 `no_space`.
+pub async fn own(conn: &mut PgConnection, key: &SecretKey, viewer: Viewer) -> ApiResult<Space> {
+    let id = own_id(conn, viewer).await?;
+    get(conn, key, viewer, id).await
 }
 
 /// Which spaces of others to list.
@@ -215,7 +220,7 @@ pub(super) enum Listed {
     All,
     /// Those of others that this person can open, and their own if `own`.
     SharedWith {
-        user: Uuid,
+        viewer: Viewer,
         with: SharedWith,
         own: bool,
     },
@@ -251,9 +256,9 @@ pub(super) async fn page(
         let snapshot = people.snapshot(&mut *conn).await?;
         snapshot.ids_matching_names(&q).into_iter().collect()
     };
-    let (user, with, own) = match listed {
+    let (viewer, with, own) = match listed {
         Listed::All => (None, SharedWith::Any, false),
-        Listed::SharedWith { user, with, own } => (Some(user), with, own),
+        Listed::SharedWith { viewer, with, own } => (Some(viewer), with, own),
     };
     let wanted = search.limit + 1;
     let batch = if q.is_empty() { wanted } else { NAMES_AT_ONCE };
@@ -266,21 +271,23 @@ pub(super) async fn page(
             "SELECT p.id, p.owner_id, n.name_ct
                FROM projects p LEFT JOIN space_names n ON n.project_id = p.id
               WHERE p.kind = 'personal' AND ($1::uuid IS NULL OR p.id < $1)
-                AND ($2::uuid IS NULL OR ($5 AND p.owner_id = $2) OR (
-                        p.owner_id IS DISTINCT FROM $2
-                        AND CASE WHEN EXISTS (SELECT 1 FROM project_members m
-                                      WHERE m.project_id = p.id AND m.user_id = $2)
-                             OR ($3 AND (p.visibility = 'internal'
-                                         OR EXISTS (SELECT 1 FROM space_access a
-                                                     WHERE a.project_id = p.id AND a.user_id = $2)))
-                            THEN project_role_of($2, p.id) IS NOT NULL ELSE false END))
+                AND ($2::uuid IS NULL
+                     OR CASE WHEN CASE WHEN p.owner_id = $2 THEN $5 ELSE
+                                  EXISTS (SELECT 1 FROM project_members m
+                                           WHERE m.project_id = p.id AND m.user_id = $2)
+                                  OR ($3 AND (p.visibility = 'internal'
+                                              OR EXISTS (SELECT 1 FROM space_access a
+                                                          WHERE a.project_id = p.id AND a.user_id = $2)))
+                                  END
+                             THEN project_role_of($2, p.id, $6) IS NOT NULL ELSE false END)
               ORDER BY p.id DESC LIMIT $4",
         )
         .bind(after)
-        .bind(user)
+        .bind(viewer.map(|v| v.user_id))
         .bind(with == SharedWith::Any)
         .bind(i64::from(batch))
         .bind(own)
+        .bind(viewer.map(|v| v.reach))
         .fetch_all(&mut *conn)
         .await?;
         let last = rows.len() < batch as usize;
@@ -302,28 +309,35 @@ pub(super) async fn page(
 /// These spaces as `viewer` sees them, newest first.
 pub(super) async fn rows(
     conn: &mut PgConnection,
-    viewer: Option<Uuid>,
+    viewer: Option<Viewer>,
     ids: &[Uuid],
 ) -> ApiResult<Vec<Row>> {
-    Ok(sqlx::query_as(select!("p.id = ANY($2) ORDER BY p.id DESC"))
-        .bind(viewer)
+    Ok(sqlx::query_as(select!("p.id = ANY($3) ORDER BY p.id DESC"))
+        .bind(viewer.map(|v| v.user_id))
+        .bind(viewer.map(|v| v.reach))
         .bind(ids)
         .fetch_all(&mut *conn)
         .await?)
 }
 
-/// The spaces of others that the user can open (and their `own`), newest first, at most
+/// The spaces of others that the viewer can open (and their `own`), newest first, at most
 /// `limit + 1`.
 pub async fn shared(
     conn: &mut PgConnection,
     people: People<'_>,
-    user: Uuid,
+    viewer: Viewer,
     with: SharedWith,
     own: bool,
     search: Search<'_>,
 ) -> ApiResult<Vec<Space>> {
-    let ids = page(conn, people, Listed::SharedWith { user, with, own }, search).await?;
-    let rows = rows(conn, Some(user), &ids).await?;
+    let ids = page(
+        conn,
+        people,
+        Listed::SharedWith { viewer, with, own },
+        search,
+    )
+    .await?;
+    let rows = rows(conn, Some(viewer), &ids).await?;
     Ok(rows.into_iter().map(|r| r.open(people.key)).collect())
 }
 
@@ -379,8 +393,21 @@ pub(super) async fn insert(
     Ok(inserted == 1)
 }
 
-/// Create the user's space.
-pub async fn create(w: &mut Writer<'_>, user: Uuid, new: NewSpace) -> ApiResult<Space> {
+/// 403 for a token that does not include personal spaces: the same whether or
+/// not there are any.
+pub fn ensure_reach(viewer: Viewer) -> ApiResult<()> {
+    if viewer.reach == Reach::None {
+        return Err(ApiError::forbidden(
+            "this token does not include personal spaces",
+        ));
+    }
+    Ok(())
+}
+
+/// Create the viewer's space.
+pub async fn create(w: &mut Writer<'_>, viewer: Viewer, new: NewSpace) -> ApiResult<Space> {
+    ensure_reach(viewer)?;
+    let user = viewer.user_id;
     ensure_on(w.conn).await?;
     let name = match new.name {
         Some(name) => name.trim().to_owned(),
@@ -406,7 +433,7 @@ pub async fn create(w: &mut Writer<'_>, user: Uuid, new: NewSpace) -> ApiResult<
     let data = json!({ "visibility": visibility });
     w.audit(Actor::User(user), "space.create", id, data).await?;
     w.tell(user, id).await?;
-    get(w.conn, w.secret, user, id).await
+    get(w.conn, w.secret, viewer, id).await
 }
 
 #[derive(Debug, Default, Deserialize, ToSchema)]
@@ -419,13 +446,14 @@ pub struct SpacePatch {
     pub visibility: Option<Visibility>,
 }
 
-/// Change the user's space.
-pub async fn update(w: &mut Writer<'_>, user: Uuid, patch: SpacePatch) -> ApiResult<Space> {
-    let id = own_id(w.conn, user).await?;
+/// Change the viewer's space.
+pub async fn update(w: &mut Writer<'_>, viewer: Viewer, patch: SpacePatch) -> ApiResult<Space> {
+    let user = viewer.user_id;
+    let id = own_id(w.conn, viewer).await?;
     ensure_on(w.conn).await?;
     work::lock_project(w.conn, id).await?;
     // Still theirs, now that nobody else changes it?
-    let before = own(w.conn, w.secret, user).await?;
+    let before = own(w.conn, w.secret, viewer).await?;
     let mut changes = Map::new();
     let name = (patch.name.as_deref().map(str::trim)).filter(|name| *name != before.name);
     if let Some(name) = name {
@@ -460,7 +488,7 @@ pub async fn update(w: &mut Writer<'_>, user: Uuid, patch: SpacePatch) -> ApiRes
     w.tell_all(id).await?;
     let data = json!({ "changes": Value::Object(changes) });
     w.audit(Actor::User(user), "space.update", id, data).await?;
-    get(w.conn, w.secret, user, id).await
+    get(w.conn, w.secret, viewer, id).await
 }
 
 /// After the account of `owner` was activated or deactivated: nobody can change
@@ -482,13 +510,13 @@ pub async fn owner_changed(w: &mut Writer<'_>, owner: Uuid) -> ApiResult<()> {
 pub async fn share(
     w: &mut Writer<'_>,
     id: Uuid,
-    actor: Uuid,
+    actor: Viewer,
     person: Uuid,
     role: Option<ProjectRole>,
 ) -> ApiResult<()> {
     work::lock_project(w.conn, id).await?;
     let space = get(w.conn, w.secret, actor, id).await?;
-    let min = if role.is_none() && person == actor {
+    let min = if role.is_none() && person == actor.user_id {
         ProjectRole::Viewer
     } else {
         ProjectRole::Admin

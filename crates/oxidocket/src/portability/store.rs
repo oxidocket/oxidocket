@@ -46,6 +46,8 @@ pub struct StoredArchive {
     pub failure: Option<Value>,
     pub applied_at: Option<DateTime<Utc>>,
     pub result: Option<Value>,
+    /// [`Plan::risks`](super::plan::Plan::risks) of the last dry run.
+    pub seen_risks: Vec<String>,
 }
 
 impl StoredArchive {
@@ -55,7 +57,7 @@ impl StoredArchive {
 }
 
 const COLUMNS: &str = "id, kind, scope, source, project_ids, created_by, filename, size_bytes, \
-                       sha256, created_at, expires_at, analysis, apply_job_id, failure, applied_at, result";
+                       sha256, created_at, expires_at, analysis, apply_job_id, failure, applied_at, result, seen_risks";
 
 pub struct NewArchive<'a> {
     pub id: Uuid,
@@ -166,6 +168,21 @@ pub async fn get<'e>(db: impl PgExecutor<'e>, id: Uuid) -> ApiResult<Option<Stor
     .bind(id)
     .fetch_optional(db)
     .await?)
+}
+
+/// Keep the risks that a dry run showed. Not while the import runs: that has
+/// locked the row, and a reader does not wait for it.
+pub async fn saw_risks<'e>(db: impl PgExecutor<'e>, id: Uuid, risks: &[String]) -> ApiResult<()> {
+    sqlx::query(
+        "UPDATE portability_archives SET seen_risks = $2
+          WHERE id = (SELECT id FROM portability_archives
+                       WHERE id = $1 AND seen_risks <> $2 FOR UPDATE SKIP LOCKED)",
+    )
+    .bind(id)
+    .bind(risks)
+    .execute(db)
+    .await?;
+    Ok(())
 }
 
 /// Lock an archive row for the rest of the transaction.

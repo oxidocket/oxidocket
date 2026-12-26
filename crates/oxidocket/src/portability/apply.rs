@@ -169,6 +169,11 @@ pub async fn apply(
     }
     let analysis: Analysis = super::staged::stored_analysis(&stored, &state.config.secret_key)?
         .ok_or_else(|| ApiError::conflict("the upload was not analyzed; upload it again"))?;
+    // First in the lock order, and written last (`Writer::finish`). What the plan
+    // compares stays as it is from here on.
+    if analysis.manifest.scope.kind == ScopeKind::Instance {
+        settings::load(&mut *tx, Lock::Update).await?;
+    }
     let mut upload = Upload::of(&stored);
     upload.failure = None;
     let (plan, res) = plan::build(
@@ -191,9 +196,8 @@ pub async fn apply(
         .into());
     }
 
-    // First in the lock order, and written last (`Writer::finish`).
-    if plan.scope == ScopeKind::Instance {
-        settings::load(&mut *tx, Lock::Update).await?;
+    if let Some(reviewed) = &options.fingerprint {
+        plan.check_reviewed(reviewed)?;
     }
     let (tx_records, mut rx) = tokio::sync::mpsc::channel::<InFlight>(64);
     let source = store::ChunkReader::new(
@@ -328,6 +332,12 @@ pub async fn apply(
         )
         .await?;
     }
+    // What is in someone's space is not for the log.
+    let counts = (plan.scope != ScopeKind::Space).then(|| {
+        let mut counts = analysis.counts.clone();
+        super::plan::uncount_spaces(&mut counts);
+        counts
+    });
     audit::record(
         &mut *tx,
         audit::Entry {
@@ -339,9 +349,8 @@ pub async fn apply(
             data: json!({
                 "scope": plan.scope.as_str(),
                 "source": stored.source,
-                // What is in someone's space is not for the log.
-                "counts": (plan.scope != ScopeKind::Space).then_some(&analysis.counts),
-                "spaces": res.spaces.len(),
+                "counts": counts,
+                (audit::IN_SPACES): { "imported": res.spaces.len() },
                 // Imports can create accounts (and administrators): name them.
                 "users_created": created,
                 "entry": entry,

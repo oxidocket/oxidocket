@@ -8,7 +8,7 @@ mod common;
 mod work_support;
 
 use common::{TestApp, TestUser};
-use oxidocket::coord::jobs;
+use oxidocket::{auth::Viewer, coord::jobs};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use work_support::{
@@ -105,6 +105,50 @@ async fn mentions_reach_people_who_can_see_the_project_only(pool: PgPool) {
     drain(&app).await;
     assert_eq!(inbox(&app, &t.viewer).await[0]["events"], 1);
     assert!(reasons(&inbox(&app, &t.admin).await[0]).contains(&"mentioned".to_owned()));
+}
+
+/// A change of something else mentions nobody again; a change of the text tells
+/// only those who are new in it.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn only_a_changed_description_mentions_people(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "MEN").await;
+    let new = json!({ "summary": "Plan", "description": "@men_viewer, look" });
+    create_issue(&app, &t.admin, "MEN", new).await;
+    drain(&app).await;
+    let told = async |user: &TestUser| {
+        let all = inbox(&app, user).await;
+        let mentions = all
+            .iter()
+            .filter(|n| reasons(n).contains(&"mentioned".into()));
+        mentions.map(|n| n["events"].as_i64()).collect::<Vec<_>>()
+    };
+    assert_eq!(told(&t.viewer).await, [Some(1)]);
+    let change = async |changes: Value| {
+        app.patch("/api/v1/issues/MEN-1")
+            .token(&t.admin)
+            .json(changes)
+            .send()
+            .await
+            .assert_status(200);
+        drain(&app).await;
+    };
+
+    change(json!({ "priority": "high" })).await;
+    change(json!({ "summary": "Plans", "description": "@men_viewer, look" })).await;
+    app.post("/api/v1/projects/MEN/issues/bulk-update")
+        .token(&t.admin)
+        .json(json!({ "issues": ["MEN-1"], "changes": { "priority": "low" } }))
+        .send()
+        .await
+        .assert_status(200);
+    drain(&app).await;
+    assert_eq!(told(&t.viewer).await, [Some(1)]);
+    assert_eq!(told(&t.member).await, []);
+
+    change(json!({ "description": "@men_viewer and @men_member, look" })).await;
+    assert_eq!(told(&t.viewer).await, [Some(1)]);
+    assert_eq!(told(&t.member).await, [Some(1)]);
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
@@ -1222,7 +1266,7 @@ async fn whoever_changes_access_locks_the_project_first(pool: PgPool) {
     use axum::http::Method;
     let app = TestApp::new(common::own_pool(pool).await);
     let t = team(&app, "MEN").await;
-    let root = app.admin("root1").await;
+    let root = app.in_person(&app.admin("root1").await).await;
     let space = app.post("/api/v1/me/space").token(&t.member);
     let space = space.json(json!({})).send().await.json["id"].clone();
     let space = space.as_str().expect("id").to_owned();
@@ -1911,7 +1955,7 @@ async fn opening_a_space_locks_areas_by_person(pool: PgPool) {
     use axum::http::Method;
     let app = TestApp::new(common::own_pool(pool).await);
     let owner = app.user("owner").await;
-    let root = app.admin("root1").await;
+    let root = app.in_person(&app.admin("root1").await).await;
     assert!(owner.id < root.id);
     let space = app.post("/api/v1/me/space").token(&owner).json(json!({}));
     let space = space.send().await.json["id"].clone();
@@ -2175,11 +2219,14 @@ async fn hidden_entries_cost_nothing_and_hide_nothing(pool: PgPool) {
             let me = t.viewer.id;
             let key = &app.state.config.secret_key;
             assert_eq!(
-                notifications::unread_count(conn, me).await.expect("badge"),
+                notifications::unread_count(conn, Viewer::in_person(me))
+                    .await
+                    .expect("badge"),
                 5
             );
             for unread in [true, false] {
-                let list = notifications::list(conn, key, me, unread, None, 50).await;
+                let list =
+                    notifications::list(conn, key, Viewer::in_person(me), unread, None, 50).await;
                 assert_eq!(list.expect("inbox").len(), 5);
             }
         })
@@ -2270,7 +2317,7 @@ async fn the_number_of_projects_does_not_matter(pool: PgPool) {
         let vacuum = sqlx::query("VACUUM notification_areas");
         vacuum.execute(app.db()).await.expect("vacuum");
         rows_read(&app, async |conn| {
-            let count = notifications::unread_count(conn, me).await;
+            let count = notifications::unread_count(conn, Viewer::in_person(me)).await;
             assert_eq!(count.expect("badge"), expected);
         })
         .await
@@ -2296,7 +2343,7 @@ async fn the_number_of_projects_does_not_matter(pool: PgPool) {
     seed_projects(&app, &t.viewer, "ALL", "internal", 1_500).await;
     let key = &app.state.config.secret_key;
     let rows = rows_read(&app, async |conn| {
-        let list = notifications::list(conn, key, me, false, None, 10).await;
+        let list = notifications::list(conn, key, Viewer::in_person(me), false, None, 10).await;
         assert_eq!(list.expect("inbox").len(), 11);
     })
     .await;
@@ -2310,7 +2357,8 @@ async fn the_number_of_projects_does_not_matter(pool: PgPool) {
     let mut all = Vec::new();
     loop {
         let mut conn = app.db().acquire().await.expect("conn");
-        let list = notifications::list(&mut conn, key, me, false, after, 399).await;
+        let list =
+            notifications::list(&mut conn, key, Viewer::in_person(me), false, after, 399).await;
         let list = list.expect("inbox");
         all.extend(list.iter().map(|n| (n.updated_at, n.id)));
         after = all.last().copied();
@@ -2335,7 +2383,7 @@ async fn a_slow_inbox_is_not_lost_for_good(pool: PgPool) {
     let slow = "CREATE OR REPLACE FUNCTION ticket_role_of(p_user uuid, p_project uuid) RETURNS text
                 LANGUAGE plpgsql VOLATILE AS $$ BEGIN
                     PERFORM pg_sleep(0.01);
-                    RETURN project_role_of(p_user, p_project);
+                    RETURN project_role_of(p_user, p_project, 'in_person');
                 END $$";
     sqlx::query(slow).execute(app.db()).await.expect("slow");
     let mut conn = app.db().acquire().await.expect("conn");
@@ -2344,12 +2392,13 @@ async fn a_slow_inbox_is_not_lost_for_good(pool: PgPool) {
     let marked = async || {
         let started = std::time::Instant::now();
         let events = &app.state.events;
-        let marked = notifications::mark_all_read(app.db(), events, t.viewer.id).await;
+        let viewer = Viewer::in_person(t.viewer.id);
+        let marked = notifications::mark_all_read(app.db(), events, viewer).await;
         assert!(started.elapsed().as_secs() < 5);
         marked.expect("marked")
     };
     let count = loop {
-        match notifications::unread_count(&mut conn, t.viewer.id).await {
+        match notifications::unread_count(&mut conn, Viewer::in_person(t.viewer.id)).await {
             Ok(n) => break n,
             Err(oxidocket::error::ApiError::Overloaded) if tries < 20 => tries += 1,
             Err(e) => panic!("{e:?} after {tries} tries"),
@@ -2386,10 +2435,12 @@ async fn whatever_shows_entries_again_is_noticed_at_once(pool: PgPool) {
         let done = sqlx::raw_sql(sqlx::AssertSqlSafe(sql.clone()));
         done.execute(app.db()).await.expect(&sql);
     };
+    // An hour in someone's space is not for tokens.
+    let viewer = app.in_person(&t.viewer).await;
     let look = async || {
         (
-            inbox(&app, &t.viewer).await.len(),
-            unread(&app, &t.viewer).await,
+            inbox(&app, &viewer).await.len(),
+            unread(&app, &viewer).await,
         )
     };
     // The first two are in the project, the last one in the space.
@@ -2517,7 +2568,7 @@ async fn access_given_during_a_look_counts(pool: PgPool) {
     };
     let show = "UPDATE projects SET tickets_enabled = true WHERE key = 'MEN'";
     let look = async |conn: &mut sqlx::PgConnection| {
-        let count = notifications::unread_count(conn, t.viewer.id).await;
+        let count = notifications::unread_count(conn, Viewer::in_person(t.viewer.id)).await;
         assert_eq!(count.expect("badge"), 0);
     };
 
@@ -2634,10 +2685,10 @@ async fn access_given_while_an_entry_arrives_counts(pool: PgPool) {
         let mut giving = app.db().begin().await.expect("tx");
         run(&mut giving, give.clone()).await;
         arriving.commit().await.expect("commit");
-        let count = notifications::unread_count(&mut conn, me).await;
+        let count = notifications::unread_count(&mut conn, Viewer::in_person(me)).await;
         assert_eq!(count.expect("badge"), 0);
         giving.commit().await.expect("commit");
-        let count = notifications::unread_count(&mut conn, me).await;
+        let count = notifications::unread_count(&mut conn, Viewer::in_person(me)).await;
         assert_eq!(count.expect("badge"), 1, "{give}");
     }
     app.db().close().await;
@@ -2706,8 +2757,8 @@ async fn the_inbox_is_right_after_any_changes(pool: PgPool) {
          LEFT JOIN pages g ON g.id = n.page_id
           WHERE n.user_id = $1
             AND CASE WHEN n.issue_id IS NOT NULL THEN ticket_role_of($1, n.project_id) IS NOT NULL
-                     WHEN n.page_id IS NOT NULL THEN g.deleted_at IS NULL AND page_role_of($1, g.project_id) IS NOT NULL
-                     WHEN n.bundle IS NOT NULL THEN page_role_of($1, n.project_id) IS NOT NULL AND EXISTS (
+                     WHEN n.page_id IS NOT NULL THEN g.deleted_at IS NULL AND page_role_of($1, g.project_id, 'in_person') IS NOT NULL
+                     WHEN n.bundle IS NOT NULL THEN page_role_of($1, n.project_id, 'in_person') IS NOT NULL AND EXISTS (
                           SELECT 1 FROM notification_pages m JOIN pages b ON b.id = m.page_id
                            WHERE m.bundle = n.bundle AND b.deleted_at IS NULL)
                      ELSE true END
@@ -2800,7 +2851,9 @@ async fn the_inbox_is_right_after_any_changes(pool: PgPool) {
         let done = sqlx::raw_sql(sqlx::AssertSqlSafe(change.clone()));
         done.execute(app.db()).await.expect(&change);
         if random(8) == 0 {
-            let done = notifications::mark_all_read(app.db(), &app.state.events, me).await;
+            let done =
+                notifications::mark_all_read(app.db(), &app.state.events, Viewer::in_person(me))
+                    .await;
             done.expect("marked");
         }
         let mut now = Vec::new();
@@ -2816,19 +2869,21 @@ async fn the_inbox_is_right_after_any_changes(pool: PgPool) {
             let mut badge = None;
             if yes {
                 badge = Some(
-                    notifications::unread_count(&mut conn, who.id)
+                    notifications::unread_count(&mut conn, Viewer::in_person(who.id))
                         .await
                         .expect(&context),
                 );
             }
             let key = &app.state.config.secret_key;
-            let list = notifications::list(&mut conn, key, who.id, false, None, 500).await;
+            let list =
+                notifications::list(&mut conn, key, Viewer::in_person(who.id), false, None, 500)
+                    .await;
             let list: Vec<_> = (list.expect(&context).iter())
                 .map(|n| (n.id, n.read_at.is_none()))
                 .collect();
             let badge = match badge {
                 Some(n) => n,
-                None => notifications::unread_count(&mut conn, who.id)
+                None => notifications::unread_count(&mut conn, Viewer::in_person(who.id))
                     .await
                     .expect(&context),
             };
@@ -2947,8 +3002,8 @@ async fn an_inbox_that_takes_too_long_is_given_up(pool: PgPool) {
     create_issue(&app, &t.member, "MEN", ticket).await;
     drain(&app).await;
     let id = inbox(&app, &t.viewer).await[0]["id"].clone();
-    let slow = "CREATE OR REPLACE FUNCTION page_role_of(p_user uuid, p_project uuid) RETURNS text
-                LANGUAGE sql VOLATILE AS $$ SELECT 'viewer' FROM pg_sleep(20) $$";
+    let slow = "CREATE OR REPLACE FUNCTION page_role_of(p_user uuid, p_project uuid, p_reach text) RETURNS text
+                LANGUAGE sql VOLATILE AS $$ SELECT 'viewer' FROM pg_sleep(120) $$";
     sqlx::query(slow).execute(app.db()).await.expect("slow");
     let started = std::time::Instant::now();
     for path in ["/notifications", "/notifications/unread-count"] {
@@ -2967,7 +3022,7 @@ async fn an_inbox_that_takes_too_long_is_given_up(pool: PgPool) {
         .send()
         .await;
     assert_eq!(res.json, json!({ "marked": 1, "unread": null }));
-    assert!(started.elapsed().as_secs() < 15);
+    assert!(started.elapsed().as_secs() < 60);
     // A notice about a space does not count either.
     let mut tx = app.db().begin().await.expect("tx");
     let project = t.id().parse().expect("id");

@@ -31,7 +31,10 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::{
-    auth::{AuthUser, password},
+    auth::{
+        AuthUser,
+        password::{self, By},
+    },
     crypto::SecretKey,
     error::{ApiError, ApiResult},
 };
@@ -698,11 +701,11 @@ pub struct PasswordChoice {
 
 /// Hash the supplied password, or generate a strong one when `None`.
 /// Validation of a supplied password is the caller's job (`password_errors`).
-pub async fn choose_password(supplied: Option<String>) -> ApiResult<PasswordChoice> {
+pub async fn choose_password(by: By<'_>, supplied: Option<String>) -> ApiResult<PasswordChoice> {
     let generated = supplied.is_none().then(generate_password);
     let plain = supplied.or_else(|| generated.clone()).unwrap_or_default();
     Ok(PasswordChoice {
-        hash: password::hash(plain).await?,
+        hash: password::hash(by, plain).await?,
         generated,
     })
 }

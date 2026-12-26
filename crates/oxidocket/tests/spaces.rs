@@ -123,7 +123,7 @@ async fn give(app: &TestApp, admin: &TestUser, s: &Value, to: &TestUser) -> Test
 }
 
 async fn role(app: &TestApp, who: &TestUser, s: &Value) -> Option<String> {
-    sqlx::query_scalar("SELECT project_role_of($1, $2)")
+    sqlx::query_scalar("SELECT project_role_of($1, $2, 'in_person')")
         .bind(who.id)
         .bind(id(s).parse::<Uuid>().unwrap())
         .fetch_one(app.db())
@@ -159,6 +159,8 @@ async fn world(app: &TestApp) -> World {
     let vic = app.user("vic").await;
     let out = app.user("out").await;
     let root = app.admin("root1").await;
+    // By a session, as an administrator can open a space only in person.
+    let root = app.in_person(&root).await;
     let s = space(app, &ada, json!({})).await;
     share(app, &ada, &s, &mem, "member").await;
     share(app, &ada, &s, &vic, "viewer").await;
@@ -765,12 +767,12 @@ async fn lists_do_not_ask_about_what_is_hidden(pool: PgPool) {
     let w = world(&app).await;
     sqlx::raw_sql(
         "CREATE SEQUENCE asked;
-         ALTER FUNCTION project_role_of(uuid, uuid) RENAME TO real_role_of;
-         CREATE FUNCTION project_role_of(p_user uuid, p_project uuid) RETURNS text
+         ALTER FUNCTION project_role_of(uuid, uuid, text) RENAME TO real_role_of;
+         CREATE FUNCTION project_role_of(p_user uuid, p_project uuid, p_reach text) RETURNS text
          LANGUAGE plpgsql STABLE AS $$
          BEGIN
              PERFORM nextval('asked');
-             RETURN real_role_of(p_user, p_project);
+             RETURN real_role_of(p_user, p_project, p_reach);
          END
          $$;",
     )
@@ -799,7 +801,7 @@ async fn lists_do_not_ask_about_what_is_hidden(pool: PgPool) {
             counts.push((path.to_owned(), asked().await - before - 1));
         }
         let before = asked().await;
-        sqlx::query("SELECT spaces_seen_by($1)")
+        sqlx::query("SELECT spaces_seen_by($1, 'in_person')")
             .bind(w.mem.id)
             .execute(app.db())
             .await
@@ -1028,7 +1030,9 @@ async fn imported_people_get_free_names(pool: PgPool) {
     )
     .await
     .assert_status(200);
-    ask(&a, &root, &s).await.assert_status(201);
+    ask(&a, &a.in_person(&root).await, &s)
+        .await
+        .assert_status(201);
     let whole = export(&a, &root, "/api/v1/admin/export").await;
     let archived = portability_support::unpack(&whole);
     let projects = archived
@@ -1240,9 +1244,10 @@ async fn an_administrator_opens_a_space_once(pool: PgPool) {
 async fn an_administrator_has_a_space_too(pool: PgPool) {
     let app = TestApp::new(pool);
     let root = app.admin("root1").await;
-    let other = app.admin("root2").await;
+    let other = app.in_person(&app.admin("root2").await).await;
     let mine = space(&app, &root, json!({})).await;
     assert_eq!(text(&mine, "my_role"), "admin");
+    let root = app.in_person(&root).await;
     assert_code(&ask(&app, &root, &mine).await, 409, "space_open");
     get(&app, &other, "/spaces/root1").await.assert_status(404);
     let missing = json!({ "id": Uuid::now_v7() });
@@ -1309,7 +1314,7 @@ async fn a_space_without_its_owner_goes_to_someone_else(pool: PgPool) {
     );
     // Back again, the former owner starts anew (their token was revoked).
     set_active(&app, &w.root, &w.ada, true).await;
-    let ada = app.key_with(&w.ada, &[], &[]).await;
+    let ada = app.key_with(&w.ada, &[], &["spaces.include"]).await;
     assert_code(&get(&app, &ada, "/me/space").await, 404, "no_space");
     get(&app, &ada, &one).await.assert_status(404);
     space(&app, &ada, json!({})).await;
@@ -1369,7 +1374,7 @@ async fn a_space_is_not_taken_over_unnoticed(pool: PgPool) {
 
     // Whatever happened since, it is all there when the first owner is back.
     set_active(&app, &other, &w.ada, true).await;
-    let ada = app.key_with(&w.ada, &[], &[]).await;
+    let ada = app.key_with(&w.ada, &[], &["spaces.include"]).await;
     let inbox = get(&app, &ada, "/notifications").await.json;
     let told: Vec<(&str, &str, &Value)> = inbox["items"]
         .as_array()
@@ -1467,7 +1472,7 @@ async fn every_kind_of_notification_in_one_inbox(pool: PgPool) {
         .assert_status(200);
     set_active(&app, &w.root, &w.ada, true).await;
 
-    let ada = app.key_with(&w.ada, &[], &[]).await;
+    let ada = app.key_with(&w.ada, &[], &["spaces.include"]).await;
     let inbox = get(&app, &ada, "/notifications").await.json;
     let mut kinds: Vec<(&str, [bool; 3])> = inbox["items"]
         .as_array()
@@ -1498,7 +1503,11 @@ async fn every_kind_of_notification_in_one_inbox(pool: PgPool) {
 /// What sharing checks before it takes the lock is checked again under it.
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn only_the_owner_shares_also_under_the_lock(pool: PgPool) {
-    use oxidocket::{auth::authz::ProjectRole, error::ApiError, spaces};
+    use oxidocket::{
+        auth::{Viewer, authz::ProjectRole},
+        error::ApiError,
+        spaces,
+    };
     let app = TestApp::new(pool);
     let w = world(&app).await;
     let space: Uuid = id(&w.space).parse().unwrap();
@@ -1510,7 +1519,9 @@ async fn only_the_owner_shares_also_under_the_lock(pool: PgPool) {
             secret: &app.state.config.secret_key,
         };
         let role = Some(ProjectRole::Viewer);
-        let shared = spaces::store::share(&mut writer, space, by.id, w.out.id, role).await;
+        let shared =
+            spaces::store::share(&mut writer, space, Viewer::in_person(by.id), w.out.id, role)
+                .await;
         let got = match shared {
             Ok(()) => 200,
             Err(ApiError::Forbidden(_)) => 403,
@@ -1904,6 +1915,14 @@ async fn hidden_and_missing_spaces_look_the_same(pool: PgPool) {
                 format!("/projects/{missing}/pages"),
             ),
             (
+                "/projects/~ada/pages".into(),
+                "/projects/~nobody/pages".into(),
+            ),
+            (
+                "/projects/~ada/pages/top".into(),
+                "/projects/~not a name/pages/top".into(),
+            ),
+            (
                 format!("/projects/{}/members", id(&w.space)),
                 format!("/projects/{missing}/members"),
             ),
@@ -1933,6 +1952,11 @@ async fn hidden_and_missing_spaces_look_the_same(pool: PgPool) {
     };
     same(&w.out).await;
     same(&w.root).await;
+    // For a token without `spaces.include`, also those of its owner.
+    let plain = app.key_with(&w.ada, &["read"], &[]).await;
+    same(&plain).await;
+    let member = app.key_with(&w.mem, &["read"], &[]).await;
+    same(&member).await;
     switch(&app, &w.root, false).await;
     same(&w.mem).await;
 }

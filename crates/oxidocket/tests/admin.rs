@@ -1067,7 +1067,10 @@ async fn audit_export_streams_ndjson_and_csv_with_the_same_filters(pool: PgPool)
     let exports = audit_rows(&app, "audit.export").await;
     assert_eq!(exports.len(), 2);
     assert_eq!(exports[0]["format"], "ndjson");
-    assert_eq!(exports[0]["filter"]["action"], "bulk.");
+    assert_eq!(
+        exports[0]["in_personal_spaces"]["filter"]["action"],
+        "bulk."
+    );
     assert_eq!(exports[1]["format"], "csv");
 }
 

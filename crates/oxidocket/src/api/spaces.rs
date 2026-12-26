@@ -47,7 +47,7 @@ fn writer<'c>(state: &'c AppState, conn: &'c mut PgConnection) -> Writer<'c> {
 )]
 async fn my_space(State(state): State<AppState>, user: AuthUser) -> ApiResult<Json<Space>> {
     let mut conn = state.db.acquire().await?;
-    let space = store::own(&mut conn, &state.config.secret_key, user.id).await?;
+    let space = store::own(&mut conn, &state.config.secret_key, user.viewer()).await?;
     Ok(Json(space))
 }
 
@@ -61,7 +61,7 @@ async fn my_space(State(state): State<AppState>, user: AuthUser) -> ApiResult<Js
 #[utoipa::path(
     post, path = "/me/space", tag = "spaces", operation_id = "createMySpace",
     request_body = NewSpace,
-    responses((status = 201, body = Space), (status = 401, body = Problem), (status = 409, body = Problem), (status = 422, body = Problem))
+    responses((status = 201, body = Space), (status = 401, body = Problem), (status = 403, body = Problem), (status = 409, body = Problem), (status = 422, body = Problem))
 )]
 async fn create_my_space(
     State(state): State<AppState>,
@@ -69,7 +69,7 @@ async fn create_my_space(
     JsonBody(body): JsonBody<NewSpace>,
 ) -> ApiResult<(StatusCode, Json<Space>)> {
     let mut tx = state.db.begin().await?;
-    let space = store::create(&mut writer(&state, &mut tx), user.id, body).await?;
+    let space = store::create(&mut writer(&state, &mut tx), user.viewer(), body).await?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(space)))
 }
@@ -88,7 +88,7 @@ async fn update_my_space(
     JsonBody(body): JsonBody<SpacePatch>,
 ) -> ApiResult<Json<Space>> {
     let mut tx = state.db.begin().await?;
-    let space = store::update(&mut writer(&state, &mut tx), user.id, body).await?;
+    let space = store::update(&mut writer(&state, &mut tx), user.viewer(), body).await?;
     tx.commit().await?;
     Ok(Json(space))
 }
@@ -109,13 +109,14 @@ struct NameCheck {
 #[utoipa::path(
     get, path = "/me/space/name", tag = "spaces", operation_id = "checkSpaceName",
     params(NameQuery),
-    responses((status = 200, body = NameCheck), (status = 401, body = Problem), (status = 422, body = Problem))
+    responses((status = 200, body = NameCheck), (status = 401, body = Problem), (status = 403, body = Problem), (status = 422, body = Problem))
 )]
 async fn check_name(
     State(state): State<AppState>,
     user: AuthUser,
     QueryParams(query): QueryParams<NameQuery>,
 ) -> ApiResult<Json<NameCheck>> {
+    store::ensure_reach(user.viewer())?;
     let name = query.name.trim();
     let errors = users::username_errors(name);
     if !errors.is_empty() {
@@ -170,7 +171,7 @@ async fn list_spaces(
     let search = search(&page, &filter)?;
     let mut conn = state.db.acquire().await?;
     let (with, own) = (shared.shared_with, shared.own);
-    let rows = store::shared(&mut conn, state.people(), user.id, with, own, search).await?;
+    let rows = store::shared(&mut conn, state.people(), user.viewer(), with, own, search).await?;
     Ok(Json(Page::from_rows(rows, page.limit(), |s| s.id)))
 }
 
@@ -189,7 +190,7 @@ async fn get_space(
     let mut conn = state.db.acquire().await?;
     let secret = &state.config.secret_key;
     Ok(Json(
-        store::by_name(&mut conn, secret, user.id, &name).await?,
+        store::by_name(&mut conn, secret, user.viewer(), &name).await?,
     ))
 }
 
@@ -209,12 +210,13 @@ async fn list_all_spaces(
 ) -> ApiResult<Json<Page<AdminSpace>>> {
     let search = search(&page, &filter)?;
     let mut conn = state.db.acquire().await?;
-    let viewer = admin.actor().user_id();
+    let viewer = admin.user().map(AuthUser::viewer);
     let rows = admin::list(&mut conn, state.people(), viewer, search).await?;
     Ok(Json(Page::from_rows(rows, page.limit(), |s| s.id)))
 }
 
-/// Read someone's personal space for one hour. The reason goes to the audit
+/// Read someone's personal space for one hour, signed on: no token can ask for
+/// this, or read the space by it. The reason goes to the audit
 /// log and, with your name, to the owner.
 #[utoipa::path(
     post, path = "/admin/spaces/{id}/access", tag = "spaces", operation_id = "openSpaceAsAdmin",
@@ -230,7 +232,7 @@ async fn open_space(
     JsonBody(body): JsonBody<AccessRequest>,
 ) -> ApiResult<(StatusCode, Json<Space>)> {
     let mut tx = state.db.begin().await?;
-    let space = admin::open(&mut writer(&state, &mut tx), admin.id, id, &body).await?;
+    let space = admin::open(&mut writer(&state, &mut tx), admin.viewer(), id, &body).await?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(space)))
 }
@@ -255,7 +257,8 @@ async fn reassign_space(
 ) -> ApiResult<Json<AdminSpace>> {
     let mut tx = state.db.begin().await?;
     let mut writer = writer(&state, &mut tx);
-    let space = admin::reassign(&mut writer, admin.actor(), id, body.user_id).await?;
+    let viewer = admin.user().map(AuthUser::viewer);
+    let space = admin::reassign(&mut writer, admin.actor(), viewer, id, body.user_id).await?;
     tx.commit().await?;
     Ok(Json(space))
 }

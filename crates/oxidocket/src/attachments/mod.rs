@@ -30,6 +30,7 @@
 //! its first bytes, the [`name`] is personal data and sealed.
 
 pub mod import;
+pub mod listed;
 pub mod media;
 pub mod moves;
 pub mod name;
@@ -88,17 +89,17 @@ impl Owner {
     }
 }
 
-/// SQL: something that the user `$user` (a parameter, `"$2"`) can read refers
-/// to attachment `a`. The one place that knows what owners are and who reads
+/// SQL: something that the user `$user` (a parameter, `"$2"`), who reaches `$reach`
+/// (see [`Reach`](crate::auth::Reach)), can read refers to attachment `a`. The one place that knows what owners are and who reads
 /// them, as `work::access` and `pages::access` decide it: nobody while the
 /// area is off, and only members what is in the trash. Versions are read by
 /// whoever reads their page.
 macro_rules! live_ref {
-    ($user:literal) => {
+    ($user:literal, $reach:literal) => {
         concat!(
             "EXISTS (SELECT 1 FROM attachment_refs r,
                  LATERAL (SELECT ticket_role_of(", $user, ", a.project_id) AS tickets,
-                                 page_role_of(", $user, ", a.project_id) AS pages OFFSET 0) role
+                                 page_role_of(", $user, ", a.project_id, ", $reach, ") AS pages OFFSET 0) role
               WHERE r.attachment_id = a.id AND CASE r.owner_table
                 WHEN 'issues' THEN role.tickets IS NOT NULL AND EXISTS (
                     SELECT 1 FROM issues i WHERE i.id = r.owner_id AND i.project_id = a.project_id)
@@ -138,24 +139,38 @@ pub fn mentioned(text: &str) -> bool {
 /// id inside an email address (`<id>@example.com`): that is stored sealed, where
 /// a move could not replace it, and no link leads to a file that way.
 pub(crate) fn referenced(texts: &[&str]) -> BTreeSet<Uuid> {
-    fn after<'a>(text: &'a str, marker: &'a str) -> impl Iterator<Item = Uuid> {
-        text.split(marker).skip(1).filter_map(|rest| {
+    let all = texts.iter().flat_map(|text| positions(text));
+    all.map(|(_, id)| id).collect()
+}
+
+/// The same with what says how they follow each other in `text`.
+fn positions(text: &str) -> Vec<(usize, Uuid)> {
+    /// In `part`, which begins at `start`.
+    fn after<'a>(
+        part: &'a str,
+        start: usize,
+        marker: &'a str,
+    ) -> impl Iterator<Item = (usize, Uuid)> {
+        part.match_indices(marker).filter_map(move |(at, _)| {
+            let rest = &part[at + marker.len()..];
             let id = rest.trim_start_matches(['"', '\'']).get(..36)?;
-            Uuid::try_parse(id).ok()
+            Some((start + at, Uuid::try_parse(id).ok()?))
         })
     }
-    let mut ids = BTreeSet::new();
-    for text in texts.iter().filter(|text| mentioned(text)) {
-        let text = pi::redact(text);
-        let text = text.as_str();
-        ids.extend(after(text, PATH));
-        for line in text.split(['\n', '\r']) {
-            if let Some((_, block)) = line.split_once(FILE_BLOCK) {
-                ids.extend(after(block, "ref="));
-            }
-        }
+    if !mentioned(text) {
+        return Vec::new();
     }
-    ids
+    let text = pi::redact(text);
+    let text = text.as_str();
+    let mut found: Vec<_> = after(text, 0, PATH).collect();
+    let mut start = 0;
+    for line in text.split_inclusive(['\n', '\r']) {
+        if let Some(block) = line.find(FILE_BLOCK) {
+            found.extend(after(&line[block..], start + block, "ref="));
+        }
+        start += line.len();
+    }
+    found
 }
 
 /// Where `text` names a file that it refers to: each of the ids of
@@ -332,7 +347,8 @@ async fn replace_refs(
                       WHERE m.owner_table = 'page_versions' AND m.attachment_id = a.id
                         AND v.page_id IN (SELECT id FROM pages WHERE id = $6 UNION ALL
                                           SELECT page_id FROM page_versions WHERE id = $6))))) OR ",
-        live_ref!("$4"),
+        // Whoever writes the text reaches this project.
+        live_ref!("$4", "'in_person'"),
         ") AND NOT EXISTS (SELECT 1 FROM attachment_refs own WHERE own.attachment_id = a.id
                               AND own.owner_table = $5 AND own.owner_id = $6)"
     ))

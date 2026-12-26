@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { describe, expect, it } from 'vitest';
-import { MCP_GRANTS, MCP_ONLY, createPayload, restScopes, mcpSnippets, missingAccess } from './mcpGrants.js';
+import { GRANT_GROUPS, MCP_GRANTS, MCP_ONLY, createPayload, restScopes, mcpSnippets, missingAccess, accessSummary, settle, toolGrants } from './mcpGrants.js';
 
 describe('MCP grants', () => {
   it('lists the closed enum the API accepts, in the API order', () => {
@@ -12,7 +12,15 @@ describe('MCP grants', () => {
       'issues.update',
       'issues.delete',
       'users.find',
+      'pages.search',
+      'pages.read',
+      'pages.create',
+      'pages.update',
+      'pages.delete',
+      'spaces.include',
     ]);
+    // Each is in one of the groups the screen shows, but for personal spaces.
+    expect(GRANT_GROUPS.flatMap((group) => group.grants)).toHaveLength(MCP_GRANTS.length - 1);
     for (const g of MCP_GRANTS) {
       expect(g.label.length).toBeGreaterThan(0);
       expect(g.body.length).toBeGreaterThan(10);
@@ -34,6 +42,51 @@ describe('MCP grants', () => {
       mcp_grants: ['issues.read'],
       expires_at: 'x',
     });
+  });
+
+  it('includes personal spaces only with something that could reach them', () => {
+    expect(settle([], ['issues.read', 'spaces.include'])).toEqual(['issues.read']);
+    for (const [scopes, grants] of [
+      [[], ['spaces.include', 'pages.search']],
+      [['read'], ['spaces.include']],
+    ])
+      expect(settle(scopes, grants)).toBe(grants);
+    // Said in words that do not leave out what is private.
+    expect(MCP_GRANTS.find((g) => g.id === 'spaces.include').body).toMatch(/private/);
+  });
+
+  it('adds reading to what cannot do without', () => {
+    expect(settle([], ['pages.update'])).toEqual(['pages.update', 'pages.read']);
+    expect(settle([], ['pages.delete'])).toEqual(['pages.delete', 'pages.read']);
+    expect(settle([], ['pages.create'])).toEqual(['pages.create']);
+  });
+
+  it('says in one place what a token can do altogether', () => {
+    expect(accessSummary([], [])).toEqual([]);
+    expect(accessSummary(['read'], [])).toEqual([
+      'Read everything that you can, over the REST API. An agent that has the token can do this too.',
+      'No tools for agents (MCP).',
+      'Nothing in personal spaces, not even in yours.',
+    ]);
+    expect(accessSummary([], ['pages.read', 'issues.read', 'spaces.include'])).toEqual([
+      'Nothing over the REST API.',
+      'As an agent (MCP): read issues, read pages.',
+      'All of this also in your personal space, and in those of others that you can open.',
+    ]);
+    expect(accessSummary(['write', 'read'], [])[0]).toMatch(/^Read and change/);
+    expect(accessSummary(['admin'], [])[0]).toMatch(/manage this instance/);
+  });
+
+  it('says that an administrator’s token opens accounts, with personal spaces or without', () => {
+    for (const grants of [[], ['spaces.include']])
+      expect(accessSummary(['read', 'write', 'admin'], grants).at(-1)).toMatch(/reset the passwords of others.*personal spaces included/);
+    expect(accessSummary(['write'], ['spaces.include']).join()).not.toMatch(/passwords/);
+  });
+
+  it('tells grants that open tools from the one for personal spaces', () => {
+    expect(toolGrants(['spaces.include'])).toEqual([]);
+    expect(toolGrants(['pages.read', 'spaces.include'])).toEqual(['pages.read']);
+    expect(toolGrants(undefined)).toEqual([]);
   });
 
   it('asks for something to be chosen', () => {

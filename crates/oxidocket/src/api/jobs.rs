@@ -33,9 +33,21 @@ async fn get_job(
     if !user.is_admin && job.created_by != Some(user.id) {
         return Err(ApiError::not_found("job"));
     }
-    jobs::explain_wait(&state.db, &state.jobs, &mut job, user.is_admin).await?;
-    job.reveal(&state.config.secret_key);
-    Ok(Json(job))
+    jobs::explain_wait(
+        &state.db,
+        &state.jobs,
+        &mut job,
+        user.is_admin,
+        user.viewer(),
+    )
+    .await?;
+    seen(&state, &user, job)
+}
+
+fn seen(state: &AppState, user: &AuthUser, job: Job) -> ApiResult<Json<Job>> {
+    job.for_viewer(&state.config.secret_key, Some(user.viewer()))
+        .map(Json)
+        .ok_or_else(|| ApiError::not_found("job"))
 }
 
 /// Cancel a queued job. Running jobs finish their current attempt.
@@ -49,7 +61,9 @@ async fn cancel_job(
     user: AuthUser,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Job>> {
-    let job = get_job(State(state.clone()), user, Path(id)).await?.0;
+    let job = get_job(State(state.clone()), user.clone(), Path(id))
+        .await?
+        .0;
     if job.status != "queued" {
         return Err(ApiError::conflict(format!(
             "job is {}, only queued jobs can be cancelled",
@@ -57,11 +71,10 @@ async fn cancel_job(
         )));
     }
     jobs::cancel(&state.db, id).await?;
-    let mut job = jobs::get(&state.db, id)
+    let job = jobs::get(&state.db, id)
         .await?
         .ok_or_else(|| ApiError::not_found("job"))?;
-    job.reveal(&state.config.secret_key);
-    Ok(Json(job))
+    seen(&state, &user, job)
 }
 
 pub fn router() -> OpenApiRouter<AppState> {

@@ -178,6 +178,8 @@ it('shows the settings diff in words, nested settings one field at a time', () =
     expect(optionsFor({ keys: { OXI: 'OXC' }, mapping: {} }, 1)).toEqual({ project_key: 'OXC' });
     expect(optionsFor({ keys: { OXI: 'oxc ', OPS: '' }, mapping: { a1: 'l1', a2: 'create', a3: '' } }, 2)).toEqual({ project_keys: { OXI: 'OXC' }, user_mapping: { a1: 'l1', a2: 'create' } });
     expect(optionsFor({ keys: {}, mapping: {} }, 1, { retry: true })).toEqual({ retry: true });
+    // The plan that was looked at: the server refuses any other.
+    expect(optionsFor({}, 1, { seen: { fingerprint: 'f1' } })).toEqual({ fingerprint: 'f1' });
   });
 
   it('knows when a plan can be applied, and when only a retry would', () => {
@@ -217,6 +219,7 @@ describe('upload errors', () => {
   it('says what is wrong with the file, as a sentence', () => {
     expect(uploadErrorText(e(422, { archive: ['the archive is not a valid .tar.zst file: Unknown frame descriptor'] }), 'project')).toBe('The archive is not a valid .tar.zst file: Unknown frame descriptor.');
     expect(uploadErrorText(e(413, null, 'too large'), 'project')).toMatch(/larger than this server accepts/);
+    expect(uploadErrorText(e(503, null, 'The server is busy. Wait a minute, then upload the file again.'), 'project')).toBe('The server is busy. Wait a minute, then upload the file again.');
     expect(uploadErrorText({ status: 0, message: 'Network error' }, 'project')).toBe('Network error');
     expect(uploadErrorText({ status: 401, message: 'authentication required' }, 'project')).toBe('Your session expired. Sign on again, then upload the file again.');
   });

@@ -13,8 +13,8 @@
 
 use anyhow::Context;
 use oxidocket::{
-    api, app, bootstrap, config, config::Config, coord::jobs, db, healthcheck, metrics,
-    state::AppState, telemetry,
+    api, app, bootstrap, config, config::Config, connections, coord::jobs, db, healthcheck,
+    metrics, state::AppState, telemetry,
 };
 
 #[tokio::main]
@@ -159,13 +159,15 @@ async fn serve() -> anyhow::Result<()> {
         .await
         .context("starting metrics listener")?;
 
-    let listener = tokio::net::TcpListener::bind(listen).await?;
+    let listener = connections::listen(listen)?;
     tracing::info!(%listen, "listening");
-    axum::serve(
+    connections::serve(
         listener,
-        app::build(&state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        app::build(&state),
+        state.answers.clone(),
+        connections::Limits::for_database(state.config.db_max_connections),
+        shutdown_signal(state.shutdown.clone()),
     )
-    .with_graceful_shutdown(shutdown_signal(state.shutdown.clone()))
     .await?;
     // Workers stopped claiming at the signal; give in-flight jobs time to finish.
     if tokio::time::timeout(WORKER_DRAIN, jobs::drain(workers))

@@ -139,11 +139,80 @@ async fn a_grant_reaches_nothing_outside_its_routes(pool: PgPool) {
             (Method::GET, "/api/v1/issues/OXI-1/activity"),
             (Method::DELETE, "/api/v1/projects/OXI"),
             (Method::POST, "/api/v1/search/issues"),
+            // These show tickets and pages together.
+            (Method::GET, "/api/v1/search?q=oxi&kinds=pages"),
+            (Method::GET, "/api/v1/issues/OXI-1/pages"),
+            (Method::GET, "/api/v1/pages/k7m2qx9a/backlinks"),
+            (Method::GET, "/api/v1/references?issues=OXI-1"),
+            (Method::GET, "/api/v1/search/recent"),
+            // And these more of the pages than a tool is for.
+            (Method::GET, "/api/v1/projects/OXI/pages/trash"),
+            (Method::GET, "/api/v1/pages/k7m2qx9a/versions"),
+            (Method::POST, "/api/v1/pages/k7m2qx9a/restore"),
+            (Method::GET, "/api/v1/me/space"),
+            (Method::GET, "/api/v1/spaces"),
         ] {
             let status = send(&app, &key, Some((id, grant)), method.clone(), path).await;
             assert_eq!(status, 403, "{grant:?} must not reach {method} {path}");
         }
     }
+}
+
+/// The table of routes cannot tell a move from one to another project, nor the
+/// trash from the end: the handlers do, for a tool, whoever its owner is.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_tool_neither_deletes_for_good_nor_moves_away(pool: PgPool) {
+    let app = TestApp::new(pool);
+    team(&app, "OXI").await;
+    let root = app.admin("root").await;
+    let res = app
+        .post("/api/v1/projects/OXI/pages")
+        .token(&root)
+        .json(json!({ "title": "Kept" }))
+        .send()
+        .await;
+    let path = format!("/api/v1/pages/{}", res.json["id"].as_str().unwrap());
+    let key = app.mcp_key(&root, &mcp_grants()).await;
+    let id = token_id(&app, &key).await;
+    let call = |grant, method, path: String, body| {
+        let req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::AUTHORIZATION, format!("Bearer {}", key.token))
+            .header(header::CONTENT_TYPE, "application/json")
+            .extension(McpGrant::for_tests(id, grant))
+            .body(Body::from(body))
+            .unwrap();
+        async {
+            app.router
+                .clone()
+                .oneshot(req)
+                .await
+                .unwrap()
+                .status()
+                .as_u16()
+        }
+    };
+    let away = json!({ "project": "OXI", "parent_id": null }).to_string();
+    let to = format!("{path}/move");
+    assert_eq!(call(Grant::PagesUpdate, Method::POST, to, away).await, 403);
+    let trash = || {
+        call(
+            Grant::PagesDelete,
+            Method::DELETE,
+            path.clone(),
+            String::new(),
+        )
+    };
+    assert_eq!(trash().await, 204);
+    let forever = format!("{path}?permanent=true");
+    let status = call(Grant::PagesDelete, Method::DELETE, forever, String::new()).await;
+    assert_eq!(status, 403);
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM pages")
+        .fetch_one(app.db())
+        .await
+        .unwrap();
+    assert_eq!(left, 1);
 }
 
 fn mcp_grants() -> Vec<&'static str> {

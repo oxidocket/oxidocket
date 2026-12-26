@@ -24,6 +24,7 @@ use oxidocket::{
     chunks::CHUNK,
     converter,
     coord::jobs,
+    pieces::{Pace, Sent},
 };
 use portability_support::{
     apply_import, drop_instance, export, fresh_instance, run_jobs, unpack, upload,
@@ -202,6 +203,23 @@ async fn a_document_is_converted_once_when_somebody_asks(pool: PgPool) {
     let middle = with("range", format!("bytes={}-{}", CHUNK - 2, CHUNK + 1)).await;
     middle.assert_status(206);
     assert!(middle.bytes == result[CHUNK - 2..CHUNK + 2]);
+    // It is read in the same turns as any file.
+    let (pieces, soon) = (app.state.answers.pieces.clone(), Duration::from_millis(100));
+    let piece = async || {
+        let (sent, mut pace) = (Sent::default(), Pace::default());
+        let read = async |size: usize| Ok::<_, ()>(vec![0; size].into());
+        pieces
+            .next(t.viewer.id, &sent, &mut pace, CHUNK, read)
+            .await
+    };
+    let mut unread = Vec::new();
+    while let Ok(piece) = tokio::time::timeout(soon, piece()).await {
+        unread.push(piece);
+    }
+    let waiting = content(&app, &t.viewer, file);
+    assert!(tokio::time::timeout(soon * 5, waiting).await.is_err());
+    drop(unread);
+    assert!(content(&app, &t.viewer, file).await.bytes == result);
 
     // Sealed at rest, and not in the quota.
     assert_eq!(
@@ -314,7 +332,7 @@ async fn previews_in_spaces_and_old_versions_are_read_like_their_files(pool: PgP
         people.push(app.user(name).await);
     }
     let [ada, vic, out] = people.try_into().ok().unwrap();
-    let root = app.admin("boss").await;
+    let root = app.in_person(&app.admin("boss").await).await;
     listen(&app).await;
     let space = done(&app, &ada, Method::POST, "/me/space", json!({}))
         .await

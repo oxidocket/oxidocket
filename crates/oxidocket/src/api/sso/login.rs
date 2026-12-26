@@ -11,7 +11,7 @@
 
 use axum::{
     Form, Json,
-    extract::{Path, Query, State},
+    extract::{DefaultBodyLimit, Path, Query, State},
     http::{HeaderMap, header},
     response::{IntoResponse, Redirect, Response},
 };
@@ -27,6 +27,7 @@ use crate::{
         ClientInfo, LoginResponse, finish_login, invalid_credentials, limiter, require_csrf,
     },
     audit::{self, Entry},
+    bodies,
     error::{ApiError, ApiResult, Problem},
     sso::{
         self, ExternalIdentity, Provider, ProviderConfig, ProviderKind,
@@ -437,6 +438,9 @@ async fn saml_login(
     }
 }
 
+/// Bytes of a form with the longest response, every character escaped.
+const MAX_ACS_REQUEST: usize = 3 * saml::MAX_RESPONSE_BYTES + 16 * 1024;
+
 /// SAML assertion consumer service (HTTP-POST binding, called by the IdP's
 /// auto-submitted form). Verifies the response, then hands the browser a
 /// one-time ticket to finish the login at `/auth/sso/complete`.
@@ -671,8 +675,13 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(oidc_login))
         .routes(routes!(oidc_callback))
         .routes(routes!(saml_login))
-        .routes(routes!(saml_acs))
         .routes(routes!(saml_metadata))
         .routes(routes!(confirm, complete))
         .routes(routes!(cancel))
+        .merge(
+            OpenApiRouter::new()
+                .routes(routes!(saml_acs))
+                .layer(DefaultBodyLimit::max(MAX_ACS_REQUEST))
+                .layer(axum::middleware::from_fn(bodies::from_anyone)),
+        )
 }

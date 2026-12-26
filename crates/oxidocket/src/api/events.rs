@@ -38,7 +38,7 @@ use crate::{
         shutdown::Shutdown,
     },
     error::{ApiError, ApiResult, Problem},
-    pages,
+    notifications, pages,
     state::AppState,
     work::access,
 };
@@ -109,13 +109,15 @@ async fn authorize(state: &AppState, user: &AuthUser, kind: &str, id: Uuid) -> A
             .map(drop),
         "page" => {
             let mut conn = db.acquire().await?;
-            pages::access::page(&mut conn, user.id, &id.to_string(), ProjectRole::Viewer)
+            pages::access::page(&mut conn, user, &id.to_string(), ProjectRole::Viewer)
                 .await
                 .map(drop)
         }
-        "attachment" => attachments::store::readable(db, &state.config.secret_key, user.id, id)
-            .await
-            .map(drop),
+        "attachment" => {
+            attachments::store::readable(db, &state.config.secret_key, user.viewer(), id)
+                .await
+                .map(drop)
+        }
         _ if id == user.id => Ok(()),
         _ => Err(ApiError::not_found("topic")),
     }
@@ -365,6 +367,25 @@ impl Subscription {
         })
     }
 
+    /// The message for `ev`, a followed topic's, as far as it is for this
+    /// credential (see [`notifications::event_for`]).
+    async fn message(&self, ev: Event) -> Option<SseEvent> {
+        let seen = if ev.topic == format!("user:{}", self.user.id) {
+            let found = async {
+                let mut conn = self.state.db.acquire().await?;
+                notifications::event_for(&mut conn, self.user.viewer(), ev).await
+            };
+            match found.await {
+                Ok(seen) => seen,
+                // Whether they may know of it is not known, so they look again.
+                Err(_) => return Some(sse_event("resync", &json!({ "missed": 1 }))),
+            }
+        } else {
+            Some(ev)
+        };
+        seen.map(|ev| sse_event(&ev.kind, &serde_json::to_value(&ev).unwrap_or_default()))
+    }
+
     async fn next(mut self) -> Option<(Result<SseEvent, Infallible>, Self)> {
         if self.done {
             return None;
@@ -386,9 +407,10 @@ impl Subscription {
                         {
                             return Some((Ok(revoked), self));
                         }
-                        if self.topics.contains(&ev.topic) {
-                            let data = serde_json::to_value(&ev).unwrap_or_default();
-                            return Some((Ok(sse_event(&ev.kind, &data)), self));
+                        if self.topics.contains(&ev.topic)
+                            && let Some(message) = self.message(ev).await
+                        {
+                            return Some((Ok(message), self));
                         }
                     }
                     Err(RecvError::Lagged(missed)) => {
@@ -461,8 +483,8 @@ async fn stream_events(
     // Before replying, so nothing published after `ready` is missed.
     sub.authorize().await?;
     let ready = sse_event("ready", &json!({ "topics": sub.topics }));
-    let stream =
-        stream::once(async move { Ok(ready) }).chain(stream::unfold(sub, Subscription::next));
+    let stream = stream::once(async move { Ok(ready) })
+        .chain(stream::unfold(sub, Subscription::next).fuse());
     Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(HEARTBEAT).text("heartbeat")))
 }
 

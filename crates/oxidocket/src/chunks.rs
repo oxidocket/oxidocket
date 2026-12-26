@@ -12,11 +12,14 @@
 use std::ops::Range;
 
 use axum::body::Bytes;
-use futures_util::Stream;
+use futures_util::{Stream, stream::try_unfold};
 use sqlx::{PgExecutor, PgPool};
 use uuid::Uuid;
 
-use crate::crypto::{SecretError, SecretKey};
+use crate::{
+    crypto::{SecretError, SecretKey},
+    pieces::{Pace, Pieces, Sent},
+};
 
 /// The size of every chunk but the last.
 pub const CHUNK: usize = 1 << 20;
@@ -92,6 +95,66 @@ impl ChunkTable {
             .map_err(|e| sqlx::Error::Decode(Box::new(e)))
     }
 
+    /// The bytes `range` of chunk `seq` of the file `id`, as far as there are some.
+    async fn part(
+        &self,
+        db: &PgPool,
+        key: &SecretKey,
+        id: Uuid,
+        range: &Range<u64>,
+    ) -> sqlx::Result<Bytes> {
+        let size = CHUNK as u64;
+        let Ok(seq) = i32::try_from(range.start / size) else {
+            return Ok(Bytes::new());
+        };
+        let Some(data) = self.get(db, key, id, seq).await? else {
+            return Ok(Bytes::new());
+        };
+        let within = |at: u64| {
+            usize::try_from(at.saturating_sub(u64::from(seq.unsigned_abs()) * size))
+                .map_or(data.len(), |at| at.min(data.len()))
+        };
+        let part = within(range.start)..within(range.end);
+        Ok(Bytes::from(data).slice(part))
+    }
+
+    /// The same as [`stream`](Self::stream) for what many people read at once: in
+    /// pieces that take turns.
+    pub fn stream_in_turns(
+        self,
+        db: PgPool,
+        key: SecretKey,
+        id: Uuid,
+        range: Range<u64>,
+        turns: Turns,
+    ) -> impl Stream<Item = sqlx::Result<Bytes>> {
+        try_unfold((range, Pace::default()), move |(rest, mut pace)| {
+            let (db, key, turns) = (db.clone(), key.clone(), turns.clone());
+            async move {
+                if rest.is_empty() {
+                    return Ok(None);
+                }
+                let Turns {
+                    pieces,
+                    person,
+                    sent,
+                } = &turns;
+                let start = rest.start;
+                let whole = CHUNK as u64;
+                let end = rest.end.min((start / whole + 1) * whole);
+                let most = usize::try_from(end - start).unwrap_or(CHUNK);
+                let read = async |size: usize| {
+                    let part = start..start + size as u64;
+                    self.part(&db, &key, id, &part).await
+                };
+                let bytes = pieces.next(*person, sent, &mut pace, most, read).await?;
+                // (None is missing but by a mistake; the length says so to the client.)
+                let next = start + bytes.len() as u64..rest.end;
+                Ok((!bytes.is_empty()).then_some((bytes, (next, pace))))
+            }
+        })
+    }
+
     /// Stream the bytes `range` of the file `id` (to its end, if that comes
     /// first), holding one chunk at a time.
     pub fn stream(
@@ -101,34 +164,30 @@ impl ChunkTable {
         id: Uuid,
         range: Range<u64>,
     ) -> impl Stream<Item = sqlx::Result<Bytes>> {
-        futures_util::stream::try_unfold(range, move |rest| {
+        try_unfold(range, move |rest| {
             let (db, key) = (db.clone(), key.clone());
             async move {
                 if rest.is_empty() {
                     return Ok(None);
                 }
-                let size = CHUNK as u64;
-                let Ok(seq) = i32::try_from(rest.start / size) else {
-                    return Ok(None);
-                };
-                let Some(data) = self.get(&db, &key, id, seq).await? else {
-                    return Ok(None);
-                };
-                let within = |at: u64| {
-                    usize::try_from(at.saturating_sub(u64::from(seq.unsigned_abs()) * size))
-                        .map_or(data.len(), |at| at.min(data.len()))
-                };
-                let part = within(rest.start)..within(rest.end);
-                if part.is_empty() {
-                    return Ok(None);
-                }
-                let sent = rest.start + part.len() as u64;
+                let whole = CHUNK as u64;
+                let end = rest.end.min((rest.start / whole + 1) * whole);
+                let bytes = self.part(&db, &key, id, &(rest.start..end)).await?;
+                let next = rest.start + bytes.len() as u64;
                 // A short chunk is the last one.
-                let next = sent..if data.len() < CHUNK { sent } else { rest.end };
-                Ok(Some((Bytes::from(data).slice(part), next)))
+                let rest = next..if next < end { next } else { rest.end };
+                Ok((!bytes.is_empty()).then_some((bytes, rest)))
             }
         })
     }
+}
+
+/// Whose file is sent, and where each piece of it waits for its turn.
+#[derive(Clone)]
+pub struct Turns {
+    pub pieces: Pieces,
+    pub person: Uuid,
+    pub sent: Sent,
 }
 
 /// Cuts a stream of bytes into chunks, holding at most one.
@@ -143,6 +202,11 @@ impl Chunker {
     /// chunk is complete: then store it, call [`next`](Self::next) and go on.
     pub fn fill(&mut self, data: &mut Bytes) -> bool {
         let n = data.len().min(CHUNK - self.buf.len());
+        // (A vector that grows on its own takes up to two chunks.)
+        if self.buf.len() + n > self.buf.capacity() {
+            let more = (self.buf.capacity() * 2).clamp(n + self.buf.len(), CHUNK);
+            self.buf.reserve_exact(more - self.buf.len());
+        }
         self.buf.extend_from_slice(&data.split_to(n));
         self.buf.len() == CHUNK
     }
@@ -167,6 +231,18 @@ mod tests {
         table: "portability_chunks",
         owner: "archive_id",
     };
+
+    #[test]
+    fn a_chunk_takes_no_more_than_its_size() {
+        let mut chunker = Chunker::default();
+        let mut pieces = 0;
+        while !chunker.fill(&mut Bytes::from_static(&[7; 10_000])) {
+            pieces += 1;
+            assert!(chunker.buf.capacity() <= CHUNK, "{pieces}");
+        }
+        assert_eq!(pieces, CHUNK / 10_000);
+        assert_eq!(chunker.chunk().1, vec![7; CHUNK]);
+    }
 
     #[test]
     fn the_associated_data_names_table_column_file_and_position() {

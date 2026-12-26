@@ -10,8 +10,11 @@ use sqlx::PgConnection;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+pub use crate::auth::Viewer;
+
 use super::{FieldErrors, issue_types, publish_project, statuses};
 use crate::{
+    api::pagination::Read,
     audit,
     auth::authz::ProjectRole,
     coord::events::Events,
@@ -77,6 +80,9 @@ struct Row {
     lead_display_name_ct: Option<Vec<u8>>,
     lead_avatar_url_ct: Option<Vec<u8>>,
     my_role: Option<ProjectRole>,
+    /// In lists only.
+    #[sqlx(default)]
+    found: i64,
 }
 
 impl Row {
@@ -120,7 +126,7 @@ macro_rules! select {
                         ",
             crate::user_ref_columns!("l", "lead"),
             ",
-                        project_role_of($1, p.id) AS my_role
+                        project_role_of($1, p.id, 'none') AS my_role
                    FROM projects p
               LEFT JOIN users l ON l.id = p.lead_id
                   WHERE p.kind = 'team'
@@ -128,18 +134,6 @@ macro_rules! select {
             $rest
         )
     };
-}
-
-/// Who is asking: used to compute `my_role` and visibility.
-#[derive(Debug, Clone, Copy)]
-pub struct Viewer {
-    pub user_id: Uuid,
-}
-
-impl From<&crate::auth::AuthUser> for Viewer {
-    fn from(u: &crate::auth::AuthUser) -> Self {
-        Self { user_id: u.id }
-    }
 }
 
 fn description_owner(id: Uuid) -> Owner {
@@ -177,7 +171,8 @@ pub async fn get(
     Ok(project)
 }
 
-/// Visible projects ordered by key, after `after_key`, at most `limit + 1` rows.
+/// Visible projects ordered by key, after `after_key`, at most `limit` and
+/// `max_texts` bytes of descriptions.
 pub async fn list(
     conn: &mut PgConnection,
     key: &SecretKey,
@@ -185,21 +180,29 @@ pub async fn list(
     include_archived: bool,
     after_key: Option<&str>,
     limit: u32,
-) -> ApiResult<Vec<Project>> {
-    let rows: Vec<Row> = sqlx::query_as(select!(
-        "WHERE p.my_role IS NOT NULL
-           AND ($2 OR NOT p.is_archived)
-           AND ($3::text IS NULL OR p.key > $3)
-         ORDER BY p.key LIMIT $4"
+    max_texts: i64,
+) -> ApiResult<Read<Project>> {
+    let rows: Vec<Row> = sqlx::query_as(crate::first_rows!(
+        order: "x.key",
+        bytes: "octet_length(x.description)",
+        limit: "$4",
+        max: "$5",
+        rows: select!(
+            "WHERE p.my_role IS NOT NULL
+               AND ($2 OR NOT p.is_archived)
+               AND ($3::text IS NULL OR p.key > $3)
+             ORDER BY p.key LIMIT $4"
+        )
     ))
     .bind(viewer.user_id)
     .bind(include_archived)
     .bind(after_key)
     .bind(i64::from(limit) + 1)
+    .bind(max_texts)
     .fetch_all(&mut *conn)
     .await?;
-    let mut projects: Vec<Project> = rows.into_iter().map(|r| r.into_project(key)).collect();
-    interpolate(conn, key, &mut projects).await?;
+    let mut projects = Read::new(rows, |r| r.found).map(|r| r.into_project(key));
+    interpolate(conn, key, &mut projects.rows).await?;
     Ok(projects)
 }
 
