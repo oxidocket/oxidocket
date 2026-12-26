@@ -90,13 +90,14 @@ const UPLOADS: &str = "The server is receiving as many archives as it can now, a
 
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
-    /// Requests of one person that are not finished and always have a place.
+    /// Requests of one person that are not finished, and of those that are still
+    /// arriving, that always have a place.
     pub always: u32,
     /// Those beyond [`always`](Self::always), of all people and of one.
     pub unfinished: (u32, u32),
-    /// Requests of one person of which a part is here. (The first 64 KiB of each body
+    /// The same for requests of which a part is here. (The first 64 KiB of each body
     /// take no place in [`bodies`], but memory: up to 180 KiB with what reads them.)
-    pub arriving: u32,
+    pub arriving: (u32, u32),
     /// Changes of all people and of one at a time.
     pub changes: (u32, u32),
     /// Bytes of long answers to changes, of all people and of one.
@@ -135,24 +136,46 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             always: 8,
-            unfinished: (1024, 56),
-            arriving: 64,
+            unfinished: (512, 56),
+            arriving: (256, 56),
             changes: (15, 4),
-            changed: (128 << 20, 10 << 20),
+            changed: (32 << 20, 10 << 20),
             uploads: (2, 1),
-            files: (64, MAX_PARALLEL),
-            downloads: (4096, 256),
+            files: (32, MAX_PARALLEL),
+            downloads: (1024, 128),
             events: (4096, 32),
-            encoders: 128,
+            encoders: 32,
             stalled: STALLED,
         }
     }
 }
 
-struct Gates {
+/// A few places for each person, and beyond them a share.
+struct Places {
     always: Share,
-    unfinished: Share,
-    arriving: Share,
+    more: Share,
+}
+
+impl Places {
+    fn new(always: u32, (all, each): (u32, u32)) -> Self {
+        Self {
+            always: Share::new(u32::MAX, always),
+            more: Share::new(all, each),
+        }
+    }
+
+    async fn take(&self, person: Uuid) -> ApiResult<Taken> {
+        let place = match self.always.take(person, 1, Duration::ZERO).await {
+            None => self.more.take(person, 1, Duration::ZERO).await,
+            place => place,
+        };
+        place.ok_or(ApiError::Overloaded)
+    }
+}
+
+struct Gates {
+    unfinished: Places,
+    arriving: Places,
     changes: Share,
     changed: Rooms,
     uploads: Share,
@@ -297,12 +320,10 @@ pub async fn admit(request: &Extensions, person: Uuid) -> ApiResult<()> {
             place.ok_or(ApiError::RateLimited)?
         }
         None => {
-            let arriving = gates.arriving.take(person, 1, Duration::ZERO).await;
-            let arriving = arriving.ok_or(ApiError::Overloaded)?;
+            let arriving = gates.arriving.take(person).await?;
             bodies::arrive(request).await?;
             drop(arriving);
-            let place = gates.request(person).await;
-            place.ok_or(ApiError::Overloaded)?
+            gates.unfinished.take(person).await?
         }
     };
     {
@@ -439,9 +460,8 @@ impl Gates {
     fn new(rooms: Rooms, limits: Limits) -> Self {
         let share = |(all, each)| Share::new(all, each);
         Self {
-            always: share((u32::MAX, limits.always)),
-            unfinished: share(limits.unfinished),
-            arriving: share((u32::MAX, limits.arriving)),
+            unfinished: Places::new(limits.always, limits.unfinished),
+            arriving: Places::new(limits.always, limits.arriving),
             changes: share(limits.changes),
             changed: Rooms::new(answers::Limits {
                 total: limits.changed.0,
@@ -455,14 +475,6 @@ impl Gates {
             encoders: share((limits.encoders, limits.encoders)),
             rooms,
             stalled: limits.stalled,
-        }
-    }
-
-    /// A place for one more request of `person`.
-    async fn request(&self, person: Uuid) -> Option<Taken> {
-        match self.always.take(person, 1, Duration::ZERO).await {
-            None => self.unfinished.take(person, 1, Duration::ZERO).await,
-            place => place,
         }
     }
 

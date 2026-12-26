@@ -307,6 +307,8 @@ struct Arriving(Arc<tokio::sync::Mutex<Arrival>>);
 struct Arrival {
     /// What was read already.
     here: Vec<u8>,
+    /// How long it says it is.
+    length: Option<usize>,
     rest: stream::Fuse<BodyDataStream>,
 }
 
@@ -327,6 +329,9 @@ pub async fn arrive(request: &Extensions) -> ApiResult<()> {
         return Ok(());
     };
     let mut arrival = arrival.lock().await;
+    // (As much as it says, so that nothing is copied to a larger place.)
+    let length = arrival.length.unwrap_or(0).min(SMALL);
+    arrival.here.reserve_exact(length);
     while arrival.here.len() <= LARGEST {
         match arrival.rest.next().await {
             Some(Ok(part)) => arrival.here.extend_from_slice(&part),
@@ -398,6 +403,7 @@ pub async fn limit(State(places): State<Places>, req: Request, next: Next) -> Re
     }
     let place = Place::new(places);
     let (mut parts, body) = req.into_parts();
+    let length = body.size_hint().exact().and_then(|n| n.try_into().ok());
     parts.extensions.insert(place.clone());
     let counted = stream::unfold(
         (body.into_data_stream(), place.clone()),
@@ -408,6 +414,7 @@ pub async fn limit(State(places): State<Places>, req: Request, next: Next) -> Re
     );
     let arriving = Arriving(Arc::new(tokio::sync::Mutex::new(Arrival {
         here: Vec::new(),
+        length,
         rest: Body::from_stream(counted.fuse()).into_data_stream().fuse(),
     })));
     parts.extensions.insert(arriving.clone());

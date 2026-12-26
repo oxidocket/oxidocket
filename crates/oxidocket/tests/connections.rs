@@ -235,7 +235,8 @@ async fn a_request_that_is_not_here_yet_takes_no_place(pool: PgPool) {
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn a_person_sends_only_so_many_requests_at_a_time(pool: PgPool) {
     let limits = Limits {
-        arriving: 2,
+        always: 1,
+        arriving: (1, 1),
         ..Limits::default()
     };
     let server = Server::new(pool, limits, rooms());
@@ -250,8 +251,15 @@ async fn a_person_sends_only_so_many_requests_at_a_time(pool: PgPool) {
         more == 503
     })
     .await;
+    // (Who has the last place of all takes none from those who send one request.)
     let other = project("BOB");
     assert_eq!(server.status(Some(&bob), create, Some(&other)).await, 201);
+    let _third = server.begin(Some(&bob), create, &text, 1).await;
+    until("bob's is known", async || {
+        let more = server.status(Some(&bob), create, Some(&json!({}))).await;
+        more == 503
+    })
+    .await;
     first.0.write_all(&text.as_bytes()[1..]).await.unwrap();
     assert_eq!(first.status().await, 201);
     let next = project("ADA");

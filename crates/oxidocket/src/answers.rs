@@ -51,7 +51,7 @@ const ENCODER: u64 = 300 * 1024;
 /// so only one whose first text is long on its own can have more.
 const MAX_WITHOUT: usize = 6 * SMALL;
 /// Bytes of the chunks of files that are sent, of all people and of one.
-const FILES: (u32, u32) = (48 << 20, 16 << 20);
+const FILES: (u32, u32) = (24 << 20, 8 << 20);
 /// While a chunk is read it is there twice: sealed and open.
 const COPIES: u32 = 2;
 
@@ -396,7 +396,7 @@ mod tests {
         };
         let (mut kept, ada) = (Vec::new(), Uuid::now_v7());
         // (The last one needs its two copies too.)
-        for n in 0..15 {
+        for n in 0..7 {
             kept.push(read(ada).await.unwrap_or_else(|| panic!("{n}")));
         }
         assert!(read(ada).await.is_none());
