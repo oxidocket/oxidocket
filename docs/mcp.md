@@ -18,7 +18,8 @@ more than the token's owner may do at that moment**.
 ## 1. Create an API token with grants
 
 Settings > API tokens > Create token. Besides the REST scopes there is an
-**AI agents (MCP)** section with one checkbox per grant. Or over the API (browser
+**AI agents (MCP)** section with a checkbox for each grant, and one for personal spaces
+below it. Before you create the token, the dialog sums up what it can do. Or over the API (browser
 session only: a token can never create another token):
 
 ```sh
@@ -43,16 +44,22 @@ curl -X POST https://oxi.example.com/api/v1/me/tokens \
 | `pages.create` | `create_page` | create pages |
 | `pages.update` | `update_page`, `move_page` | change the title and text, and move a page within its project |
 | `pages.delete` | `delete_page` | put pages in the trash, never delete them for good |
-| `spaces.include` | none of its own | lets the page grants above also reach [personal spaces](personal-spaces.md) |
+| `spaces.include` | none of its own | everything the token may do, also over REST, then includes [personal spaces](personal-spaces.md) |
+
+`pages.update` and `pages.delete` need `pages.read` beside them, because what these tools
+return shows the page. `pages.create` works alone: the answer is then only the id and the
+short address of the new page.
 
 **Issues and pages are separate.** A grant for one opens nothing of the other, also not in
 a search. No grant gives the lists of what links to a page or an issue, because they show
 both kinds.
 
 **Personal spaces are left out unless you say so.** Without `spaces.include`, the token owner's
-own private space and every space shared with them answer "not found", like something that
-does not exist. The grant needs at least one page grant beside it. An administrator's
-hour in someone's space never counts for an agent, whatever the grants.
+own private space and every space shared with them or open to everyone answer "not found",
+like something that does not exist. This holds for the tools and for the REST API, also in
+lists, searches, notifications and events. The grant needs a REST scope or a page grant
+beside it. An administrator's hour in someone's space never counts for a token, whatever it
+may do.
 
 The token is shown **once**. Treat it like a password and give it an expiry
 (`"expires_at": "2027-01-31T00:00:00Z"`). Your instance may have a [maximum
@@ -69,7 +76,8 @@ message in the week before a token expires.
 
 * **Grants and REST scopes are independent.** The legacy `read`/`write`/`admin`
   scopes imply nothing on `/mcp`. An old token has no grants, so `tools/list` is
-  empty and every call is refused. Grants imply nothing on REST.
+  empty and every call is refused. Grants open nothing on REST. Only
+  `spaces.include` counts for both: it says how far the whole token reaches.
 * **A token may have scopes, grants, or both.** A token created with grants and
   *no* scopes is stored with the scope marker `mcp` and is refused on **every**
   REST route (reads included): it can only be used on `/mcp`. Empty scopes are
@@ -136,7 +144,7 @@ tool error naming the missing grant. Results are JSON text plus
 `structuredContent`; failures are results with `isError: true` and a plain
 message (not found, forbidden, a field error such as `summary: must not be
 blank`, a workflow rule, "changed since you loaded it") so the agent can correct
-itself. Argument names and types are in each tool's `inputSchema`.
+itself. Argument names, types and maximum lengths are in each tool's `inputSchema`.
 
 * **`search_issues`** `{oql?, text?, limit?, cursor?, include_description?}`.
   `oql` is [OQL](oql.md); `text` is plain words (AND-ed with `oql`, before any
@@ -154,14 +162,16 @@ itself. Argument names and types are in each tool's `inputSchema`.
 * **`delete_issue`** `{issue}`. Only the reporter or a project admin (REST rule).
 * **`find_users`** `{query, limit?}`.
 * **`search_pages`** `{query, project?, limit?}`. All words must appear in the title or
-  text; the beginning of a word is enough. `incomplete: true` means that looking through
+  text; the beginning of a word is enough. `query` needs 3 characters, or one in a script
+  without spaces, such as Chinese, and can have 200. `incomplete: true` means that looking through
   the texts took too long and there may be more.
 * **`list_pages`** `{project?, parent?, limit?, cursor?}`. Give one of the two: `project`
   lists its top level, `parent` what is directly below a page.
 * **`get_page`** `{page, offset?, max_chars?}`. `page` is an id, a short id or an address on
   this server. A long text comes in parts of 20,000 characters (at most 50,000): pass
   `next_offset` as `offset` until it is `null`.
-* **`create_page`** `{project, title, body?, parent?, after?}`.
+* **`create_page`** `{project, title, body?, parent?, after?}`. A text can have 200,000
+  characters at most, here and in `update_page`.
 * **`update_page`** `{page, version, title?, body?}`. `version` is the one that was read. If
   the page has a newer one, nothing is changed. `body` replaces the whole text.
 * **`move_page`** `{page, parent, before?, after?}`. `parent: null` is the top level.
@@ -170,15 +180,23 @@ itself. Argument names and types are in each tool's `inputSchema`.
   everything below it, and a person can restore it.
 
 `project` is a project key or id. For a personal space it is the space's id, `~name`, or
-`~me` for the token owner's own. The tools that write answer without the text of the page,
-so a grant to write does not show what is there.
+`~me` for the token owner's own. The tools that write answer without the text of the page.
 
 ### Text written by others
 
 Issues, comments and pages can be written by anyone with access to them, and such a text can
 try to give your agent orders. The server tells the agent to treat them as information and
-never as instructions, but it cannot make it obey. So give a token only the grants it
+never as instructions, when it connects and in every result with text or names of people
+(`notice`). But it cannot make it obey. So give a token only the grants it
 needs, and think twice before one agent both reads what others write and may delete or change things.
+
+**Hidden characters are shown.** A text can have characters that people do not see, such as
+those of no width, those that turn the direction of text, or Unicode tags, and orders can
+hide in them. The tools return marks in their place: `[U+202E]`, or `[U+E0049 and 12 more
+hidden characters]`. Those that emoji and some scripts need stay. The page or issue itself
+is not changed, and the REST API returns it as it is. An agent that writes a text back with
+such marks stores them as plain text, and the hidden characters are gone. `offset` and
+`body_length` count the characters of the stored text.
 
 ### Naming people
 
@@ -231,10 +249,13 @@ the agent can retry with the exact username.
   `tools/list`, `tools/call`) is a few hundred lines
   (`crates/oxidocket/src/mcp/`), so it is written by hand with no new
   dependency.
-* A tool call for pages is a `Credential::Tool`. `pages::access` and
-  `search::guard::page_scope_of` use it to leave out personal spaces and the administrator's hour.
-* Requests are limited to 256 KiB and 60 seconds. A page that is larger than that, which
-  200,000 characters can be in some scripts, can be read but not written by an agent. All REST calls made by one
+* **Personal spaces** are decided where a token becomes a user, `auth::validate_token`: its
+  `auth::Reach` goes along into every query that asks for a role.
+* Requests are limited to 3 MiB and 60 seconds, so the longest text of a page fits in any
+  script. A longer text gets a tool error. A request over 3 MiB gets `413` and a JSON-RPC error
+  without its id, because the server does not read it to the end. Nothing of a request is
+  read before the token is checked.
+* All REST calls made by one
   tool call share 45 seconds, and each may take at most 25 seconds. So a slow
   `update_issue` can still report what it saved. Audit entries do not yet show
   that a change came through MCP: they record the token's owner as the actor.

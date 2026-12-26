@@ -34,7 +34,7 @@ they can read it.
 ## Finding a page
 
 The command palette (`Ctrl/⌘-K`) finds pages by the beginning of the words in their title
-and text, in every project you can see. If looking through the texts takes too long, it
+and text, in every project and personal space you can see. If looking through the texts takes too long, it
 shows what it found by title and says so. An email address is found only by typing all of
 it. [OQL](oql.md) searches issues, not pages.
 

@@ -36,11 +36,13 @@ and you did not change it, or you are signed out everywhere, ask who reset it.
 Do not keep anything in a personal space that nobody who runs this server may ever
 see.
 
-**What acts for you can read it too.** An [API token](mcp.md#1-create-an-api-token-with-grants)
-with REST access reads whatever you can read, your space included. An AI agent
-connected through MCP cannot even see that a space exists, unless you create its token with
-**Include personal spaces**. An administrator's hour in your space is for that person:
-it never opens the space to their agents, but their REST tokens can use it.
+**API tokens and AI agents stay out unless you let them in.** An
+[API token](mcp.md#1-create-an-api-token-with-grants) cannot even see that a space exists,
+yours included, unless you create it with **Include personal spaces**. This holds for scripts
+that use the REST API and for agents connected through MCP. With it, the token can do in your
+space what you allow it elsewhere, and reaches the spaces of others that you can open. An
+administrator's hour in your space is for that person, signed on in a browser: it never opens
+the space to a token.
 
 ## When you leave
 
@@ -60,7 +62,9 @@ you, but you can create a new one.
 `GET /spaces` lists the spaces of others that you can read. `shared_with=me` leaves out
 those that you can read only because everyone can, and `own=true` adds your own. For its
 pages, use the same endpoints as for a project, with the id of the space, `~<name>` or, for
-your own, `~me` in place of the project key: `GET /projects/~me/pages`.
+your own, `~me` in place of the project key: `GET /projects/~me/pages`. An API token needs
+the grant `spaces.include` for all of this. Without it, spaces are missing from the lists and
+are "not found", and creating one is refused (403).
 
 ## Names
 
@@ -82,9 +86,9 @@ when we measured it), which someone who is signed on can notice with some dozens
 **Administration > Settings**. In the API:
 
 - `GET /admin/spaces` lists the spaces with their names and owners, not how they are
-  shared.
-- `POST /admin/spaces/{id}/access` with a `reason` opens one for an hour. The master
-  admin API key cannot do this.
+  shared. For an API token without `spaces.include` the list is empty.
+- `POST /admin/spaces/{id}/access` with a `reason` opens one for an hour. Only an
+  administrator who is signed on can do this: no API token, and not the master admin API key.
 - `POST /admin/spaces/{id}/owner` with a `user_id` gives away the space of someone who
   left (409 `owner_recently_active` before the 7 days are over; `can_reassign` in the
   list says whether it is possible). The new owner must not have a space. It stays

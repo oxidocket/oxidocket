@@ -113,15 +113,19 @@ docs/                    this file, API and admin guides
   so clients can tell (`tests/admin_marker.rs` fails if a handler lacks the
   marker).
 - API keys and MCP: a key may also carry `mcp_grants` (what an agent may do on
-  `/mcp`, see `docs/mcp.md`), independent of its REST scopes. Never add
+  `/mcp`, see `docs/mcp.md`), independent of its REST scopes, but for
+  `spaces.include`, which counts for both. Never add
   business logic to `crate::mcp`: a tool names a route from the table in
   `auth::grants` and the REST handler decides. A key with grants and no scopes
   is stored with the scope `mcp` and is refused on every REST route.
-- A request made by a tool has `AuthUser::is_tool()`. It reaches personal spaces only with
-  the grant `spaces.include`, and never through an administrator's hour. `pages::access`
-  and `search::guard::page_scope_of` see to that, so a handler for pages passes them the
-  `AuthUser`, not an id. Do not give a grant a route that shows issues and pages together
-  (backlinks, references, quick search), or one that deletes for good.
+- Personal spaces and tokens: `auth::Reach` says how far a caller gets into personal spaces:
+  `InPerson` (a session, with an administrator's hour), `Token` (a key with
+  `spaces.include`, without the hour) or `None`. It is set once, where the credential becomes
+  a user. Pass `user.viewer()` (id and reach) to what reads, never the id alone, and
+  bind the reach where SQL asks for a role. `tests/token_reach.rs` tries the routes.
+- Do not give a grant a route that shows issues and pages together (backlinks, references,
+  quick search), or one that deletes for good. Results of tools go through
+  `mcp::tool_result`, which marks them as content and shows hidden characters.
 - Project access: `work::access`. `access::project` is for the project itself
   (settings, members, exports), `access::ticket_project` and `access::issue`
   for its tickets, and `pages::access` for its pages. Use `Viewer` for reads, `Member` for edits, and `Admin` for
@@ -238,12 +242,12 @@ scopes, token names) goes through `crate::pi`.
   so edits show on every screen. Use `lib/issueList.js` for filtered, live
   issue lists.
 
-**Project access in SQL**: the SQL function `project_role_of(user_id, project_id)`
+**Project access in SQL**: the SQL function `project_role_of(user_id, project_id, reach)`
 (migration 1003) returns `admin`, `member`, `viewer` or NULL. It covers personal
 spaces, where administrators have no role of their own: never replace it by a
 check of `is_admin`. It runs for every project in lists and searches, so the rule
-for spaces is in `space_role_of` (migration 1006), which can also leave out the
-administrator's hour. `auth::authz` and
+for spaces is in `space_role_of` (migration 1006), which also takes the reach of the
+caller (`auth::Reach`; `'none'` for what has nothing to do with spaces). `auth::authz` and
 every query that filters by visibility use it, so the rule lives in one place.
 A query that shows ticket content of several projects uses `ticket_role_of`
 instead (migration 1000): the same role, but NULL while the tickets are off.
@@ -314,8 +318,8 @@ what people see)
 - Ids and titles are found by a statement of their own. If the one for the texts
   takes too long, the answer has those hits and `pages_incomplete`. Never limit
   a search in another way without saying so in the answer.
-- `guard::page_scope` is `guard::scope` for pages. It counts personal spaces.
-  `guard::page_scope_of` is the one for a request, which may come from a tool.
+- `guard::page_scope` is `guard::scope` for pages. It counts personal spaces,
+  also those that a token does not reach: then its caller is restricted.
 
 **Personal spaces** (`crate::spaces`; the module docs have the details)
 - A space is a row in `projects` with `kind = 'personal'` and an `owner_id`. It
