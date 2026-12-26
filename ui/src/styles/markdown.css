@@ -90,13 +90,13 @@
 .markdown :is(th, td) {
   overflow-wrap: break-word;
 }
-.markdown :is(th, td) :is(a, code) {
+.markdown :is(th, td) :is(a, code, .bare-link) {
   overflow-wrap: anywhere;
 }
 .markdown .md-word {
   white-space: nowrap;
 }
-.markdown :is(th, td):has(a, code) {
+.markdown :is(th, td):has(a, code, .bare-link) {
   min-width: 14ch;
 }
 .markdown th,

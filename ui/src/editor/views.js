@@ -82,6 +82,15 @@ export function nodeViews({ remoteImages, node }) {
       dom.append(card);
       return { dom };
     }),
+    // Scrolls by itself: the page never goes sideways for a wide table.
+    table: block(() => {
+      const dom = el('div', 'tableWrapper');
+      const contentDOM = el('tbody');
+      const table = el('table');
+      table.append(contentDOM);
+      dom.append(table);
+      return { dom, contentDOM };
+    }),
     layout_table: block(({ attrs }) => {
       const dom = el('div', 'md-table');
       const contentDOM = el('div');
