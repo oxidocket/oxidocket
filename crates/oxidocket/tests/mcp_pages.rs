@@ -190,7 +190,7 @@ async fn a_page_from_creation_to_the_trash(pool: PgPool) {
     let r = call(&app, &k, "search_pages", json!({ "query": "installer" })).await;
     assert_eq!(titles(r.ok()), ["Install"]);
     assert_eq!(r.data["items"][0]["matched"], "body");
-    assert_eq!(r.data["items"][0]["snippet"], "Run the **installer**");
+    assert_eq!(r.data["items"][0]["snippet"], "Run the installer");
     assert_eq!(r.data["incomplete"], false);
 
     // Read by id, short id, path and full address.

@@ -21,6 +21,7 @@ pub mod oql;
 pub mod pages;
 pub mod quick;
 pub mod recent;
+mod seen;
 pub mod suggest;
 pub mod words;
 

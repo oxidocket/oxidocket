@@ -35,7 +35,7 @@ function onCopy(e) {
     e.clipboardData.setData('text/plain', holder.textContent);
   } else {
     const copy = copyOf(range);
-    if (!copy.querySelector('.ref')) return;
+    if (!copy.querySelector('.ref, .gone')) return;
     holder.append(withoutExtras(asWritten(copy)));
     e.clipboardData.setData('text/plain', plainOf(linesOf(holder)));
     // Other programs do not know where `/p/…` is.

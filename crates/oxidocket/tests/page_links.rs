@@ -504,7 +504,7 @@ async fn pages_are_found_by_title_text_and_id(pool: PgPool) {
     let found = get(&app, v, "/search?kinds=issues,pages&q=TURBINE").await;
     assert_eq!(found["issues"][0]["issue"]["key"], "FND-1");
     let snippet = s(&found["pages"][1], "snippet");
-    assert!(snippet.contains("The turbine needs *oil*"), "{snippet}");
+    assert!(snippet.contains("The turbine needs oil"), "{snippet}");
     assert!(snippet.chars().count() < 250 && snippet.starts_with('…') && snippet.ends_with('…'));
     assert_eq!(found["pages"][0]["snippet"], Value::Null);
 

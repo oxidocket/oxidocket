@@ -32,6 +32,7 @@ use super::{
     oql::compile::{Param, Sql, text_match},
     prefix_pattern,
     quick::{MAX_QUERY_LEN, MIN_TEXT_LEN},
+    seen::seen,
     words,
 };
 use crate::{
@@ -42,6 +43,7 @@ use crate::{
         paths, store,
     },
     pi::{self, reference},
+    portability::blocking,
     work::issues::like_pattern,
 };
 
@@ -64,8 +66,8 @@ pub enum PageMatched {
 pub struct PageHit {
     pub page: PageCard,
     pub matched: PageMatched,
-    /// The text around the match in the body: Markdown on one line, cut
-    /// anywhere, so show it as plain text. `null` when the title matched or
+    /// What a reader sees around the match in the body, on one line. It is
+    /// plain text, not Markdown: show it as it is. `null` when the title matched or
     /// the page is found by an address only.
     pub snippet: Option<String>,
     /// Higher is better; only meaningful within one response.
@@ -318,14 +320,17 @@ async fn hits(
         .collect())
 }
 
-/// Keep the words of a page whose title and body (as stored) were just saved.
+/// Keep the words of a page whose title and body (as stored) were just saved:
+/// of the body, those that a reader sees ([`seen`]).
 pub async fn keep_words(
     conn: &mut PgConnection,
     page: Uuid,
     title: &str,
     body: &str,
-) -> sqlx::Result<()> {
-    let mut parts = words::of(&[title, body]).into_iter();
+) -> ApiResult<()> {
+    let (title, body) = (title.to_owned(), body.to_owned());
+    let parts = blocking(move || Ok(words::of(&[&title, &seen(&body)]))).await?;
+    let mut parts = parts.into_iter();
     sqlx::query(
         "INSERT INTO page_words (page_id, words) VALUES ($1, array_to_tsvector($2))
          ON CONFLICT (page_id) DO UPDATE SET words = EXCLUDED.words, more = '{}'",
@@ -368,10 +373,14 @@ async fn snippets(
     .bind(SNIPPET_BYTES)
     .fetch_all(&mut *conn)
     .await?;
-    let mut cut: Vec<(Uuid, String)> = bodies
-        .into_iter()
-        .filter_map(|(id, body)| Some((id, excerpt(&body, words)?)))
-        .collect();
+    let words = words.clone();
+    let mut cut: Vec<(Uuid, String)> = blocking(move || {
+        let cut = bodies
+            .into_iter()
+            .filter_map(|(id, body)| Some((id, excerpt(&body, &words)?)));
+        Ok(cut.collect())
+    })
+    .await?;
     let mut batch = pi::Batch::new();
     for (id, text) in &mut cut {
         batch.text(store::owner(*id, "body"), text);
@@ -380,10 +389,11 @@ async fn snippets(
     Ok(cut.into_iter().collect())
 }
 
-/// Part of a stored `body` around the first of the `words` that is in it, on
-/// one line. Never part of a reference to a personal value: it would not be
-/// recognized as one.
+/// Part of what a reader sees of a stored `body`, around the first of the
+/// `words` that is in it, on one line. Never part of a reference to a personal
+/// value: it would not be recognized as one.
 fn excerpt(body: &str, words: &words::Query) -> Option<String> {
+    let body = &seen(body);
     let at = words.find(body)?;
     let start = body[..at]
         .char_indices()
@@ -427,7 +437,7 @@ mod tests {
     fn an_excerpt_is_around_the_match_on_one_line() {
         assert_eq!(
             cut("# One\n\ntwo  Three", "three").as_deref(),
-            Some("# One two Three")
+            Some("One two Three")
         );
         assert_eq!(cut("nothing", "three"), None);
         assert_eq!(cut("ÄÖÜ straße", "aö").as_deref(), Some("ÄÖÜ straße"));
@@ -435,6 +445,24 @@ mod tests {
         let text = cut(&long, "needle").unwrap();
         assert!(text.starts_with('…') && text.ends_with('…') && text.contains("needle"));
         assert!(text.chars().count() <= SNIPPET_LEN + 2, "{text}");
+    }
+
+    /// The excerpt is cut from the very text whose words are kept.
+    #[test]
+    fn an_excerpt_shows_what_a_reader_sees() {
+        let id = Uuid::now_v7();
+        let body = format!(
+            "Intro **needle**\n\n::file[salary-review.pdf]{{ref={id}}}\n\n\
+             :::figure{{align=right width=50}}\n![sketch](/api/v1/attachments/{id}/content)\n\
+             The caption\n:::\n\nSee [the report](https://example.com/turbine)."
+        );
+        let all = "Intro needle salary-review.pdf sketch The caption See the report.";
+        for word in ["needle", "salary", "sketch", "caption", "report"] {
+            assert_eq!(cut(&body, word).as_deref(), Some(all), "{word}");
+        }
+        for word in ["figure", "align", "file", "turbine", "attachments"] {
+            assert_eq!(cut(&body, word), None, "{word}");
+        }
     }
 
     #[test]

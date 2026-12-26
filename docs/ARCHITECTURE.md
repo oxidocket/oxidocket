@@ -531,7 +531,9 @@ what people see)
   caller can see. It finds the beginnings of words, not parts of them, and any
   part of a sentence in Chinese, Japanese and other scripts without spaces.
 - The words are in `page_words`, written by `pages::store::save_text` and
-  nowhere else; they hold nothing of an email address. There is no index on
+  nowhere else; they hold nothing of an email address, and of Markdown only what
+  a reader sees (`search::seen`), from which the excerpt is cut too (plain text: nobody reads it as Markdown again): file names and the
+  words of links, no addresses and no marks. There is no index on
   them: its lists would hold hidden pages.
 - Ids and titles are found by a statement of their own. If the one for the texts
   takes too long, the answer has those hits and `pages_incomplete`. Never limit
@@ -880,6 +882,14 @@ place. On read, each reference is replaced by its address.
   written: never hint that there is something hidden, also not in "Mentioned in"
   (`links/MentionedIn.svelte`). What arrives late keeps the reader’s place (`lib/keepPlace.js`),
   and what someone loses access to goes from the screen (`state/access.svelte.js`).
+- **A file that is not there** says “Not available” in place of its card, image or link, in
+  the reading view and in the editor, with nothing to press. Hidden and deleted look the
+  same. Unlike with links this is said: a reader would run into it anyway. What the server
+  says of files (`attachments` of an answer) goes through `noteFiles` in
+  `state/references.svelte.js`. A file that it says nothing about counts as there, until it
+  does not load or open. Open one with `links/openFile.js`, which asks first. The one way
+  around that is “Open in new tab” in the browser’s own menu: the address of a file that is not
+  there shows the server’s JSON answer.
 - **Others never change an author’s sentence.** The words of a link stand; the title and
   place that a page has now are in its tooltip. Only a bare address that stands alone in
   its paragraph or list item shows the title, and an issue key keeps its place before title

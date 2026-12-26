@@ -48,3 +48,28 @@ describe('the references in a rendered text', () => {
     expect([...found.issues, ...linked].sort()).toEqual(refs.issues ?? []);
   });
 });
+
+describe('files that are not there', () => {
+  const FILE = '/api/v1/attachments/0197f0a2-1111-7abc-8def-0123456789ab/content';
+  /** What is shown of `markdown` when the file is gone. */
+  function shown(markdown) {
+    const style = document.createElement('style');
+    style.textContent = readFileSync(join(import.meta.dirname, '../styles/markdown.css'), 'utf8');
+    const root = document.createElement('div');
+    root.className = 'markdown';
+    root.innerHTML = renderMarkdown(markdown);
+    document.body.append(style, root);
+    chipsIn(root).show({ issue: () => null, page: () => null, place: () => '', gone: () => true })();
+    root.querySelectorAll('*').forEach((node) => getComputedStyle(node).display === 'none' && node.remove());
+    const text = root.textContent.replace(/\s+/g, ' ').trim();
+    style.remove();
+    root.remove();
+    return text;
+  }
+  it('are said once to be not available, also of an image in a link', () => {
+    expect(shown(`[words](${FILE})`)).toBe('words (not available)');
+    expect(shown(`![a](${FILE})`)).toBe('Image: a (not available)');
+    expect(shown(`[![a](${FILE})](${FILE})`)).toBe('Image: a (not available)');
+    expect(shown(`[![a](/b.png) words](${FILE})`)).toBe('words (not available)');
+  });
+});

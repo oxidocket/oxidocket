@@ -82,3 +82,14 @@ export const inSegments = (store, size = 1e4) => {
 };
 /** In a HEIC, AVIF or film. */
 export const credentialsBox = (store) => box('uuid', `${uuid('d8fec3d6-1b0e-483c-9297-5828877ec481')}${be(0)}manifest\0${be(0, 8)}${store}`);
+
+/** How many files are read just now to know their kind. */
+export const reading = { files: 0 };
+/** For `vi.mock('…/photos.js')`: the same, but counted in `reading`. */
+export const countReading = (photos) => ({
+  ...photos,
+  kindOfFile: (file) => {
+    reading.files++;
+    return photos.kindOfFile(file).finally(() => reading.files--);
+  },
+});

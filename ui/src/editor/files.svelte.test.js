@@ -13,12 +13,14 @@ import { anythingUnsaved } from '../state/leaveGuard.js';
 import { navigate } from '../state/nav.svelte.js';
 import { toast } from '../state/toasts.svelte.js';
 import { testPhotos } from '../uploads/testPhotos.js';
+import { uploadId as id, uploadsByHand } from '../uploads/testUploads.js';
 import { watchUploads } from '../uploads/uploads.svelte.js';
 import RichEditor from './RichEditor.svelte';
 import { rememberMode } from './mode.js';
 import { fakeLayout } from './testing.js';
 
-const id = (n) => `0197f0a2-0000-4abc-8def-${String(n).padStart(12, '0')}`;
+vi.mock('../uploads/photos.js', async (original) => (await import('../uploads/testFiles.js')).countReading(await original()));
+
 const HOME = id(900);
 const PNG = Uint8Array.from('\x89PNG\r\n\x1a\n', (c) => c.charCodeAt(0));
 const png = (name = 'a.png') => new File([PNG], name, { type: 'image/png' });
@@ -26,6 +28,7 @@ const pdf = (name = 'r.pdf') => new File(['%PDF-1.7'], name);
 
 let mounted;
 let sent;
+let uploadsSettled;
 let others;
 beforeEach(() => {
   fakeLayout();
@@ -38,7 +41,7 @@ beforeEach(() => {
   vi.stubGlobal('File', File);
   URL.createObjectURL = () => 'blob:here';
   URL.revokeObjectURL = () => {};
-  sent = [];
+  ({ sent, settled: uploadsSettled } = uploadsByHand());
   others = {};
   vi.spyOn(api, 'delete').mockResolvedValue(null);
   vi.spyOn(api, 'get').mockImplementation(async (path, options) => {
@@ -49,14 +52,6 @@ beforeEach(() => {
     if (file) return file;
     throw new ApiError(404, { type: 'not_found' });
   });
-  vi.spyOn(api, 'upload').mockImplementation(
-    (path, file, options) =>
-      new Promise((resolve, reject) => {
-        options.signal.addEventListener('abort', () => reject(new DOMException('x', 'AbortError')));
-        const { length } = sent;
-        sent.push({ path, file, ...options, done: () => resolve({ id: id(length + 1), inline: true }), refuse: (status, problem) => reject(new ApiError(status, problem)) });
-      }),
-  );
 });
 afterEach(async () => {
   if (mounted) await unmount(mounted);
@@ -79,9 +74,12 @@ function show(value, more = {}) {
   flushSync();
   return { app, drafts, set: (v) => ((current = v), flushSync()), move: (p) => ((project = p), flushSync()), get value() { return current; } };
 }
-// Longer than it takes to look at a picture.
+/** The uploads, then the timers of the editor, which are shorter than this (ms), then what those started. */
 const settled = async (ms = 40) => {
+  flushSync();
+  await uploadsSettled();
   await new Promise((done) => setTimeout(done, ms));
+  await uploadsSettled();
   flushSync();
 };
 const surface = () => document.querySelector('.rich:not([hidden]) .ProseMirror');
