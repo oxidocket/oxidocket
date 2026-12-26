@@ -37,6 +37,14 @@ function entriesAt(bytes, start, little) {
   return { little, end, entries: Array.from({ length: count }, (_, i) => ({ tag: view.getUint16(start + 2 + 12 * i, little), at: start + 2 + 12 * i })) };
 }
 
+/** Nobody says from where the values are counted, but the first one follows the directory, whose entries stand at `all`. */
+function shiftsOf(bytes, all, little) {
+  const view = viewOf(bytes);
+  const first = all.reduce((least, at) => (sizeOf(bytes, at, little) > 4 ? Math.min(least, view.getUint32(at + 8, little)) : least), Infinity);
+  const end = all.length ? all.at(-1) + 12 : 0;
+  return first === Infinity ? [] : [end - first, end + 4 - first];
+}
+
 /**
  * Clear the places `tags` of a directory. Its values stand between it and `limit`.
  * @param {number[]} [shifts] from where they may be counted. Only one of them can be right.
@@ -45,6 +53,8 @@ function clearIn(bytes, start, little, tags, limit = bytes.length, shifts = [0])
   const { entries, end, ...order } = entriesAt(bytes, start, little);
   need(end <= limit);
   let found = false;
+  const likely = shifts.length > 1 ? shiftsOf(bytes, entries.map((e) => e.at), order.little).filter((shift) => shifts.includes(shift)) : [];
+  if (likely.length) shifts = likely;
   for (const { tag, at } of entries) {
     if (!tags[tag]) continue;
     const values = shifts.map((shift) => valueOf(bytes, at, order.little, shift)).filter((value) => {
@@ -154,10 +164,9 @@ export function notesTell(bytes, text) {
     const end = start + 2 + 12 * count;
     if (end > bytes.length || count > 1000) continue;
     need((work += count) < 1e6);
-    // Nobody knows from where the values are counted, but the first one follows the directory.
-    const all = Array.from({ length: count }, (_, i) => start + 2 + 12 * i).filter((at) => sizeOf(bytes, at, little) > 4);
-    const first = all.reduce((least, at) => Math.min(least, view.getUint32(at + 8, little)), Infinity);
-    for (const at of all) if (PANASONIC[view.getUint16(at, little)]) for (const gap of [0, 4]) if (says(valueOf(bytes, at, little, end + gap - first))) return true;
+    const all = Array.from({ length: count }, (_, i) => start + 2 + 12 * i);
+    const shifts = shiftsOf(bytes, all, little);
+    for (const at of all) if (PANASONIC[view.getUint16(at, little)] && shifts.some((shift) => says(valueOf(bytes, at, little, shift)))) return true;
   }
   return false;
 }

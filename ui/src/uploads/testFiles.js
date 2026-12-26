@@ -15,7 +15,8 @@ export const XMP = 'http://ns.adobe.com/xap/1.0/\0';
 
 /** Exif with entries of `[tag, type, count, value]`, big endian. */
 export const exif = (entries, behind = '', next = 0) => `MM\0*${be(8)}${directory(entries, next)}${behind}`;
-export const directory = (entries, next = 0) => `${be(entries.length, 2)}${entries.map(([tag, type, count, value]) => be(tag, 2) + be(type, 2) + be(count) + (typeof value === 'string' ? value.padEnd(4, '\0') : be(value))).join('')}${be(next)}`;
+/** `number`: writes a number in its order of bytes. */
+export const directory = (entries, next = 0, number = be) => `${number(entries.length, 2)}${entries.map(([tag, type, count, value]) => number(tag, 2) + number(type, 2) + number(count) + (typeof value === 'string' ? value.padEnd(4, '\0') : number(value))).join('')}${number(next)}`;
 /** The latitude 5, for a GPS directory at `at`. */
 export const gpsAt = (at) => `${be(1, 2)}${be(2, 2)}${be(5, 2)}${be(1)}${be(at + 18)}${be(0)}${be(12)}${be(1)}`;
 export const withGps = (next) => exif([[0x0112, 3, 1, '\0\x06'], [0x8825, 4, 1, 38]], gpsAt(38), next);
@@ -25,18 +26,18 @@ const le = (n, size = 4) => [...be(n, size)].reverse().join('');
 /** Exif with the notes of a camera. `write(at)` gives them, for where they stand. */
 export const withNote = (write) => exif([[0x8769, 4, 1, 26]], directory([[0x927c, 7, write(44).length, 44]]) + write(44));
 /** Fields of text, each with 32 bytes: `{ tag: text }`. `at`: where the directory stands. */
-const fields = (tags, at) => {
+const fields = (tags, at, number) => {
   const all = Object.entries(tags);
   const behind = at + 2 + 12 * all.length + 4;
-  return directory(all.map(([tag, text], i) => [Number(tag), 2, text.length > 4 ? 32 : 4, text.length > 4 ? behind + 32 * i : text])) + all.map(([, text]) => text.padEnd(32, '\0')).join('');
+  return directory(all.map(([tag, text], i) => [Number(tag), 2, text.length > 4 ? 32 : 4, text.length > 4 ? behind + 32 * i : text]), 0, number) + all.map(([, text]) => text.padEnd(32, '\0')).join('');
 };
 /** `gap`: the values are counted from another point than the header says. */
-export const panasonic = (tags, head = 'Panasonic\0\0\0', gap = 0) => withNote((at) => head + fields(tags, at + head.length + gap));
+export const panasonic = (tags, head = 'Panasonic\0\0\0', gap = 0, number = be) => withNote((at) => head + fields(tags, at + head.length + gap, number));
 export const nikon = (country, name) => withNote(() => `Nikon\0\x02\x10\0\0MM\0*${be(8)}${directory([[0x39, 7, 72, 26]])}0100\0${country}\0${name.padEnd(63, '\0')}`);
 /** `from`: the point from which it counts, the start of the notes or that of Exif. */
-export const samsung = (name, from = 0) => withNote(() => directory([[0x01, 7, 4, '0100'], [0x30, 2, 32, 30 + from]]) + name.padEnd(32, '\0'));
+export const samsung = (name, from = 0, behind = '') => withNote(() => directory([[0x01, 7, 4, '0100'], [0x30, 2, 32, 30 + from]]) + name.padEnd(32, '\0') + behind);
 export const kodak = (gps) => exif([[0x8290, 4, 1, 26]], directory([[0x0402, 2, 32, 44]]) + gps.padEnd(32, '\0'));
-/** Of a FLIR camera: a serial number, and where it was. `number`: writes a number in its order of bytes. */
+/** Of a FLIR camera: a serial number, and where it was. */
 export const flirData = (gps, number = be) =>
   `FFF\0${'test'.padEnd(16, '\0')}${number(100)}${number(64)}${number(2)}`.padEnd(64, '\0') +
   [[0x20, 128, 16], [0x2b, 144, 96]].map(([type, at, size]) => (number(type, 2) + '\0'.repeat(10) + number(at) + number(size)).padEnd(32, '\0')).join('') +

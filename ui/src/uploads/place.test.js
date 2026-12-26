@@ -240,6 +240,11 @@ describe('boxes', () => {
     const table = (at) => meta({ id: 70_000, kind: 'Exif', parts: [[at, ITEM.length]] }, { wide: true });
     isClean(await left(HEIC + table(HEIC.length + table(0).length + 16) + wideBox('mdat', ITEM), 'heic'));
   });
+  it('hold XMP that begins as in a JPEG', async () => {
+    const file = (text) => bytes(box('ftyp', 'jxl ') + box('xml ', XMP + text));
+    expect(await placeOf(file('<dc:creator>Ada Quill</dc:creator>'), 'jxl')).toBe('none');
+    expect(await placeOf(file('<photoshop:City>Quillhaven</photoshop:City>'), 'jxl')).toBe('removed');
+  });
   it('hold XMP under an id, and in a box of its own', async () => {
     expect((await left(HEIC + box('uuid', uuid('be7acfcb-97a9-42e8-9c71-999491e3afac') + CITY), 'heic')).text).toMatch(/^(?!.*Quillhaven).*Ada/s);
     expect((await left(box('JXL ', '\r\n\x87\n') + wideBox('xml ', CITY), 'jxl')).text).toMatch(/^(?!.*Quillhaven).*Ada/s);
@@ -348,6 +353,17 @@ describe('what cameras write in their own ways', () => {
     for (const none of [nikon('\0\0\0', ''), samsung(''), kodak(''), withNote(() => 'Unknown maker 1234'), withNote(() => 'OLYMPUS\0II\x03\0\xff\xff')]) expect((await look(inJpeg(none)))[0]).toBe('none');
     for (const none of [...flirSegments(flirData('')), goPro(gpmf('SHUT', 'f', 4, '\x3c\0\0\0')), goPro(gpmf('GPS5', 'l', 20, '\0'.repeat(20)))]) expect((await look(jpeg(none)))[0]).toBe('none');
     expect((await look(jpeg() + samsungEnd('000')))[0]).toBe('none');
+    expect((await look(inJpeg(samsung('', 44, 'Unknown number 1'.repeat(20)))))[0]).toBe('none');
+  });
+  it('have an order of bytes of their own', async () => {
+    const [place, after] = await look(inJpeg(panasonic({ 0x25: 'F54 serial', 0x6d: 'Quillhaven' }, undefined, 0, flirOrders.little)));
+    expect([place, after?.includes('Quillhaven'), after?.includes('F54')]).toEqual(['removed', false, true]);
+  });
+  it('are asked about when a place is longer than any: each entry could name all of the file', async () => {
+    const note = (size) => withNote((at) => `Panasonic\0\0\0${directory([[0x6d, 2, size, at + 30]])}${'Quillhaven'.padEnd(size, '\0')}`);
+    expect([(await look(inJpeg(note(4000))))[0], (await look(inJpeg(note(5000))))[0]]).toEqual(['removed', 'unsure']);
+    const record = (size) => jpeg(...flirSegments(`FFF\0${'test'.padEnd(16, '\0')}${be(100)}${be(64)}${be(1)}`.padEnd(64, '\0') + `\0\x2b${'\0'.repeat(10)}${be(96)}${be(size)}`.padEnd(32, '\0') + flirPlace.padEnd(size, '\0')));
+    expect([(await look(record(4000)))[0], (await look(record(5000)))[0]]).toEqual(['removed', 'unsure']);
   });
   it('are asked about when another program moved them', async () => {
     expect((await look(inJpeg(panasonic({ 0x25: 'F54 serial', 0x6d: 'Quillhaven' }, undefined, 5000))))[0]).toBe('unsure');
@@ -361,10 +377,14 @@ describe('what cameras write in their own ways', () => {
     expect((await look(inJpeg(nikon('\0\0\0', 'Lantern Church'))))[0]).toBe('removed');
   });
   it('Samsung: the name of the place, from where its place is counted', async () => {
-    for (const at of [0, 44]) {
-      const [place, after] = await look(inJpeg(samsung('Quillhaven', at)));
+    // Behind it there is more, so that both could be right.
+    for (const at of [0, 44]) for (const behind of ['', 'Unknown number 1'.repeat(20)]) {
+      const [place, after] = await look(inJpeg(samsung('Quillhaven', at, behind)));
       expect([place, after?.includes('Quillhaven'), after?.includes('0100')]).toEqual(['removed', false, true]);
     }
+  });
+  it('Samsung: asked about when nobody can tell from where it is counted', async () => {
+    expect((await look(inJpeg(samsung('', 100, 'Unknown number 1'.repeat(20)))))[0]).toBe('unsure');
   });
   it('Kodak: the text with the degrees', async () => {
     const [place, after] = await look(inJpeg(kodak('N 12 34 E 5 6')));
@@ -385,7 +405,7 @@ describe('what cameras write in their own ways', () => {
     expect((await look(jpeg(...flirSegments(`FFF\0${'\0'.repeat(200)}`))))[0]).toBe('unsure');
     // One of two segments is missing, or stands where nobody looks for it.
     expect((await look(jpeg(flirSegments(flirData(flirPlace), 130)[1])))[0]).toBe('unsure');
-    expect((await look(jpeg(segment('\xe5', flirData(flirPlace)))))[0]).toBe('unsure');
+    for (const gps of [flirPlace, be(1) + flirPlace.slice(4)]) expect((await look(jpeg(segment('\xe5', flirData(gps)))))[0]).toBe('unsure');
   });
   it('GoPro: each record with places, and no other', async () => {
     for (const name of ['GPS5', 'GPS9', 'GPRI', 'GLPI']) {
@@ -401,6 +421,8 @@ describe('what cameras write in their own ways', () => {
   });
   it('IPTC behind a photo, where some programs put it, is asked about', async () => {
     expect((await look(`${jpeg()}\x1c\x02\x5a\0\x0aQuillhaven`))[0]).toBe('unsure');
+    // It ends elsewhere than it says: no IPTC.
+    expect((await look(`${jpeg()}\x1c\x02\x5a\0\x05Quillhaven`))[0]).toBe('none');
     expect((await look(`${jpeg()}\x1c\x02\x50\0\x09Ada Quill`))[0]).toBe('none');
   });
 });
@@ -411,6 +433,10 @@ describe('text in Content Credentials outside of them', () => {
     const cbor = (name) => (name.length < 24 ? String.fromCharCode(0x60 + name.length) : `x${String.fromCharCode(name.length)}`) + name;
     for (const name of ['exif:GPSLatitude', 'photoshop:City', 'Iptc4xmpExt:LocationCreated'])
       expect(await withoutPlace(bytes(`${jpeg()}\xa1${cbor(name)}\x6aQuillhaven`), 'jpeg')).toEqual({ place: 'unsure' });
+    // A long name.
+    expect(await withoutPlace(bytes(`${jpeg()}\xa1${cbor('AVERYLONGPREFIX:GPSLatitude')}\x6aQuillhaven`), 'jpeg')).toEqual({ place: 'unsure' });
+    // The same letters in XMP: an m would say 13 here, as many as the rest up to `Location` has.
+    expect(await withoutPlace(bytes(jpeg(segment('\xe1', `${XMP}<Iptc4xmpExt:LocationCreated/>`))), 'jpeg')).toEqual({ place: 'none' });
     for (const name of ['photoshop:Credit', 'dc:description']) expect(await withoutPlace(bytes(`${jpeg()}\xa1${cbor(name)}\x6aQuillhaven`), 'jpeg')).toEqual({ place: 'none' });
   });
 });
