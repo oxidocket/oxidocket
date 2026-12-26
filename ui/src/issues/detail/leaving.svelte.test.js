@@ -185,6 +185,19 @@ it('an edited comment is kept as well', async () => {
   expect(text()).toContain('my correction');
 });
 
+it.each([['the same text', '', ''], ['another draft', 'Mine too', 'Mine too']])('undo brings nothing of one issue into another (%s)', async (_, draft, shown) => {
+  localStorage.setItem('oxidocket.editorMode', 'source');
+  saveDraft(second(), 'comment', draft);
+  await bothSeen();
+  const area = () => editor('Add a comment').querySelector('textarea');
+  const before = area();
+  before.focus();
+  props.issueKey = second();
+  await shows('Summary 2');
+  await vi.waitFor(() => (flushSync(), expect(area() === before).toBe(false)));
+  expect(area().value).toBe(shown);
+  localStorage.removeItem('oxidocket.editorMode');
+});
 describe('writing on while it is being saved', () => {
   it('a description stays open with what is newer, and saves that next', async () => {
     await writeAll();

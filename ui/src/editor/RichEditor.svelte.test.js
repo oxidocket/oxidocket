@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 // SPDX-License-Identifier: MPL-2.0
 
-import { flushSync, mount, unmount } from 'svelte';
+import { flushSync, mount, tick, unmount } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import vectors from '../../../crates/oxidocket/tests/fixtures/markdown_blocks.json';
 import RichEditor from './RichEditor.svelte';
@@ -226,6 +226,19 @@ describe('RichEditor', () => {
     expect(at.value).toBe('a\r\nbc');
   });
 
+  it('keeps the caret in what stays of the text', async () => {
+    const at = show('secret more');
+    const text = await ready();
+    text.focus();
+    const range = document.createRange();
+    range.setStart(text.querySelector('p').firstChild, 9);
+    getSelection().removeAllRanges();
+    getSelection().addRange(range);
+    document.dispatchEvent(new Event('selectionchange'));
+    at.set('more');
+    at.app.insertText?.('');
+    expect([getSelection().anchorNode.textContent, getSelection().anchorOffset]).toEqual(['more', 2]);
+  });
   it('keeps the focus for another text from outside, as after a comment was sent', async () => {
     const at = show('A comment');
     const text = await ready();
@@ -281,14 +294,50 @@ describe('RichEditor', () => {
       // The pick is no reason to suggest it again.
       expect(document.querySelector('[role=option]')).toBeNull();
     });
-    it('takes a text from outside as something to undo while someone is in it', () => {
-      const { at, set } = open('One two');
+    /** Another field: the browser knows nothing of the old text. The caret stays in what is still there. */
+    const isNew = (value, caret) => {
+      const now = document.querySelector('textarea');
+      expect(undoable).toEqual([]);
+      expect(now).not.toBe(area);
+      expect([now.value, now.selectionStart]).toEqual([value, caret]);
+      expect(document.activeElement).toBe(now);
+    };
+    it('begins again for a text from outside, with the caret where it was', async () => {
+      const { at } = open('secret more');
       area.focus();
-      at.set('One 2');
-      expect(area.value).toBe('One 2');
-      expect(undoable).toEqual([['two', '2']]);
-      expect(set).not.toHaveBeenCalled();
-      expect(document.querySelector('textarea')).toBe(area);
+      area.setSelectionRange(9, 9);
+      at.set('more');
+      await tick();
+      isNew('more', 2);
+    });
+    it('begins again when a comment was sent and its text is gone already', async () => {
+      const { at } = open('secret');
+      area.focus();
+      area.select();
+      typed('');
+      at.app.goOn('');
+      await tick();
+      flushSync();
+      isNew('', 0);
+    });
+    it('begins again when someone starts over', async () => {
+      const { at } = open('A draft of mine');
+      area.focus();
+      at.app.startFrom('A text');
+      at.app.focus();
+      await tick();
+      await tick();
+      flushSync();
+      isNew('A text', 6);
+    });
+    it('waits for no word that was being composed in the old field', async () => {
+      const { at } = open('One');
+      area.focus();
+      area.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+      at.set('Two');
+      await tick();
+      document.querySelector('button[aria-label="Edit as Markdown"]').click();
+      expect((await ready()).textContent).toBe('Two');
     });
     it('begins again when what was written is sent: undo does not bring that back', async () => {
       const { at } = open('A comment');
@@ -305,7 +354,7 @@ describe('RichEditor', () => {
       area.getBoundingClientRect = () => new DOMRect(20, top, 500, 100);
       typed('@gr');
       const list = (await option()).closest('.suggest');
-      const spot = () => (flushSync(), /top: (.*)px/.exec(list.getAttribute('style'))?.[1]);
+      const spot = () => (flushSync(), /top: ([\d.]+)px/.exec(list.getAttribute('style'))?.[1]);
       const first = Number(spot());
       expect(first).toBeGreaterThanOrEqual(300);
       top = 340;

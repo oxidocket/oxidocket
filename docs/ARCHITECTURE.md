@@ -686,15 +686,21 @@ place. On read, each reference is replaced by its address.
   modes: `editor/suggest.svelte.js`, with a source for each kind in `editor/suggestions.js`.
   Titles go into Markdown through `lib/asMarkdown.js`. The list opens for typing and for
   deleting in the word, never because the caret moved, for a paste or for undo: it takes
-  the arrow keys and Enter. It stands under the caret (`editor/underCaret.js`).
+  the arrow keys and Enter. It stands under the caret (`editor/underCaret.js`), and is no
+  higher than what can be seen there next to its line.
 - **Undo in a text field.** Change what a field holds with `typeInto` or `typeChanges`
   (`lib/typeInto.js`), as if typed. A value set from outside breaks the browser's undo:
-  ⌘Z then brings back other text than what was there.
+  ⌘Z then brings back other text than what was there. Text that was sent, thrown away or
+  written by someone else must not come back by undo at all: give it a new field with
+  `succeed`, which keeps the caret and the focus (the editor's `begin`, `goOn` and `startFrom`).
+  `typeInto` returns false where it had to set the value, as for more than 500 lines at
+  once, which would stop the browser for seconds: that needs a new field too.
 - **The caret stays clear of the bars.** A screen with bars below the top bar calls `cover`
   (`lib/reveal.js`) with their height as it is, and the browser keeps the caret, search hits
   and headings below them (`scroll-padding-top` in `styles/base.css`). What stands in such a
   bar has the class `stays`, so that its focus does not scroll the page. What scrolls by
   itself, as the editor's engine does, asks `reveal`, which also minds a keyboard on the screen.
+  In a dialog or panel it scrolls that, between its header and footer, and never the page behind.
 - A search as you type goes through `Lookup` (`search/lookup.svelte.js`): one request at a
   time, and the newest query waits. A canceled request keeps its search slot on the
   server, and each person has two. The palette asks for pages apart from tickets, so

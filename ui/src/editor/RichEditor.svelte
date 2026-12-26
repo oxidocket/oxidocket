@@ -365,12 +365,18 @@
     toPut = [];
     coming.forEach((u) => u.stop());
     value = other;
-    takeOver();
+    begin();
   }
-  /** The text is saved: go on with `rest`, and with the files that were added since. */
+  /** Take `value` as a new text, even if it reads the same: undo brings nothing back from before. */
+  export function begin() {
+    takeOver();
+    source?.begin();
+  }
+  /** The text was sent: go on with `rest`, and with the files that were added since. */
   export async function goOn(rest) {
     const since = coming;
     value = rest;
+    begin();
     if (!since.length) return;
     await tick();
     queue(since);

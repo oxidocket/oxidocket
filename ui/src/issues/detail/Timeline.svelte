@@ -56,6 +56,8 @@
       known = false;
       draft = found = loadDraft(k, 'comment') ?? '';
       draftFor = k;
+      // Also if both have the same, such as nothing.
+      composer?.begin();
     });
   });
   /** The comment on its way: from here, or from an earlier visit. */
@@ -261,8 +263,8 @@ $effect(() => {
     const rest = restAfter(text, draft);
     if (composer) composer.goOn(rest);
     else draft = rest;
-    // Another text takes the caret away.
-    if (draft && writing) tick().then(() => composer?.focus());
+    // The button that was pressed is no place to write on.
+    if (draft && writing) tick().then(() => document.activeElement?.closest('.composer .text') || composer?.focus());
     // The live update may have brought it already.
     change((list) => withNew(list, { kind: 'comment', id: c.id, at: c.created_at, actor: c.author, body: c.body }));
   }
