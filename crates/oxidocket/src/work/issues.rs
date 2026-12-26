@@ -3,10 +3,12 @@
 //! Issues: the single write path for creating, changing, ranking and deleting
 //! issues. Every change records history and publishes realtime events.
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::PgConnection;
+use sqlx::{PgConnection, PgPool};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -15,7 +17,9 @@ use super::{
     statuses, statuses::StatusCategory, watchers,
 };
 use crate::{
-    attachments, audit,
+    api::pagination::Read,
+    attachments::{self, listed::HasText},
+    audit,
     auth::authz::ProjectRole,
     coord::events::Events,
     crypto::SecretKey,
@@ -93,6 +97,12 @@ pub struct Issue {
     pub resolved_at: Option<DateTime<Utc>>,
 }
 
+impl HasText for Issue {
+    fn text(&self) -> &str {
+        self.description.as_deref().unwrap_or_default()
+    }
+}
+
 #[derive(sqlx::FromRow)]
 struct Row {
     id: Uuid,
@@ -100,7 +110,8 @@ struct Row {
     project_key: String,
     number: i64,
     summary: String,
-    description: String,
+    /// Not read in lists: see [`describe`].
+    description: Option<String>,
     type_id: Uuid,
     type_name: String,
     type_icon: String,
@@ -149,7 +160,7 @@ impl Row {
             project_key: r.project_key,
             number: r.number,
             summary: r.summary,
-            description: Some(r.description),
+            description: r.description,
             issue_type: IssueTypeRef {
                 id: r.type_id,
                 name: r.type_name,
@@ -190,9 +201,10 @@ impl Row {
 }
 
 macro_rules! select {
-    ($($rest:literal),*) => {
+    (description: $description:literal, $($rest:literal),*) => {
         concat!(
-            "SELECT i.id, i.project_id, p.key AS project_key, i.number, i.summary, i.description,
+            "SELECT i.id, i.project_id, p.key AS project_key, i.number, i.summary,
+                    ", $description, " AS description,
                     t.id AS type_id, t.name AS type_name, t.icon AS type_icon, t.color AS type_color,
                     s.id AS status_id, s.name AS status_name, s.category AS status_category,
                     s.color AS status_color, i.priority,
@@ -236,8 +248,17 @@ pub async fn interpolate(
     batch.resolve(conn, key).await
 }
 
+/// Bytes of an issue's description.
+pub async fn length(db: &PgPool, id: Uuid) -> sqlx::Result<i32> {
+    let length = sqlx::query_scalar("SELECT octet_length(description) FROM issues WHERE id = $1")
+        .bind(id)
+        .fetch_optional(db)
+        .await?;
+    Ok(length.unwrap_or_default())
+}
+
 pub async fn get(conn: &mut PgConnection, key: &SecretKey, id: Uuid) -> ApiResult<Issue> {
-    let row: Row = sqlx::query_as(select!("WHERE i.id = $1"))
+    let row: Row = sqlx::query_as(select!(description: "i.description", "WHERE i.id = $1"))
         .bind(id)
         .fetch_optional(&mut *conn)
         .await?
@@ -248,22 +269,61 @@ pub async fn get(conn: &mut PgConnection, key: &SecretKey, id: Uuid) -> ApiResul
     Ok(issue)
 }
 
-/// The issues with these ids, in the order given (missing ids are skipped).
+/// Read the descriptions of `issues`, which come without them, as far as they
+/// have `max` bytes together, and at least the first. The issues after that are
+/// taken off the end; true if there were any.
+async fn describe(conn: &mut PgConnection, issues: &mut Vec<Issue>, max: i64) -> ApiResult<bool> {
+    let ids: Vec<Uuid> = issues.iter().map(|i| i.id).collect();
+    let texts: Vec<(Uuid, Option<String>)> = sqlx::query_as(
+        "SELECT x.id, CASE WHEN x.nth = 1 OR x.bytes <= $2 THEN i.description END
+           FROM (SELECT o.id, row_number() OVER w AS nth, sum(octet_length(i.description)) OVER w AS bytes
+                   FROM unnest($1::uuid[]) WITH ORDINALITY AS o(id, n) JOIN issues i ON i.id = o.id
+                 WINDOW w AS (ORDER BY o.n)) x
+           JOIN issues i ON i.id = x.id",
+    )
+    .bind(&ids)
+    .bind(max)
+    .fetch_all(conn)
+    .await?;
+    let mut texts: HashMap<Uuid, Option<String>> = texts.into_iter().collect();
+    for (at, issue) in issues.iter_mut().enumerate() {
+        match texts.remove(&issue.id) {
+            Some(None) => {
+                issues.truncate(at);
+                return Ok(true);
+            }
+            // (One that was deleted meanwhile has no text any more.)
+            text => issue.description = text.flatten(),
+        }
+    }
+    Ok(false)
+}
+
+/// The issues with these ids, in the order given (missing ids are skipped),
+/// without their descriptions, or with at most so many bytes of them: then maybe
+/// only the first issues (see [`describe`]).
 /// No permission check: callers pass ids they have already authorized.
 pub async fn get_many(
     conn: &mut PgConnection,
     key: &SecretKey,
     ids: &[Uuid],
-) -> ApiResult<Vec<Issue>> {
-    let rows: Vec<Row> = sqlx::query_as(select!("WHERE i.id = ANY($1)"))
+    descriptions: Option<i64>,
+) -> ApiResult<Read<Issue>> {
+    let rows: Vec<Row> = sqlx::query_as(select!(description: "NULL::text", "WHERE i.id = ANY($1)"))
         .bind(ids)
         .fetch_all(&mut *conn)
         .await?;
-    let mut found: Vec<Issue> = rows.into_iter().map(|r| r.into_issue(key)).collect();
-    interpolate(conn, key, &mut found).await?;
-    let mut by_id: std::collections::HashMap<Uuid, Issue> =
-        found.into_iter().map(|i| (i.id, i)).collect();
-    Ok(ids.iter().filter_map(|id| by_id.remove(id)).collect())
+    let mut by_id: HashMap<Uuid, Issue> = rows
+        .into_iter()
+        .map(|r| (r.id, r.into_issue(key)))
+        .collect();
+    let mut rows: Vec<Issue> = ids.iter().filter_map(|id| by_id.remove(id)).collect();
+    let more = match descriptions {
+        Some(max) => describe(conn, &mut rows, max).await?,
+        None => false,
+    };
+    interpolate(conn, key, &mut rows).await?;
+    Ok(Read { rows, more })
 }
 
 /// Lock the bare issue row, then read it. (Locking through the joined SELECT
@@ -1260,7 +1320,11 @@ pub async fn bulk_update(
             ),
             other => other,
         })?;
-        out.push(updated);
+        // As in lists: 500 of them can be long.
+        out.push(Issue {
+            description: None,
+            ..updated
+        });
     }
     Ok(out)
 }
@@ -1483,6 +1547,7 @@ impl Order {
 macro_rules! list_sql {
     ($q:literal, $cursor:literal, $order:literal) => {
         select!(
+            description: "NULL::text",
             "WHERE i.project_id = $1
                AND ($2::uuid[] IS NULL OR i.status_id = ANY($2))
                AND ($3::text[] IS NULL OR s.category = ANY($3))
@@ -1510,7 +1575,8 @@ pub(crate) fn like_pattern(q: &str) -> String {
     format!("%{escaped}%")
 }
 
-/// Issues of a project matching `filter`, at most `limit + 1` (for paging).
+/// Issues of a project matching `filter`, at most `limit`, and with
+/// `descriptions` (at most so many bytes) maybe fewer (see [`describe`]).
 #[allow(clippy::too_many_arguments)]
 pub async fn list(
     conn: &mut PgConnection,
@@ -1521,7 +1587,8 @@ pub async fn list(
     order: Order,
     after: Option<Cursor>,
     limit: u32,
-) -> ApiResult<Vec<Issue>> {
+    descriptions: Option<i64>,
+) -> ApiResult<Read<Issue>> {
     let q = filter.q.as_deref().map(str::trim).filter(|q| !q.is_empty());
     let q_number: Option<i64> = q.and_then(|q| {
         q.parse().ok().or_else(|| {
@@ -1613,9 +1680,17 @@ pub async fn list(
         query = query.bind(bidx);
     }
     let rows: Vec<Row> = query.fetch_all(&mut *conn).await?;
-    let mut issues: Vec<Issue> = rows.into_iter().map(|r| r.into_issue(key)).collect();
-    interpolate(conn, key, &mut issues).await?;
-    Ok(issues)
+    let mut more = rows.len() > limit as usize;
+    let mut rows: Vec<Issue> = rows
+        .into_iter()
+        .take(limit as usize)
+        .map(|r| r.into_issue(key))
+        .collect();
+    if let Some(max) = descriptions {
+        more |= describe(conn, &mut rows, max).await?;
+    }
+    interpolate(conn, key, &mut rows).await?;
+    Ok(Read { rows, more })
 }
 
 #[cfg(test)]

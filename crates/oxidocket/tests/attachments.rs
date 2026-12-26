@@ -16,7 +16,14 @@ use attachment_support::count;
 use axum::{body::Bytes, http::Method};
 use common::{RequestBuilder, TestApp, TestResponse, TestUser, own_pool};
 use futures_util::{StreamExt, future::join_all};
-use oxidocket::{attachments, bootstrap, chunks::CHUNK, portability::codec::sha256_hex};
+use oxidocket::{
+    attachments,
+    auth::Viewer,
+    bootstrap,
+    chunks::{CHUNK, Turns},
+    pieces::Sent,
+    portability::codec::sha256_hex,
+};
 use portability_support::{
     apply_import, drop_instance, export, fresh_instance, run_jobs, upload as upload_archive,
 };
@@ -205,8 +212,16 @@ async fn a_file_comes_back_as_it_was_and_is_sealed_at_rest(pool: PgPool) {
             .unwrap();
     }
     let key = app.state.config.secret_key.clone();
-    let stream =
-        attachments::store::stream(app.db().clone(), key, id(&file).parse().unwrap(), 0..9);
+    let (db, reader) = (app.db().clone(), Viewer::in_person(t.member.id));
+    let id = id(&file).parse().unwrap();
+    let file = attachments::store::readable(&db, &key, reader, id).await;
+    let file = file.unwrap();
+    let turns = Turns {
+        pieces: app.state.answers.pieces.clone(),
+        person: t.member.id,
+        sent: Sent::default(),
+    };
+    let stream = attachments::store::stream(db, key, &file, 0..9, turns);
     assert!(Box::pin(stream).next().await.unwrap().is_err());
 }
 
@@ -712,7 +727,7 @@ async fn slow_uploads_hold_no_connection_and_no_lock(pool: PgPool) {
         );
     }
     let others = async {
-        while count(app.db(), "attachments").await < attachments::store::MAX_PARALLEL {
+        while count(app.db(), "attachments").await < attachments::store::MAX_PARALLEL.into() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         // The project, its quota and the only connection are free.
@@ -1394,7 +1409,7 @@ async fn deleting_an_unused_file_spares_one_that_is_used_by_now(pool: PgPool) {
 async fn erasing_an_address_reports_the_files_it_leaves(pool: PgPool) {
     let app = TestApp::new(pool);
     let t = team(&app, "ERA").await;
-    let root = app.admin("root").await;
+    let root = app.in_person(&app.admin("root").await).await;
     let address = "ada@example.com";
     for _ in 0..2 {
         upload(&app, &t.member, "ERA", address, address.as_bytes()).await;

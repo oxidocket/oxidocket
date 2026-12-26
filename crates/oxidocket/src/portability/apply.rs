@@ -332,6 +332,12 @@ pub async fn apply(
         )
         .await?;
     }
+    // What is in someone's space is not for the log.
+    let counts = (plan.scope != ScopeKind::Space).then(|| {
+        let mut counts = analysis.counts.clone();
+        super::plan::uncount_spaces(&mut counts);
+        counts
+    });
     audit::record(
         &mut *tx,
         audit::Entry {
@@ -343,9 +349,8 @@ pub async fn apply(
             data: json!({
                 "scope": plan.scope.as_str(),
                 "source": stored.source,
-                // What is in someone's space is not for the log.
-                "counts": (plan.scope != ScopeKind::Space).then_some(&analysis.counts),
-                "spaces": res.spaces.len(),
+                "counts": counts,
+                (audit::IN_SPACES): { "imported": res.spaces.len() },
                 // Imports can create accounts (and administrators): name them.
                 "users_created": created,
                 "entry": entry,

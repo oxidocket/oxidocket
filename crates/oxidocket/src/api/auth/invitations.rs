@@ -167,7 +167,8 @@ async fn accept(
     {
         return Err(unusable());
     }
-    let password_hash = password::hash(req.password).await?;
+    let hashed = password::hash(attempt.by(), req.password).await;
+    let password_hash = attempt.counted(&state.db, hashed).await?;
     let mut tx = state.db.begin().await?;
     let invitation = invitations::find_usable(&mut *tx, key, &req.token, true)
         .await?

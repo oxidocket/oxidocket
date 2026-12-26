@@ -22,6 +22,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::{
+    auth::Viewer,
     crypto::SecretKey,
     error::ApiResult,
     pages::cards::{self, PageCard},
@@ -208,17 +209,17 @@ pub enum From {
 }
 
 /// What mentions `target`, last changed first, at most `limit + 1`: only what
-/// `user` can see, and not the page `target` itself.
+/// `viewer` can see, and not the page `target` itself.
 pub async fn backlinks(
     conn: &mut PgConnection,
     secret: &SecretKey,
-    user: Uuid,
+    viewer: Viewer,
     target: &Target,
     from: From,
     after: Option<Cursor>,
     limit: u32,
 ) -> ApiResult<Vec<Backlink>> {
-    let visible = guard::readable(conn, user).await?;
+    let visible = guard::readable(conn, viewer).await?;
     let tickets = match from {
         From::Pages => Vec::new(),
         From::PagesAndTickets => visible.tickets,
@@ -293,7 +294,7 @@ pub struct Resolved {
 pub async fn resolve(
     conn: &mut PgConnection,
     secret: &SecretKey,
-    user: Uuid,
+    viewer: Viewer,
     issues: &BTreeSet<(String, i64)>,
     pages: &BTreeSet<String>,
 ) -> ApiResult<Resolved> {
@@ -306,18 +307,19 @@ pub async fn resolve(
            JOIN issues i ON i.project_id = p.id AND i.number = x.number
           ORDER BY p.key, i.number",
     )
-    .bind(user)
+    .bind(viewer.user_id)
     .bind(&keys)
     .bind(&numbers)
     .fetch_all(&mut *conn)
     .await?;
     let page_ids: Vec<Uuid> = sqlx::query_scalar(
         "SELECT id FROM pages
-          WHERE short_id = ANY($2) AND deleted_at IS NULL AND page_role_of($1, project_id) IS NOT NULL
+          WHERE short_id = ANY($2) AND deleted_at IS NULL AND page_role_of($1, project_id, $3) IS NOT NULL
           ORDER BY short_id",
     )
-    .bind(user)
+    .bind(viewer.user_id)
     .bind(pages.iter().collect::<Vec<_>>())
+    .bind(viewer.reach)
     .fetch_all(&mut *conn)
     .await?;
     let mut found = linked_issues(conn, secret, &issue_ids).await?;

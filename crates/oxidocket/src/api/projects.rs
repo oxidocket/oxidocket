@@ -6,6 +6,7 @@ use axum::{
     Json,
     extract::{Path, State},
     http::StatusCode,
+    response::Response,
 };
 use serde::Deserialize;
 use sqlx::PgConnection;
@@ -48,8 +49,9 @@ async fn list_projects(
     user: AuthUser,
     QueryParams(page): QueryParams<PageParams>,
     QueryParams(filter): QueryParams<ProjectFilter>,
-) -> ApiResult<Json<Page<Project>>> {
+) -> ApiResult<Response> {
     let after: Option<String> = page.after()?;
+    let (room, max_texts) = state.answers.list(&user).await;
     let rows = projects::list(
         &mut *state.db.acquire().await?,
         &state.config.secret_key,
@@ -57,9 +59,10 @@ async fn list_projects(
         filter.archived,
         after.as_deref(),
         page.limit(),
+        max_texts,
     )
     .await?;
-    Ok(Json(Page::from_rows(rows, page.limit(), |p| p.key.clone())))
+    Ok(room.answer(&Page::from_read(rows, |p| p.key.clone())))
 }
 
 /// Create a project. You become its admin; default issue types and workflow are added.
@@ -206,7 +209,7 @@ async fn share(
     state: &AppState,
     conn: &mut PgConnection,
     project: &ProjectAccess,
-    actor: Uuid,
+    actor: Viewer,
     person: Uuid,
     role: Option<ProjectRole>,
 ) -> ApiResult<()> {
@@ -237,7 +240,15 @@ async fn add_member(
 ) -> ApiResult<(StatusCode, Json<Member>)> {
     let p = access::project_or_space(&state.db, &user, &key, ProjectRole::Admin).await?;
     let mut tx = state.db.begin().await?;
-    share(&state, &mut tx, &p, user.id, body.user_id, Some(body.role)).await?;
+    share(
+        &state,
+        &mut tx,
+        &p,
+        user.viewer(),
+        body.user_id,
+        Some(body.role),
+    )
+    .await?;
     let m = members::add(
         &mut tx,
         &state.events,
@@ -267,7 +278,7 @@ async fn update_member(
 ) -> ApiResult<Json<Member>> {
     let p = access::project_or_space(&state.db, &user, &key, ProjectRole::Admin).await?;
     let mut tx = state.db.begin().await?;
-    share(&state, &mut tx, &p, user.id, user_id, Some(body.role)).await?;
+    share(&state, &mut tx, &p, user.viewer(), user_id, Some(body.role)).await?;
     let m = members::change_role(
         &mut tx,
         &state.events,
@@ -301,7 +312,7 @@ async fn remove_member(
     };
     let p = access::project_or_space(&state.db, &user, &key, min).await?;
     let mut tx = state.db.begin().await?;
-    share(&state, &mut tx, &p, user.id, user_id, None).await?;
+    share(&state, &mut tx, &p, user.viewer(), user_id, None).await?;
     members::remove(
         &mut tx,
         &state.events,

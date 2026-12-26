@@ -21,7 +21,11 @@ use axum::{
 };
 use http_body_util::BodyExt;
 use oxidocket::{
-    auth::{self, token},
+    auth::{
+        self,
+        password::{self, By},
+        token,
+    },
     config::Config,
     state::AppState,
     users::{self, email, external, name},
@@ -99,6 +103,17 @@ pub struct TestUser {
     pub id: Uuid,
     pub username: String,
     pub token: String,
+}
+
+/// The hash of the password of every test user, made once: they are slow, and
+/// wait for each other.
+pub async fn password_hash() -> &'static str {
+    static HASH: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
+    let make = || async {
+        let hash = password::hash(By::SERVER, "password123!".into());
+        hash.await.expect("hash")
+    };
+    HASH.get_or_init(make).await
 }
 
 /// An app whose operator set the hash of the returned key.
@@ -283,7 +298,8 @@ impl TestApp {
             .email
     }
 
-    /// Insert an active local user (password `password123!`) with an API token.
+    /// Insert an active local user (password `password123!`) with an API token
+    /// that reaches all that its owner does, personal spaces included.
     pub async fn user(&self, username: &str) -> TestUser {
         self.create_user(username, false, &[]).await
     }
@@ -299,9 +315,7 @@ impl TestApp {
 
     async fn create_user(&self, username: &str, is_admin: bool, scopes: &[&str]) -> TestUser {
         let id = Uuid::now_v7();
-        let hash = auth::password::hash("password123!".into())
-            .await
-            .expect("hash");
+        let hash = password_hash().await;
         let stored = email::seal(
             &self.state.config.secret_key,
             id,
@@ -333,8 +347,8 @@ impl TestApp {
         let raw = token::generate(token::API_TOKEN_PREFIX);
         let scopes: Vec<String> = scopes.iter().map(|s| (*s).to_owned()).collect();
         sqlx::query(
-            "INSERT INTO api_tokens (id, user_id, name, token_hash, token_prefix, scopes)
-             VALUES ($1, $2, 'test', $3, $4, $5)",
+            "INSERT INTO api_tokens (id, user_id, name, token_hash, token_prefix, scopes, mcp_grants)
+             VALUES ($1, $2, 'test', $3, $4, $5, '{spaces.include}')",
         )
         .bind(Uuid::now_v7())
         .bind(id)
@@ -392,6 +406,16 @@ impl TestApp {
         cookie.value().to_owned()
     }
 
+    /// The user as they are signed on in a browser: what they do as `.token(..)`
+    /// is by a session.
+    pub async fn in_person(&self, user: &TestUser) -> TestUser {
+        TestUser {
+            id: user.id,
+            username: user.username.clone(),
+            token: format!("{SESSION}{}", self.session(user).await),
+        }
+    }
+
     pub fn get(&self, path: &str) -> RequestBuilder<'_> {
         self.request(Method::GET, path)
     }
@@ -417,6 +441,19 @@ impl TestApp {
     }
 }
 
+/// Marks the `token` of a user who is signed on.
+const SESSION: &str = "session ";
+
+impl TestUser {
+    /// The header that a request of theirs carries.
+    pub fn credential(&self) -> (header::HeaderName, String) {
+        match self.token.strip_prefix(SESSION) {
+            Some(cookie) => (header::COOKIE, format!("{}={cookie}", auth::SESSION_COOKIE)),
+            None => (header::AUTHORIZATION, format!("Bearer {}", self.token)),
+        }
+    }
+}
+
 pub struct RequestBuilder<'a> {
     app: &'a TestApp,
     builder: axum::http::request::Builder,
@@ -424,10 +461,14 @@ pub struct RequestBuilder<'a> {
 }
 
 impl RequestBuilder<'_> {
+    /// As the user: by their API token, or by a session if they are
+    /// [`TestApp::in_person`].
     pub fn token(mut self, user: &TestUser) -> Self {
-        self.builder = self
-            .builder
-            .header(header::AUTHORIZATION, format!("Bearer {}", user.token));
+        let (name, value) = user.credential();
+        if name == header::COOKIE {
+            self = self.header(auth::CSRF_HEADER, auth::CSRF_VALUE);
+        }
+        self.builder = self.builder.header(name, value);
         self
     }
 
@@ -469,15 +510,15 @@ impl RequestBuilder<'_> {
         self
     }
 
-    pub async fn send(self) -> TestResponse {
+    /// The answer as it comes, with its body not read yet.
+    pub async fn response(self) -> axum::response::Response {
         let req = self.builder.body(self.body).expect("request");
-        let res = self
-            .app
-            .router
-            .clone()
-            .oneshot(req)
-            .await
-            .expect("infallible");
+        let answered = self.app.router.clone().oneshot(req).await;
+        answered.expect("infallible")
+    }
+
+    pub async fn send(self) -> TestResponse {
+        let res = self.response().await;
         let status = res.status();
         let headers = res.headers().clone();
         let bytes = res

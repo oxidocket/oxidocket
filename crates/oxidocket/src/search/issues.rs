@@ -101,6 +101,8 @@ pub fn bind_all<'q>(
 #[derive(Debug, Serialize, ToSchema)]
 pub struct SearchPage {
     pub items: Vec<Issue>,
+    /// Null at the end. With descriptions, a page can have fewer issues than
+    /// asked for and still not be the last.
     pub next_cursor: Option<String>,
     /// Parts of the query that work but may not do what you meant.
     pub warnings: Vec<OqlError>,
@@ -131,7 +133,8 @@ const TOTAL_TIMEOUT_MS: u32 = 500;
 pub struct Request<'a> {
     pub oql: &'a str,
     pub page: &'a PageParams,
-    pub include_description: bool,
+    /// Bytes of descriptions at most; `None` leaves them out.
+    pub descriptions: Option<i64>,
 }
 
 /// One page of issues matching `oql`, as `ctx.user_id` may see them.
@@ -203,27 +206,28 @@ pub async fn search(db: &PgPool, ctx: &Ctx, req: &Request<'_>) -> SearchResult<S
         .take(limit as usize)
         .map(|(id, _)| *id)
         .collect();
-    let mut issues = work_issues::get_many(&mut tx, &ctx.key, &ids).await?;
+    let issues = work_issues::get_many(&mut tx, &ctx.key, &ids, req.descriptions).await?;
     let total = if cursor.is_none() {
         count(&mut tx, &scope, &plan, &visible, &sql).await?
     } else {
         None
     };
     tx.commit().await?;
-    if !req.include_description {
-        for i in &mut issues {
-            i.description = None;
-        }
-    }
-    let next_cursor = (keys.len() > limit as usize)
-        .then(|| keys.get(limit as usize - 1))
-        .flatten()
-        .map(|(id, values)| {
-            let values = keys_from_ranks(&plan.order, values, ctx);
-            encode_cursor(&keyset::cursor_of(&plan.order_id, &values, *id))
-        });
+    // The last one on this page, if there are more.
+    let last = if issues.more {
+        let last = issues.rows.last();
+        last.and_then(|last| keys.iter().find(|(id, _)| *id == last.id))
+    } else {
+        (keys.len() > limit as usize)
+            .then(|| keys.get(limit as usize - 1))
+            .flatten()
+    };
+    let next_cursor = last.map(|(id, values)| {
+        let values = keys_from_ranks(&plan.order, values, ctx);
+        encode_cursor(&keyset::cursor_of(&plan.order_id, &values, *id))
+    });
     Ok(SearchPage {
-        items: issues,
+        items: issues.rows,
         next_cursor,
         warnings,
         total,

@@ -210,7 +210,7 @@ async fn refer_to_mentioned(
           WHERE a.project_id = $2 AND a.state = 'ready' AND a.id IN (SELECT attachment_id FROM (",
         of_pages!("attachment_mentions"),
         ") m) AND ",
-        live_ref!("$3")
+        live_ref!("$3", "'in_person'")
     ))
     .bind(pages)
     .bind(target)

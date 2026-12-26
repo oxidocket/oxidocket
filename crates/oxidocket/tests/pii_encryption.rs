@@ -955,7 +955,7 @@ async fn sorting_by_reporter_ranks_only_the_reporters_in_the_results(pool: PgPoo
         &oxidocket::search::issues::Request {
             oql: "key = RKR-1 OR key = RKR-2 ORDER BY reporter",
             page: &oxidocket::api::pagination::PageParams::default(),
-            include_description: false,
+            descriptions: None,
         },
     )
     .await

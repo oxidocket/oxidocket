@@ -8,7 +8,7 @@ use anyhow::Context as _;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sqlx::PgConnection;
+use sqlx::{PgConnection, PgPool};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -18,8 +18,8 @@ use super::{
     tree,
 };
 use crate::{
-    attachments::{self, Owner as Files},
-    auth::authz::ProjectRole,
+    attachments::{self, Owner as Files, listed::HasText},
+    auth::{Viewer, authz::ProjectRole},
     crypto::SecretKey,
     error::{ApiError, ApiResult},
     notifications,
@@ -94,6 +94,12 @@ pub struct Page {
     pub deleted_at: Option<DateTime<Utc>>,
     /// The caller's role in the project.
     pub my_role: Option<ProjectRole>,
+}
+
+impl HasText for Page {
+    fn text(&self) -> &str {
+        &self.body
+    }
 }
 
 #[derive(sqlx::FromRow)]
@@ -172,11 +178,20 @@ pub(super) async fn ancestors(
     Ok(out)
 }
 
-/// A page as `user` sees it. Access is the caller's to check.
+/// Bytes of the text of a page.
+pub async fn length(db: &PgPool, id: Uuid) -> sqlx::Result<i32> {
+    let length = sqlx::query_scalar("SELECT octet_length(body) FROM pages WHERE id = $1")
+        .bind(id)
+        .fetch_optional(db)
+        .await?;
+    Ok(length.unwrap_or_default())
+}
+
+/// A page as `viewer` sees it. Access is the caller's to check.
 pub async fn get(
     conn: &mut PgConnection,
     secret: &SecretKey,
-    user: Uuid,
+    viewer: Viewer,
     id: Uuid,
 ) -> ApiResult<Page> {
     let mut r: Row = sqlx::query_as(concat!(
@@ -186,7 +201,7 @@ pub async fn get(
         user_ref_columns!("c", "creator"),
         ", ",
         user_ref_columns!("e", "editor"),
-        ", g.created_at, g.updated_at, g.deleted_at, project_role_of($2, p.id) AS my_role
+        ", g.created_at, g.updated_at, g.deleted_at, project_role_of($2, p.id, $3) AS my_role
            FROM pages g
            JOIN projects p ON p.id = g.project_id
       LEFT JOIN space_names n ON n.project_id = p.id
@@ -195,7 +210,8 @@ pub async fn get(
           WHERE g.id = $1"
     ))
     .bind(id)
-    .bind(user)
+    .bind(viewer.user_id)
+    .bind(viewer.reach)
     .fetch_optional(&mut *conn)
     .await?
     .ok_or_else(|| ApiError::not_found("page"))?;
@@ -268,6 +284,48 @@ pub struct PageNode {
     /// Orders the children of one parent, compared as plain strings.
     pub rank: String,
     pub updated_at: DateTime<Utc>,
+}
+
+/// A page in a list of siblings.
+#[derive(Debug, Clone, Serialize, ToSchema, sqlx::FromRow)]
+pub struct ChildPage {
+    #[serde(flatten)]
+    #[sqlx(flatten)]
+    pub page: PageNode,
+    /// Pages directly below it.
+    pub children: i64,
+}
+
+/// The live pages of one list (see `pages.list_id`) after the given rank and
+/// id, in their order: at most `limit + 1`.
+pub async fn children(
+    conn: &mut PgConnection,
+    secret: &SecretKey,
+    list: Uuid,
+    after: Option<(String, Uuid)>,
+    limit: u32,
+) -> ApiResult<Vec<ChildPage>> {
+    let (after_rank, after_id) = after.unzip();
+    let mut found: Vec<ChildPage> = sqlx::query_as(
+        "SELECT g.id, g.short_id, g.parent_id, g.title, g.slug, g.rank, g.updated_at,
+                (SELECT count(*) FROM pages c WHERE c.list_id = g.id AND c.deleted_at IS NULL) AS children
+           FROM pages g
+          WHERE g.list_id = $1 AND g.deleted_at IS NULL
+            AND ($2::text IS NULL OR (g.rank, g.id) > ($2 COLLATE \"C\", $3))
+          ORDER BY g.rank, g.id LIMIT $4",
+    )
+    .bind(list)
+    .bind(after_rank)
+    .bind(after_id)
+    .bind(i64::from(limit) + 1)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut batch = pi::Batch::new();
+    for c in &mut found {
+        batch.text(owner(c.page.id, "title"), &mut c.page.title);
+    }
+    batch.resolve(conn, secret).await?;
+    Ok(found)
 }
 
 /// Every live page of a project, siblings in their order.
@@ -489,7 +547,7 @@ pub enum TextFrom {
 /// nothing makes no version.
 pub async fn update(
     w: &mut Writer<'_>,
-    user: Uuid,
+    viewer: Viewer,
     page_id: Uuid,
     patch: PagePatch,
     from: TextFrom,
@@ -512,7 +570,7 @@ pub async fn update(
     });
     errors.finish()?;
 
-    let current = get(w.conn, w.secret, user, page_id).await?;
+    let current = get(w.conn, w.secret, viewer, page_id).await?;
     if patch.version != current.version {
         return Ok(Edited::Stale(current));
     }
@@ -581,7 +639,7 @@ pub async fn update(
     let data = json!({ "version": version, "fields": fields });
     w.publish(current.project.id, page_id, "page.updated", data)
         .await?;
-    get(w.conn, w.secret, user, page_id)
+    get(w.conn, w.secret, viewer, page_id)
         .await
         .map(Edited::Saved)
 }

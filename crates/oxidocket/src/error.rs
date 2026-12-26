@@ -16,6 +16,10 @@ use utoipa::ToSchema;
 
 pub type ApiResult<T> = Result<T, ApiError>;
 
+/// The most messages about one field in an answer. A list can have thousands of
+/// wrong values, and an answer about each would take more memory than the request.
+pub const MAX_MESSAGES: usize = 20;
+
 #[derive(Debug, thiserror::Error)]
 pub enum ApiError {
     #[error("authentication required")]
@@ -56,6 +60,9 @@ pub enum ApiError {
     /// The server is temporarily out of capacity (e.g. DB pool exhausted).
     #[error("the server is busy; retry shortly")]
     Overloaded,
+    /// The same, with what to do.
+    #[error("{0}")]
+    OverloadedWith(&'static str),
     /// The same to a client, but it can take as long as an import.
     #[error("the settings are being changed or restored; try again in a few minutes")]
     SettingsBusy,
@@ -94,7 +101,9 @@ impl ApiError {
             Self::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             Self::RangeNotSatisfiable => StatusCode::RANGE_NOT_SATISFIABLE,
             Self::RateLimited => StatusCode::TOO_MANY_REQUESTS,
-            Self::Overloaded | Self::SettingsBusy => StatusCode::SERVICE_UNAVAILABLE,
+            Self::Overloaded | Self::OverloadedWith(_) | Self::SettingsBusy => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -113,7 +122,7 @@ impl ApiError {
             Self::TooLarge(_) => "payload_too_large",
             Self::RangeNotSatisfiable => "range_not_satisfiable",
             Self::RateLimited => "rate_limited",
-            Self::Overloaded | Self::SettingsBusy => "overloaded",
+            Self::Overloaded | Self::OverloadedWith(_) | Self::SettingsBusy => "overloaded",
             Self::Internal(_) => "internal",
         }
     }
@@ -161,7 +170,10 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let status = self.status();
         let code = self.code();
-        let overloaded = matches!(self, Self::Overloaded | Self::SettingsBusy);
+        let overloaded = matches!(
+            self,
+            Self::Overloaded | Self::OverloadedWith(_) | Self::SettingsBusy
+        );
         if let Self::Internal(err) = &self {
             tracing::error!(error = ?err, "internal error");
         }
@@ -174,7 +186,10 @@ impl IntoResponse for ApiError {
             other => Some(other.to_string()),
         };
         let errors = match self {
-            Self::Validation(map) => Some(map),
+            Self::Validation(mut map) => {
+                map.values_mut().for_each(|m| m.truncate(MAX_MESSAGES));
+                Some(map)
+            }
             _ => None,
         };
         let body = Problem {

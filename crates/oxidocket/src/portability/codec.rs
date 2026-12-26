@@ -37,6 +37,9 @@ use super::{
 pub use crate::chunks::CHUNK;
 /// zstd level: a good ratio at a speed that suits background jobs.
 const LEVEL: i32 = 12;
+/// Its tables, as logarithms: a few MiB, where the level alone takes about 60.
+/// Archives get a few percent longer.
+const TABLES: u32 = 20;
 /// Decoder window cap: 2^24 = 16 MiB (level 12 uses at most 2^23). Archives
 /// compressed with `zstd --long` are refused rather than given 128 MiB.
 const WINDOW_LOG_MAX: u32 = 24;
@@ -121,8 +124,11 @@ fn ustar_header(name: &str, size: u64) -> io::Result<tar::Header> {
 impl Packer {
     /// `max_compressed`: fail once the archive grows past this many bytes.
     pub fn new(max_compressed: u64) -> io::Result<Self> {
+        let mut enc = zstd::stream::write::Encoder::new(Vec::with_capacity(2 * CHUNK), LEVEL)?;
+        enc.set_parameter(zstd::stream::raw::CParameter::HashLog(TABLES))?;
+        enc.set_parameter(zstd::stream::raw::CParameter::ChainLog(TABLES))?;
         Ok(Self {
-            enc: zstd::stream::write::Encoder::new(Vec::with_capacity(2 * CHUNK), LEVEL)?,
+            enc,
             hash: Sha256::new(),
             compressed: 0,
             max_compressed,

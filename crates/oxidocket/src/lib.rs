@@ -6,14 +6,17 @@
 
 pub mod admin;
 pub mod agile;
+pub mod answers;
 pub mod api;
 pub mod app;
 pub mod attachments;
 pub mod audit;
 pub mod auth;
+pub mod bodies;
 pub mod bootstrap;
 pub mod chunks;
 pub mod config;
+pub mod connections;
 pub mod converter;
 pub mod coord;
 pub mod crypto;
@@ -28,6 +31,7 @@ pub mod notifications;
 pub mod pages;
 pub mod percent;
 pub mod pi;
+pub mod pieces;
 pub mod pii;
 pub mod portability;
 pub mod sealed_json;

@@ -6,6 +6,11 @@ backing up, moving between instances, importing from Jira, and sizing a server f
 large archives. The archive format is specified in
 [export-format.md](export-format.md).
 
+[Pages](pages.md) and the files that texts use are in every archive.
+[Personal spaces](personal-spaces.md) are in an instance archive too, but sealed: only an
+instance with the same `OXIDOCKET_SECRET_KEY` can bring them back. Their owners can export
+them on their own.
+
 The examples use `curl` with an API token (create one under
 **Settings → Tokens**, or `POST /api/v1/me/tokens`):
 

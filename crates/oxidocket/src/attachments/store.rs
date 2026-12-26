@@ -4,7 +4,7 @@
 //! content as sealed chunks, which copies in other projects share
 //! ([`super::moves`]). The only module that knows where the bytes are.
 
-use std::{ops::Range, time::Duration};
+use std::{collections::HashMap, ops::Range, time::Duration};
 
 use axum::body::Bytes;
 use chrono::{DateTime, Utc};
@@ -14,9 +14,10 @@ use sqlx::{PgConnection, PgExecutor, PgPool};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use super::{live_ref, media, name::NAME};
+use super::{listed::FileSummary, live_ref, media, name::NAME};
 use crate::{
-    chunks::ChunkTable,
+    auth::Viewer,
+    chunks::{ChunkTable, Turns},
     crypto::SecretKey,
     error::{ApiError, ApiResult},
     users::{self, UserRef},
@@ -27,7 +28,7 @@ pub(crate) const CHUNKS: ChunkTable = ChunkTable {
     owner: "content_id",
 };
 /// Uploads one person can have in progress, on all pods together.
-pub const MAX_PARALLEL: i64 = 4;
+pub const MAX_PARALLEL: u32 = 4;
 /// How long a file is kept after the last reference to it is gone.
 const KEEP_UNUSED: Duration = Duration::from_hours(30 * 24);
 
@@ -77,14 +78,14 @@ macro_rules! unreferenced {
     };
 }
 
-/// SQL: user `$2`, who sees the project of attachment `a`, can read it. A file
+/// SQL: user `$2`, who reaches `$3` and sees the project of attachment `a`, can read it. A file
 /// that is used only where they cannot look is not readable, not even for its
 /// uploader, and not unused either.
 macro_rules! readable {
     () => {
         concat!(
             "(",
-            live_ref!("$2"),
+            live_ref!("$2", "$3"),
             " OR (a.uploaded_by = $2 AND ",
             unreferenced!(),
             "))"
@@ -92,25 +93,26 @@ macro_rules! readable {
     };
 }
 
-/// The attachment `id`, if `user` may read it: they see its project, and
+/// The attachment `id`, if `viewer` may read it: they see its project, and
 /// something there that they can read refers to it, or nothing at all does and
 /// it is theirs.
 pub async fn readable(
     db: impl PgExecutor<'_>,
     key: &SecretKey,
-    user: Uuid,
+    viewer: Viewer,
     id: Uuid,
 ) -> ApiResult<Attachment> {
     let row: Row = sqlx::query_as(concat!(
         "SELECT a.id, a.content_id, a.project_id, a.name_ct, a.media_type, a.size_bytes, a.sha256, a.created_at, ",
         crate::user_ref_columns!("u", "uploader"),
         "  FROM attachments a LEFT JOIN users u ON u.id = a.uploaded_by
-          WHERE a.id = $1 AND a.state = 'ready' AND project_role_of($2, a.project_id) IS NOT NULL
+          WHERE a.id = $1 AND a.state = 'ready' AND project_role_of($2, a.project_id, $3) IS NOT NULL
             AND ",
         readable!()
     ))
     .bind(id)
-    .bind(user)
+    .bind(viewer.user_id)
+    .bind(viewer.reach)
     .fetch_optional(db)
     .await?
     .ok_or_else(|| ApiError::not_found("attachment"))?;
@@ -137,14 +139,41 @@ pub async fn readable(
     })
 }
 
-/// The bytes `range` of a content, one chunk at a time.
+/// Those of `ids` that `viewer` may read, as [`readable`] has it.
+pub(super) async fn summaries(
+    db: impl PgExecutor<'_>,
+    key: &SecretKey,
+    viewer: Viewer,
+    ids: &[Uuid],
+) -> ApiResult<HashMap<Uuid, FileSummary>> {
+    let rows: Vec<(Uuid, Vec<u8>, String, i64)> = sqlx::query_as(concat!(
+        "SELECT a.id, a.name_ct, a.media_type, a.size_bytes FROM attachments a
+          WHERE a.id = ANY($1) AND a.state = 'ready' AND project_role_of($2, a.project_id, $3) IS NOT NULL
+            AND ",
+        readable!()
+    ))
+    .bind(ids)
+    .bind(viewer.user_id)
+    .bind(viewer.reach)
+    .fetch_all(db)
+    .await?;
+    rows.into_iter()
+        .map(|(id, name_ct, media_type, size)| {
+            let name = NAME.open(key, id, &name_ct).map_err(anyhow::Error::from)?;
+            Ok((id, FileSummary::new(id, name, media_type, size)))
+        })
+        .collect()
+}
+
+/// The bytes `range` of `file`, one piece at a time, each in its turn.
 pub fn stream(
     db: PgPool,
     key: SecretKey,
-    content_id: Uuid,
+    file: &Attachment,
     range: Range<u64>,
-) -> impl Stream<Item = sqlx::Result<Bytes>> {
-    CHUNKS.stream(db, key, content_id, range)
+    turns: Turns,
+) -> impl Stream<Item = sqlx::Result<Bytes>> + use<> {
+    CHUNKS.stream_in_turns(db, key, file.content_id, range, turns)
 }
 
 /// The files of a project and the bytes they take, uploads in progress
@@ -178,11 +207,15 @@ pub(super) async fn check_quota(
     Ok(())
 }
 
-/// The files of all projects.
-pub async fn total(db: impl PgExecutor<'_>) -> sqlx::Result<i64> {
-    sqlx::query_scalar("SELECT COALESCE(sum(files), 0)::bigint FROM attachment_usage")
-        .fetch_one(db)
-        .await
+/// The files of all projects, and with `spaces` those of the personal spaces.
+pub async fn total(db: impl PgExecutor<'_>, spaces: bool) -> sqlx::Result<i64> {
+    sqlx::query_scalar(
+        "SELECT COALESCE(sum(files), 0)::bigint FROM attachment_usage u JOIN projects p ON p.id = u.project_id
+          WHERE $1 OR p.kind = 'team'",
+    )
+    .bind(spaces)
+    .fetch_one(db)
+    .await
 }
 
 /// An upload in progress. Its row holds the space it needs in the project.
@@ -230,7 +263,7 @@ pub async fn begin(
     .bind(user)
     .fetch_one(&mut *tx)
     .await?;
-    if running >= MAX_PARALLEL {
+    if running >= i64::from(MAX_PARALLEL) {
         return Err(ApiError::RateLimited);
     }
     sqlx::query(
@@ -466,22 +499,23 @@ pub struct Known {
     pub only_unused: bool,
 }
 
-/// The attachment `id`, if `user` may know of it: they may read it, or they
+/// The attachment `id`, if `viewer` may know of it: they may read it, or they
 /// administer its project and nothing refers to it (see [`unused`]).
-pub async fn known(db: &PgPool, user: Uuid, id: Uuid) -> ApiResult<Known> {
+pub async fn known(db: &PgPool, viewer: Viewer, id: Uuid) -> ApiResult<Known> {
     sqlx::query_as(concat!(
         "SELECT a.project_id, a.uploaded_by, a.media_type, a.size_bytes, NOT ",
         readable!(),
         " AS only_unused FROM attachments a
-          WHERE a.id = $1 AND a.state = 'ready' AND project_role_of($2, a.project_id) IS NOT NULL
+          WHERE a.id = $1 AND a.state = 'ready' AND project_role_of($2, a.project_id, $3) IS NOT NULL
             AND (",
         readable!(),
-        " OR (project_role_of($2, a.project_id) = 'admin' AND ",
+        " OR (project_role_of($2, a.project_id, $3) = 'admin' AND ",
         unreferenced!(),
         "))"
     ))
     .bind(id)
-    .bind(user)
+    .bind(viewer.user_id)
+    .bind(viewer.reach)
     .fetch_optional(db)
     .await?
     .ok_or_else(|| ApiError::not_found("attachment"))

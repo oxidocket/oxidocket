@@ -50,9 +50,7 @@ async fn bench_names_at_scale(pool: PgPool) {
     let app = TestApp::new(pool.clone());
     let key = &app.state.config.secret_key;
     let root = app.admin("root").await;
-    let hash = oxidocket::auth::password::hash("password123!".into())
-        .await
-        .unwrap();
+    let hash = common::password_hash().await;
     let (mut ids, mut ucts, mut ubidx, mut dcts) = (vec![], vec![], vec![], vec![]);
     for i in 0..USERS {
         let id = Uuid::now_v7();
@@ -71,7 +69,7 @@ async fn bench_names_at_scale(pool: PgPool) {
     .bind(&ucts)
     .bind(&ubidx)
     .bind(&dcts)
-    .bind(&hash)
+    .bind(hash)
     .execute(&pool)
     .await
     .unwrap();

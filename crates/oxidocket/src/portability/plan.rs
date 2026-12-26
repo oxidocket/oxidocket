@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
 use sqlx::PgConnection;
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -227,6 +228,9 @@ pub struct Plan {
     pub projects: Vec<ProjectPlan>,
     /// Personal spaces: whose they are, and which are left out.
     pub spaces: Vec<SpacePlan>,
+    /// False for a token that does not include personal spaces: nothing here says
+    /// whether the archive has any. They are imported all the same.
+    pub personal_spaces_included: bool,
     pub users: Vec<UserPlan>,
     /// What the import grants: review before applying.
     pub privileges: Privileges,
@@ -251,6 +255,64 @@ pub struct Plan {
     /// nothing else is imported than what was reviewed. An apply that failed
     /// with the same fingerprint is not retried without `retry: true`.
     pub fingerprint: String,
+}
+
+/// Said to a token that does not include personal spaces, whatever went wrong: the reason
+/// could tell that there is one.
+pub const ERROR_NOT_SHOWN: &str =
+    "it failed, and this token is not shown why: sign on, or use one that includes personal spaces";
+/// The same, of what keeps an archive from being imported.
+const NOT_SHOWN: &str = "there is an error that this token is not shown: sign on to see it";
+
+/// Whether a finding with this code is about a personal space.
+fn is_about_spaces(code: &str) -> bool {
+    code.starts_with("space_") || code == "personal_spaces_off"
+}
+
+/// Take what tells of personal spaces out of the result of an export or import.
+pub(crate) fn without_spaces(result: &mut Value) {
+    if let Some(result) = result.as_object_mut() {
+        result.remove("spaces");
+        result.insert("personal_spaces_included".into(), false.into());
+    }
+    if let Some(counts) = result.get_mut("counts").and_then(Value::as_object_mut) {
+        for kind in COUNTED_SPACES {
+            counts.remove(kind);
+        }
+    }
+    if let Some(warnings) = result.get_mut("warnings").and_then(Value::as_array_mut) {
+        warnings.retain(|w| !w["code"].as_str().is_some_and(is_about_spaces));
+    }
+}
+
+/// The records of personal spaces among those that are counted.
+const COUNTED_SPACES: [&str; 2] = ["spaces", "sealed_spaces"];
+
+/// Leave personal spaces out of the numbers of records.
+pub(super) fn uncount_spaces<T>(counts: &mut BTreeMap<String, T>) {
+    counts.retain(|kind, _| !COUNTED_SPACES.contains(&kind.as_str()));
+}
+
+impl Plan {
+    /// The plan as a token reads it that does not include personal spaces.
+    #[must_use]
+    pub fn without_spaces(mut self) -> Self {
+        self.personal_spaces_included = false;
+        self.spaces.clear();
+        uncount_spaces(&mut self.counts);
+        self.warnings.retain(|w| !is_about_spaces(&w.code));
+        let all = self.errors.len();
+        self.errors.retain(|e| !is_about_spaces(&e.code));
+        if self.errors.len() < all {
+            self.errors
+                .push(Finding::new("not_shown", NOT_SHOWN.to_owned()));
+        }
+        if let Some(failure) = &mut self.last_failure {
+            ERROR_NOT_SHOWN.clone_into(&mut failure.message);
+            (failure.file, failure.line, failure.record) = (None, None, None);
+        }
+        self
+    }
 }
 
 /// Warnings of what nobody should apply without having read it. The review
@@ -460,6 +522,7 @@ pub async fn build(
         counts: analysis.counts.clone(),
         projects,
         spaces,
+        personal_spaces_included: true,
         users,
         privileges,
         ready: errors.is_empty() && !blocked_by_failure && upload.applied_at.is_none(),
