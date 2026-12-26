@@ -16,6 +16,8 @@ const decoded = (path) => {
     return path;
   }
 };
+// The server reads both; decoded, a path is encoded only once here.
+const resolveUrl = (path) => `/pages/resolve?path=${encodeURIComponent(decoded(path))}`;
 const cleanTitle = (p) => ({ ...p, title: stripBidi(p.title) });
 
 export class OpenPage {
@@ -40,14 +42,18 @@ export class OpenPage {
     this.page = null;
     this.status = 'loading';
     this.by = null;
-    // The server reads both; decoded, a path is encoded only once here.
-    await this.#ask(`/pages/resolve?path=${encodeURIComponent(decoded(path))}`, 'missing');
+    await this.#ask(resolveUrl(path), 'missing');
   }
 
   /** Ask again for the page that is open. @param {'deleted'|'noaccess'} gone what it means if it is not there any more */
   refresh(gone = 'noaccess') {
     this.#gone = gone;
     return this.page ? this.#ask(`/pages/${this.page.id}`, gone) : Promise.resolve();
+  }
+
+  /** A page that went away may be back: nothing tells us. What is shown stays until there is an answer. */
+  recheck(path) {
+    if (['missing', 'deleted', 'noaccess'].includes(this.status)) return this.#ask(resolveUrl(path), /** @type {any} */ (this.status));
   }
 
   async #ask(url, gone) {

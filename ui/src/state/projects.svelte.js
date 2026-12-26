@@ -5,6 +5,7 @@
 import { api } from '../lib/api.js';
 import { onForget, samePerson } from '../lib/forget.js';
 import { live } from './live.svelte.js';
+import { withNew } from '../lib/lists.js';
 
 export const projects = $state({
   /** @type {any[]} */ items: [],
@@ -53,7 +54,9 @@ export function followProjects(userId) {
 
 export async function createProject(body) {
   const p = await api.post('/projects', body);
-  projects.items = [...projects.items, p].sort((a, b) => a.name.localeCompare(b.name));
+  projects.items = withNew(projects.items, p).toSorted((a, b) => a.name.localeCompare(b.name));
+  // A list asked for before may lack it.
+  if (inflight) again = true;
   return p;
 }
 

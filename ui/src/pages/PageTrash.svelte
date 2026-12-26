@@ -8,6 +8,7 @@
   import Icon from '../components/Icon.svelte';
   import Skeleton from '../components/Skeleton.svelte';
   import { api } from '../lib/api.js';
+  import { withMore } from '../lib/lists.js';
   import { formatDateTime, relativeTime } from '../lib/format.js';
   import { pagesHref, permanentPath } from '../lib/pages/paths.js';
   import { stripBidi } from '../lib/text.js';
@@ -31,7 +32,7 @@
     try {
       const got = await api.get(`/projects/${encodeURIComponent(home.ref)}/pages/trash?limit=50${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`);
       if (mine !== asked) return;
-      items = [...(cursor ? items : []), ...got.items.map((p) => ({ ...p, title: stripBidi(p.title) }))];
+      items = withMore(cursor ? items : [], got.items.map((p) => ({ ...p, title: stripBidi(p.title) })));
       next = got.next_cursor;
       status = 'ready';
     } catch (e) {

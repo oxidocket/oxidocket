@@ -7,6 +7,7 @@ import { flushSync, mount, unmount } from 'svelte';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { modelModals } from '../../components/__fixtures__/modal.js';
 import { focusoutOnRemoval } from '../../components/__fixtures__/focusout.js';
+import { inAnyOrder, settle } from '../../components/__fixtures__/orders.js';
 import { paste } from '../../components/__fixtures__/paste.js';
 import { fakeLayout } from '../../editor/testing.js';
 
@@ -354,6 +355,7 @@ describe('an edited comment', () => {
     expect(api.patch.mock.lastCall).toEqual([`/issues/${issue.key}/comments/c1`, { body: 'Mine my correction' }]);
     expect(editor('Edit comment')).not.toBeNull();
     expect(loadDraft(issue.key, field)).toBe('Mine my correction');
+    expect(button('Save', editor('Edit comment')).disabled).toBe(true);
     // Once is enough.
     editor('Edit comment').querySelector('.ProseMirror').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, metaKey: true, bubbles: true, cancelable: true }));
     expect(api.patch).toHaveBeenCalledTimes(1);
@@ -745,4 +747,348 @@ it.each([['is deleted', () => ((comments = comments.slice(1)), emit('comment.del
   happens();
   await shows('is kept in this tab');
   expect(text()).toContain('Mine LAST');
+});
+
+/** Write other words in place of all that is in an editor. */
+async function writeOver(label, words) {
+  const surface = await write(label, '');
+  surface.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', ctrlKey: true, bubbles: true, cancelable: true }));
+  paste(surface, words);
+  return surface;
+}
+const back = async () => {
+  app = mount(IssueDetail, { target: document.body, props });
+  await shows('Summary 1');
+  await vi.waitFor(() => (flushSync(), expect(document.querySelector('.comment')).not.toBeNull()));
+};
+/** The text of an editor, or what stands there while it loads. */
+const written = (label) => (flushSync(), (editor(label)?.querySelector('.ProseMirror, textarea')?.value ?? editor(label)?.querySelector('.ProseMirror, .markdown')?.textContent ?? '').trim());
+
+/** Whether closing the tab would ask. */
+const asks = () => {
+  const closing = new Event('beforeunload', { cancelable: true });
+  dispatchEvent(closing);
+  return closing.defaultPrevented;
+};
+const nothingUnsaved = (kept) => {
+  expect(kept()).toBeNull();
+  expect(asks()).toBe(false);
+  expect(text()).not.toContain('unsaved');
+};
+/** Saved while someone was away who then went on editing. */
+const goOn = async () => {
+  await back();
+  await vi.waitFor(() => (flushSync(), expect(button('Continue editing')).toBeTruthy()));
+  button('Continue editing').click();
+};
+
+{
+  let sent;
+  let now;
+  const kept = () => loadBasedDraft(issue.key, 'description');
+  inAnyOrder('a description', {
+    send: async () => {
+      await vi.waitFor(() => (flushSync(), expect(button('Edit description')).toBeTruthy()), { timeout: 4000 });
+      button('Edit description').click();
+      await write('Description', ' my last words');
+      sent = slow(api.patch);
+      press('Description', 'Save');
+      now = { ...issue, description: api.patch.mock.lastCall[1].description, updated_at: '2026-01-03T00:00:00Z' };
+    },
+    answer: () => sent.resolve(structuredClone(now)),
+    event: () => (Object.assign(issue, now), emit('issue.updated', { actor_id: 'u1', fields: ['description'] })),
+    leave,
+    back: async () => {
+      await goOn();
+      await vi.waitFor(() => (flushSync(), expect(written('Description')).toContain('my last words')));
+    },
+    saved: () => {
+      nothingUnsaved(kept);
+      expect(text()).toContain('my last words');
+    },
+    gone: () => expect(kept()).toBeNull(),
+    more: () => write('Description', ' and more'),
+    rest: () => {
+      expect(written('Description')).toContain('and more');
+      expect(kept()).toMatchObject({ text: expect.stringContaining('and more'), base: { text: now.description, updatedAt: now.updated_at } });
+    },
+    replace: () => write('Description', ' and other words'),
+    kept: async () => {
+      expect(written('Description')).toContain('and other words');
+      await leave();
+      expect(kept().text).toContain('and other words');
+    },
+  });
+}
+{
+  let sent;
+  const field = 'comment-c1';
+  const kept = () => loadDraft(issue.key, field);
+  inAnyOrder('an edited comment', {
+    send: async () => {
+      await edit(' my correction');
+      sent = slow(api.patch);
+      press('Edit comment', 'Save');
+    },
+    answer: () => sent.resolve({ id: 'c1' }),
+    event: () => {
+      comments = comments.map((c) => (c.id === 'c1' ? { ...c, body: 'Mine my correction', edited_at: '2026-01-03T00:00:00Z' } : c));
+      emit('comment.updated');
+    },
+    leave,
+    back,
+    saved: () => {
+      nothingUnsaved(kept);
+      expect(editor('Edit comment')).toBeNull();
+    },
+    gone: () => expect(kept()).toBeNull(),
+    more: () => write('Edit comment', ' and more'),
+    rest: () => {
+      expect(written('Edit comment')).toBe('Mine my correction and more');
+      expect(kept()).toBe('Mine my correction and more');
+    },
+    replace: async () => (button('Continue editing').click(), await write('Edit comment', ' and other words')),
+    kept: async () => {
+      expect(written('Edit comment')).toBe('Mine my correction and other words');
+      await leave();
+      expect(kept()).toBe('Mine my correction and other words');
+    },
+  });
+  it('an edit that was saved while you were away is nothing unsaved, also when you went on', async () => {
+    await edit(' my correction');
+    sent = slow(api.patch);
+    press('Edit comment', 'Save');
+    await leave();
+    await goOn();
+    await write('Edit comment', '');
+    expect(asks()).toBe(true);
+    comments = comments.map((c) => (c.id === 'c1' ? { ...c, body: 'Mine my correction' } : c));
+    sent.resolve({ id: 'c1' });
+    emit('comment.updated');
+    await settle();
+    nothingUnsaved(kept);
+  });
+}
+{
+  let sent;
+  const posted = () => ({ kind: 'comment', id: 'c9', at: '2026-01-03T00:00:00Z', actor: ada, body: 'my comment' });
+  inAnyOrder('a comment', {
+    send: async () => {
+      await write('Add a comment', 'my comment');
+      sent = slow(api.post);
+      press('Add a comment', 'Comment');
+      comments = [...comments, posted()];
+    },
+    answer: () => sent.resolve({ id: 'c9', created_at: '2026-01-03T00:00:00Z', author: ada, body: 'my comment' }),
+    event: () => emit('comment.created'),
+    leave,
+    back,
+    saved: async () => {
+      await vi.waitFor(() => (flushSync(), expect(document.querySelectorAll('#comment-c9')).toHaveLength(1)));
+      expect(written('Add a comment')).toBe('');
+      expect(loadDraft(issue.key, 'comment')).toBeNull();
+      // Free for the next one.
+      expect(button('Comment', editor('Add a comment')).disabled).toBe(false);
+    },
+    gone: () => expect(loadDraft(issue.key, 'comment')).toBeNull(),
+    more: () => write('Add a comment', ' and the next'),
+    rest: () => {
+      expect(written('Add a comment')).toBe('and the next');
+      expect(loadDraft(issue.key, 'comment').trim()).toBe('and the next');
+    },
+    replace: () => writeOver('Add a comment', 'other words'),
+    kept: async () => {
+      expect(written('Add a comment')).toBe('other words');
+      expect(loadDraft(issue.key, 'comment')).toBe('other words');
+      await leave();
+      expect(loadDraft(issue.key, 'comment')).toBe('other words');
+    },
+  });
+}
+const commented = () => api.post.mock.calls.map((c) => c[0]).filter((path) => path.endsWith('/comments'));
+it('a comment refused while you were away is in the box again', async () => {
+  await write('Add a comment', 'my comment');
+  const sent = slow(api.post);
+  press('Add a comment', 'Comment');
+  await leave();
+  await back();
+  // Not twice: it is on its way.
+  expect(button('Comment', editor('Add a comment')).disabled || editor('Add a comment').querySelector('[aria-busy="true"]')).toBeTruthy();
+  sent.reject(new Error('offline'));
+  await vi.waitFor(() => expect(toasts.items.at(-1)?.message).toContain(`Your comment on ${issue.key} wasn't posted`));
+  await settle();
+  expect(written('Add a comment')).toBe('my comment');
+  expect(commented()).toHaveLength(1);
+  press('Add a comment', 'Comment');
+  expect(commented()).toHaveLength(2);
+});
+it('a comment posted after you left leaves what you wrote behind it', async () => {
+  await write('Add a comment', 'my comment');
+  const sent = slow(api.post);
+  press('Add a comment', 'Comment');
+  await write('Add a comment', ' and the next');
+  await leave();
+  sent.resolve({ id: 'c9', created_at: '2026-01-03T00:00:00Z', author: ada, body: 'my comment' });
+  await settle();
+  expect(loadDraft(issue.key, 'comment').trim()).toBe('and the next');
+});
+it('a comment on its way keeps no other issue from its own', async () => {
+  await bothSeen();
+  await write('Add a comment', 'my comment');
+  slow(api.post);
+  press('Add a comment', 'Comment');
+  props.issueKey = second();
+  await shows('Summary 2');
+  await write('Add a comment', 'for the second');
+  press('Add a comment', 'Comment');
+  expect(commented()).toEqual([`/issues/${issue.key}/comments`, `/issues/${second()}/comments`]);
+});
+it.each([['Your comment', async () => (await write('Add a comment', 'my comment'), press('Add a comment', 'Comment')), 'post', () => ({ id: 'c9', author: ada, body: 'my comment', created_at: '2026-01-03T00:00:00Z' })], ['Your change to a comment', async () => (await edit(' my correction'), press('Edit comment', 'Save')), 'patch', () => ({ id: 'c1' })]])('is not called kept once it has arrived, though your rights ended meanwhile (%s)', async (what, send, call, made) => {
+  const sent = slow(api[call]);
+  await send();
+  project.my_role = 'viewer';
+  emit('member.updated');
+  await shows(`${what} is kept in this tab`);
+  sent.resolve(made());
+  await vi.waitFor(() => expect(text()).not.toContain('is kept in this tab'));
+});
+it('a comment stays, though a list asked for before it arrives late', async () => {
+  await write('Add a comment', 'my comment');
+  const usual = api.get.getMockImplementation();
+  const late = Promise.withResolvers();
+  api.get.mockImplementation((path) => (/\/activity/.test(path) ? (api.get.mockImplementation(usual), late.promise) : usual(path)));
+  emit('comment.updated');
+  flushSync();
+  const before = { items: comments, next_cursor: null };
+  api.post.mockImplementationOnce(async () => ((comments = [...comments, { kind: 'comment', id: 'c9', at: '2026-01-03T00:00:00Z', actor: ada, body: 'my comment' }]), { id: 'c9', author: ada, body: 'my comment', created_at: '2026-01-03T00:00:00Z' }));
+  press('Add a comment', 'Comment');
+  await vi.waitFor(() => (flushSync(), expect(document.getElementById('comment-c9')).not.toBeNull()));
+  late.resolve(before);
+  await settle();
+  expect(document.getElementById('comment-c9')).not.toBeNull();
+});
+it.each([[false, 'c1 c2'], [true, '']])('a comment that could not be deleted is back in its place, and only at its issue (left: %s)', async (left, shown) => {
+  await bothSeen();
+  await vi.waitFor(() => (flushSync(), expect(document.getElementById('comment-c1')).not.toBeNull()));
+  const sent = slow(api.delete);
+  button('Delete comment', document.getElementById('comment-c1')).click();
+  flushSync();
+  expect(document.getElementById('comment-c1')).toBeNull();
+  if (left) props.issueKey = second();
+  if (left) await vi.waitFor(() => expect(text()).toContain('Nothing here yet.'));
+  sent.reject(new Error('offline'));
+  await vi.waitFor(() => expect(toasts.items.at(-1)?.message).toContain("wasn't deleted"));
+  flushSync();
+  expect([...document.querySelectorAll('.comment')].map((c) => c.id.replace('comment-', '')).join(' ')).toBe(shown);
+});
+it.each([['Description', async () => { await writeAll(); press('Description', 'Save'); }], ['Edit comment', async () => { await edit(' my correction'); press('Edit comment', 'Save'); }]])('Cancel during a save says what it means (%s)', async (label, send) => {
+  slow(api.patch);
+  await send();
+  press(label, 'Cancel');
+  expect(confirmState.request).toMatchObject({ title: 'Stop editing?', body: expect.stringContaining('still being saved') });
+});
+it('"Keep editing" a description puts the caret back', async () => {
+  await writeAll();
+  press('Description', 'Cancel');
+  document.activeElement.blur();
+  answerConfirm(false);
+  await vi.waitFor(() => expect(editor('Description').contains(document.activeElement)).toBe(true));
+});
+it('a question about one description does not close another', async () => {
+  await bothSeen();
+  await writeAll();
+  press('Description', 'Cancel');
+  props.issueKey = second();
+  await shows('Summary 2');
+  await vi.waitFor(() => (flushSync(), expect(button('Edit description')).toBeTruthy()));
+  button('Edit description').click();
+  await write('Description', ' for the second');
+  answerConfirm(true);
+  await settle();
+  expect(written('Description')).toContain('for the second');
+});
+it('Retry sends a description only where it is still written', async () => {
+  await bothSeen();
+  await writeAll();
+  const refused = slow(api.patch);
+  press('Description', 'Save');
+  refused.reject(new ApiError(503, { type: 'unavailable', status: 503, detail: 'away' }));
+  await vi.waitFor(() => expect(toasts.items.at(-1)?.action?.label).toBe('Retry'));
+  const { run } = toasts.items.at(-1).action;
+  props.issueKey = second();
+  await shows('Summary 2');
+  run();
+  expect(api.patch).toHaveBeenCalledTimes(1);
+});
+it('someone writing on an issue that is deleted does not press shortcuts', async () => {
+  await new Promise((done) => setTimeout(done, 1100));
+  await write('Add a comment', 'my comment');
+  gone = true;
+  emit('issue.deleted');
+  await shows('Your comment is kept in this tab');
+  const e = new KeyboardEvent('keydown', { key: 'c', bubbles: true, cancelable: true });
+  document.body.dispatchEvent(e);
+  expect(e.defaultPrevented).toBe(true);
+});
+it('a description refused while you were back at it is still unsaved', async () => {
+  await writeAll();
+  const sent = slow(api.patch);
+  press('Description', 'Save');
+  await leave();
+  await goOn();
+  await write('Description', '');
+  // Asked again meanwhile: the store shows what is on its way as if it were there.
+  Object.assign(issue, { priority: 'high', updated_at: '2026-01-03T00:00:00Z' });
+  emit('issue.updated', { fields: ['priority'] });
+  await settle();
+  sent.reject(new Error('offline'));
+  await vi.waitFor(() => expect(toasts.items.at(-1)?.message).toContain(`${issue.key} wasn't updated`));
+  await settle();
+  expect(loadBasedDraft(issue.key, 'description').text).toContain('my last words');
+  expect(asks()).toBe(true);
+});
+it('a description that was saved already is no conflict with itself', async () => {
+  await writeAll();
+  api.patch.mockImplementationOnce(async (_, body) => { throw new ApiError(409, { type: 'stale', status: 409, current: { ...issue, description: body.description, updated_at: '2026-01-05T00:00:00Z' } }); });
+  press('Description', 'Save');
+  await vi.waitFor(() => (flushSync(), expect(editor('Description')).toBeNull()));
+  expect(api.patch).toHaveBeenCalledTimes(1);
+  expect(loadBasedDraft(issue.key, 'description')).toBeNull();
+});
+it('two descriptions on their way do not free each other', async () => {
+  await bothSeen();
+  await writeAll();
+  const first = slow(api.patch);
+  press('Description', 'Save');
+  props.issueKey = second();
+  await shows('Summary 2');
+  await vi.waitFor(() => (flushSync(), expect(button('Edit description')).toBeTruthy()));
+  button('Edit description').click();
+  await write('Description', ' for the second');
+  slow(api.patch);
+  press('Description', 'Save');
+  first.resolve({ ...issue, description: 'x', updated_at: '2026-01-03T00:00:00Z' });
+  await settle();
+  expect(button('Save', editor('Description')).disabled).toBe(true);
+});
+it.each([
+  ['a link', 'links', 'delete', () => button('Remove link to X-9'), [{ id: 'l1', kind: 'blocks', issue: { id: 'x', key: 'X-9', summary: 'Linked', status } }], [], 'X-9'],
+  ['watching', 'watchers', 'post', () => button('Watch'), [], [{ id: 'u9', username: 'grace', display_name: 'Grace' }], 'nobody watches'],
+])('what is refused after you went to another issue changes nothing there (%s)', async (_, section, call, press, here, there, wrong) => {
+  const usual = api.get.getMockImplementation();
+  api.get.mockImplementation(async (path) => (path.endsWith(`/${section}`) ? (path.includes(`/${issue.key}/`) ? here : there) : usual(path)));
+  await leave();
+  app = mount(IssueDetail, { target: document.body, props });
+  await bothSeen();
+  await vi.waitFor(() => (flushSync(), expect(press()).toBeTruthy()), { timeout: 4000 });
+  const sent = slow(api[call]);
+  press().click();
+  props.issueKey = second();
+  await shows('Summary 2');
+  await settle();
+  sent.reject(new Error('offline'));
+  await vi.waitFor(() => expect(toasts.items.at(-1)?.message).toMatch(/^Couldn't/));
+  flushSync();
+  if (section === 'links') expect(text()).not.toContain(wrong);
+  else expect(document.querySelector('.watchers [role=list]')?.getAttribute('aria-label')).toBe('1 watching');
 });

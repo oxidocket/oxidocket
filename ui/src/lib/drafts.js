@@ -82,6 +82,13 @@ export function setDraftOwner(userId) {
   owner = userId ?? null;
 }
 
+const watchers = new Set();
+/** Hear of every change to a draft: a late answer clears one under those who show it. Returns the cleanup. */
+export function watchDrafts(fn) {
+  watchers.add(fn);
+  return () => watchers.delete(fn);
+}
+
 export function saveDraft(issueKey, field, text) {
   if (!owner) return;
   try {
@@ -90,6 +97,7 @@ export function saveDraft(issueKey, field, text) {
   } catch {
     /* storage unavailable: drafts just won't survive */
   }
+  watchers.forEach((fn) => fn());
 }
 
 /** @returns {string|null} */
@@ -102,14 +110,7 @@ export function loadDraft(issueKey, field) {
   }
 }
 
-export function clearDraft(issueKey, field) {
-  if (!owner) return;
-  try {
-    storage()?.removeItem(key(issueKey, field));
-  } catch {
-    /* nothing to clear */
-  }
-}
+export const clearDraft = (issueKey, field) => saveDraft(issueKey, field, '');
 
 /**
  * `sent` was saved, and more was written meanwhile: what is left to send, if

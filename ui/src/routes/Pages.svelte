@@ -47,6 +47,11 @@
     else untrack(() => open.stop());
   });
   $effect(() => () => open.stop());
+  /** Nothing tells us that a page or your access is back, so whoever returns to the tab, or asks, finds out. */
+  function recheck() {
+    if (one) open.recheck(nav.path);
+    meta?.recheck();
+  }
 
   // ---- Where the pages live ----
   // As text, which stays the same while the page is refreshed.
@@ -208,6 +213,8 @@
   });
 </script>
 
+<svelte:window onfocus={recheck} />
+
 <div class="page page--wide pages">
   <div class="visually-hidden" aria-live="polite" aria-atomic="true">{said}</div>
   {#if GONE[status]}
@@ -215,6 +222,7 @@
       <EmptyState level={1} icon={GONE[status].icon} title={GONE[status].title}>
         {GONE[status].body}
         {#snippet actions()}
+          <Button icon="refresh" onclick={recheck}>Check again</Button>
           {#if status === 'deleted' && base}<Button href={pagesHref(base)}>See all pages</Button>{:else if status === 'over'}<Button href="/admin/spaces">Go to the list of spaces</Button>{:else if base?.space}<Button variant={unmade ? 'primary' : 'secondary'} href="/u">{unmade ? 'Create my space' : 'See your spaces'}</Button>{:else}<Button href="/projects">See your projects</Button>{/if}
         {/snippet}
       </EmptyState>
