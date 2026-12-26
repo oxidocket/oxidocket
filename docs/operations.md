@@ -811,7 +811,13 @@ deletes nothing.
   `DELETE /api/v1/attachments/<id>?unused_only=true`: if a text uses the file by
   then, the answer is 409 `attachment_in_use` and the file stays. A link to such
   a file counts only when the person who uploaded it writes the link. If someone
-  else wrote it first, the uploader has to remove it, save, and add it again.
+  else wrote it there first, the uploader uploads the file again and uses the new
+  link. A file that a text used before counts again as soon as its uploader
+  saves a text with it. OxiDocket cannot tell in two cases that someone else
+  wrote a link: when the uploader creates a new issue, comment or page from text
+  that has it, and when they save an old copy of an issue or comment after the
+  link was removed there. Both make the file readable, so look at links in text
+  that you take over.
 - **Hidden files.** Turning tickets or pages off hides the files that only they
   use, and keeps them. They count in the space of the project. To delete one,
   turn the area on first. Files that only pages in the trash use can be read by
@@ -821,7 +827,11 @@ deletes nothing.
   in full in the other project, but takes no more space in the database. The
   move is refused with 409 `attachment_quota_exceeded` if the files do not fit
   there, and with 409 `move_too_large` if the copied files are used in too much
-  text (32 MiB, old versions included). Then move fewer pages at once.
+  text (32 MiB, old versions included). Then put the pages that share files under
+  one page and move that one: files that only the moved pages use are not copied.
+  It does not help to remove a file from a page that stays, because its old
+  versions still use it. Issues and comments have no old versions, so there it
+  does.
 - **Ingress.** Your proxy must accept bodies as large as the largest file, and
   should pass them on without buffering. The ingress-nginx annotations are in
   [data-ownership.md](data-ownership.md); `proxy-body-size` has to be at least

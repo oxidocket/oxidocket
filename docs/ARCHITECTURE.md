@@ -155,11 +155,12 @@ docs/                    this file, API and admin guides
 - **References to attachments.** Whatever adds or removes `attachment_refs` rows
   first locks the files they point to, by id, `FOR KEY SHARE`. A transaction that
   does so for several texts locks all of their files at once, before the first:
-  `attachments::lock_files` (a page save that prunes, a bulk edit),
-  `attachments::moves::lock_files_of` (a deletion of pages) and the
-  `attachments_lock` trigger on `issues` (an issue with its comments). `sync_refs` does,
-  and so does the `attachment_refs_owned_delete` trigger, for single deletes and
-  cascades alike. A deletion of a file locks it `FOR UPDATE`, so once it has the
+  `attachments::lock_files` (a page save that prunes, a bulk edit) and the
+  `attachments_lock` trigger on `issues` (an issue with its comments).
+  `sync_refs` does, and so does the `attachment_refs_owned_delete` trigger, for
+  single deletes and cascades alike. That is enough for a permanent deletion of
+  pages: one statement deletes their versions, which use all of their files. A
+  deletion of a file locks it `FOR UPDATE`, so once it has the
   file nobody else holds a reference to it, and it never waits for one. It takes
   one file at a time; a project's deletion takes all of its files by id
   (`attachments_lock` trigger), and a move those of the moved pages. Whoever
@@ -253,8 +254,15 @@ raw text decides, in code too: a reference that is missed loses the file.
   the writer can read refers to it already, or if the writer uploaded it and
   puts its id into the text with this very change. Pass `sync_refs` what the
   text said `before`, and for a restored version that version too: an id in
-  there may be someone else's attempt to publish the file. So knowing an id gives
-  no access and keeps nothing, whoever saves the text next.
+  there may be someone else's attempt to publish the file. The same goes for an
+  id that an earlier version of the page mentions. So knowing an id gives
+  no access and keeps nothing, whoever saves the text next. Two cases look like
+  the uploader's own link: they create a new text from one with such an id, or
+  save an issue or comment from before someone removed it. A file that
+  was in use once (`was_used`) is exempt: its uploader's save brings it back.
+- Queries on `attachments` and `attachment_refs` find their rows by an index. An
+  `OR` over two owner tables, or over a file and an owner, reads all rows: use
+  two lookups. `nothing_reads_the_files_of_other_texts` counts them.
 - What a page names without referring to it is noted in `attachment_mentions`.
   When the page moves to the project of such a file, it becomes a reference if
   the person who moves it can read the file through another one.
