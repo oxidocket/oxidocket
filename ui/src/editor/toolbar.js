@@ -28,12 +28,28 @@ export const BUTTONS = [
   ],
 ];
 
-/** The Insert menu; more to come with files and images. */
+/** The Insert menu. */
 export const INSERT = [
   { id: 'quote', icon: 'quote', label: 'Quote', shortcut: 'mod+shift+b' },
   { id: 'codeblock', icon: 'code-block', label: 'Code block', shortcut: 'mod+alt+c' },
   { id: 'table', icon: 'table', label: 'Table' },
+  { id: 'columns', icon: 'columns', label: 'Columns' },
   { id: 'rule', icon: 'divider', label: 'Divider' },
+];
+
+/** What it offers in columns; at most four stand side by side. */
+export const inColumns = (count) => [
+  ...(count < 4 ? [{ id: 'addColumn', label: 'Add column to the right' }] : []),
+  { id: 'stackColumns', label: 'Put columns one below the other' },
+  { id: 'deleteColumns', label: 'Delete this column', danger: true },
+];
+
+/** Where a picture or file stands. */
+export const ALIGNS = [
+  { id: 'left', icon: 'align-left', label: 'Left, text beside it' },
+  { id: 'center', icon: 'align-center', label: 'Center' },
+  { id: 'right', icon: 'align-right', label: 'Right, text beside it' },
+  { id: 'full', icon: 'align-full', label: 'Full width' },
 ];
 
 /** The order in which readers first see the rows of a table (`order` of rich.js). */

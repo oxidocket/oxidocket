@@ -24,17 +24,20 @@ import {
   toggleStrikethroughCommand,
   toggleTaskListCommand,
 } from '@milkdown/preset-gfm';
+import { dropCursor } from '@milkdown/prose/dropcursor';
 import { gapCursor } from '@milkdown/prose/gapcursor';
 import { InputRule } from '@milkdown/prose/inputrules';
 import { Fragment, Slice } from '@milkdown/prose/model';
-import { Plugin, PluginKey, Selection } from '@milkdown/prose/state';
+import { NodeSelection, Plugin, PluginKey, Selection, TextSelection } from '@milkdown/prose/state';
 import { isInTable, selectedRect } from '@milkdown/prose/tables';
 import { Decoration, DecorationSet } from '@milkdown/prose/view';
 import { commandsCtx, inputRulesCtx, parserCtx, serializerCtx } from '@milkdown/core';
 import { $inputRule, $prose } from '@milkdown/utils';
+import { contentUrl, fileIdIn } from '../lib/attachments.js';
 import { bareLinks, trimBack } from '../lib/bareLinks.js';
 import { isSafeHref } from '../lib/markdown.js';
 import { findMentions } from '../lib/mentions.js';
+import { addColumn, arrangedAt, arrangementOf, beside, columnsAt, deleteColumns, insertColumns, insertFiles, moveBlock, moveColumn, naturalSize, placeForBlocks, removeBlock, removeFile, setBlock, stackColumns, widthFor, writeCaption } from './blockCommands.js';
 import { createEngine } from './engine.js';
 import { expressible, isWhole, pasteWhole } from './expressible.js';
 import { plainEnds } from './keepSource.js';
@@ -47,25 +50,15 @@ import { nodeViews } from './views.js';
  * figure where neither can stand in it. (Milkdown's command fails in an empty
  * item and on a selection.)
  */
-function insertRule({ tr, schema }, dispatch) {
-  const { hr, paragraph } = schema.nodes;
-  // A selected block stays as it is.
-  const { node, to } = tr.selection;
-  let at = to;
-  if (!node?.isBlock) {
-    const { from, empty } = tr.selection;
-    const { $from } = tr.deleteSelection().selection;
-    const left = tr.doc.resolve(tr.mapping.map(from, -1));
-    const { parent, parentOffset } = $from;
-    if (['paragraph', 'heading'].includes(parent.type.name) && !$from.node(-1).type.spec.tableRole && parentOffset < parent.content.size) tr.split($from.pos);
-    // With all of a block deleted, the caret is in the next one: the rule goes where the block was.
-    at = !empty && !left.depth ? left.pos : $from.depth ? tr.doc.resolve($from.pos).after() : $from.pos;
-  }
-  const canStand = ($at) => $at.parent.canReplaceWith($at.index(), $at.index(), hr);
-  while (!canStand(tr.doc.resolve(at))) at = tr.doc.resolve(at).after();
+function insertRule(state, dispatch) {
+  const { hr, paragraph } = state.schema.nodes;
+  const { tr, at } = placeForBlocks(state);
   tr.insert(at, [hr.create(), paragraph.create()]);
   dispatch(tr.setSelection(Selection.near(tr.doc.resolve(at + 2))).scrollIntoView());
 }
+
+/** A file's name as the label of its card: one line, and never empty. */
+const labelFor = (name) => name.replace(/\s+/g, ' ').trim() || 'File';
 
 /** Toolbar actions (toolbar.js) as Milkdown commands or ProseMirror ones. */
 const COMMANDS = {
@@ -95,13 +88,28 @@ const COMMANDS = {
   asText: readAs('text'),
   asNumber: readAs('number'),
   asDate: readAs('date'),
+  columns: insertColumns,
+  addColumn,
+  deleteColumns,
+  stackColumns,
+  // For the selected picture or file.
+  set: (state, dispatch, attrs) => setBlock(attrs)(state, dispatch),
+  naturalSize,
+  caption: (state, dispatch, width) => writeCaption(width)(state, dispatch),
+  besideNext: beside(1),
+  besidePrevious: beside(-1),
+  columnLeft: moveColumn(-1),
+  columnRight: moveColumn(1),
+  moveUp: moveBlock(-1),
+  moveDown: moveBlock(1),
+  removeBlock,
 };
 
 /** Which toolbar buttons are on, from Milkdown's description of the selection. */
 function formatOf(ctx, state) {
   const f = getGfmFormat(ctx, state);
   const on = { bold: f.strong, italic: f.emphasis, strike: f.strikethrough, code: f.inlineCode, bullets: f.list === 'bullet', numbers: f.list === 'ordered', tasks: f.list === 'task', quote: f.blockquote, codeblock: f.block === 'code_block', link: !!f.link };
-  return { on, style: f.headingLevel ? `h${f.headingLevel}` : 'text', href: f.link?.href ?? '', inTable: isInTable(state), order: () => readersOrder(state), empty: state.doc.childCount === 1 && state.doc.firstChild.type.name === 'paragraph' && !state.doc.content.firstChild.childCount };
+  return { on, style: f.headingLevel ? `h${f.headingLevel}` : 'text', href: f.link?.href ?? '', inTable: isInTable(state), order: () => readersOrder(state), columns: columnsAt(state), block: arrangementOf(state), empty: state.doc.childCount === 1 && state.doc.firstChild.type.name === 'paragraph' && !state.doc.content.firstChild.childCount };
 }
 
 /** `---` typed: a rule, and a line after it if no text is. (Milkdown's own selects the block below, which the next letter replaces.) */
@@ -212,11 +220,11 @@ function typeBelow(view) {
 }
 
 /**
- * @param {{ root: HTMLElement, value: string, attributes: () => Record<string, string>,
+ * @param {{ root: HTMLElement, value: string, attributes: () => Record<string, string>, files?: import('./views.js').Files & { ofData?: (html: string) => string },
  *   remoteImages: () => boolean, lookup: (name: string) => any,
  *   onkey: (e: KeyboardEvent) => boolean, onchange: () => void, onselect: (format: any) => void }} options
  */
-export async function mountRich({ root, value, attributes, remoteImages, lookup, onkey, onchange, onselect }) {
+export async function mountRich({ root, value, attributes, remoteImages, lookup, files, onkey, onchange, onselect }) {
   let engine = null;
   const parse = (text) => engine.ctx.get(parserCtx)(text);
   /** Text as Markdown. Paragraphs at its ends join the text around it; a list or a table stays whole. */
@@ -250,7 +258,7 @@ export async function mountRich({ root, value, attributes, remoteImages, lookup,
   engine = await createEngine({
     root,
     value,
-    extend: [expressible, watch, looksPlugin(lookup), taskCheckboxPlugin, escapedAtRule, taskRule, ruleRule, $prose(() => gapCursor()), ...nodeViews({ remoteImages, node: viewedNode })].flat(),
+    extend: [expressible, watch, looksPlugin(lookup), taskCheckboxPlugin, escapedAtRule, taskRule, ruleRule, $prose(() => gapCursor()), $prose(() => dropCursor({ color: false, class: 'drop-cursor', width: 3 })), ...nodeViews({ remoteImages, node: viewedNode, files })].flat(),
     view: {
       attributes,
       handleKeyDown: (view, e) => onkey(e) || (e.key === 'Enter' && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey && (deleteBlocks(view) || splitDoneTask(engine.ctx, view))),
@@ -266,6 +274,7 @@ export async function mountRich({ root, value, attributes, remoteImages, lookup,
         const doc = schema.topNodeType.createAndFill(null, slice.content);
         return doc ? engine.ctx.get(serializerCtx)(doc).trimEnd() : slice.content.textBetween(0, slice.content.size, '\n\n');
       },
+      transformPastedHTML: (html) => files?.ofData?.(html) ?? html,
       handlePaste: (view, e, slice) => {
         const data = e.clipboardData;
         const text = data?.getData('text/plain') ?? '';
@@ -350,8 +359,51 @@ export async function mountRich({ root, value, attributes, remoteImages, lookup,
         const { tableStart, table } = selectedRect(view.state);
         view.dispatch(view.state.tr.setSelection(Selection.near(view.state.doc.resolve(tableStart + table.content.size), -1)));
       }
-      if (typeof command === 'function') command(view.state, view.dispatch);
+      if (typeof command === 'function') command(view.state, view.dispatch, payload);
       else engine.run(command[0], payload ?? command[1]);
+    },
+    /**
+     * Put files into the text, `{ id, name, isImage }`, at the selection or at a point of the window.
+     * @param {{ left: number, top: number }} [point]
+     */
+    insertFiles(items, point) {
+      const at = point && view.posAtCoords(point);
+      if (at) {
+        const { doc, tr } = view.state;
+        // On a block without text: after it.
+        const $at = doc.resolve(at.pos);
+        const inside = at.inside >= 0 && doc.nodeAt(at.inside);
+        view.dispatch(tr.setSelection($at.parent.inlineContent ? TextSelection.create(doc, at.pos) : inside && NodeSelection.isSelectable(inside) ? NodeSelection.create(doc, at.inside) : Selection.near($at, -1)));
+      }
+      const list = items.map(({ id, name, isImage }) => ({ ref: id, src: contentUrl(id), name: labelFor(name), isImage }));
+      insertFiles(list)(view.state, view.dispatch);
+      view.focus();
+    },
+    /** Take a file out of the text, wherever it is named. */
+    removeFile: (id) => removeFile(id)(view.state, view.dispatch),
+    /** Select the block of a file and bring it into view. */
+    showFile(id) {
+      let found = null;
+      view.state.doc.descendants((node, pos) => void (found ??= node.attrs.ref === id || fileIdIn(node.attrs.src) === id ? pos : null));
+      if (found === null) return;
+      view.dispatch(view.state.tr.setSelection(NodeSelection.create(view.state.doc, found)).scrollIntoView());
+      view.focus();
+    },
+    /** Where the selected picture or file is on the screen, with the room it stands in; null if none is selected. */
+    blockRect() {
+      const at = arrangedAt(view.state);
+      const dom = at && view.nodeDOM(at.pos);
+      if (!dom) return null;
+      const around = dom.closest('.md-column, .ProseMirror');
+      const style = getComputedStyle(around);
+      const room = around.clientWidth - parseFloat(style.paddingLeft || 0) - parseFloat(style.paddingRight || 0);
+      return { box: dom.getBoundingClientRect(), room };
+    },
+    /** The width for the selected picture that shows it neither blown up nor small. */
+    fittingWidth() {
+      const at = arrangedAt(view.state);
+      const natural = at && view.nodeDOM(at.pos)?.querySelector?.('img')?.naturalWidth;
+      return natural ? widthFor(natural, this.blockRect().room) : 100;
     },
     /** Link the selection, or the link at the caret; an empty address removes the link. */
     setLink(href) {

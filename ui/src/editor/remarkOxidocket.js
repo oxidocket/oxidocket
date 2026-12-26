@@ -441,7 +441,10 @@ function toMarkdownExtension(reader) {
           escapedAt: (node) => node.value.replaceAll('@', '\\@'),
           layoutFigure: (node, _, state, info) =>
             inside(() => {
+              // Its alt text is escaped as in a paragraph.
+              const leave = state.enter('phrasing');
               const image = state.handle({ type: 'image', url: node.image.src, alt: node.image.alt, title: node.image.title || null }, node, state, { ...info, before: '\n', after: '\n' });
+              leave();
               const exit = state.enter('phrasing');
               const caption = trimEdges(state.containerPhrasing(node, { ...info, before: '\n', after: '\n' }))
                 .trim()

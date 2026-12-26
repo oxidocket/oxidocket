@@ -3,10 +3,13 @@
 // How images and layout blocks look while editing. They use the classes of the
 // reading view (styles/markdown.css), so they stand where they will stand.
 //
-// The later image and table controls belong here: a view gets its node, the
-// view and getPos, and changes attributes with `setAttrs`.
+// A picture or file that is still on its way (uploads/uploads.svelte.js) shows
+// how far it is. The controls to arrange blocks stand beside the text
+// (BlockBar.svelte).
 import '../styles/editor.css';
 import { $view } from '@milkdown/utils';
+import { NodeSelection } from '@milkdown/prose/state';
+import { fileIdIn } from '../lib/attachments.js';
 import { extensionOf } from '../lib/fileNames.js';
 import { imagePolicy } from '../lib/markdown.js';
 import { orderInWords } from '../lib/tableSort.js';
@@ -20,8 +23,9 @@ const el = (tag, className = '', text = '') => {
 };
 
 /** What stands for an image: the image, or its name when it is not to be loaded. */
-function imageDom({ src, alt }, remoteImages) {
-  const show = imagePolicy(src, alt, remoteImages);
+function imageDom({ src, alt, shown }, remoteImages) {
+  // `shown`: the picture as it is in this tab, before the server has it.
+  const show = shown ? { src: shown } : imagePolicy(src, alt, remoteImages);
   if (!show?.src) {
     const chip = el('span', 'image-chip', show ? 'Image: ' : `Image: ${alt || src || 'untitled'}`);
     if (show) {
@@ -42,9 +46,32 @@ function imageDom({ src, alt }, remoteImages) {
 const placed = ({ align, width }) => `md-align-${align} md-w-${width}`;
 const sameMarkup = (a, b) => a.type === b.type && JSON.stringify(a.attrs) === JSON.stringify(b.attrs);
 
+/** What is said over a block while its file is not there. */
+const STATES = { waiting: () => 'Waiting', running: ({ progress }) => `${Math.floor(progress * 100)}%`, failed: () => 'Not uploaded', canceled: () => 'Not uploaded' };
+
+/** The state of an upload, with the one thing to do about it. The list below the text (UploadList.svelte) has the same for the keyboard. */
+function uploadState(upload) {
+  const state = el('span', `upload is-${upload.state}`);
+  const words = el('span', 'upload-words');
+  const bar = el('span', 'upload-bar');
+  const button = el('button');
+  button.type = 'button';
+  button.tabIndex = -1;
+  button.onclick = (e) => (e.preventDefault(), upload.isUnderWay ? upload.stop() : upload.start());
+  state.append(words, bar, button);
+  const refresh = () => {
+    state.className = `upload is-${upload.state}`;
+    words.textContent = STATES[upload.state]?.(upload) ?? '';
+    bar.style.setProperty('--done', upload.progress);
+    button.textContent = upload.isUnderWay ? 'Cancel' : 'Try again';
+  };
+  refresh();
+  return { state, refresh };
+}
+
 /** A node view that is drawn again when its attributes change and otherwise left alone, but for what `refresh` does. */
-const block = (draw) => (node) => {
-  const { dom, contentDOM, refresh } = draw(node);
+const block = (draw) => (node, view, getPos) => {
+  const { dom, contentDOM, refresh, destroy } = draw(node, view, getPos);
   refresh?.(node);
   dom.dataset.block = node.type.name;
   return {
@@ -52,35 +79,70 @@ const block = (draw) => (node) => {
     contentDOM,
     update: (next) => sameMarkup(node, next) && ((node = next), refresh?.(next), true),
     ignoreMutation: (m) => m.type !== 'selection' && !contentDOM?.contains(m.target),
+    stopEvent: (e) => !!e.target.closest?.('.upload button, .no-alt'),
+    destroy,
   };
 };
 
-/** @param {{ remoteImages: () => boolean, node: (name: string) => any }} options `node`: the schema plugin of a node */
-export function nodeViews({ remoteImages, node }) {
+/**
+ * @param {{ remoteImages: () => boolean, node: (name: string) => any, files?: Files }} options `node`: the schema plugin of a node
+ * @typedef {{ get: (id: string|null) => any, watch: (listener: (upload: any) => void) => () => void, onalt: () => void }} Files the uploads of this text
+ */
+export function nodeViews({ remoteImages, node, files }) {
+  /** Fill `box` with `show(upload)` and the state of the upload, now and whenever that changes. */
+  function follow(box, id, show) {
+    let shown;
+    let drawn = null;
+    const draw = () => {
+      const upload = files?.get(id) ?? null;
+      const isBusy = !!upload && upload.state !== 'done';
+      if (upload === shown?.upload && upload?.file === shown?.file && isBusy === !!drawn) return drawn?.refresh();
+      shown = { upload, file: upload?.file };
+      drawn = isBusy ? uploadState(upload) : null;
+      box.replaceChildren(...show(upload), ...(drawn ? [drawn.state] : []));
+      box.classList.toggle('uploading', isBusy);
+    };
+    draw();
+    return id ? files?.watch((upload) => upload.id === id && draw()) : undefined;
+  }
+  /** Fill `box` with a picture; without words for those who cannot see it, it asks for them. */
+  const picture = (box, attrs, view, getPos) =>
+    follow(box, fileIdIn(attrs.src), (upload) => {
+      const img = imageDom(upload ? { ...attrs, shown: upload.preview } : attrs, remoteImages());
+      if (attrs.alt || !files || img.tagName !== 'IMG') return [img];
+      const ask = el('button', 'no-alt', 'Add alt text');
+      ask.type = 'button';
+      ask.tabIndex = -1;
+      ask.onclick = (e) => {
+        e.preventDefault();
+        view.dispatch(view.state.tr.setSelection(NodeSelection.create(view.state.doc, getPos())));
+        files.onalt();
+      };
+      return [img, ask];
+    });
+
   const views = {
-    image: block(({ attrs }) => {
+    image: block(({ attrs }, view, getPos) => {
       const dom = el('span', 'image');
       dom.contentEditable = 'false';
-      dom.append(imageDom(attrs, remoteImages()));
-      return { dom };
+      return { dom, destroy: picture(dom, attrs, view, getPos) };
     }),
-    layout_figure: block(({ attrs }) => {
+    layout_figure: block(({ attrs }, view, getPos) => {
       const dom = el('figure', `md-figure ${placed(attrs)}`);
-      const picture = el('div', 'picture');
-      picture.contentEditable = 'false';
-      picture.append(imageDom(attrs, remoteImages()));
+      const box = el('div', 'picture');
+      box.contentEditable = 'false';
       const contentDOM = el('figcaption');
       contentDOM.dataset.placeholder = 'Add a caption…';
-      dom.append(picture, contentDOM);
-      return { dom, contentDOM };
+      dom.append(box, contentDOM);
+      return { dom, contentDOM, destroy: picture(box, attrs, view, getPos) };
     }),
     layout_file: block(({ attrs }) => {
       const dom = el('div', `md-file md-view-${attrs.view} ${placed(attrs)}`);
       dom.contentEditable = 'false';
       const card = el('div', 'md-file-card');
-      card.append(el('span', 'md-file-type', extensionOf(attrs.label)), el('span', 'md-file-name', attrs.label));
       dom.append(card);
-      return { dom };
+      const destroy = follow(card, attrs.ref, () => [el('span', 'md-file-type', extensionOf(attrs.label)), el('span', 'md-file-name', attrs.label)]);
+      return { dom, destroy };
     }),
     layout_table: block(({ attrs }) => {
       const dom = el('div', 'md-table');
