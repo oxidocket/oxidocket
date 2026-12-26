@@ -98,7 +98,7 @@
       <p class="keys muted" aria-hidden="true"><Kbd keys="j" subtle /><Kbd keys="k" subtle /> move · <Kbd keys="enter" subtle /> open · <Kbd keys="r" subtle /> mark read</p>
       {#if notifications.failed === 'list' && notifications.loaded}{@render retry('The newest notifications didn’t load.')}{/if}
       {#if notifications.failed && !notifications.loaded}
-        <EmptyState icon="alert" title="Notifications didn’t load">Nothing is lost: they are still there.{#snippet actions()}<Button icon="refresh" loading={notifications.loading} onclick={() => load()}>Try again</Button>{/snippet}</EmptyState>
+        <EmptyState level={2} icon="alert" title="Notifications didn’t load">Nothing is lost: they are still there.{#snippet actions()}<Button icon="refresh" loading={notifications.loading} onclick={() => load()}>Try again</Button>{/snippet}</EmptyState>
       {:else if !notifications.loaded}
         <div class="groups" aria-busy="true" aria-label="Loading notifications">
           {#each { length: 3 } as _, i (i)}
@@ -107,9 +107,9 @@
         </div>
       {:else if !groups.length}
         {#if tab === 'unread'}
-          <EmptyState icon="check-circle" title="You're all caught up">Nothing unread.{#snippet actions()}<Button onclick={() => (tab = 'all')}>Show all</Button>{/snippet}</EmptyState>
+          <EmptyState level={2} icon="check-circle" title="You're all caught up">Nothing unread.{#snippet actions()}<Button onclick={() => (tab = 'all')}>Show all</Button>{/snippet}</EmptyState>
         {:else}
-          <EmptyState icon="bell" title="No notifications yet">
+          <EmptyState level={2} icon="bell" title="No notifications yet">
             You'll hear about mentions in issues and pages, issues assigned to you, and comments and changes on issues you watch. You watch the issues you report, are assigned or comment on.
           </EmptyState>
         {/if}
