@@ -57,7 +57,7 @@ impl By<'_> {
 const OF_ADDRESS: usize = 2;
 /// How many hashes are made at a time for [`By::Anyone`]. For people who are signed on
 /// it is one.
-const AT_A_TIME: usize = 2;
+const AT_A_TIME: usize = 3;
 static ANYONE: LazyLock<Turns> = LazyLock::new(|| Turns::new(AT_A_TIME));
 static SIGNED_ON: LazyLock<Turns> = LazyLock::new(|| Turns::new(1));
 
@@ -226,7 +226,7 @@ mod tests {
 
     #[tokio::test]
     async fn people_who_are_signed_on_have_turns_of_their_own() {
-        let _all = ANYONE.all.acquire_many(2).await.unwrap();
+        let _all = ANYONE.all.acquire_many(3).await.unwrap();
         assert_eq!(person(1).in_turn(|| 7).await.unwrap(), 7);
     }
 

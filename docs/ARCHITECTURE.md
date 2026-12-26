@@ -622,10 +622,10 @@ Over a limit the answer is `503`, or `429` where it says so, and nothing was cha
 | What is kept | Limit per person | Limit per pod | Where |
 |---|---|---|---|
 | Request with a caller, when all of it is here, until its answer is sent | 64 | 256, and 8 of each person that do not count | `connections::Limits::unfinished`, `always` |
-| Request that is still arriving: up to 64 KiB of its body, about 250 KiB with what reads it | 64 | 64, and 8 of each person that do not count; from those who are unknown by the number of connections | `Limits::arriving`, `bodies::arrive` |
+| Request that is still arriving: up to 64 KiB of its body, about 130 KiB with what reads it | 64 | 64, and 8 of each person that do not count; from those who are unknown by the number of connections | `Limits::arriving`, `bodies::arrive` |
 | Request body beyond 64 KiB, and what is parsed from it | 16 MiB | 48 MiB | `bodies::limit` |
 | Request body of someone unknown | 64 KiB for each request; SAML 256 KiB | SAML: 16 MiB of their own. Others: only by the number of connections | `bodies` |
-| Password that is hashed (19 MiB each) | 1 in the queue. For someone unknown: 2 of an address, and 1 of them for the same account | 2 for people who are not signed on, and 1 for those who are. The others wait for up to 10 seconds, without a slot for changes | `auth::password::By`, `connections::Slot` |
+| Password that is hashed (19 MiB each) | 1 in the queue. For someone unknown: 2 of an address, and 1 of them for the same account | 3 for people who are not signed on, and 1 for those who are. The others wait for up to 10 seconds, without a slot for changes | `auth::password::By`, `connections::Slot` |
 | Change that is here and runs, with its database connection and the answer it builds | a quarter of those per pod (4) | three quarters of the database connections (15) | `Limits::changes` |
 | Read that waits for a database connection | as unfinished requests | as unfinished requests | |
 | Long answer while it is built (texts, JSON) and until its last byte is sent | 12 MiB | 36 MiB | `answers::Rooms` |
@@ -677,6 +677,15 @@ Who could use up a limit that all share, and what the others can still do then:
 The server does not limit the number of connections, nor that of requests of people who are not
 signed on: anyone could use such a limit to lock out the others. A connection without a request
 costs a few KiB; one that sends up to about 400 KiB of headers keeps those. The Ingress limits both.
+
+Measured with all of this at once (20 people who fill every share and do not read, 400 strangers who
+do not read the UI files, 60 addresses that sign on, and exports; 1,300 connections): the server
+had about 300 MiB allocated, and 460 to 500 MiB in use with what the allocator keeps (release build on
+macOS, not measured on Linux yet). Someone who took no part had every change saved and every page
+opened within 3 seconds, and people signed on within 4; only files had to wait for those who did not read
+theirs. Not in it: a Jira file, which takes several times its size, a document that is
+converted (up to about 85 MiB), and more connections of strangers (about 130 KiB for each that does not
+read a large file). Lower a share, or measure again, when you add a row.
 
 ## Personal data in free text (data protection impact)
 

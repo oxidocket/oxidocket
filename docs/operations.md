@@ -1427,7 +1427,7 @@ anonymous failures. If the only administrator is locked out and has no open
 session, wait for the window to pass, or as a last resort clear the lockout
 in the database: `DELETE FROM login_attempts WHERE key = 'user:<user id>';`.
 
-Checking a password takes about 19 MiB of memory, so each pod checks at most 2 at a time for
+Checking a password takes about 19 MiB of memory, so each pod checks at most 3 at a time for
 people who sign on, sign up or accept an invitation, and 1 for those who are signed on. The
 others wait. Whoever waits for 10 seconds gets `503` with `Retry-After`, and that does not count
 as a failed attempt. The turns are fair: at most 2 passwords from a client IP address (IPv6: /64),

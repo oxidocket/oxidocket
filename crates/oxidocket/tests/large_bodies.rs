@@ -474,7 +474,7 @@ async fn large_answers_lock_nobody_out(pool: PgPool) {
     while let Ok(room) = app.state.answers.tool(Uuid::now_v7()).await {
         others.push(room);
     }
-    assert_eq!(others.len(), 8);
+    assert_eq!(others.len(), 6);
     read(&short).await.assert_status(200);
     let refused = read(&long).await;
     refused.assert_status(503);

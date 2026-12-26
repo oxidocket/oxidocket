@@ -99,7 +99,7 @@ pub struct Limits {
     /// Those beyond [`always`](Self::always), of all people and of one.
     pub unfinished: (u32, u32),
     /// The same for requests of which a part is here. (The first 64 KiB of each body
-    /// take no place in [`bodies`], but memory: up to 180 KiB with what reads them.)
+    /// take no place in [`bodies`], but memory: about 130 KiB with what reads them.)
     pub arriving: (u32, u32),
     /// Changes of all people and of one at a time.
     pub changes: (u32, u32),
