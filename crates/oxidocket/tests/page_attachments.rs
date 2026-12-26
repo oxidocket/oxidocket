@@ -670,8 +670,8 @@ async fn a_moved_page_refers_to_files_it_named_before(pool: PgPool) {
     assert_eq!(count(app.db(), notes).await, 3);
     let last = edit(&app, &t.admin, &moved.json, "").await;
     assert_eq!(count(app.db(), notes).await, 2);
-    let restore = format!("/pages/{}/versions/1/restore", id(&last));
-    done(&app, &t.admin, Method::POST, &restore, Value::Null).await;
+    let elsewhere = upload(&app, &t.member, "OLD").await;
+    let last = edit(&app, &t.admin, &last, &link(elsewhere)).await;
     assert_eq!(count(app.db(), notes).await, 4);
     trash(&app, &t.admin, &last).await;
     let path = format!("/pages/{}?permanent=true", id(&last));
