@@ -4,8 +4,8 @@ import { expect, it } from 'vitest';
 import { createDrawQueue } from './drawQueue.js';
 
 /** Jobs that end when told to, and the order in which they began. */
-function setup() {
-  const enqueue = createDrawQueue();
+function setup(atOnce) {
+  const enqueue = createDrawQueue(atOnce);
   const began = [];
   const ends = {};
   const add = (name, distance, signal = new AbortController().signal) =>
@@ -28,6 +28,16 @@ it('draws one at a time, the nearest first, as it is when the turn comes', async
   ends[5].resolve();
   await settle();
   expect(began).toEqual([1, 5, 2]);
+});
+
+it('draws no more at once than it may', async () => {
+  const { began, ends, add } = setup(() => 2);
+  for (const n of [1, 2, 3, 4]) add(n, () => n);
+  await settle();
+  expect(began).toEqual([1, 2]);
+  ends[2].resolve();
+  await settle();
+  expect(began).toEqual([1, 2, 3]);
 });
 
 it('goes on after a page that failed', async () => {

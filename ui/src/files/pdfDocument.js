@@ -3,35 +3,70 @@
 // PDF.js, and all that we let it do. The document is untrusted, also when our
 // own converter made it. So: no WebAssembly and no eval (our CSP forbids both,
 // and it stays that way), no scripts of the document, no forms, no XFA, and
-// nothing is loaded but the parts of the file and PDF.js's own files. Each
-// document has a worker of its own: one that hangs or runs out of memory takes
-// no other with it, and ends with it.
+// nothing is loaded but the parts of the file and PDF.js's own files.
+//
+// Each document has two workers of its own, one that reads and one that draws:
+// a page can take minutes to draw, however small the file is, and nobody may
+// notice that but the one who waits for it. Without a worker that can draw
+// there is no preview. A worker that hangs or runs out of memory takes no other
+// document with it, and is ended.
 //
 // This module is large. Import it only dynamically, when a preview is in view.
-import { AnnotationMode, getDocument, PDFDataRangeTransport, PDFWorker, RenderingCancelledException, TextLayer, VerbosityLevel } from 'pdfjs-dist/legacy/build/pdf.min.mjs';
-import Worker from 'pdfjs-dist/legacy/build/pdf.worker.min.mjs?worker';
+import { AnnotationMode, getDocument, GlobalWorkerOptions, PDFDataRangeTransport, PDFWorker, RenderingCancelledException, TextLayer, VerbosityLevel } from 'pdfjs-dist/legacy/build/pdf.min.mjs';
 import { safeHref } from '../lib/markdown.js';
 import { createDrawQueue } from './drawQueue.js';
 import { joinText } from './findText.js';
 import { MAX_PIXELS } from './pageLayout.js';
+import { createPatience } from './patience.js';
+import Painter from './pdfPainter.worker.js?worker';
+import Reader from './pdfReader.worker.js?worker';
 import { FileProblem, openFile, PART } from './rangeFile.js';
 
 /** Pages beyond this are left to the download. */
 export const MAX_PAGES = 1000;
-/** Images with more pixels are left out: they would not fit into the memory of a phone. */
-const MAX_IMAGE = 2 ** 27;
+/** Images with more pixels are left out: they would not fit into memory. */
+const MAX_IMAGE = { phone: 2 ** 25, desktop: 2 ** 27 };
 /** Pieces of text on a page that can be selected, and links that can be followed. */
 const MAX_PIECES = 20_000;
 const MAX_LINKS = 1000;
-/** How long PDF.js may think, not counting the time it waits for the server. */
+/** How long PDF.js may work on one thing, not counting the time it waits for the server. */
 const PATIENCE = 30_000;
+/** How long a worker may take to answer after something was stopped. */
+const ANSWER = 5000;
 /** PDF.js counts in points, 72 to an inch, and CSS in pixels, 96 to an inch. */
 const PIXELS_PER_POINT = 96 / 72;
 
 const FILES = __PDFJS_FILES__;
-const phone = () => globalThis.matchMedia('(pointer: coarse)').matches;
+const device = () => (globalThis.matchMedia('(pointer: coarse)').matches ? 'phone' : 'desktop');
 /** The most pixels of one canvas on this device. */
-export const maxPixels = () => MAX_PIXELS[phone() ? 'phone' : 'desktop'];
+export const maxPixels = () => MAX_PIXELS[device()];
+
+/** One line for all documents: each drawing takes a processor and the memory of a page. */
+const enqueue = createDrawQueue(() => (device() === 'phone' ? 1 : 2));
+
+const canPaint = () => {
+  try {
+    return !!new OffscreenCanvas(1, 1).getContext('2d');
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * The canvases of a document. PDF.js draws in the page itself when its worker
+ * does not start or breaks, and says so only in the console. Here it cannot.
+ */
+class Canvases {
+  /** @type {WeakMap<HTMLCanvasElement, { isWorkerRendering: boolean }>} */
+  static drawings = new WeakMap();
+  getNoAlphaContext(canvas) {
+    if (!Canvases.drawings.get(canvas)?.isWorkerRendering) throw new FileProblem('code');
+    return canvas.getContext('2d', { alpha: false });
+  }
+  create() {
+    throw new FileProblem('code');
+  }
+}
 
 /** What went wrong, for the reader. */
 function problemOf(e) {
@@ -46,73 +81,113 @@ function problemOf(e) {
  *   `signal` closes it. `onproblem`: it stopped working later, and is closed.
  */
 export async function openPdf(url, { signal, onproblem }) {
+  if (!canPaint()) throw new FileProblem('browser');
   const broken = Promise.withResolvers();
   broken.promise.catch(() => {});
   const file = await openFile(url, { onproblem: broken.reject });
-  const port = new Worker();
-  port.addEventListener('error', () => broken.reject(new FileProblem('damaged')));
-  const worker = PDFWorker.create({ port, verbosity: VerbosityLevel.ERRORS });
+  signal.throwIfAborted();
 
-  const transport = new PDFDataRangeTransport(file.size, file.start, file.start.length === file.size);
-  transport.requestDataRange = async (begin, end) => {
-    const part = await file.read(begin, end);
-    if (part) transport.onDataRange(begin, part);
-  };
-  transport.abort = file.close;
-
-  const task = getDocument({
-    range: transport,
-    worker,
-    rangeChunkSize: PART,
-    // Only the parts of the pages someone looks at.
-    disableAutoFetch: true,
-    disableStream: true,
-    verbosity: VerbosityLevel.ERRORS,
-    enableXfa: false,
-    useWasm: false,
-    enableWebGPU: false,
-    disableWorkerRendering: true,
-    maxImageSize: MAX_IMAGE,
-    canvasMaxAreaInBytes: 4 * maxPixels(),
-    useWorkerFetch: true,
-    cMapUrl: `${FILES}cmaps/`,
-    standardFontDataUrl: `${FILES}standard_fonts/`,
-    iccUrl: `${FILES}iccs/`,
-    wasmUrl: `${FILES}wasm/`,
-  });
-
+  const patience = createPatience({ resting: () => file.waiting || document.hidden });
+  const [reader, painter] = [new Reader(), new Painter()];
+  const workers = [reader, painter];
+  for (const each of workers) {
+    each.addEventListener('message', patience.check);
+    each.addEventListener('error', () => broken.reject(new FileProblem(started ? 'damaged' : 'code')));
+  }
+  let started = false;
   let closed = false;
+  let task;
+  let worker;
   function close() {
     if (closed) return;
     closed = true;
     file.close();
-    // Ends a worker that no longer listens, too.
-    port.terminate();
+    // Ends workers that no longer listen, too.
+    for (const each of workers) each.terminate();
     broken.reject(new FileProblem('gone'));
-    task.destroy().catch(() => {});
-    worker.destroy();
+    task?.destroy().catch(() => {});
+    worker?.destroy();
     TextLayer.cleanup();
   }
   signal.addEventListener('abort', close, { once: true });
 
-  /** The answer of PDF.js, unless it takes for ever or the document broke. */
-  async function patiently(answer) {
-    let thinking = 0;
-    const clock = setInterval(() => {
-      thinking = file.waiting || document.hidden ? 0 : thinking + 1000;
-      if (thinking >= PATIENCE) broken.reject(new FileProblem('slow'));
-    }, 1000);
+  /**
+   * The answer of PDF.js, unless the document broke. `stop` is called when it
+   * takes too long, and has to end the work; without it the document is closed.
+   */
+  async function patiently(answer, stop) {
+    const end = patience.start(PATIENCE, () => {
+      if (!stop) return broken.reject(new FileProblem('slow'));
+      stop();
+      // If not, `broken` tells the reader.
+      stillThere().catch(() => {});
+    });
     try {
       return await Promise.race([answer, broken.promise]);
     } finally {
-      clearInterval(clock);
+      end();
+    }
+  }
+  /** Both workers answer, or the document is closed. */
+  async function stillThere(limit = ANSWER) {
+    const answers = workers.map(
+      (each) =>
+        new Promise((resolve) => {
+          each.addEventListener('message', function heard({ data }) {
+            if (data !== 'pong') return;
+            each.removeEventListener('message', heard);
+            resolve();
+          });
+          each.postMessage('ping');
+        }),
+    );
+    const end = patience.start(limit, () => broken.reject(new FileProblem('slow')));
+    await Promise.race([Promise.all(answers), broken.promise]).finally(end);
+  }
+
+  /** Give PDF.js the file and the workers. */
+  function load() {
+    worker = PDFWorker.create({ port: reader, verbosity: VerbosityLevel.ERRORS });
+    const transport = new PDFDataRangeTransport(file.size, file.start, file.start.length === file.size);
+    transport.requestDataRange = async (begin, end) => {
+      const part = await file.read(begin, end);
+      if (part) transport.onDataRange(begin, part);
+    };
+    transport.abort = file.close;
+    GlobalWorkerOptions.rendererPorts = [painter];
+    try {
+      return getDocument({
+        range: transport,
+        worker,
+        rangeChunkSize: PART,
+        // Only the parts of the pages someone looks at.
+        disableAutoFetch: true,
+        disableStream: true,
+        verbosity: VerbosityLevel.ERRORS,
+        enableXfa: false,
+        useWasm: false,
+        enableWebGPU: false,
+        CanvasFactory: Canvases,
+        maxImageSize: MAX_IMAGE[device()],
+        canvasMaxAreaInBytes: 4 * maxPixels(),
+        useWorkerFetch: true,
+        cMapUrl: `${FILES}cmaps/`,
+        standardFontDataUrl: `${FILES}standard_fonts/`,
+        iccUrl: `${FILES}iccs/`,
+        wasmUrl: `${FILES}wasm/`,
+      });
+    } finally {
+      GlobalWorkerOptions.rendererPorts = [];
     }
   }
 
   let pdf;
   let size;
   try {
-    signal.throwIfAborted();
+    // PDF.js itself waits only 5 seconds for the one that draws.
+    await stillThere(PATIENCE);
+    started = true;
+    task = load();
     pdf = await patiently(task.promise);
     size = sizeOf(await patiently(pdf.getPage(1)));
   } catch (e) {
@@ -125,7 +200,6 @@ export async function openPdf(url, { signal, onproblem }) {
     onproblem(problemOf(problem));
   });
 
-  const enqueue = createDrawQueue();
   /** @type {Map<number, Promise<import('./findText.js').PageText>>} */
   const texts = new Map();
   /** Page `index` counts from 0. */
@@ -148,12 +222,23 @@ export async function openPdf(url, { signal, onproblem }) {
          * @param {{ width: number, height: number }} canvasSize in pixels
          * @param {() => number} distance from the reader
          * @param {AbortSignal} signal
-         * @returns {Promise<HTMLCanvasElement>}
+         * @returns {Promise<{ canvas: HTMLCanvasElement, complete: boolean }>} not complete: it took too long
          */
-        draw: (canvasSize, distance, signal) => enqueue(distance, () => patiently(draw(page, canvasSize, signal)), signal),
-        text: (container) => patiently(layText(page, container)),
+        draw: (canvasSize, distance, signal) =>
+          enqueue(
+            distance,
+            () => {
+              const drawing = draw(page, canvasSize, signal);
+              return patiently(drawing.done, drawing.stop);
+            },
+            signal,
+          ),
+        text(container) {
+          const content = contentOf(page);
+          return patiently(layText(page, content.done, container), content.stop);
+        },
         links: () => patiently(linksOf(page)),
-        /** Give back what drawing took. */
+        /** Give back what drawing took. What is drawn stays, and it can be drawn again. */
         release: () => page.cleanup(),
       };
     },
@@ -161,7 +246,10 @@ export async function openPdf(url, { signal, onproblem }) {
     /** The text of a page, to search it. */
     textOf(index) {
       if (!texts.has(index)) {
-        const text = pageOf(index).then(async (page) => joinText((await patiently(contentOf(page))).items));
+        const text = pageOf(index).then(async (page) => {
+          const content = contentOf(page);
+          return joinText((await patiently(content.done, content.stop)).items);
+        });
         texts.set(index, text);
         text.catch(() => texts.delete(index));
       }
@@ -189,8 +277,8 @@ function sizeOf(page) {
   return { width: Math.max(1, width), height: Math.max(1, height) };
 }
 
-async function draw(page, { width, height }, signal) {
-  signal.throwIfAborted();
+/** Draw a page. `stop` ends it, with what is there by then. */
+function draw(page, { width, height }, signal) {
   const canvas = document.createElement('canvas');
   canvas.width = width;
   canvas.height = height;
@@ -201,18 +289,32 @@ async function draw(page, { width, height }, signal) {
     transform: [width / full, 0, 0, height / tall, 0, 0],
     // What people filled in is shown; there is nothing to fill in or send.
     annotationMode: AnnotationMode.ENABLE,
+    partialFrames: true,
   });
+  Canvases.drawings.set(canvas, drawing);
+  let begun = false;
+  let stopped = false;
+  drawing.onFrame = () => (begun = true);
   const cancel = () => drawing.cancel();
   signal.addEventListener('abort', cancel, { once: true });
-  try {
-    await drawing.promise;
-    return canvas;
-  } catch (e) {
-    empty(canvas);
-    throw e instanceof RenderingCancelledException ? signal.reason : e;
-  } finally {
-    signal.removeEventListener('abort', cancel);
-  }
+  const done = drawing.promise
+    .then(
+      () => ({ canvas, complete: true }),
+      (e) => {
+        if (stopped && begun && !signal.aborted) return { canvas, complete: false };
+        empty(canvas);
+        if (signal.aborted) throw signal.reason;
+        throw stopped || e instanceof RenderingCancelledException ? new FileProblem('slow') : e;
+      },
+    )
+    .finally(() => signal.removeEventListener('abort', cancel));
+  return {
+    done,
+    stop() {
+      stopped = true;
+      cancel();
+    },
+  };
 }
 
 /** Give back the memory of a canvas at once. Safari waits for the garbage collector otherwise, and runs out. */
@@ -220,27 +322,35 @@ export function empty(canvas) {
   if (canvas) canvas.width = canvas.height = 0;
 }
 
-/** The text of a page, up to a limit: `items` and their `styles`. */
-async function contentOf(page) {
+/** The text of a page, up to a limit: `items` and their `styles`. `stop` ends it, with what is there by then. */
+function contentOf(page) {
   const reader = page.streamTextContent().getReader();
   const content = { items: [], styles: Object.create(null), lang: null };
-  for (;;) {
-    const { value, done } = await reader.read();
-    if (done) return content;
-    content.lang ??= value.lang;
-    Object.assign(content.styles, value.styles);
-    for (const item of value.items) content.items.push(item);
-    if (content.items.length >= MAX_PIECES) {
-      reader.cancel(new DOMException('Enough text', 'AbortError')).catch(() => {});
-      content.items.length = MAX_PIECES;
-      return content;
+  const enough = Promise.withResolvers();
+  const stop = () => {
+    reader.cancel(new DOMException('Enough text', 'AbortError')).catch(() => {});
+    enough.resolve(content);
+  };
+  async function read() {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) return content;
+      content.lang ??= value.lang;
+      Object.assign(content.styles, value.styles);
+      for (const item of value.items) content.items.push(item);
+      if (content.items.length >= MAX_PIECES) {
+        content.items.length = MAX_PIECES;
+        stop();
+        return content;
+      }
     }
   }
+  return { done: Promise.race([read(), enough.promise]), stop };
 }
 
 /** Lay the text over the picture of a page, invisible, so that it can be selected and read aloud. */
-async function layText(page, container) {
-  const content = await contentOf(page);
+async function layText(page, text, container) {
+  const content = await text;
   const layer = new TextLayer({ textContentSource: content, container, viewport: viewportOf(page) });
   await layer.render();
   return { ...joinText(content.items), pieces: layer.textDivs };

@@ -22,7 +22,9 @@
   /** @type {HTMLCanvasElement|null} */ let canvas = null;
   let page = $state.raw(null);
   let drawn = $state(false);
-  let failed = $state(false);
+  /** What is wrong with this page, for the reader. */
+  let failed = $state('');
+  let complete = $state(true);
   let text = $state.raw(null);
   let links = $state.raw([]);
   let gone = false;
@@ -30,7 +32,7 @@
   const fail = (e) => {
     if (gone || e?.name === 'AbortError') return;
     console.warn(`Page ${index + 1} cannot be shown`, e);
-    failed = true;
+    failed = e?.reason === 'slow' ? 'This page takes too long to draw.' : 'This page cannot be shown.';
   };
 
   untrack(() => doc.page(index)).then((loaded) => {
@@ -47,13 +49,16 @@
     // While someone zooms, the old picture is stretched.
     const wait = setTimeout(async () => {
       try {
-        const next = await page.draw({ width, height }, distance, leaving.signal);
+        const { canvas: next, complete: all } = await page.draw({ width, height }, distance, leaving.signal);
         if (leaving.signal.aborted) return empty(next);
+        complete = all;
+        failed = '';
         next.setAttribute('role', 'presentation');
         canvas ? canvas.replaceWith(next) : paper.prepend(next);
         empty(canvas);
         canvas = next;
         drawn = true;
+        if (text) page.release();
       } catch (e) {
         fail(e);
       }
@@ -67,7 +72,12 @@
   // What can be seen comes first.
   $effect(() => {
     if (!drawn) return;
-    page.text(layer).then((laid) => !gone && (text = laid), fail);
+    page.text(layer).then((laid) => {
+      if (gone) return;
+      text = laid;
+      // Its pictures are in the canvas now.
+      page.release();
+    }, (e) => gone || console.warn(`Page ${index + 1} has no text to select`, e));
     page.links().then((all) => !gone && (links = all), () => {});
   });
 
@@ -89,7 +99,8 @@
 <svelte:window onpointerup={() => (selecting = false)} onpointercancel={() => (selecting = false)} />
 
 <div class="leaf" class:drawn role="group" aria-label="Page {index + 1} of {count}" bind:this={paper} style:width="{size.width}px" style:height="{size.height}px">
-  {#if failed}<p class="failed">This page cannot be shown.</p>{/if}
+  {#if failed && !drawn}<p class="failed">{failed} Download the file to see it.</p>{/if}
+  {#if !complete}<p class="partly">This page is not complete: it takes too long to draw. Download the file to see all of it.</p>{/if}
   <!-- svelte-ignore a11y_no_static_element_interactions (only for selecting text with a pointer) -->
   <div class="text" class:selecting onpointerdown={() => (selecting = true)} style:--total-scale-factor={page ? (size.width / page.size.width) * page.unit : 1}>
     <div bind:this={layer}></div>
@@ -127,7 +138,21 @@
     display: grid;
     place-items: center;
     margin: 0;
+    padding: var(--space-4);
     color: #4b5d58;
+    text-align: center;
+  }
+  .partly {
+    position: absolute;
+    inset: auto 0 0;
+    z-index: 2;
+    margin: 0;
+    padding: var(--space-2) var(--space-3);
+    background: #fff6dd;
+    color: #4a3a05;
+    font-size: var(--text-sm);
+    line-height: 1.4;
+    text-align: center;
   }
   /* The text layer, after PDF.js's own style sheet. */
   .text,

@@ -1,19 +1,21 @@
 // SPDX-License-Identifier: MPL-2.0
 
 /**
- * Pages are drawn one at a time, the nearest to the reader first, so that the
+ * Pages are drawn a few at a time, the nearest to the reader first, so that the
  * one in view is never behind those that were passed on the way to it.
+ * @param {() => number} [atOnce]
  */
-export function createDrawQueue() {
+export function createDrawQueue(atOnce = () => 1) {
   /** @type {Set<{ distance: () => number, start: () => void }>} */
   const waiting = new Set();
-  let busy = false;
+  let busy = 0;
 
   function next() {
-    if (busy || !waiting.size) return;
+    if (busy >= atOnce() || !waiting.size) return;
     const job = [...waiting].reduce((a, b) => (b.distance() < a.distance() ? b : a));
     waiting.delete(job);
     job.start();
+    next();
   }
 
   /**
@@ -33,11 +35,11 @@ export function createDrawQueue() {
         distance,
         start() {
           signal.removeEventListener('abort', drop);
-          busy = true;
+          busy++;
           draw()
             .then(resolve, reject)
             .finally(() => {
-              busy = false;
+              busy--;
               next();
             });
         },
