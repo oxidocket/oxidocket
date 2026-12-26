@@ -43,12 +43,13 @@ function readBlock(block) {
 }
 const isCode = (node) => node.marks.some((m) => ['inlineCode', 'raw_html'].includes(m.type.name));
 
-/** All of them, where they are in the document. */
+/** All of them, where they are in the document. `heading`, `bare`: where a link, or a key, keeps only its own words, as readers see it. */
 function readDoc(doc) {
   const all = [];
-  doc.descendants((node, pos) => {
+  doc.descendants((node, pos, parent) => {
     if (!node.isTextblock) return true;
-    if (!node.type.spec.code) for (const f of readBlock(node)) all.push({ ...f, from: pos + 1 + f.start, to: pos + 1 + f.end, heading: node.type.name === 'heading' });
+    const heading = node.type.name === 'heading';
+    if (!node.type.spec.code) for (const f of readBlock(node)) all.push({ ...f, from: pos + 1 + f.start, to: pos + 1 + f.end, heading, bare: heading || !!parent.type.spec.tableRole });
     return false;
   });
   return all;
@@ -62,8 +63,8 @@ function decorate(doc, all, typing) {
     if (f.kind === 'issues') {
       const issue = issueRef(f.id);
       if (!issue) continue;
-      shown.push(Decoration.inline(f.from, f.to, { class: `ref ref-issue ${f.heading ? 'ref-bare' : 'ref-key'}`, title: issueInWords(issue) }));
-      if (f.heading || f.from === typing) continue;
+      shown.push(Decoration.inline(f.from, f.to, { class: `ref ref-issue ${f.bare ? 'ref-bare' : 'ref-key'}`, title: issueInWords(issue) }));
+      if (f.bare || f.from === typing) continue;
       shown.push(beside(f.to, `${f.id} ${issue.summary} ${issue.status.name}`, () => el('span', `ref ref-now ${statusClass(issue)}`, ...issueNow(issue))));
     } else {
       const card = pageRef(f.id);

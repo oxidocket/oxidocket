@@ -69,11 +69,12 @@ describe('the Markdown never knows of the chips', () => {
 });
 
 it('shows title and status after a key, and the title a page has now after a link that says something else', async () => {
-  const { root } = await mount('OXI-4, [the guide](/p/k7m2qx9a), [Install guide](/p/k7m2qx9b)\n\n## OXI-5\n\n`OXI-6` [OXI-7](https://x.io)\n\n```\nOXI-8\n```');
+  const { root } = await mount('OXI-4, [the guide](/p/k7m2qx9a), [Install guide](/p/k7m2qx9b)\n\n## OXI-5\n\n`OXI-6` [OXI-7](https://x.io)\n\n```\nOXI-8\n```\n\n| a |\n|---|\n| OXI-5 |');
   await settle();
   expect(api.get.mock.calls.map(([p]) => decodeURIComponent(p))).toEqual(['/references?issues=OXI-4,OXI-5&pages=k7m2qx9a,k7m2qx9b']);
   expect(now(root)).toEqual(['Rotate the keys Done', 'Install guide']);
   expect(root.querySelectorAll('.ref-icon')).toHaveLength(2);
+  expect(root.querySelector('td').textContent).toBe('OXI-5');
   expect(root.querySelector('h2 .ref-issue').title).toBe('OXI-5 Rotate the keys (Done)');
 });
 it('reads a link with bold words as one', async () => {

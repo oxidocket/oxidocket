@@ -132,9 +132,6 @@
 .markdown .ref {
   color: var(--text);
   text-decoration: none;
-  /* Long titles break like words; the chip goes on in the next line. */
-  box-decoration-break: clone;
-  -webkit-box-decoration-break: clone;
 }
 .markdown .ref-title {
   text-decoration: underline;

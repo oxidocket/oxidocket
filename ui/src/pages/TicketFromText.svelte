@@ -25,7 +25,7 @@
 
   /** What is selected, and where the button stands. @type {{ range: Range, top: number, left: number } | null} */
   let chosen = $state.raw(null);
-  /** Issues made from it that the page could name. @type {{ keys: string[], place: { text: string, end: number }, top: number } | null} */
+  /** Issues made from it that the page could name. @type {{ keys: string[], place: { text: string, end: number }, range: Range, top: number } | null} */
   let made = $state.raw(null);
   let busy = $state(false);
   /** @type {HTMLElement} */ let layer;
@@ -52,9 +52,19 @@
       if (!document.activeElement?.closest('dialog, [role="dialog"]')) chosen = null;
       return;
     }
+    chosen = { range: range.cloneRange(), ...below(range) };
+  }
+  /** Under the end of the selected text. */
+  function below(range) {
     const box = layer.parentElement.getBoundingClientRect();
     const last = [...range.getClientRects()].at(-1) ?? range.getBoundingClientRect();
-    chosen = { range: range.cloneRange(), top: last.bottom - box.top + 8, left: Math.max(0, Math.min(last.right - box.left - WIDTH / 2, box.width - WIDTH)) };
+    return { top: last.bottom - box.top + 8, left: Math.max(0, Math.min(last.right - box.left - WIDTH / 2, box.width - WIDTH)) };
+  }
+  /** The lines break elsewhere now. */
+  function resized() {
+    if (chosen) chosen = { ...chosen, ...below(chosen.range) };
+    // Its text may have been rendered again: then it stays.
+    if (made && !made.range.collapsed && made.range.startContainer.isConnected) made = { ...made, ...below(made.range) };
   }
 
   function create() {
@@ -70,7 +80,7 @@
       description: `${quote(markdownOf(lines))}\n\nFrom ${linkTo(page.title, `/p/${page.short_id}`)}\n`,
       oncreated(issue) {
         if (!canEdit || open.page?.id !== page.id) return;
-        made = { keys: [...(made?.keys ?? []), issue.key], place, top };
+        made = { keys: [...(made?.keys ?? []), issue.key], place, range, top };
       },
     });
   }
@@ -130,6 +140,7 @@
 
 <svelte:document onselectionchange={look} />
 <svelte:window
+  onresize={resized}
   onpointerdown={(e) => (pressed = e.pointerType !== 'touch' && !layer.contains(e.target))}
   onpointerup={() => ((pressed = false), look())}
   onpointercancel={() => (pressed = false)}
