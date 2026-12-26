@@ -410,6 +410,16 @@ mod tests {
         }
         assert!(found("viet", "Việt") && found("ecole", "ÅngströmÉcole"));
         assert!(found("lodz", "Łódź") && !found("한국", "한글"));
+        // Not an accent, but few people can type them.
+        for (q, text) in [
+            ("dang", "Đặng"),
+            ("hamrun", "Ħamrun"),
+            ("isik", "Işık"),
+            ("smorrebrod", "Smørrebrød"),
+            ("tevla", "Ŧevla"),
+        ] {
+            assert!(found(q, text), "{q}");
+        }
         // The longest that a character can be.
         let longest = (0..=0x10_FFFF).filter_map(char::from_u32).map(|c| {
             let mut n = 0;
