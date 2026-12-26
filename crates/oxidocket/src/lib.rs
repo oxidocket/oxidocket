@@ -14,6 +14,7 @@ pub mod auth;
 pub mod bootstrap;
 pub mod chunks;
 pub mod config;
+pub mod converter;
 pub mod coord;
 pub mod crypto;
 pub mod db;

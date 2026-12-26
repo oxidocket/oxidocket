@@ -7,7 +7,7 @@
 
 use std::{fmt, net::SocketAddr, path::PathBuf, time::Duration};
 
-use crate::auth::master_key::MasterKeyHash;
+use crate::{auth::master_key::MasterKeyHash, converter::Converter};
 
 /// [`Config::settings_wait`]: a change of the settings takes milliseconds.
 const SETTINGS_WAIT: Duration = Duration::from_secs(1);
@@ -69,6 +69,11 @@ pub struct Config {
     /// (ends with `/`). Clients join relative doc paths such as
     /// `operations.md#upgrading` onto it. Unset: no doc links.
     pub docs_url: Option<String>,
+    /// `OXIDOCKET_CONVERTER_URL`: the converter for previews of office
+    /// documents; unset, there are none. Only here, not a setting: it gets the
+    /// content of files. `OXIDOCKET_CONVERTER_PARALLEL` (default 1): how many
+    /// documents it gets at once; the number of its replicas.
+    pub converter: Option<Converter>,
 }
 
 impl fmt::Debug for Config {
@@ -90,6 +95,7 @@ impl fmt::Debug for Config {
             .field("login_limits", &self.login_limits)
             .field("metrics_listen", &self.metrics_listen)
             .field("docs_url", &self.docs_url)
+            .field("converter", &self.converter)
             .finish_non_exhaustive()
     }
 }
@@ -247,6 +253,24 @@ impl Config {
         }
     }
 
+    /// Interpret `OXIDOCKET_CONVERTER_URL`. The error never repeats the value.
+    pub fn converter_from(
+        url: Option<&str>,
+        parallel: u16,
+    ) -> Result<Option<Converter>, ConfigError> {
+        let Some(url) = url.map(str::trim).filter(|v| !v.is_empty()) else {
+            return Ok(None);
+        };
+        if !(1..=16).contains(&parallel) {
+            return Err(ConfigError(
+                "OXIDOCKET_CONVERTER_PARALLEL must be between 1 and 16".into(),
+            ));
+        }
+        Converter::new(url, parallel)
+            .map(Some)
+            .map_err(|e| ConfigError(format!("OXIDOCKET_CONVERTER_URL {e}")))
+    }
+
     pub fn from_env() -> Result<Self, ConfigError> {
         let database_url = var("OXIDOCKET_DATABASE_URL")
             .or_else(|| var("DATABASE_URL"))
@@ -284,6 +308,10 @@ impl Config {
             metrics_listen: Self::metrics_listen_from(var("OXIDOCKET_METRICS_LISTEN").as_deref())?,
             metrics_token: var("OXIDOCKET_METRICS_TOKEN"),
             docs_url: Self::docs_url_from(var("OXIDOCKET_DOCS_URL").as_deref())?,
+            converter: Self::converter_from(
+                var("OXIDOCKET_CONVERTER_URL").as_deref(),
+                parse("OXIDOCKET_CONVERTER_PARALLEL", 1)?,
+            )?,
         })
     }
 
@@ -310,6 +338,7 @@ impl Config {
             metrics_listen: None,
             metrics_token: None,
             docs_url: None,
+            converter: None,
         }
     }
 
@@ -342,6 +371,23 @@ mod tests {
             "https://localhost.example.com",
         ] {
             assert!(!is_local_url(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn there_is_no_converter_unless_it_is_configured() {
+        for unset in [None, Some(""), Some("  ")] {
+            assert!(Config::converter_from(unset, 1).unwrap().is_none());
+        }
+        let on = Config::converter_from(Some("http://converter:3000"), 2).unwrap();
+        assert_eq!(on.unwrap().parallel, 2);
+        for (url, parallel) in [
+            ("http://converter:3000", 0),
+            ("http://converter:3000", 17),
+            ("http://me:hunter2@converter", 1),
+        ] {
+            let error = Config::converter_from(Some(url), parallel).unwrap_err();
+            assert!(!error.to_string().contains("hunter2"), "{error}");
         }
     }
 

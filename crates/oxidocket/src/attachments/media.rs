@@ -4,6 +4,7 @@
 //! and nothing is decoded or unpacked. The result is always one of the types
 //! named here, so it is safe in a header. HTML and SVG are plain text.
 
+pub const PDF: &str = "application/pdf";
 const OCTETS: &str = "application/octet-stream";
 
 /// The types a browser may show by itself. Everything else is a download.
@@ -32,7 +33,7 @@ pub fn detect(head: &[u8]) -> &'static str {
     } else if is_avif(head) {
         "image/avif"
     } else if head.starts_with(b"%PDF-") {
-        "application/pdf"
+        PDF
     } else if head.starts_with(b"PK\x03\x04") {
         zip_kind(head)
     } else if head.starts_with(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1") {

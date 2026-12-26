@@ -27,6 +27,7 @@ use uuid::Uuid;
 
 use crate::{
     api::body::QueryParams,
+    attachments,
     auth::{
         self, AuthUser,
         authz::{self, ProjectRole},
@@ -49,7 +50,7 @@ const MAX_TOPICS: usize = 100;
 #[into_params(parameter_in = Query)]
 struct StreamParams {
     /// Comma-separated topics: `project:<id>`, `issue:<id>`, `page:<id>`,
-    /// `user:<your id>`, `instance` (instance settings changed: refetch `GET /instance`).
+    /// `attachment:<id>` (its preview: `attachment.preview`), `user:<your id>`, `instance` (instance settings changed: refetch `GET /instance`).
     topics: String,
 }
 
@@ -72,7 +73,9 @@ fn parse_topics(raw: &str) -> ApiResult<Vec<(String, Uuid)>> {
             .then(|| (INSTANCE.to_owned(), Uuid::nil()))
             .or_else(|| {
                 t.split_once(':')
-                    .filter(|(kind, _)| matches!(*kind, "project" | "issue" | "page" | "user"))
+                    .filter(|(kind, _)| {
+                        matches!(*kind, "project" | "issue" | "page" | "attachment" | "user")
+                    })
                     .and_then(|(kind, id)| Some((kind.to_owned(), Uuid::try_parse(id).ok()?)))
             });
         let Some(topic) = parsed else {
@@ -92,7 +95,8 @@ fn parse_topics(raw: &str) -> ApiResult<Vec<(String, Uuid)>> {
 }
 
 /// Can `user` follow this topic? Invisible or unknown resources are 404.
-async fn authorize(db: &PgPool, user: &AuthUser, kind: &str, id: Uuid) -> ApiResult<()> {
+async fn authorize(state: &AppState, user: &AuthUser, kind: &str, id: Uuid) -> ApiResult<()> {
+    let db = &state.db;
     match kind {
         // Public information (`GET /instance`); any signed-in user may follow it.
         INSTANCE => Ok(()),
@@ -108,6 +112,9 @@ async fn authorize(db: &PgPool, user: &AuthUser, kind: &str, id: Uuid) -> ApiRes
                 .await
                 .map(drop)
         }
+        "attachment" => attachments::store::readable(db, &state.config.secret_key, user.id, id)
+            .await
+            .map(drop),
         _ if id == user.id => Ok(()),
         _ => Err(ApiError::not_found("topic")),
     }
@@ -171,22 +178,28 @@ fn left_project(ev: &Event) -> bool {
             .is_some_and(|fields| fields.iter().any(|f| f == "project"))
 }
 
-async fn authorize_all(db: &PgPool, user: &AuthUser, topics: &[(String, Uuid)]) -> ApiResult<()> {
+async fn authorize_all(
+    state: &AppState,
+    user: &AuthUser,
+    topics: &[(String, Uuid)],
+) -> ApiResult<()> {
     let active: bool = sqlx::query_scalar("SELECT is_active FROM users WHERE id = $1")
         .bind(user.id)
-        .fetch_optional(db)
+        .fetch_optional(&state.db)
         .await?
         .unwrap_or(false);
     if !active {
         return Err(ApiError::Unauthenticated);
     }
     for (kind, id) in topics {
-        authorize(db, user, kind, *id).await.map_err(|e| match e {
-            ApiError::NotFound(_) => {
-                ApiError::not_found(format!("topic {}", topic_name(kind, *id)))
-            }
-            other => other,
-        })?;
+        authorize(state, user, kind, *id)
+            .await
+            .map_err(|e| match e {
+                ApiError::NotFound(_) => {
+                    ApiError::not_found(format!("topic {}", topic_name(kind, *id)))
+                }
+                other => other,
+            })?;
     }
     Ok(())
 }
@@ -196,7 +209,7 @@ fn sse_event(kind: &str, data: &serde_json::Value) -> SseEvent {
 }
 
 /// The topics of the followed projects, and of the projects that the followed
-/// issues and pages are in.
+/// issues, pages and attachments are in.
 async fn projects_of(db: &PgPool, topics: &[(String, Uuid)]) -> ApiResult<HashSet<String>> {
     let ids_of = |kind: &str| -> Vec<Uuid> {
         let of_kind = topics.iter().filter(|(k, _)| k == kind);
@@ -204,10 +217,12 @@ async fn projects_of(db: &PgPool, topics: &[(String, Uuid)]) -> ApiResult<HashSe
     };
     let found: Vec<Uuid> = sqlx::query_scalar(
         "SELECT project_id FROM issues WHERE id = ANY($1)
-         UNION SELECT project_id FROM pages WHERE id = ANY($2)",
+         UNION SELECT project_id FROM pages WHERE id = ANY($2)
+         UNION SELECT project_id FROM attachments WHERE id = ANY($3)",
     )
     .bind(ids_of("issue"))
     .bind(ids_of("page"))
+    .bind(ids_of("attachment"))
     .fetch_all(db)
     .await?;
     let projects = found.into_iter().chain(ids_of("project"));
@@ -226,7 +241,7 @@ struct Subscription {
     shutdown: Shutdown,
     topics: HashSet<String>,
     parsed: Vec<(String, Uuid)>,
-    db: PgPool,
+    state: AppState,
     user: AuthUser,
     credential: Option<Credential>,
     recheck: tokio::time::Interval,
@@ -248,7 +263,7 @@ impl Subscription {
     /// again after subscribing: a page may have moved on before.
     async fn watch(&mut self) -> ApiResult<()> {
         loop {
-            let now = projects_of(&self.db, &self.parsed).await?;
+            let now = projects_of(&self.state.db, &self.parsed).await?;
             if now == self.watched_projects {
                 return Ok(());
             }
@@ -265,13 +280,13 @@ impl Subscription {
     /// noticed, as the projects are watched before.
     async fn authorize(&mut self) -> ApiResult<()> {
         self.watch().await?;
-        authorize_all(&self.db, &self.user, &self.parsed).await
+        authorize_all(&self.state, &self.user, &self.parsed).await
     }
 
     /// Still allowed? Otherwise the `revoked` event that ends the stream.
     async fn still_allowed(&mut self) -> Option<SseEvent> {
         let credential_ok = match &self.credential {
-            Some(c) => c.is_valid(&self.db).await.unwrap_or(false),
+            Some(c) => c.is_valid(&self.state.db).await.unwrap_or(false),
             None => true,
         };
         let result = if credential_ok {
@@ -362,7 +377,7 @@ async fn stream_events(
         watched_projects: HashSet::new(),
         topics,
         parsed,
-        db: state.db.clone(),
+        state,
         user,
         credential: Credential::from_headers(&headers),
         recheck,
@@ -391,6 +406,7 @@ mod tests {
         assert_eq!(ok.len(), 2);
         assert!(parse_topics("").is_err());
         assert!(parse_topics("project:nope").is_err());
+        assert!(parse_topics(&format!("attachment:{id}")).is_ok());
         assert!(parse_topics(&format!("board:{id}")).is_err());
         let instance = parse_topics(&format!("instance, project:{id}")).unwrap();
         assert_eq!(instance[0].0, "instance");

@@ -109,6 +109,13 @@ pub struct Settings {
     /// The space the attachments of one project may take, in MiB (1 to
     /// 1048576, which is 1 TiB). A lower limit deletes nothing.
     pub max_project_attachments_mib: u32,
+    /// Show documents and presentations as PDF. Needs a converter
+    /// (`OXIDOCKET_CONVERTER_URL`); without one it has no effect.
+    pub office_previews_enabled: bool,
+    /// Show spreadsheets too. Off by default: their importer in LibreOffice
+    /// has a known hole without a fix (see "Office previews" in
+    /// `docs/operations.md`).
+    pub spreadsheet_previews_enabled: bool,
     pub maintenance: Maintenance,
 }
 
@@ -125,6 +132,8 @@ impl Default for Settings {
             max_token_lifetime_days: None,
             max_attachment_mib: 25,
             max_project_attachments_mib: 5 * 1024,
+            office_previews_enabled: true,
+            spreadsheet_previews_enabled: false,
             maintenance: Maintenance::default(),
         }
     }
@@ -294,6 +303,18 @@ impl Settings {
             &mut s.max_project_attachments_mib,
             &mut problems,
         );
+        field(
+            map,
+            "office_previews_enabled",
+            &mut s.office_previews_enabled,
+            &mut problems,
+        );
+        field(
+            map,
+            "spreadsheet_previews_enabled",
+            &mut s.spreadsheet_previews_enabled,
+            &mut problems,
+        );
         field(map, "maintenance", &mut s.maintenance, &mut problems);
         // Values that parse but break the rules (e.g. edited by hand) are
         // not trusted either.
@@ -367,6 +388,10 @@ impl Settings {
                 "max_attachment_mib" => set(key, &mut n.max_attachment_mib, value),
                 "max_project_attachments_mib" => {
                     set(key, &mut n.max_project_attachments_mib, value)
+                }
+                "office_previews_enabled" => set(key, &mut n.office_previews_enabled, value),
+                "spreadsheet_previews_enabled" => {
+                    set(key, &mut n.spreadsheet_previews_enabled, value)
                 }
                 "maintenance" => set(key, &mut n.maintenance, value),
                 _ => Err((key.clone(), "is not a known setting".to_owned())),

@@ -22,7 +22,7 @@ use crate::{
     users::{self, UserRef},
 };
 
-const CHUNKS: ChunkTable = ChunkTable {
+pub(super) const CHUNKS: ChunkTable = ChunkTable {
     table: "attachment_chunks",
     owner: "content_id",
 };

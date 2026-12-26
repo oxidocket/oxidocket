@@ -38,6 +38,8 @@ fn setting(key: &str) -> &str {
         "max_token_lifetime_days" => "maximum API token lifetime",
         "max_attachment_mib" => "largest attachment",
         "max_project_attachments_mib" => "attachment space per project",
+        "office_previews_enabled" => "office previews",
+        "spreadsheet_previews_enabled" => "spreadsheet previews",
         "maintenance" => "maintenance mode",
         other => other,
     }

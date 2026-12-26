@@ -3,7 +3,7 @@
 //! Attachments: upload a file to a project, read it, delete it. Who may do
 //! what, and how files are stored, is in [`crate::attachments`].
 
-use std::time::Duration;
+use std::{ops::Range, time::Duration};
 
 use axum::{
     Json,
@@ -29,6 +29,7 @@ use crate::{
     },
     attachments::{
         media, name,
+        previews::{self, Preview, PreviewState},
         store::{self, Attachment, UnusedAttachment},
     },
     audit,
@@ -311,71 +312,185 @@ async fn attachment_content(
 ) -> ApiResult<Response> {
     let key = &state.config.secret_key;
     let file = store::readable(&state.db, key, user.id, id).await?;
-    let etag = format!("\"{}\"", file.sha256);
-    let size = file.size_bytes.unsigned_abs();
-    let part = if conditional::not_modified(&headers, &etag) {
-        None
-    } else if method == Method::GET {
-        Some(conditional::part(&headers, &etag, size))
-    } else {
-        Some(Part::Whole)
+    let content = Content {
+        sha256: &file.sha256,
+        size: file.size_bytes.unsigned_abs(),
+        media_type: &file.media_type,
+        disposition: name::disposition(file.inline, &file.name),
     };
-    let (status, range) = match part {
-        None => (StatusCode::NOT_MODIFIED, None),
-        Some(Part::Whole) => (StatusCode::OK, Some(0..size)),
-        Some(Part::Bytes(range)) => (StatusCode::PARTIAL_CONTENT, Some(range)),
-        Some(Part::Unsatisfiable) => {
-            let mut res = ApiError::RangeNotSatisfiable.into_response();
-            res.headers_mut()
-                .insert(header::CONTENT_RANGE, value(&format!("bytes */{size}"))?);
-            return Ok(res);
-        }
-    };
-    let mut res = status.into_response();
-    let h = res.headers_mut();
-    h.insert(header::ETAG, value(&etag)?);
-    // Kept by the browser, but asked about each time: access can end.
-    h.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("private, no-cache"),
-    );
-    h.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static("sandbox; default-src 'none'"),
-    );
-    h.insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
-    let Some(range) = range else { return Ok(res) };
-    h.insert(header::CONTENT_TYPE, value(&file.media_type)?);
-    h.insert(
-        header::CONTENT_DISPOSITION,
-        name::disposition(file.inline, &file.name),
-    );
-    h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-    h.insert(
-        header::CONTENT_LENGTH,
-        HeaderValue::from(range.end - range.start),
-    );
-    // Keeps the compression layer from buffering and re-encoding the file.
-    h.insert(
-        header::CONTENT_ENCODING,
-        HeaderValue::from_static("identity"),
-    );
-    if status == StatusCode::PARTIAL_CONTENT {
-        let sent = format!("bytes {}-{}/{size}", range.start, range.end - 1);
-        h.insert(header::CONTENT_RANGE, value(&sent)?);
-    }
-    if method == Method::GET {
-        *res.body_mut() = Body::from_stream(store::stream(
+    content.send(&method, &headers, |range| {
+        Body::from_stream(store::stream(
             state.db.clone(),
             key.clone(),
             file.content_id,
             range,
+        ))
+    })
+}
+
+/// A file to send, whoever may read it.
+struct Content<'a> {
+    sha256: &'a str,
+    size: u64,
+    media_type: &'a str,
+    disposition: HeaderValue,
+}
+
+impl Content<'_> {
+    /// Answer a GET or HEAD request, with what it says about a copy it has and
+    /// the range it wants. `body` reads the bytes.
+    fn send(
+        self,
+        method: &Method,
+        headers: &HeaderMap,
+        body: impl FnOnce(Range<u64>) -> Body,
+    ) -> ApiResult<Response> {
+        let size = self.size;
+        let etag = format!("\"{}\"", self.sha256);
+        let part = if conditional::not_modified(headers, &etag) {
+            None
+        } else if *method == Method::GET {
+            Some(conditional::part(headers, &etag, size))
+        } else {
+            Some(Part::Whole)
+        };
+        let (status, range) = match part {
+            None => (StatusCode::NOT_MODIFIED, None),
+            Some(Part::Whole) => (StatusCode::OK, Some(0..size)),
+            Some(Part::Bytes(range)) => (StatusCode::PARTIAL_CONTENT, Some(range)),
+            Some(Part::Unsatisfiable) => {
+                let mut res = ApiError::RangeNotSatisfiable.into_response();
+                res.headers_mut()
+                    .insert(header::CONTENT_RANGE, value(&format!("bytes */{size}"))?);
+                return Ok(res);
+            }
+        };
+        let mut res = status.into_response();
+        let h = res.headers_mut();
+        h.insert(header::ETAG, value(&etag)?);
+        // Kept by the browser, but asked about each time: access can end.
+        h.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, no-cache"),
+        );
+        h.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("sandbox; default-src 'none'"),
+        );
+        h.insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
+        let Some(range) = range else { return Ok(res) };
+        h.insert(header::CONTENT_TYPE, value(self.media_type)?);
+        h.insert(header::CONTENT_DISPOSITION, self.disposition);
+        h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        h.insert(
+            header::CONTENT_LENGTH,
+            HeaderValue::from(range.end - range.start),
+        );
+        // Keeps the compression layer from buffering and re-encoding the file.
+        h.insert(
+            header::CONTENT_ENCODING,
+            HeaderValue::from_static("identity"),
+        );
+        if status == StatusCode::PARTIAL_CONTENT {
+            let sent = format!("bytes {}-{}/{size}", range.start, range.end - 1);
+            h.insert(header::CONTENT_RANGE, value(&sent)?);
+        }
+        if *method == Method::GET {
+            *res.body_mut() = body(range);
+        }
+        Ok(res)
+    }
+}
+
+/// The preview of an attachment: whether there is a PDF of it to show, and
+/// where. A PDF is its own preview. Office documents are converted, if this
+/// instance has a converter; this request never starts that. Follow the topic
+/// `attachment:<id>` of the event stream (`attachment.preview`) for changes.
+#[utoipa::path(
+    get, path = "/attachments/{id}/preview", tag = TAG, operation_id = "getAttachmentPreview",
+    params(("id" = Uuid, Path, description = "Attachment id")),
+    responses((status = 200, body = Preview), (status = 404, body = Problem))
+)]
+async fn get_preview(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<Preview>> {
+    let file = store::readable(&state.db, &state.config.secret_key, user.id, id).await?;
+    Ok(Json(previews::of(&state, &file).await?))
+}
+
+/// Ask for the preview of an office document, if it is `available` (or failed
+/// as `unavailable` before `retry_at`). Otherwise this changes nothing, so it
+/// is safe to repeat. Everyone who can read the attachment can ask. Do it when
+/// somebody wants to see the preview: conversions wait for each other.
+#[utoipa::path(
+    post, path = "/attachments/{id}/preview", tag = TAG, operation_id = "requestAttachmentPreview",
+    params(("id" = Uuid, Path, description = "Attachment id")),
+    responses((status = 200, body = Preview), (status = 404, body = Problem))
+)]
+async fn request_preview(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<Preview>> {
+    let file = store::readable(&state.db, &state.config.secret_key, user.id, id).await?;
+    Ok(Json(previews::request(&state, user.id, &file).await?))
+}
+
+/// The PDF of a preview that is `ready`, always as a download. It is made from
+/// a file that anybody may have written: do not run scripts in it. Supports
+/// `If-None-Match` and a single `Range`.
+#[utoipa::path(
+    get, path = "/attachments/{id}/preview/content", tag = TAG, operation_id = "getAttachmentPreviewContent",
+    params(
+        ("id" = Uuid, Path, description = "Attachment id"),
+        ("If-None-Match" = Option<String>, Header, description = "ETag of a previous response"),
+        ("Range" = Option<String>, Header, description = "One range, e.g. `bytes=0-1023`"),
+        ("If-Range" = Option<String>, Header, description = "The ETag the range belongs to"),
+    ),
+    responses(
+        (status = 200, body = Vec<u8>, content_type = "application/pdf", headers(("ETag" = String, description = "Strong validator"))),
+        (status = 206, body = Vec<u8>, content_type = "application/pdf", description = "The range"),
+        (status = 304, description = "Not modified"),
+        (status = 404, body = Problem, description = "No such attachment; `preview_not_ready`: no converted preview (a PDF has none, see `content_url`)"),
+        (status = 416, body = Problem, description = "The preview has no such bytes"),
+    )
+)]
+async fn preview_content(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<Uuid>,
+    method: Method,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let key = &state.config.secret_key;
+    let file = store::readable(&state.db, key, user.id, id).await?;
+    let preview = previews::of(&state, &file).await?;
+    if preview.state != PreviewState::Ready || file.media_type == media::PDF {
+        return Err(ApiError::NotFoundOf(
+            "preview_not_ready",
+            "there is no converted preview of this file".into(),
         ));
     }
-    Ok(res)
+    previews::touch(&state.db, file.content_id).await?;
+    let content = Content {
+        sha256: &preview.sha256,
+        size: preview.size_bytes.unwrap_or_default().unsigned_abs(),
+        media_type: media::PDF,
+        disposition: name::disposition(false, &format!("{}.pdf", file.name)),
+    };
+    content.send(&method, &headers, |range| {
+        Body::from_stream(previews::stream(
+            state.db.clone(),
+            key.clone(),
+            file.content_id,
+            range,
+        ))
+    })
 }
 
 fn value(text: &str) -> ApiResult<HeaderValue> {
@@ -464,6 +579,8 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(unused_attachments))
         .routes(routes!(get_attachment, delete_attachment))
         .routes(routes!(attachment_content))
+        .routes(routes!(get_preview, request_preview))
+        .routes(routes!(preview_content))
 }
 
 #[cfg(test)]
