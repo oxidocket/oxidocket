@@ -17,6 +17,7 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 
 use crate::{
+    admin::settings,
     api::{
         body::{JsonBody, QueryParams},
         pagination::{Page as ListPage, PageParams},
@@ -26,7 +27,7 @@ use crate::{
     pages::{
         Writer, access,
         moves::{self, MovePage},
-        store::{self, Edited, NewPage, Page, PageNode, PagePatch, Tell},
+        store::{self, Edited, NewPage, Page, PageNode, PagePatch, TextFrom},
         trash::{self, TrashedPage},
         versions::{self, PageVersion, PageVersionInfo},
     },
@@ -162,7 +163,7 @@ async fn update_page(
         user.id,
         p.id,
         body,
-        Tell::Mentioned,
+        TextFrom::Author,
     )
     .await?;
     Ok(match edited {
@@ -180,11 +181,15 @@ async fn update_page(
 /// Move a page, with everything below it, to another place in its project or
 /// to another project (admins of the project it leaves who are members of the
 /// other one). Pages below that are in the trash stay in the old project.
+///
+/// Files that only the moved pages use go to the other project. Those that
+/// something else uses too are copied, and the pages refer to the copies: that
+/// raises the `version` of a page whose text changed.
 #[utoipa::path(
     post, path = "/pages/{page}/move", tag = "pages", operation_id = "movePage",
     params(("page" = String, Path, description = "Page id or short id")),
     request_body = MovePage,
-    responses((status = 200, body = Page), (status = 403, body = Problem), (status = 404, body = Problem), (status = 409, body = Problem), (status = 422, body = Problem))
+    responses((status = 200, body = Page), (status = 403, body = Problem), (status = 404, body = Problem), (status = 409, body = Problem, description = "The page is in the trash, a project is archived or has no room for the pages; `page_text_quota_exceeded`, `attachment_quota_exceeded`: no room for their texts or files; `move_too_large`: too much text refers to files that have to be copied"), (status = 422, body = Problem))
 )]
 async fn move_page(
     State(state): State<AppState>,
@@ -192,6 +197,7 @@ async fn move_page(
     Path(page): Path<String>,
     JsonBody(to): JsonBody<MovePage>,
 ) -> ApiResult<Json<Page>> {
+    let limits = settings::current(&state).await?;
     let other = match &to.project {
         Some(ident) => {
             let mut conn = state.db.acquire().await?;
@@ -209,7 +215,8 @@ async fn move_page(
         Some(id) => target_project(&mut tx, &user, &id.to_string()).await?,
         None => p.project.clone(),
     };
-    moves::move_page(&mut writer(&state, &mut tx, &user), &p, &target, &to).await?;
+    let quota = limits.settings.max_project_attachments_bytes();
+    moves::move_page(&mut writer(&state, &mut tx, &user), &p, &target, &to, quota).await?;
     let page = store::get(&mut tx, &state.config.secret_key, user.id, p.id).await?;
     tx.commit().await?;
     Ok(Json(page))

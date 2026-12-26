@@ -29,13 +29,14 @@ use crate::{
         AdminAccount, AuthUser,
         authz::{self, ProjectRole},
     },
+    chunks::Chunker,
     coord::jobs,
     error::{ApiError, ApiResult, Problem},
     portability::{
         EXPORT_JOB, IMPORT_JOB, LIMITS,
         analysis::{Analysis, Analyzer},
         apply::ImportJob,
-        codec::{self, CHUNK},
+        codec,
         export::{self, ExportJob},
         format::{FormatError, Includes, Scope, ScopeKind},
         jira, limits_for,
@@ -340,26 +341,10 @@ impl IntoResponse for UploadError {
     fn into_response(self) -> Response {
         match self {
             Self::Api(e) => e.into_response(),
-            Self::TooLarge(limit) => {
-                let mut res = (
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    Json(Problem {
-                        kind: "payload_too_large".into(),
-                        title: "Payload Too Large".into(),
-                        status: 413,
-                        detail: Some(format!(
-                            "the upload is larger than the {limit}-byte limit for this kind of import"
-                        )),
-                        errors: None,
-                    }),
-                )
-                    .into_response();
-                res.headers_mut().insert(
-                    header::CONTENT_TYPE,
-                    HeaderValue::from_static("application/problem+json"),
-                );
-                res
-            }
+            Self::TooLarge(limit) => ApiError::TooLarge(format!(
+                "the upload is larger than the {limit}-byte limit for this kind of import"
+            ))
+            .into_response(),
         }
     }
 }
@@ -497,24 +482,17 @@ async fn store_upload(
             .map_err(|e| FormatError::new(e.to_string()))?;
         Ok::<_, FormatError>((visitor.finish()?, hex::encode(source.hash.finalize())))
     });
-    let mut pending: Vec<u8> = Vec::with_capacity(CHUNK);
-    let (mut seq, mut received) = (0i32, 0u64);
+    let mut chunker = Chunker::default();
+    let mut received = 0u64;
     let mut all_sent = true;
     while let Some(chunk) = body.next().await {
         let chunk = chunk?;
         received += chunk.len() as u64;
-        pending.extend_from_slice(&chunk);
-        while pending.len() >= CHUNK {
-            store::put_chunk(
-                &mut tx,
-                &state.config.secret_key,
-                id,
-                seq,
-                &pending[..CHUNK],
-            )
-            .await?;
-            pending.drain(..CHUNK);
-            seq += 1;
+        let mut data = chunk.clone();
+        while chunker.fill(&mut data) {
+            let (seq, full) = chunker.chunk();
+            store::put_chunk(&mut tx, &state.config.secret_key, id, seq, full).await?;
+            chunker.next();
         }
         if feed.send(chunk).await.is_err() {
             // The analyzer stopped early: its error explains why.
@@ -530,8 +508,9 @@ async fn store_upload(
     if received == 0 {
         return Err(ApiError::invalid("file", "is required").into());
     }
-    if !pending.is_empty() {
-        store::put_chunk(&mut tx, &state.config.secret_key, id, seq, &pending).await?;
+    let (seq, last) = chunker.chunk();
+    if !last.is_empty() {
+        store::put_chunk(&mut tx, &state.config.secret_key, id, seq, last).await?;
     }
     let mut stored = store::complete(&mut tx, id, received, &sha).await?;
     let value = staged::storable(&analysis, &state.config.secret_key, id)?;

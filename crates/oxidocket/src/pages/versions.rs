@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use super::{
     Writer,
-    store::{self, Edited, PagePatch, Tell},
+    store::{self, Edited, PagePatch, TextFrom},
 };
 use crate::{
     crypto::SecretKey,
@@ -158,7 +158,7 @@ pub async fn restore(
         body: Some(old.body),
         slug: None,
     };
-    match store::update(w, user, page_id, patch, Tell::Nobody).await? {
+    match store::update(w, user, page_id, patch, TextFrom::Version).await? {
         Edited::Saved(page) | Edited::Stale(page) => Ok(page),
     }
 }

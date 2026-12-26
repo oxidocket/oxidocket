@@ -67,3 +67,12 @@ impl Logs {
         String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
     }
 }
+
+/// How many statements `work` sends to the database.
+pub async fn statements<T>(pool: &PgPool, work: impl Future<Output = T>) -> (usize, T) {
+    let logs = Logs::default();
+    let _guard = logs.capture_statements(pool).await;
+    let before = logs.statements();
+    let out = work.await;
+    (logs.statements() - before, out)
+}

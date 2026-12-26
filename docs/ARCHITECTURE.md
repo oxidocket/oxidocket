@@ -67,6 +67,8 @@ crates/oxidocket/
     email/               outgoing email: email::send, SendGrid and SES clients, SigV4
     invitations.rs       invitations by email: token, send job (admin side: api/admin, accepting: api/auth)
     token_warnings.rs    email before API tokens expire (their maximum lifetime: auth/token_policy.rs)
+    attachments/         files in a project: upload, references, access, cleanup (see Attachments)
+    chunks.rs            sealed 1 MiB chunks of large content (archives, attachments)
     coord/               events (LISTEN/NOTIFY fan-out), jobs (SKIP LOCKED queue), locks
     api/                 one module per feature; api/mod.rs merges their routers
     pages/               pages: access, tree, versions, moves, trash and addresses
@@ -142,7 +144,32 @@ docs/                    this file, API and admin guides
   order: the settings row; people (the active administrators by id, if it needs
   them, and then the person it changes); that person's sessions; `api_tokens`
   rows (by id). A new row that refers to a token locks it too, so insert several
-  in the order of the token ids.
+  in the order of the token ids. Attachments come last: after
+  the project row, the row whose text refers to the files and its `pi` values
+  come the `attachments` rows by id, their `attachment_refs`, the
+  `attachment_contents` by id, and the `attachment_usage` rows by project.
+  A move of pages to another project locks the files before the pages: it holds
+  both projects, and who writes to a page waits for its project first.
+- **Counters of a project** (`attachment_usage`) are locked last. A transaction
+  that has one never waits for the project, so `project_id` is no foreign key
+  there: migration 0903 says why. Copy that shape for other counters.
+- **References to attachments.** Whatever adds or removes `attachment_refs` rows
+  first locks the files they point to, by id, `FOR KEY SHARE`. A transaction that
+  does so for several texts locks all of their files at once, before the first:
+  `attachments::lock_files` (a page save that prunes, a bulk edit) and the
+  `attachments_lock` trigger on `issues` (an issue with its comments).
+  `sync_refs` does, and so does the `attachment_refs_owned_delete` trigger, for
+  single deletes and cascades alike. That is enough for a permanent deletion of
+  pages: one statement deletes their versions, which use all of their files. A
+  deletion of a file locks it `FOR UPDATE`, so once it has the
+  file nobody else holds a reference to it, and it never waits for one. It takes
+  one file at a time; a project's deletion takes all of its files by id
+  (`attachments_lock` trigger), and a move those of the moved pages. Whoever
+  waited for a file checks that it is still in its project. A deletion that writes an audit entry locks the
+  project `FOR KEY SHARE` before the file. `tests/attachment_locks.rs` checks
+  this. Nothing in the application deletes a project yet. Whatever does so first
+  needs the edits and deletions of issues and comments to lock the project
+  before the issue, which not all of them do today.
 - Lock people with `FOR NO KEY UPDATE`, never `FOR UPDATE`. `FOR UPDATE` also
   waits for everyone who only refers to a person, such as an audit entry or an
   import, which can take minutes. With `FOR NO KEY UPDATE` a reference to a
@@ -210,6 +237,65 @@ through `crate::pi`.
   2. Add the `pi_owned_delete` trigger to its owner table (migration 0902).
   3. Give its search an owner in `pi::search`.
 
+**Attachments** (`crate::attachments`) are files in a project. Issue
+descriptions, comments, pages and their versions refer to them by path
+(`/api/v1/attachments/<id>/content`) or in a `::file[Name]{ref=<id>}` line. The
+raw text decides, in code too: a reference that is missed loses the file.
+- Whatever writes such a text calls `attachments::sync_refs` in the same
+  transaction, with the text as written. The recorded references decide who can
+  read a file, and keep it from the cleanup.
+- Whoever can read something that refers to a file can read the file. The
+  `live_ref!` macro is the one place that says so: whoever reads a page reads
+  the files of its old versions, only members those of pages in the trash, and
+  nobody those of an area that is off.
+- While nothing refers to a file, only its uploader can read it. A file that is
+  used only where someone cannot look is a 404 for them, also for its uploader,
+  but it is not unused: no list shows it and no job deletes it.
+- A new reference counts only if the file is in the same project and something
+  the writer can read refers to it already, or if the writer uploaded it and
+  puts its id into the text with this very change. Pass `sync_refs` what the
+  text said `before`, and for a restored version that version too: an id in
+  there may be someone else's attempt to publish the file. The same goes for an
+  id that an earlier version of the page mentions. So knowing an id gives
+  no access and keeps nothing, whoever saves the text next. Two cases look like
+  the uploader's own link: they create a new text from one with such an id, or
+  save an issue or comment from before someone removed it. A file that
+  was in use once (`was_used`) is exempt: its uploader's save brings it back.
+- Queries on `attachments` and `attachment_refs` find their rows by an index. An
+  `OR` over two owner tables, or over a file and an owner, reads all rows: use
+  two lookups. `nothing_reads_the_files_of_other_texts` counts them.
+- What a page names without referring to it is noted in `attachment_mentions`.
+  When the page moves to the project of such a file, it becomes a reference if
+  the person who moves it can read the file through another one.
+- A new kind of owner needs a variant of `attachments::Owner`, a branch in
+  `live_ref!`, the `attachment_refs_owned_delete` trigger on its table
+  (migrations 0903 and 1004) and calls to `sync_refs`.
+- The bytes belong to an `attachment_contents` row, which goes with the last
+  file that has it. Copying a file shares the content.
+- A page that moves to another project takes along the files that only it and
+  what moves with it use. The others are copied, and its texts and versions name
+  the copies (`attachments::moves`). That raises the version of a page whose
+  text changed: the current version gets the new number, so its history skips
+  one. A move that would search more than 32 MiB of text for ids is refused
+  (409 `move_too_large`).
+- A trigger that uses its transition table for thousands of rows copies the ids
+  to an array first (`attachment_refs_delete_owned`). PostgreSQL does not know
+  the size of the table, and may compare every row with every other.
+- Uploads and downloads hold one chunk in memory, and neither a transaction nor
+  a connection while the client sends or receives. An upload reserves its space
+  in the project first, so the quota holds for parallel uploads.
+- The type comes from the first bytes, never from the name or a header. The
+  server never decodes or unpacks a file. Only PNG, JPEG, GIF, WebP and AVIF
+  are sent `inline`, and everything has `nosniff` and a `sandbox` policy.
+- File names are personal data: sealed, and never logged or audited. Finding
+  and erasing an address does not cover them (see "Known gaps").
+- An upload is refused if the uploader's files in the project that no text ever
+  used would then take more than 10 times the largest file. A file that was used
+  once never counts again (`was_used`), so nobody can block another person by
+  editing a text. People can list their own unused files, and project
+  administrators everyone's, without names. Administrators can delete them, but
+  not read them.
+
 **Realtime**
 - Server: publish an `Event { topic, kind, data }` with
   `state.events.publish(&mut *tx, &event)`. Topics are `project:<id>`,
@@ -272,6 +358,7 @@ the test vectors in `crates/oxidocket/tests/fixtures/mentions.json`.
   from the text of a page there.
 - Moving a page to another project takes the project admin role in the old one
   and member in the new one. Pages below it that are in the trash stay behind.
+  Its files go along or are copied (see Attachments).
 - A save deletes the versions of its page that are both beyond the newest 1,000
   and older than 30 days, so quick saves cannot push out a page's
   history. It deletes at most 100 at a time.
@@ -493,6 +580,10 @@ place. On read, each reference is replaced by its address.
   references replaced by `[email]`. Page cursors therefore never hold a
   reference or an address.
 - **Known gaps.**
+  - Names and contents of attachments are sealed, but not searched: `find` and
+    `erase` do not cover them, and report the number of attachments as
+    `attachments_not_searched`. An administrator deletes the file instead (see
+    [operations.md](operations.md#free-text-and-erasure)).
   - Usernames in `@mentions` are plain text, not tokenized.
   - Obfuscated addresses and other kinds of personal data are not detected.
   - Some words attached to an address cannot be told apart from a domain (see

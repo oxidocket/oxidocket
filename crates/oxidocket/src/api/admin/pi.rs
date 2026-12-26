@@ -11,7 +11,7 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::{
     api::body::JsonBody,
-    audit,
+    attachments, audit,
     auth::AdminUser,
     error::{ApiResult, Problem},
     pi::{self, admin::Occurrence},
@@ -57,6 +57,9 @@ pub struct PiFound {
     /// How many invitations were sent to the address, in any state (not part
     /// of `count`).
     pub invitations: i64,
+    /// How many attachments there are. Their names and contents are sealed
+    /// and not searched: check those that may hold the address yourself.
+    pub attachments_not_searched: i64,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -75,11 +78,15 @@ pub struct PiErased {
     /// How many invitations of the address were deleted, in any state (not
     /// part of `erased`). The link of a pending one stops working.
     pub invitations: u64,
+    /// How many attachments there are. Their names and contents are left as
+    /// they are: delete the files that hold the address.
+    pub attachments_not_searched: i64,
 }
 
 /// Where an email address is written in free text (summaries, descriptions,
 /// comments, history, ...), for review before erasing it, and how many
-/// invitations were sent to it.
+/// invitations were sent to it. The names and contents of attachments are not
+/// searched.
 #[utoipa::path(
     post, path = "/admin/pi/find", tag = "admin", operation_id = "findPersonalInformation",
     request_body = PiRequest,
@@ -109,6 +116,7 @@ async fn find(
         ),
     )
     .await?;
+    let attachments_not_searched = attachments::store::total(&mut *tx).await?;
     tx.commit().await?;
     Ok(Json(PiFound {
         kind: kind.to_owned(),
@@ -117,13 +125,15 @@ async fn find(
         aliases: found.aliases,
         owners: found.owners,
         invitations: found.invitations,
+        attachments_not_searched,
     }))
 }
 
 /// Erase an email address from free text everywhere (crypto-shredding): the
 /// stored values are deleted, so every text that mentioned it reads
 /// `[removed]`. The invitations sent to it are deleted too. Idempotent. The
-/// audit log records the counts and the kind, never the address.
+/// audit log records the counts and the kind, never the address. Attachments
+/// that hold it, or have it in their name, stay: delete those files.
 #[utoipa::path(
     post, path = "/admin/pi/erase", tag = "admin", operation_id = "erasePersonalInformation",
     request_body = PiEraseRequest,
@@ -165,6 +175,7 @@ async fn erase(
         ),
     )
     .await?;
+    let attachments_not_searched = attachments::store::total(&mut *tx).await?;
     tx.commit().await?;
     Ok(Json(PiErased {
         kind: kind.to_owned(),
@@ -173,6 +184,7 @@ async fn erase(
         aliases: done.aliases,
         aliases_kept: done.aliases_kept,
         invitations: done.invitations,
+        attachments_not_searched,
     }))
 }
 

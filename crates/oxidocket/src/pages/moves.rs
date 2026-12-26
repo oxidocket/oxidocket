@@ -3,6 +3,7 @@
 //! Move a page with everything below it: among its siblings, below another
 //! page, or to another project.
 
+use anyhow::Context as _;
 use serde::{Deserialize, Deserializer};
 use serde_json::json;
 use utoipa::ToSchema;
@@ -14,6 +15,7 @@ use super::{
     tree::{self, Below},
 };
 use crate::{
+    attachments::moves as files,
     auth::authz::ProjectRole,
     error::{ApiError, ApiResult},
     work::{
@@ -57,7 +59,8 @@ impl MovePage {
 }
 
 /// Move a live page to `target`, its own project or another one. The writer
-/// holds the locks of both, and the user may write in both.
+/// holds the locks of both, and the user may write in both. `file_quota` is
+/// what the files of a project may take, in bytes.
 ///
 /// People of the old project lose a page that leaves it, and only admins may
 /// take something away for good. So they decide, and what is in the trash
@@ -67,6 +70,7 @@ pub async fn move_page(
     page: &PageAccess,
     target: &ProjectAccess,
     to: &MovePage,
+    file_quota: u64,
 ) -> ApiResult<()> {
     let source = &page.project;
     let leaves = source.id != target.id;
@@ -99,7 +103,13 @@ pub async fn move_page(
             .await?;
     let slug = tree::free_slug(w.conn, place.list, page.id, &slug).await?;
     let ids: Vec<Uuid> = subtree.into_iter().map(|(id, _)| id).collect();
+    let mut files = files::Moved::default();
     if leaves {
+        // Before the pages are touched: see the lock order.
+        files = {
+            let mover = w.actor.context("a person moves a page")?;
+            files::with_pages(w.conn, w.secret, mover, target.id, &ids, file_quota).await?
+        };
         tree::leave_behind(w, source.id, page.id, &ids, old_parent).await?;
     }
     tree::defer_ranks(w.conn).await?;
@@ -126,6 +136,9 @@ pub async fn move_page(
     }
     if leaves {
         fields.push("project");
+        if files.rewritten.contains(&page.id) {
+            fields.push("body");
+        }
         move_texts(w, target.id, &ids).await?;
         tree::check_text(w.conn, target.id).await?;
         // Two entries, one in the log of each project. Neither names the
@@ -133,7 +146,8 @@ pub async fn move_page(
         // a space, or came from one, is said, or a project could lose them
         // without a trace.
         let entry = |other: &ProjectAccess| {
-            let mut data = json!({ "pages": ids.len() });
+            let mut data =
+                json!({ "pages": ids.len(), "files": files.files, "files_copied": files.copied });
             if other.kind == ProjectKind::Personal {
                 data["other_side"] = "a personal space".into();
             }

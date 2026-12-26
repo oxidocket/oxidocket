@@ -53,6 +53,8 @@ fn setting(key: &str) -> &str {
         "session_ttl_hours" => "session length",
         "max_token_lifetime_days" => "maximum API token lifetime",
         "personal_spaces_enabled" => "personal spaces",
+        "max_attachment_mib" => "largest attachment",
+        "max_project_attachments_mib" => "attachment space per project",
         "maintenance" => "maintenance mode",
         other => other,
     }
@@ -257,6 +259,7 @@ fn about_project(c: &Context<'_>, user: &str) -> Option<String> {
         },
         "project.member_removed" => format!("removed {user} from {project}"),
         "issue.delete" => format!("deleted {}", t("issue")),
+        "attachment.delete" => format!("deleted a file from {project}"),
         "comment.moderate_update" => {
             format!("edited someone else's comment on {}", t("issue"))
         }
@@ -533,6 +536,17 @@ mod tests {
         assert_eq!(
             say(Some("admin"), None, "issue.delete", None, Some("WR"), &none),
             "admin deleted an issue"
+        );
+        assert_eq!(
+            say(
+                Some("admin"),
+                None,
+                "attachment.delete",
+                None,
+                Some("WR"),
+                &none
+            ),
+            "admin deleted a file from WR"
         );
     }
 
