@@ -50,12 +50,13 @@
   let fields = $state(0);
   /** @type {((area: HTMLTextAreaElement) => void) | null} */
   let takeOver = null;
+  /** The one step back from what the browser could not type: it is lost with the field. @type {{ was: string, from: number, to: number, now: string } | null} */
+  let step = null;
   /** Begin again with `value`, in a new field with the caret where it was. */
   export function begin() {
     if (!area) return;
     suggest.close();
-    // It would never hear the end of it.
-    composing = false;
+    step = null;
     ended = value;
     takeOver = succeed(area, value.replace(/\r\n?/g, '\n'));
     fields++;
@@ -75,10 +76,23 @@
   let ours = false;
   /** @param {() => boolean} run changes the text; false if that cannot be undone */
   function byUs(run) {
+    const { value: was, selectionStart: from, selectionEnd: to } = area;
     ours = true;
     const undoable = run();
     ours = false;
-    if (!undoable) begin();
+    if (undoable) return;
+    begin();
+    step = { was, from, to, now: area.value };
+  }
+  /** @param {KeyboardEvent} e */
+  function stepBack(e) {
+    if (!step || area.value !== step.now || e.key.toLowerCase() !== 'z' || !(e.metaKey || e.ctrlKey) || e.shiftKey || e.altKey) return false;
+    e.preventDefault();
+    area.value = step.was;
+    area.setSelectionRange(step.from, step.to);
+    write(area.value);
+    begin();
+    return true;
   }
   /** Change the text to `next`, which can be undone. */
   export const change = (next) => byUs(() => typeChanges(area, next.replace(/\r\n?/g, '\n')));
@@ -113,6 +127,7 @@
     return ['open', 'code'].includes(before.split('\n').map(track).at(-1));
   }
 
+  export const caretRect = () => (area ? caretIn(area) : null);
   /** The caret's offset in the text. */
   export const caret = () => area?.selectionStart ?? 0;
   /** Wait until no word is being composed and nothing picked. */
@@ -179,7 +194,7 @@
   spellcheck="true"
   {@attach start}
   oninput={(e) => (write(area.value), check(howTyped(e)))}
-  onkeydown={(e) => suggest.key(e) || onkey(e)}
+  onkeydown={(e) => suggest.key(e) || stepBack(e) || onkey(e)}
   onclick={() => check('caret')}
   {oncopy}
   oncut={oncopy}

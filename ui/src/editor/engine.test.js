@@ -121,6 +121,17 @@ describe('text nobody touched', () => {
     rich.setMarkdown('* other\n');
     expect(rich.getMarkdown()).toBe('* other\n');
   });
+  it.each([
+    ['aaaa', 'aa', 4, 2],
+    ['aaaa', 'aa', 3, 2],
+    ['one one', 'one', 7, 3],
+  ])('keeps the caret where what repeats could be either end: %s to %s', async (from, to, at, then) => {
+    const { rich } = await mount(from);
+    rich.focus();
+    rich.view.dispatch(rich.view.state.tr.setSelection(TextSelection.create(rich.view.state.doc, at + 1)));
+    rich.setMarkdown(to);
+    expect(rich.view.state.selection.head).toBe(then + 1);
+  });
 });
 
 describe('what is typed', () => {
