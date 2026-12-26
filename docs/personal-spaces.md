@@ -128,7 +128,12 @@ moved between a space and a project, and `POST /admin/pi/find` leaves out what i
 spaces. Because something may be missing, these answers always say
 `"personal_spaces_included": false` for such a token, whether there is anything or not. An export
 says it in the file: as the first line of NDJSON, or as a column in CSV. Someone who is signed on, a
-token with `spaces.include` and the master admin API key get everything, and `true`.
+token with `spaces.include` and the master admin API key get everything, and `true`. What they
+exported is not shown to other tokens, because a filter can name a space.
+
+The ids of the entries are consecutive, so a gap tells such a token that something is missing at
+about that time: often an entry about a space, though a change that failed leaves a gap too. It is
+not told what or whose.
 
 **Do not rely on such a token to find all places of an address.** `POST /admin/pi/erase` erases an
 address everywhere, also in personal spaces, whatever the token. For a token without

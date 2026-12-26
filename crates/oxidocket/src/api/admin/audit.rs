@@ -641,15 +641,20 @@ async fn export_audit(
 ) -> ApiResult<Response> {
     let format = params.format.unwrap_or_default();
     let filter = filter.resolve(&state, &admin).await?;
+    let mut data = json!({ "format": format!("{format:?}").to_lowercase(),
+        "personal_spaces_included": filter.spaces });
+    // Who may know of spaces can have asked for one, so what they asked for is
+    // for those who may know as well, whatever it was.
+    if filter.spaces {
+        data[IN_SPACES] = json!({ "filter": filter });
+    } else {
+        data["filter"] = json!(filter);
+    }
     audit::record(
         &state.db,
-        admin.actor().entry(
-            "audit.export",
-            "audit_log",
-            &"export",
-            json!({ "format": format!("{format:?}").to_lowercase(), "filter": filter,
-                "personal_spaces_included": filter.spaces }),
-        ),
+        admin
+            .actor()
+            .entry("audit.export", "audit_log", &"export", data),
     )
     .await?;
 

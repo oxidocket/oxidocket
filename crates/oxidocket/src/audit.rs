@@ -40,7 +40,7 @@ pub const VIA_FIELD: &str = "via";
 /// [`VIA_FIELD`] of the changes made with the master admin API key.
 pub const VIA_MASTER_KEY: &str = "master_key";
 /// The payload member for what an entry about something else counted in personal
-/// spaces. Only shown to those who may know of spaces, so the other members must
+/// spaces, or that can name one. Only shown to those who may know of spaces, so the other members must
 /// not include it.
 pub const IN_SPACES: &str = "in_personal_spaces";
 
