@@ -325,6 +325,7 @@ describe('addresses that say one thing and go elsewhere', () => {
   it('writes the address the browser will use', () => {
     // `\` ends the host: this goes to evil.example, and says so.
     expect(imagePolicy('https:/\t/evil.example\\@good.example/x.png', 'x', false)).toMatchObject({ host: 'evil.example', href: 'https://evil.example/@good.example/x.png' });
+    for (const host of ['@x.test', '\ufeffx.\u00adtest', 'x\u3002test', 'X.test:443']) expect(safeHref(`https://${host}/A?b=C`)).toBe('https://x.test/A?b=C');
     expect(safeHref('/a\\b?c=\\#\\')).toBe('/a/b?c=\\#\\');
     expect(dom('[a](<https://exa\tmple.com/x>)').querySelector('a').getAttribute('href')).toBe('https://example.com/x');
     for (const ok of ['/projects/A?x=1#y', '#top', 'https://example.com/a@b', 'http://example.com', 'mailto:ada@example.com']) expect(isSafeHref(ok)).toBe(true);
