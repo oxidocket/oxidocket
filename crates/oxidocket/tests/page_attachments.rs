@@ -1002,3 +1002,47 @@ async fn a_personal_space_has_files(pool: PgPool) {
         0
     );
 }
+
+/// `GET /references` says which files of a text are there for the reader.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_text_learns_at_once_which_of_its_files_can_be_read(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "FRF").await;
+    let hidden = team(&app, "FRH").await;
+    let [shown, unused, deleted] = [
+        upload(&app, &t.member, "FRF").await,
+        upload(&app, &t.member, "FRF").await,
+        upload(&app, &t.member, "FRF").await,
+    ];
+    let secret = upload(&app, &hidden.member, "FRH").await;
+    page(&app, &t.member, "FRF", &Value::Null, &link(shown)).await;
+    page(&app, &hidden.member, "FRH", &Value::Null, &link(secret)).await;
+    let path = format!("/attachments/{deleted}");
+    done(&app, &t.member, Method::DELETE, &path, Value::Null).await;
+
+    let ask = async |by: &TestUser, files: String| {
+        app.get(&format!("/api/v1/references?files={files}"))
+            .token(by)
+            .send()
+            .await
+    };
+    let all = format!("{secret},{unused},{shown},{deleted},{shown},bad,");
+    let mut mine = [shown, unused];
+    mine.sort_unstable();
+    assert_eq!(ask(&t.member, all.clone()).await.json["files"], json!(mine));
+    // Nobody but its uploader reads what nothing refers to.
+    assert_eq!(ask(&t.viewer, all).await.json["files"], json!([shown]));
+    // Hidden, deleted and never there: the same bytes. So says each by itself.
+    let nothing = ask(&t.viewer, Uuid::nil().to_string()).await;
+    nothing.assert_status(200);
+    for file in [secret, unused, deleted] {
+        assert_eq!(ask(&t.viewer, file.to_string()).await.bytes, nothing.bytes);
+        app.get(&format!("/api/v1/attachments/{file}"))
+            .token(&t.viewer)
+            .send()
+            .await
+            .assert_status(404);
+    }
+    let many = vec![shown.to_string(); 101].join(",");
+    ask(&t.viewer, many).await.assert_status(422);
+}

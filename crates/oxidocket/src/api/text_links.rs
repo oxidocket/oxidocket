@@ -13,6 +13,7 @@ use axum::{
 use serde::Deserialize;
 use utoipa::IntoParams;
 use utoipa_axum::{router::OpenApiRouter, routes};
+use uuid::Uuid;
 
 use crate::{
     api::{
@@ -104,6 +105,9 @@ struct ReferenceQuery {
     /// Comma-separated short ids of pages, at most 100.
     #[serde(default)]
     pages: String,
+    /// Comma-separated ids of attachments, at most 100.
+    #[serde(default)]
+    files: String,
 }
 
 /// The most references of a kind in one request.
@@ -122,8 +126,9 @@ fn list<'a>(field: &str, text: &'a str) -> ApiResult<Vec<&'a str>> {
     Ok(items)
 }
 
-/// Look up many issue keys and page ids at once, for the links in a text: the
-/// title, and the status or the address. What is missing from the answer does
+/// Look up many issue keys, page ids and attachments at once, for the links in
+/// a text: the title, and the status or the address; of attachments only which
+/// of them you can read. What is missing from the answer does
 /// not exist or is not for you, and the answer does not say which.
 #[utoipa::path(
     get, path = "/references", tag = "search", operation_id = "resolveReferences",
@@ -144,9 +149,13 @@ async fn resolve(
         .filter(|id| paths::is_short_id(id))
         .map(str::to_owned)
         .collect();
+    let files: BTreeSet<_> = list("files", &q.files)?
+        .into_iter()
+        .filter_map(|id| Uuid::try_parse(id).ok())
+        .collect();
     let mut conn = state.db.acquire().await?;
     let key = &state.config.secret_key;
-    let found = text_links::resolve(&mut conn, key, user.id, &issues, &pages).await?;
+    let found = text_links::resolve(&mut conn, key, user.id, &issues, &pages, &files).await?;
     Ok(Json(found))
 }
 
