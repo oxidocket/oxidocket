@@ -135,6 +135,61 @@ describe('files in a text', () => {
     expect(e.defaultPrevented).toBe(true);
   });
 
+  describe('and the view', () => {
+    let observers;
+    /** Bring the block at `index` into view, or out of it. */
+    const see = async (index, isIntersecting) => {
+      const host = box.querySelectorAll('.md-file')[index];
+      observers.filter((o) => o.node === host).forEach((o) => o.tell([{ isIntersecting }]));
+      await settle();
+    };
+    beforeEach(() => {
+      observers = [];
+      vi.stubGlobal('IntersectionObserver', class {
+        constructor(tell) { this.tell = tell; observers.push(this); }
+        observe(node) { this.node = node; }
+        disconnect() { this.node = null; }
+      });
+      followPreview.mockImplementation((id, onchange) => (onchange({ kind: 'ready', url: id }), () => {}));
+    });
+
+    it('closes a document some time after it left the view', async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      await write(block());
+      expect(doc.opened).toHaveLength(0);
+      await see(0, true);
+      expect(doc.opened).toHaveLength(1);
+      await see(0, false);
+      vi.advanceTimersByTime(9000);
+      await settle();
+      expect(doc.opened[0].signal.aborted).toBe(false);
+      vi.advanceTimersByTime(1500);
+      await settle();
+      expect(doc.opened[0].signal.aborted).toBe(true);
+      vi.useRealTimers();
+    });
+
+    it('keeps at most four open, and lets the reader choose when more are seen', async () => {
+      await write(Array.from({ length: 6 }, (_, i) => block(`${i}.pdf`)).join('\n\n'));
+      for (const i of [0, 1, 2, 3, 4]) await see(i, true);
+      const open = () => doc.opened.filter((d) => !d.signal.aborted).length;
+      const ask = (i) => [...box.querySelectorAll('.md-file')[i].querySelectorAll('button')].find((b) => b.textContent.includes('Show the document'));
+      expect(open()).toBe(4);
+      expect(ask(4)).toBeTruthy();
+      ask(4).click();
+      await settle();
+      expect([open(), !!ask(4), !!ask(0)]).toEqual([4, false, true]);
+      // The second one leaves the view, and makes room by itself.
+      await see(1, false);
+      await see(5, true);
+      expect([open(), !!ask(5)]).toEqual([4, false]);
+      // It opens again when it is seen and another is not.
+      await see(2, false);
+      await see(1, true);
+      expect([open(), !!ask(1), doc.opened.length]).toEqual([4, false, 7]);
+    });
+  });
+
   it('keeps an open document when the text is drawn again, and closes it with its block', async () => {
     await write(block());
     await show({ kind: 'ready', url: CONTENT });

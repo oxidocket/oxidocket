@@ -106,10 +106,20 @@ describe('followPreview', () => {
   it('leaves a stream that was refused, so that the rest of the page gets it back', async () => {
     says = answer('waiting');
     await follow();
-    says = new ApiError(404, {});
+    says = new Promise(() => {});
     await event('revoked');
+    // At once, and not only when the answer comes.
     expect(topics.size).toBe(0);
-    expect(shown.at(-1)).toEqual({ kind: 'gone' });
+  });
+
+  it('knows a file that is gone, and asks for signing on', async () => {
+    says = new ApiError(404, {});
+    await follow();
+    expect(shown).toEqual([{ kind: 'gone' }]);
+    stop();
+    says = new ApiError(401, {});
+    await follow();
+    expect(shown.at(-1)).toMatchObject({ kind: 'failed', again: true });
   });
 
   it('tries again after the time the server gives, and not before', async () => {
