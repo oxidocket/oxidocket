@@ -61,7 +61,7 @@ export const schemas = {
   Preview: obj({
     state: { type: 'string', enum: ['none', 'no_converter', 'too_large', 'available', 'waiting', 'converting', 'ready', 'failed'] },
     reason: nullable({ ...str, enum: ['unreadable', 'timeout', 'out_of_memory', 'result_too_large', 'unavailable'] }),
-    content_url: nullable(str), size_bytes: nullable({ type: 'integer' }), truncated: { type: 'boolean' }, retry_at: nullable(time),
+    content_url: nullable(str), size_bytes: nullable({ type: 'integer' }), truncated: { type: 'boolean' }, incomplete: { type: 'boolean' }, retry_at: nullable(time),
   }),
   UnusedAttachment: obj({ id: uuid, size_bytes: { type: 'integer' }, uploaded_by: { oneOf: [ref('UserRef'), { type: 'null' }] }, created_at: time }),
   UnusedAttachmentPage: obj({ items: { type: 'array', items: ref('UnusedAttachment') }, next_cursor: nullable(str) }),

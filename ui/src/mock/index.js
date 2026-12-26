@@ -503,7 +503,7 @@ function convert(file, [state, ...later]) {
   if (later.length) setTimeout(() => convert(file, later), 600);
 }
 function preview(db, file) {
-  const plain = (state) => ({ state, reason: null, content_url: null, size_bytes: null, truncated: false, retry_at: null });
+  const plain = (state) => ({ state, reason: null, content_url: null, size_bytes: null, truncated: false, incomplete: false, retry_at: null });
   if (file.media_type === PDF) return { ...plain('ready'), content_url: file.content_url, size_bytes: file.size_bytes };
   const unsafe = /spreadsheet|ole-storage|rtf/.test(file.media_type);
   if (!unsafe && !file.media_type.includes('openxmlformats')) return plain('none');

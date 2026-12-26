@@ -53,7 +53,7 @@ describe('the mock API', () => {
     const abort = new AbortController();
     const reader = (await window.fetch('/api/v1/events/stream', { signal: abort.signal })).body.pipeThrough(new TextDecoderStream()).getReader();
     await reader.read();
-    const none = { reason: null, content_url: null, size_bytes: null, truncated: false, retry_at: null };
+    const none = { reason: null, content_url: null, size_bytes: null, truncated: false, incomplete: false, retry_at: null };
     expect(await state('GET', doc)).toEqual({ state: 'available', ...none });
     expect(await state('POST', doc)).toEqual({ state: 'waiting', ...none });
     for (const now of ['waiting', 'converting', 'ready']) expect((await reader.read()).value).toContain(`"data":{"attachment_id":"${doc.id}","state":"${now}","reason":null}`);

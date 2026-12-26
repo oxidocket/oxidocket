@@ -96,7 +96,7 @@ async fn without_a_converter_everything_works(pool: PgPool) {
         let file = upload_bytes(&app, &t.member, "OFF", bytes).await;
         let expected = json!({
             "state": state, "reason": null, "content_url": null, "size_bytes": null,
-            "truncated": false, "retry_at": null,
+            "truncated": false, "incomplete": false, "retry_at": null,
         });
         assert_eq!(get(&app, &t.member, file).await, expected);
         assert_eq!(ask(&app, &t.member, file).await, expected);
@@ -485,6 +485,16 @@ async fn documents_are_made_again(pool: PgPool) {
             );
         }
     }
+    // The answer says whether something is missing.
+    let hidden = xlsx("");
+    let chart = "<draw:frame><draw:object xlink:href=\"Object 1\"/></draw:frame>";
+    for (body, incomplete) in [(chart, true), ("<text:p/>", false)] {
+        let bytes = open_document("text", body, &[("Object 1", &hidden)]);
+        let file = upload_bytes(&app, &t.member, "NEW", bytes).await;
+        assert_eq!(get(&app, &t.member, file).await["incomplete"], false);
+        let ready = converted(&app, &t.member, file).await;
+        assert_eq!(ready["incomplete"], incomplete, "{ready}");
+    }
     // One without a main part is not sent.
     let before = fake.received().len();
     let nothing = zip(&[("word/document.xml", b"<w:document/>", true)]);
@@ -737,11 +747,11 @@ async fn what_a_dead_worker_had_is_done_by_another(pool: PgPool) {
         )
     };
     ask(&app, &t.member, file).await;
-    sql(&app, &die(2)).await;
+    sql(&app, &die(1)).await;
     previews::housekeeping(&app.state).await.unwrap();
     assert_eq!(get(&app, &t.member, file).await["state"], "waiting");
-    // A document that kills the workers is given up in the end.
-    sql(&app, &die(3)).await;
+    // A document that kills a second worker is given up.
+    sql(&app, &die(2)).await;
     previews::housekeeping(&app.state).await.unwrap();
     assert_eq!(get(&app, &t.member, file).await["reason"], "unreadable");
     assert_eq!(count(app.db(), "jobs").await, 0);
