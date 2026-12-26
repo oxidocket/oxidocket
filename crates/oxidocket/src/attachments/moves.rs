@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 
-use sqlx::PgConnection;
+use sqlx::{PgConnection, types::Json};
 use uuid::Uuid;
 
 use super::{Owner, live_ref, name::NAME, store};
@@ -142,9 +142,11 @@ pub async fn with_pages(
     if files.is_empty() {
         return Ok(Moved::default());
     }
+    // One that nothing refers to was deleted before it was locked.
     let (shared, own): (Vec<_>, Vec<_>) = used
         .into_iter()
-        .partition(|(id, refs)| all.get(id).is_some_and(|all| all > refs));
+        .filter(|(id, _)| all.contains_key(id))
+        .partition(|(id, refs)| all[id] > *refs);
     let ids = |files: Vec<(Uuid, i64)>| files.into_iter().map(|(id, _)| id).collect();
     let (old, own): (Vec<Uuid>, Vec<Uuid>) = (ids(shared), ids(own));
     if text_to_search(conn, &texts, &old).await? > MAX_REWRITE {
@@ -301,6 +303,13 @@ async fn refer_to_mentioned(
 /// miss one that `sync_refs` found. All ids are equally long: the texts take the
 /// space they took.
 ///
+/// Only the ids of files that a text refers to change in it. One that it only
+/// names (`attachment_mentions`) stays, and so does the note of it, even if the
+/// file is copied for another of these texts: the copy would give the text a
+/// file that its writer could not read, and the text could not refer to the
+/// file again when it comes to its project ([`refer_to_mentioned`]). So a text
+/// names exactly what is recorded of it, before and after.
+///
 /// The version of a changed page goes up, so an edit that someone started
 /// before the move is told that the text changed, and cannot bring the old ids
 /// back. It is the current version that gets the new number, not one more: a
@@ -311,43 +320,45 @@ async fn use_copies(
     old: &[Uuid],
     copies: &[Uuid],
 ) -> ApiResult<Vec<Uuid>> {
-    sqlx::query(concat!(
+    let refs: Vec<(String, Uuid, Uuid)> = sqlx::query_as(concat!(
         "UPDATE attachment_refs
             SET attachment_id = ($3::uuid[])[array_position($2, attachment_id)] WHERE",
         of_texts!(),
-        "AND attachment_id = ANY($2)"
+        "AND attachment_id = ANY($2) RETURNING owner_table, owner_id, attachment_id"
     ))
     .bind(texts)
     .bind(old)
     .bind(copies)
-    .execute(&mut *conn)
-    .await?;
-    // Only the moved texts refer to the copies: these are the rows to change.
-    macro_rules! changed {
-        ($table:literal) => {
-            concat!(
-                " WHERE id = ANY(ARRAY(SELECT owner_id FROM attachment_refs
-                                        WHERE owner_table = '",
-                $table,
-                "' AND attachment_id = ANY($2)))"
-            )
-        };
-    }
-    let rewritten: Vec<Uuid> = sqlx::query_scalar(concat!(
-        "UPDATE pages SET body = attachment_ids_replace(body, $1, $2), version = version + 1",
-        changed!("pages"),
-        " RETURNING id"
-    ))
-    .bind(old)
-    .bind(copies)
     .fetch_all(&mut *conn)
     .await?;
-    sqlx::query(concat!(
-        "UPDATE page_versions SET body = attachment_ids_replace(body, $1, $2)",
-        changed!("page_versions")
-    ))
-    .bind(old)
-    .bind(copies)
+    let original: HashMap<Uuid, Uuid> = copies.iter().copied().zip(old.iter().copied()).collect();
+    // {text: {old id: new id}}: PostgreSQL finds a text in it without a search
+    // through all of them.
+    let (mut pages, mut versions) = (NewIds::new(), NewIds::new());
+    for (table, text, copy) in refs {
+        let of = if table == "pages" {
+            &mut pages
+        } else {
+            &mut versions
+        };
+        if let Some(old) = original.get(&copy) {
+            of.entry(text).or_default().insert(*old, copy);
+        }
+    }
+    let rewritten: Vec<Uuid> = sqlx::query_scalar(
+        "UPDATE pages SET body = attachment_ids_replace(body, $2 -> id::text), version = version + 1
+          WHERE id = ANY($1) RETURNING id",
+    )
+    .bind(pages.keys().copied().collect::<Vec<_>>())
+    .bind(Json(&pages))
+    .fetch_all(&mut *conn)
+    .await?;
+    sqlx::query(
+        "UPDATE page_versions SET body = attachment_ids_replace(body, $2 -> id::text)
+          WHERE id = ANY($1)",
+    )
+    .bind(versions.keys().copied().collect::<Vec<_>>())
+    .bind(Json(&versions))
     .execute(&mut *conn)
     .await?;
     // The current version is the newest one.
@@ -361,3 +372,6 @@ async fn use_copies(
     .await?;
     Ok(rewritten)
 }
+
+/// For each text, the ids that change in it.
+type NewIds = HashMap<Uuid, HashMap<Uuid, Uuid>>;

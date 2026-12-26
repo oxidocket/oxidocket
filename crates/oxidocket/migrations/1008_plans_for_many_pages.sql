@@ -36,21 +36,20 @@ BEGIN
 END
 $$;
 
--- As in 1004, but it looks through the text once, however many ids there are. So
--- it can be called for many texts with all of them.
-CREATE OR REPLACE FUNCTION attachment_ids_replace(body text, old uuid[], new uuid[]) RETURNS text
+-- As in 1004, for the ids that are keys in `ids` ({old: new}). It looks through
+-- the text once, however many there are, and changes nothing without any.
+DROP FUNCTION attachment_ids_replace(text, uuid[], uuid[]);
+CREATE FUNCTION attachment_ids_replace(body text, ids jsonb) RETURNS text
 LANGUAGE plpgsql IMMUTABLE AS $$
 DECLARE
-    found uuid;
-    place int;
+    found text;
 BEGIN
     FOR found IN
-        SELECT DISTINCT m[1]::uuid
+        SELECT DISTINCT lower(m[1])
           FROM regexp_matches(body, '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', 'gi') AS m
     LOOP
-        place := array_position(old, found);
-        IF place IS NOT NULL THEN
-            body := regexp_replace(body, found::text, new[place]::text, 'gi');
+        IF ids ? found THEN
+            body := regexp_replace(body, found, ids ->> found, 'gi');
         END IF;
     END LOOP;
     RETURN body;

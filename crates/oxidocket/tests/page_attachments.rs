@@ -10,9 +10,11 @@ mod log_support;
 mod portability_support;
 mod work_support;
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use attachment_support::{comment, count, done, edit, id, link, page, send, upload, upload_bytes};
 use axum::http::Method;
-use common::{TestApp, TestResponse, TestUser, blocks_touched, own_pool_with};
+use common::{TestApp, TestResponse, TestUser, blocks_touched, own_pool, own_pool_with};
 use log_support::Logs;
 use oxidocket::attachments::{
     self,
@@ -922,6 +924,282 @@ async fn a_moved_page_refers_to_files_it_named_before(pool: PgPool) {
     let path = format!("/pages/{}?permanent=true", id(&last));
     done(&app, &t.admin, Method::DELETE, &path, Value::Null).await;
     assert_eq!(count(app.db(), notes).await, 0);
+}
+
+/// The page `child` only names a file that is copied for its parent, and shows
+/// another that is copied for it.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_text_that_only_names_a_copied_file_stays_as_it_is(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = two_projects(&app).await;
+    let private = upload(&app, &t.admin, "OLD").await;
+    let top = page(&app, &t.member, "OLD", &Value::Null, "").await;
+    // The member could not read it then.
+    let own = upload(&app, &t.member, "OLD").await;
+    let both = |own| format!("{} {}", link(own), link(private));
+    let child = page(&app, &t.member, "OLD", &top, &both(own)).await;
+    edit(&app, &t.admin, &top, &link(private)).await;
+    let task = issue(&app, &t.member, "OLD", "x").await;
+    comment(&app, &t.admin, &task, &both(own)).await;
+    let moved = move_to(&app, &t.admin, &top, "NEW").await;
+    moved.assert_status(200);
+    let (copy, own) = (copy_of(&app, private).await, copy_of(&app, own).await);
+    assert_eq!(moved.json["body"], json!(link(copy)));
+    let path = format!("/pages/{}", id(&child));
+    let child = done(&app, &t.admin, Method::GET, &path, Value::Null).await;
+    assert_eq!(
+        (&child.json["body"], &child.json["version"]),
+        (&json!(both(own)), &json!(2))
+    );
+    assert_eq!(files_fit(&app).await, "");
+    // The text comes back to the file.
+    move_to(&app, &t.admin, &child.json, "OLD")
+        .await
+        .assert_status(200);
+    assert_eq!(shown(&app).await[&id(&child.json)].len(), 2);
+}
+
+/// The first page shows a file of another project, whose page comes, brings the
+/// file, and goes for good.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_page_shows_a_file_again_that_it_only_named_meanwhile(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = two_projects(&app).await;
+    work_support::create_project(&app, &t.admin, "OPS").await;
+    work_support::add_member(&app, "NEW", &t.admin, &t.member, "member").await;
+    let b = upload(&app, &t.member, "NEW").await;
+    let q = page(&app, &t.member, "NEW", &Value::Null, &link(b)).await;
+    let a = upload(&app, &t.admin, "OLD").await;
+    let both = format!("{} {}", link(a), link(b));
+    let p = page(&app, &t.admin, "OLD", &Value::Null, &both).await;
+    let path = format!("/pages/{}/move", id(&q));
+    let below = json!({ "project": "OLD", "parent_id": id(&p) });
+    done(&app, &t.admin, Method::POST, &path, below).await;
+    let task = issue(&app, &t.admin, "OLD", "x").await;
+    comment(&app, &t.admin, &task, &both).await;
+    move_to(&app, &t.admin, &p, "OPS").await.assert_status(200);
+    assert_eq!(files_fit(&app).await, "");
+    trash(&app, &t.admin, &q).await;
+    let path = format!("/pages/{}?permanent=true", id(&q));
+    done(&app, &t.admin, Method::DELETE, &path, Value::Null).await;
+    let back = move_to(&app, &t.admin, &p, "OLD").await;
+    back.assert_status(200);
+    assert!(back.json["body"].as_str().unwrap().contains(&link(b)));
+    assert_eq!(shown(&app).await[&id(&p)].len(), 2);
+    assert_eq!(files_fit(&app).await, "");
+}
+
+/// The log says what moved, not what was there when the move began.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_file_that_goes_while_the_move_waits_is_not_counted(pool: PgPool) {
+    let app = TestApp::new(own_pool(pool).await);
+    let t = two_projects(&app).await;
+    let (stays, goes) = (
+        upload(&app, &t.member, "OLD").await,
+        upload(&app, &t.member, "OLD").await,
+    );
+    let text = format!("{} {}", link(stays), link(goes));
+    let p = page(&app, &t.member, "OLD", &Value::Null, &text).await;
+    let mut other = app.db().begin().await.unwrap();
+    sqlx::query("DELETE FROM attachments WHERE id = $1")
+        .bind(goes)
+        .execute(&mut *other)
+        .await
+        .unwrap();
+    let (moved, ()) = tokio::join!(move_to(&app, &t.admin, &p, "NEW"), async {
+        app.someone_waits_for_a_lock().await;
+        other.commit().await.unwrap();
+    });
+    moved.assert_status(200);
+    let counted: Vec<i64> = sqlx::query_scalar(
+        "SELECT (data ->> 'files')::bigint FROM audit_log WHERE action LIKE 'page.move%'",
+    )
+    .fetch_all(app.db())
+    .await
+    .unwrap();
+    assert_eq!(counted, [1, 1]);
+    app.db().close().await;
+}
+
+/// The contents that each text shows.
+async fn shown(app: &TestApp) -> BTreeMap<Uuid, BTreeSet<Uuid>> {
+    let mut of = BTreeMap::<_, BTreeSet<_>>::new();
+    let refs = "SELECT owner_id, content_id FROM attachment_refs r JOIN attachments a ON a.id = r.attachment_id";
+    for (owner, content) in sqlx::query_as(refs).fetch_all(app.db()).await.unwrap() {
+        of.entry(owner).or_default().insert(content);
+    }
+    of
+}
+
+/// What is wrong between the texts, the files they name, and what is recorded.
+async fn files_fit(app: &TestApp) -> String {
+    sqlx::query_scalar(
+        "WITH texts AS (
+             SELECT 'pages' AS of, id, project_id, body FROM pages
+             UNION ALL SELECT 'page_versions', v.id, project_id, v.body FROM page_versions v JOIN pages g ON g.id = page_id
+             UNION ALL SELECT 'comments', c.id, project_id, body FROM comments c JOIN issues i ON i.id = issue_id),
+         named AS (
+             SELECT DISTINCT of, texts.id, texts.project_id, m[1]::uuid AS file
+               FROM texts, regexp_matches(body, '/api/v1/attachments/([0-9a-f-]{36})', 'g') m),
+         recorded AS (
+             SELECT 'refers to' AS how, owner_table AS of, owner_id AS id, attachment_id AS file FROM attachment_refs
+             UNION ALL SELECT 'notes', owner_table, owner_id, attachment_id FROM attachment_mentions)
+         SELECT COALESCE(string_agg(what, '; '), '') FROM (
+             SELECT concat_ws(' ', of, id, how, file, 'and does not name it') AS what FROM recorded r
+              WHERE NOT EXISTS (SELECT 1 FROM named n WHERE (n.of, n.id, n.file) = (r.of, r.id, r.file))
+             UNION ALL
+             SELECT concat_ws(' ', of, n.id, 'names', file, 'and nothing says so') FROM named n JOIN attachments a ON a.id = file
+              WHERE of <> 'comments' AND (SELECT count(*) FROM recorded r WHERE (r.of, r.id, r.file) = (n.of, n.id, n.file)) <> 1
+             UNION ALL
+             SELECT concat_ws(' ', n.of, n.id, 'refers to', n.file, 'of another project')
+               FROM named n JOIN recorded r ON (n.of, n.id, n.file) = (r.of, r.id, r.file) AND how = 'refers to'
+               JOIN attachments a ON a.id = n.file AND a.project_id <> n.project_id) x",
+    )
+    .fetch_one(app.db())
+    .await
+    .unwrap()
+}
+
+/// Pages with files go here and there in an order that nobody thought of. A move
+/// never takes a file from a text, and gives it only those that it named and that
+/// something else shows where it goes.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn random_moves_lose_no_file(pool: PgPool) {
+    const KEYS: [&str; 3] = ["OLD", "NEW", "OPS"];
+    let app = TestApp::new(pool);
+    let t = team(&app, "OLD").await;
+    let mut files = Vec::new();
+    let mut tasks = Vec::new();
+    for key in KEYS {
+        if key != "OLD" {
+            work_support::create_project(&app, &t.admin, key).await;
+            work_support::add_member(&app, key, &t.admin, &t.member, "member").await;
+        }
+        for by in [&t.admin, &t.member] {
+            files.push(upload(&app, by, key).await);
+        }
+        tasks.push(issue(&app, &t.member, key, "x").await);
+    }
+    let mut state = 14_u64;
+    let mut any = move |n: usize| {
+        // Knuth's MMIX generator: the same steps each time.
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        usize::try_from(state >> 33).unwrap() % n
+    };
+    let mut moves = 0;
+    for step in 0..150 {
+        let pages: Vec<(Uuid, i32, bool, Uuid)> = sqlx::query_as(
+            "SELECT id, version, deleted_at IS NOT NULL, project_id FROM pages ORDER BY id",
+        )
+        .fetch_all(app.db())
+        .await
+        .unwrap();
+        // The files that were copied are as good as those before.
+        let known: Vec<Uuid> =
+            sqlx::query_scalar("SELECT id FROM attachments ORDER BY content_id, id")
+                .fetch_all(app.db())
+                .await
+                .unwrap();
+        let text = |any: &mut dyn FnMut(usize) -> usize| {
+            let links = [(); 2].map(|()| link(known[any(known.len())]));
+            links.join(" ")
+        };
+        let by = [&t.admin, &t.member][any(2)];
+        let key = KEYS[any(3)];
+        let does = any(10);
+        let there: Vec<_> = pages.iter().filter(|p| !p.2).collect();
+        let said = format!("step {step}: {does}");
+        if there.len() < 4 || does == 0 {
+            let body = text(&mut any);
+            page(&app, by, key, &Value::Null, &body).await;
+        } else if does == 1 {
+            let body = text(&mut any);
+            comment(&app, by, &tasks[any(3)], &body).await;
+        } else {
+            let p = there[any(there.len())];
+            let path = format!("/pages/{}", p.0);
+            match does {
+                2 | 3 => {
+                    let new = json!({ "version": p.1, "body": text(&mut any) });
+                    done(&app, by, Method::PATCH, &path, new).await;
+                }
+                4 => {
+                    done(&app, &t.admin, Method::DELETE, &path, Value::Null).await;
+                }
+                5 => {
+                    let gone: Vec<_> = pages.iter().filter(|p| p.2).collect();
+                    let Some(p) = gone.get(any(gone.len().max(1))) else {
+                        continue;
+                    };
+                    let path = format!("/pages/{}", p.0);
+                    if any(2) == 0 {
+                        let path = format!("{path}?permanent=true");
+                        send(&app, &t.admin, Method::DELETE, &path, Value::Null).await;
+                    } else {
+                        let path = format!("{path}/restore");
+                        send(&app, &t.admin, Method::POST, &path, Value::Null).await;
+                    }
+                }
+                _ => {
+                    let below = there[any(there.len())];
+                    let to = if any(2) == 0 {
+                        json!({ "project": key, "parent_id": null })
+                    } else {
+                        json!({ "project": project_key(&app, below.3).await, "parent_id": below.0 })
+                    };
+                    let gains = may_gain(&app).await;
+                    let mut before = shown(&app).await;
+                    let path = format!("{path}/move");
+                    let moved = send(&app, &t.admin, Method::POST, &path, to).await;
+                    if moved.status == 200 {
+                        moves += 1;
+                        let texts = texts(&app).await;
+                        for (text, project, content) in gains {
+                            if texts[&text] == project {
+                                before.entry(text).or_default().insert(content);
+                            }
+                        }
+                    }
+                    assert_eq!(shown(&app).await, before, "{said}: {}", moved.text());
+                }
+            }
+        }
+        assert_eq!(files_fit(&app).await, "", "{said}");
+    }
+    assert!(moves > 30, "{moves}");
+}
+
+async fn project_key(app: &TestApp, id: Uuid) -> String {
+    sqlx::query_scalar("SELECT key FROM projects WHERE id = $1")
+        .bind(id)
+        .fetch_one(app.db())
+        .await
+        .unwrap()
+}
+
+/// The project of each page and version.
+async fn texts(app: &TestApp) -> BTreeMap<Uuid, Uuid> {
+    let sql = "SELECT id, project_id FROM pages
+                UNION ALL SELECT v.id, project_id FROM page_versions v JOIN pages g ON g.id = page_id";
+    let texts: Vec<(Uuid, Uuid)> = sqlx::query_as(sql).fetch_all(app.db()).await.unwrap();
+    texts.into_iter().collect()
+}
+
+/// Texts that name a file of another project, with that project and the content,
+/// if something there shows it.
+async fn may_gain(app: &TestApp) -> Vec<(Uuid, Uuid, Uuid)> {
+    let named: Vec<(Uuid, Uuid, Uuid)> = sqlx::query_as(
+        "SELECT m.owner_id, a.project_id, a.content_id FROM attachment_mentions m JOIN attachments a ON a.id = m.attachment_id
+          WHERE EXISTS (SELECT 1 FROM attachment_refs r WHERE r.attachment_id = a.id)",
+    )
+    .fetch_all(app.db())
+    .await
+    .unwrap();
+    let texts = texts(app).await;
+    let elsewhere = |n: &(Uuid, Uuid, Uuid)| texts[&n.0] != n.1;
+    named.into_iter().filter(elsewhere).collect()
 }
 
 /// An id that is part of an address is sealed with it: it is no reference, so
