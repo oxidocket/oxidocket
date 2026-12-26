@@ -104,7 +104,16 @@ describe('with the real PDF.js', () => {
 
   it('charges a page for its own images, also when another was asked for since', async () => {
     const { doc, lacks } = await open(['/I Do', '0 0 m 9 9 l S'], { pixels: 100 }, [20, 20]);
-    await Promise.all([1, 2].map(async (n) => (await doc.getPage(n)).getOperatorList()));
+    const { imageTurn } = globalThis;
+    const asked = Promise.withResolvers();
+    const other = Promise.withResolvers();
+    globalThis.imageTurn = async (...image) => (asked.resolve(), await other.promise, imageTurn(...image));
+    const first = (await doc.getPage(1)).getOperatorList();
+    await asked.promise;
+    await (await doc.getPage(2)).getOperatorList();
+    other.resolve();
+    await first;
+    globalThis.imageTurn = imageTurn;
     await expect.poll(lacks).toEqual([0]);
   });
 

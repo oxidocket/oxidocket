@@ -187,6 +187,10 @@ it('leaves out what crosses the page too often, and all that such a frame should
   context.fill(line(1));
   expect(strokes).toHaveLength(2);
   expect(page.postMessage).toHaveBeenLastCalledWith({ lacks: 2 });
+  // The next page begins anew.
+  begin(3);
+  context.fill(line(1));
+  expect(strokes).toHaveLength(3);
 });
 
 it('counts a path with many corners as many orders, also when it is part of another', () => {
