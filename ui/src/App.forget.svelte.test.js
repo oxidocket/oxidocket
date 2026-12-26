@@ -15,6 +15,7 @@ vi.mock('./state/live.svelte.js', () => ({ live: { subscribe: () => () => {}, re
 
 const { default: App } = await import('./App.svelte');
 const { hasDrafts } = await import('./lib/drafts.js');
+const { forgetPerson } = await import('./lib/forget.js');
 const { boundCommands } = await import('./state/commands.js');
 const { answerConfirm, confirmAction, confirmState } = await import('./state/confirm.svelte.js');
 const { issueUi, openCreateIssue } = await import('./state/issueUi.svelte.js');
@@ -88,11 +89,18 @@ beforeAll(() => {
   Element.prototype.scrollIntoView ??= () => {};
   window.matchMedia ??= () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
 });
+// Whatever a test left behind, also one that failed halfway: the next starts afresh.
 afterEach(async () => {
   answerConfirm(false);
-  sessionStorage.clear();
-  Object.assign(session, { status: 'loading', user: null });
   if (app) await unmount(app);
+  app = null;
+  endSession();
+  forgetPerson();
+  Object.assign(session, { status: 'loading', expired: false, switchedTo: null });
+  ui.paletteOpen = false;
+  toasts.items = [];
+  sessionStorage.clear();
+  localStorage.clear();
   document.body.replaceChildren();
 });
 const shown = () => (flushSync(), document.documentElement.textContent + document.body.innerHTML);
