@@ -141,9 +141,12 @@ docs/                    this file, API and admin guides
 - **Lock order.** A transaction that locks several of these takes them in this
   order: the settings row; people (the person it changes and, if it needs them,
   the active administrators, in one statement by id: `guards::lock_admins`);
-  that person's sessions (by id); `api_tokens`
-  rows (by id). A new row that refers to a token locks it too, so insert several
-  in the order of the token ids.
+  that person's sessions (by id); `api_tokens` rows (by id). A new row that
+  refers to a token locks it too, so insert several in the order of the token
+  ids. An import is the exception: it locks the settings last, so that nobody
+  waits for them until it ends. It otherwise holds new rows, references to people
+  and their notification settings, and whoever holds the settings waits for none
+  of these.
 - Lock people with `FOR NO KEY UPDATE`, never `FOR UPDATE`. `FOR UPDATE` also
   waits for everyone who only refers to a person, such as an audit entry or an
   import, which can take minutes. With `FOR NO KEY UPDATE` a reference to a
@@ -152,7 +155,9 @@ docs/                    this file, API and admin guides
 - After people come projects: the project rows by id (`work::lock_project`),
   then their content, then `notification_areas` (by person, project and area),
   then `notifications` (by id), then the counters kept by triggers
-  (`page_text_usage`), then `space_names`, then `pi_values`. Every write to a
+  (`page_text_usage`), then `space_names`. `pi_values` have no place in the
+  order: only whoever holds what a value belongs to writes it, and an erasure,
+  which deletes values everywhere, waits for nothing else. Every write to a
   page holds its project's lock, and a move to another project holds both.
   `pages::access::begin` takes them and checks access again under them.
 - **Whatever changes who can see something locks the project first**: its
@@ -171,6 +176,9 @@ docs/                    this file, API and admin guides
 - A reader's look at the inbox locks as well (`notification_areas_hold`), but
   never waits. A deadlock is not tried again in a request, only in a job: there
   is no one place that begins all transactions.
+- A job that needs a lock which others can hold for long limits its wait
+  (`db::wait_for_locks`) and returns `jobs::Busy`. It then goes back to the queue
+  instead of keeping a worker, and that does not count as an attempt.
 - Each team owns a migration number range and creates files named
   `NNNN_description.sql` inside it. Never edit a migration after it is merged.
 

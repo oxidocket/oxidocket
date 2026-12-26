@@ -405,25 +405,44 @@ pub async fn page_written(
     queue(conn, &activity).await
 }
 
-/// The fan-out job: idempotent (keyed by the job id), one transaction.
+/// The fan-out job: idempotent (keyed by the job id), one transaction. It does
+/// not wait for long ([`jobs::Busy`]).
 pub async fn run_job(state: AppState, job: Job) -> anyhow::Result<Value> {
     let activity: Activity = serde_json::from_value(job.payload.clone())
         .map_err(|e| jobs::Permanent(format!("bad notification payload: {e}")))?;
     let mut tx = state.db.begin().await?;
+    let wait = format!("{}ms", state.config.notify_wait.as_millis());
+    crate::db::wait_for_locks(&mut tx, &wait).await?;
+    match tell(&mut tx, &state.events, job.id, activity).await {
+        Ok(delivered) => {
+            tx.commit().await?;
+            Ok(json!({ "notified": delivered }))
+        }
+        Err(ApiError::Overloaded) => Err(jobs::Busy.into()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Tell people of `activity`, unless `job` did so already.
+async fn tell(
+    conn: &mut PgConnection,
+    events: &Events,
+    job: Uuid,
+    activity: Activity,
+) -> ApiResult<usize> {
     let fresh =
         sqlx::query("INSERT INTO notification_events (id) VALUES ($1) ON CONFLICT DO NOTHING")
-            .bind(job.id)
-            .execute(&mut *tx)
+            .bind(job)
+            .execute(&mut *conn)
             .await?
             .rows_affected()
             > 0;
     let mut delivered = 0usize;
     if fresh {
-        delivered = fan_out(&mut tx, &state.events, activity).await?;
+        delivered = fan_out(conn, events, activity).await?;
     }
-    prune(&mut tx).await?;
-    tx.commit().await?;
-    Ok(json!({ "notified": delivered }))
+    prune(conn).await?;
+    Ok(delivered)
 }
 
 /// Keep bookkeeping bounded: forget processed events and finished fan-out

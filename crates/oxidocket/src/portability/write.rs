@@ -26,7 +26,7 @@ use super::{
     codec::{At, Visitor},
     format::{
         Entity, FilterStarRecord, FormatError, LinkKind, Manifest, Record, SavedFilterRecord,
-        ScopeKind, UserRecord, clip, instance_only, scope_error,
+        ScopeKind, SettingsRecord, UserRecord, clip, instance_only, scope_error,
     },
     oql::rekey_oql,
     plan::Resolution,
@@ -207,6 +207,7 @@ pub struct Writer<'a> {
     copied_issues: Vec<Uuid>,
     filters: Vec<(At, SavedFilterRecord)>,
     stars: Vec<FilterStarRecord>,
+    settings: Vec<(At, SettingsRecord)>,
     /// Records given new ids because theirs already existed here.
     pub regenerated: u64,
 }
@@ -242,6 +243,7 @@ impl<'a> Writer<'a> {
             copied_issues: Vec::new(),
             filters: Vec::new(),
             stars: Vec::new(),
+            settings: Vec::new(),
             regenerated: 0,
         }
     }
@@ -329,6 +331,7 @@ impl<'a> Writer<'a> {
             Record::SprintIssues(s) => self.agile.sprint_issues.push(s),
             Record::SavedFilters(f) => self.filters.push((at, f)),
             Record::FilterStars(s) => self.stars.push(s),
+            Record::Settings(s) => self.settings.push((at, s)),
             other => {
                 self.flush().await?;
                 return self.single(other).await.map_err(at_error(at, &what));
@@ -382,16 +385,6 @@ impl<'a> Writer<'a> {
                     let name = self.res.usernames.get(&u.id).unwrap_or(&u.username);
                     insert_user(conn, self.key, &u, *id, name, self.scope).await?;
                 }
-            }
-            Record::Settings(s) => {
-                restore_settings(
-                    conn,
-                    self.events,
-                    &s.settings,
-                    s.local_login_enabled,
-                    self.actor,
-                )
-                .await?;
             }
             Record::NotificationSettings(n) => {
                 // The archive wins over settings a matched local account already has.
@@ -871,7 +864,25 @@ impl<'a> Writer<'a> {
         self.finish_issues().await?;
         self.flush().await?;
         self.write_agile().await?;
-        self.write_filters().await
+        self.write_filters().await?;
+        self.write_settings().await
+    }
+
+    /// Last: nobody can use the settings until the import ends, and a change of
+    /// them can hold what notifications need (docs/ARCHITECTURE.md, Database).
+    async fn write_settings(&mut self) -> Result<(), ApplyError> {
+        for (at, s) in std::mem::take(&mut self.settings) {
+            restore_settings(
+                self.conn,
+                self.events,
+                &s.settings,
+                s.local_login_enabled,
+                self.actor,
+            )
+            .await
+            .map_err(at_error(at, "the settings"))?;
+        }
+        Ok(())
     }
 
     async fn write_agile(&mut self) -> Result<(), ApplyError> {
@@ -1147,8 +1158,9 @@ impl IssueColumns {
 /// Restore the instance settings through the settings save path (so other
 /// pods refresh their cache), validated by the settings rules (the dry run
 /// already reported problems as errors). API tokens over a restored maximum
-/// lifetime keep their expiry (the plan counts them). Before this, an import
-/// locks no existing user (`settings::Lock` has the order).
+/// lifetime keep their expiry (the plan counts them). This locks the settings
+/// last, not first as others do: whoever holds them waits for nothing that an
+/// import holds: new rows, references to people, and what they are notified of.
 async fn restore_settings(
     conn: &mut PgConnection,
     events: &Events,

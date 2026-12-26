@@ -86,21 +86,19 @@ pub enum Lock {
     Update,
 }
 
-/// [`load`] with [`Lock::Share`], for requests. An import holds the settings
-/// until it ends, which can be minutes; a request that waited for it would keep
+/// [`load`] with [`Lock::Share`], for requests. A change of the settings can
+/// take long, if it changes many tokens; a request that waited for it would keep
 /// its database connection from everyone else. So this gives up after `wait`
 /// (`Config::settings_wait`), with
 /// [`ApiError::Overloaded`](crate::error::ApiError::Overloaded). Later locks of
 /// the transaction wait as long as before.
 pub async fn hold(tx: &mut sqlx::PgConnection, wait: Duration) -> sqlx::Result<Stored> {
-    let set = "SELECT set_config('lock_timeout', $1, true)";
     let before: String = sqlx::query_scalar("SELECT current_setting('lock_timeout')")
         .fetch_one(&mut *tx)
         .await?;
-    let wait = format!("{}ms", wait.as_millis());
-    sqlx::query(set).bind(wait).execute(&mut *tx).await?;
+    crate::db::wait_for_locks(tx, &format!("{}ms", wait.as_millis())).await?;
     let stored = load(&mut *tx, Lock::Share).await?;
-    sqlx::query(set).bind(before).execute(&mut *tx).await?;
+    crate::db::wait_for_locks(tx, &before).await?;
     Ok(stored)
 }
 

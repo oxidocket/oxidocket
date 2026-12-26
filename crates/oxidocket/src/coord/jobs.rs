@@ -38,6 +38,7 @@ use crate::state::AppState;
 pub const CHANNEL: &str = "oxidocket_jobs";
 const LEASE: Duration = Duration::from_secs(300);
 const POLL: Duration = Duration::from_secs(5);
+const BUSY_DELAY: Duration = Duration::from_secs(5);
 
 static WAKE: Notify = Notify::const_new();
 
@@ -103,6 +104,13 @@ pub type Handler = Arc<dyn Fn(AppState, Job) -> HandlerFuture + Send + Sync>;
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub struct Permanent(pub String);
+
+/// Someone else holds what the job needs. It goes back to the queue for
+/// [`BUSY_DELAY`], so that it does not keep a worker from others, and this does
+/// not count as an attempt. Return it from a handler that did nothing yet.
+#[derive(Debug, thiserror::Error)]
+#[error("what the job needs is in use")]
+pub struct Busy;
 
 /// Whose job it is (nil: the server's own), and its kind.
 type Turn = (Uuid, String);
@@ -476,18 +484,26 @@ async fn claim(
     .await
 }
 
-/// Undo a claim for a job that never started (the attempt is not counted) and
-/// wake workers on other pods so it is picked up without waiting for a poll.
-async fn release(db: &PgPool, job: &Job, worker: &str) -> sqlx::Result<()> {
+/// Undo a claim for a job that did nothing (the attempt is not counted) and wake
+/// workers on other pods so it is picked up without waiting for a poll. With
+/// `delay` it is due only then.
+async fn release(
+    db: &PgPool,
+    job: &Job,
+    worker: &str,
+    delay: Option<Duration>,
+) -> sqlx::Result<()> {
     sqlx::query(
         "WITH r AS (UPDATE jobs SET status = 'queued', attempts = attempts - 1,
-                           locked_by = NULL, locked_until = NULL
+                           locked_by = NULL, locked_until = NULL,
+                           run_at = COALESCE(now() + make_interval(secs => $4), run_at)
                      WHERE id = $1 AND status = 'running' AND locked_by = $2)
          SELECT pg_notify($3, '')",
     )
     .bind(job.id)
     .bind(worker)
     .bind(CHANNEL)
+    .bind(delay.map(|d| d.as_secs_f64()))
     .execute(db)
     .await?;
     Ok(())
@@ -525,6 +541,11 @@ async fn finish(
         .bind(worker)
         .execute(db)
         .await?,
+        Err(err) if err.is::<Busy>() => {
+            tracing::debug!(job = %job.id, kind = %job.kind, "job goes back to the queue: {err}");
+            release(db, job, worker, Some(BUSY_DELAY)).await?;
+            return Ok(true);
+        }
         Err(err) => {
             let retry = job.attempts < job.max_attempts && !err.is::<Permanent>();
             // The error may quote what it choked on: never log an address.
@@ -574,7 +595,7 @@ pub async fn run_once(state: &AppState, worker: &str) -> sqlx::Result<bool> {
     // under way when SIGTERM arrives can still land. Never *start* a job once
     // shutdown has begun: hand it back untouched for another pod.
     if state.shutdown.is_triggered() {
-        release(&state.db, &job, worker).await?;
+        release(&state.db, &job, worker, None).await?;
         return Ok(false);
     }
     let outcome = match state.jobs.get(&job.kind) {

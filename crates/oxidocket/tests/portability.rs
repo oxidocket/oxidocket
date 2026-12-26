@@ -96,6 +96,66 @@ async fn project_round_trip_into_a_fresh_instance_is_identical(pool: PgPool) {
     drop_instance(&pool, b, &db_b).await;
 }
 
+/// A changed setting can hold what everyone's notifications need, so an import,
+/// which can take minutes, locks and restores the settings after all the rest.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn an_import_restores_the_settings_last(pool: PgPool) {
+    let a = TestApp::new(pool.clone());
+    let root_a = a.admin("root").await;
+    seed_project(&a, "OXI").await;
+    sqlx::query(
+        r#"UPDATE instance_settings
+              SET settings = '{"instance_name": "Acme", "personal_spaces_enabled": false}'"#,
+    )
+    .execute(a.db())
+    .await
+    .unwrap();
+    let archive = export(&a, &root_a, "/api/v1/admin/export").await;
+    let filters: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM saved_filters")
+        .fetch_all(a.db())
+        .await
+        .unwrap();
+    assert_ne!(filters, Vec::<Uuid>::new());
+
+    let (b, db_b) = fresh_instance(&pool).await;
+    let root_b = b.admin("root").await;
+    let plan = upload(&b, &root_b, "/api/v1/admin/import", archive).await;
+    assert_eq!(plan.json["ready"], true, "{}", plan.json);
+    // Saved filters are the last records. The import waits for these ids.
+    let mut taken = b.db().begin().await.unwrap();
+    for id in filters {
+        sqlx::query(
+            "INSERT INTO saved_filters (id, owner_id, name, oql, name_bidx, name_sort)
+             VALUES ($1, $2, 'x', '', $3, 'x')",
+        )
+        .bind(id)
+        .bind(root_b.id)
+        .bind(id.as_bytes().as_slice())
+        .execute(&mut *taken)
+        .await
+        .unwrap();
+    }
+    let id = plan.json["id"].as_str().unwrap();
+    let (_, free) = tokio::join!(apply_import(&b, &root_b, id, json!({})), async {
+        b.someone_waits_for_a_lock().await;
+        let free = sqlx::query("SELECT 1 FROM instance_settings FOR UPDATE SKIP LOCKED")
+            .fetch_optional(&mut *taken)
+            .await
+            .unwrap()
+            .is_some();
+        taken.rollback().await.unwrap();
+        free
+    });
+    assert!(free, "the import held the settings while it wrote the rest");
+    let restored: Value = sqlx::query_scalar("SELECT settings FROM instance_settings")
+        .fetch_one(b.db())
+        .await
+        .unwrap();
+    assert_eq!(restored["instance_name"], "Acme");
+    assert_eq!(restored["personal_spaces_enabled"], false);
+    drop_instance(&pool, b, &db_b).await;
+}
+
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn instance_round_trip_into_a_fresh_instance_is_identical(pool: PgPool) {
     let a = TestApp::new(pool.clone());

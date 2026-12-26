@@ -1867,6 +1867,51 @@ async fn a_job_waits_for_a_change_of_a_space_only(pool: PgPool) {
     assert_eq!(inbox(&app, &t.viewer).await.len(), 2);
 }
 
+/// A job does not wait for long: whoever holds a space for minutes would have
+/// all workers wait. It comes back later, and that is not a failed attempt.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_job_that_waits_too_long_goes_back_to_the_queue(pool: PgPool) {
+    let mut config = oxidocket::config::Config::for_tests("postgres://unused");
+    config.notify_wait = std::time::Duration::from_millis(200);
+    let app = TestApp::with_config(pool, config);
+    let t = team(&app, "MEN").await;
+    let space = app
+        .post("/api/v1/me/space")
+        .token(&t.admin)
+        .json(json!({ "visibility": "internal" }));
+    let space = space.send().await.json["id"].clone();
+    let space = space.as_str().expect("id");
+    write_page(&app, &t.admin, space, "@men_viewer").await;
+    write_page(&app, &t.admin, "MEN", "@men_viewer").await;
+    let mut change = app.db().begin().await.expect("tx");
+    sqlx::query("SELECT 1 FROM projects WHERE id = $1::uuid FOR NO KEY UPDATE")
+        .bind(space)
+        .execute(&mut *change)
+        .await
+        .expect("held");
+    let done = tokio::time::timeout(std::time::Duration::from_secs(20), drain(&app));
+    done.await.expect("it waited");
+    assert_eq!(
+        inbox(&app, &t.viewer).await.len(),
+        1,
+        "the other job is done"
+    );
+    let jobs =
+        "SELECT status, attempts, last_error, run_at > now() FROM jobs WHERE status <> 'succeeded'";
+    let left: Vec<(String, i32, Option<String>, bool)> = sqlx::query_as(jobs)
+        .fetch_all(app.db())
+        .await
+        .expect("jobs");
+    assert_eq!(left, [("queued".to_owned(), 0, None, true)]);
+    change.rollback().await.expect("rollback");
+    sqlx::query("UPDATE jobs SET run_at = now() WHERE status = 'queued'")
+        .execute(app.db())
+        .await
+        .expect("due");
+    drain(&app).await;
+    assert_eq!(inbox(&app, &t.viewer).await.len(), 2);
+}
+
 /// What a job is about can change while it waits: a page that moved is found
 /// in its new project, and a comment that is gone still mentioned someone.
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]

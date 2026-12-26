@@ -17,6 +17,17 @@ pub async fn connect(config: &Config) -> sqlx::Result<PgPool> {
         .await
 }
 
+/// How long the transaction waits for each lock from now on (`lock_timeout`, such
+/// as `500ms`; `0` is without a limit). After that a statement fails, which becomes
+/// [`ApiError::Overloaded`](crate::error::ApiError::Overloaded).
+pub async fn wait_for_locks(tx: &mut sqlx::PgConnection, limit: &str) -> sqlx::Result<()> {
+    sqlx::query("SELECT set_config('lock_timeout', $1, true)")
+        .bind(limit)
+        .execute(tx)
+        .await?;
+    Ok(())
+}
+
 /// Apply pending migrations. Safe to run concurrently from several pods:
 /// sqlx serializes with an advisory lock.
 ///
