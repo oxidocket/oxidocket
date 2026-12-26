@@ -11,7 +11,7 @@
   import { session } from '../../state/session.svelte.js';
 
   const OPTIONS = [
-    { id: 'mentioned', label: 'Mentions', desc: 'Someone writes @your-username in a description or comment.' },
+    { id: 'mentioned', label: 'Mentions', desc: 'Someone writes @your-username in an issue, a comment or a page.' },
     { id: 'assigned', label: 'Assignments', desc: 'Someone assigns an issue to you.' },
     { id: 'commented', label: 'Comments', desc: 'Someone comments on an issue you watch.' },
     { id: 'updated', label: 'Changes', desc: 'Someone changes an issue you watch: its status, priority, assignee, fields.' },

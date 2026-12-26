@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 // @vitest-environment jsdom
-// The inbox with notices that are about no issue: those about your space.
+// The inbox with notices that are about no issue: those about your space and about pages.
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 
@@ -47,4 +47,27 @@ it('says that a space was given away, also when nobody is named', async () => {
   await start(notice({ reasons: ['space_reassigned'], actor: null }));
   expect(entries()[0].textContent).toContain('An administrator gave your personal space to someone else');
   expect(entries()[0].getAttribute('href')).toBe('/u');
+});
+
+const page = (id, title) => ({ id, short_id: `${id}short`, title, path: `/projects/OPS/pages/${id}`, project: { id: 'p', key: 'OPS', name: 'Operations' }, space: null, ancestors: [{ id: 'r', title: 'Runbooks' }] });
+const mention = (more) => notice({ reasons: ['mentioned'], space: null, page: page('g1', 'Backups'), more_pages: [], more_pages_count: 0, ...more });
+
+it('leads to the page someone mentioned you in, and says where it is', async () => {
+  await start(mention());
+  expect(document.querySelector('article h2').textContent.trim()).toBe('Backups');
+  expect(document.querySelector('article header').textContent).toContain('Operations / Runbooks');
+  expect(entries()[0].textContent).toContain('Root mentioned you');
+  expect(entries()[0].getAttribute('href')).toBe('/projects/OPS/pages/g1');
+  expect(document.querySelector('details')).toBeNull();
+});
+
+it('lists the other pages one entry stands for, and says how many it does not list', async () => {
+  await start(mention({ more_pages: [page('g2', 'Restore'), page('g3', 'On call')], more_pages_count: 7, events: 8 }));
+  const others = document.querySelector('details');
+  expect(others.querySelector('summary').textContent).toBe('Other pages');
+  expect([...others.querySelectorAll('a')].map((a) => [a.textContent, a.getAttribute('href')])).toEqual([
+    ['Restore', '/projects/OPS/pages/g2'],
+    ['On call', '/projects/OPS/pages/g3'],
+  ]);
+  expect(others.textContent).toContain('and 5 more');
 });
