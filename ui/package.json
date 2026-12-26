@@ -35,6 +35,7 @@
     "micromark-extension-gfm-strikethrough": "^2.1.0",
     "micromark-extension-gfm-table": "^2.1.2",
     "micromark-extension-gfm-task-list-item": "^2.1.0",
+    "pdfjs-dist": "^6.5.438",
     "unist-util-visit": "^5.2.0"
   }
 }
