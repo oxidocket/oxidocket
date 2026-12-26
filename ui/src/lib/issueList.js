@@ -11,6 +11,7 @@
 // yourself stay visible (flagged `outOfFilter`) so a row doesn't vanish
 // under your cursor. A burst bigger than `bulkThreshold` reloads instead.
 import { apiQuery, compareIssues, matchesFilters } from './issueFilters.js';
+import { withMore } from './lists.js';
 
 /**
  * Events other features publish that mean "this issue changed" to a list.
@@ -104,7 +105,7 @@ export function createIssueList(opts) {
         rows.push(...page.items);
       }
       if (mine !== token) return;
-      items = store.putMany(rows);
+      items = store.putMany(withMore([], rows));
       cursor = page.next_cursor ?? null;
       outOfFilter.clear();
       status = 'ready';
@@ -125,8 +126,7 @@ export function createIssueList(opts) {
     try {
       const page = await fetchPage(cursor);
       if (mine !== token) return;
-      const have = new Set(items.map((i) => i.id));
-      items = [...items, ...store.putMany(page.items.filter((i) => !have.has(i.id)))];
+      items = withMore(items, store.putMany(page.items));
       cursor = page.next_cursor ?? null;
     } catch (e) {
       error = e;

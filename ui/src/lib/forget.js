@@ -5,16 +5,13 @@
 //
 //   export const resetThings = onForget(() => { things.items = []; });
 //
-// and an answer that may come back after that checks whose it is:
+// That includes any note that a request is on its way (`inflight = null`): the
+// API client drops the answers to someone who has left, so its promise never
+// settles (`sender` in lib/api.js).
 //
-//   const still = samePerson();
-//   const items = await api.get('/things');
-//   if (still()) things.items = items;
-//
-// forget.test.js fails for shared state that does neither.
+// forget.test.js fails for shared state that does not say how.
 
 const resets = new Set();
-let person = 0;
 
 /** @template {() => void} T @param {T} reset @returns {T} the same function */
 export function onForget(reset) {
@@ -24,12 +21,5 @@ export function onForget(reset) {
 
 /** Someone signed out, or their session ended. */
 export function forgetPerson() {
-  person++;
   for (const reset of resets) reset();
-}
-
-/** Whether the person who was here when you asked still is. @returns {() => boolean} */
-export function samePerson() {
-  const mine = person;
-  return () => mine === person;
 }

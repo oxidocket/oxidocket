@@ -7,7 +7,7 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { expect, it, vi } from 'vitest';
-import { forgetPerson, onForget, samePerson } from './forget.js';
+import { forgetPerson, onForget } from './forget.js';
 
 const NOT_PERSONAL = {
   'boards/density.svelte.js': 'how this device shows boards',
@@ -33,7 +33,6 @@ const NOT_PERSONAL = {
   'state/registry.svelte.js': 'screens take back what they register',
   'state/session.svelte.js': 'who is signed on: this is what decides',
   'state/theme.svelte.js': 'the theme of this device',
-  'state/tokens.svelte.js': 'knows whose they are, and shows them to nobody else',
   'state/ui.svelte.js': 'what is open in the shell',
 };
 
@@ -58,12 +57,15 @@ it('every file with shared state forgets it for the next person, or says why not
   expect(Object.keys(NOT_PERSONAL).filter((f) => !stateful.includes(f) || forgets(f))).toEqual([]);
 });
 
-it('forgets, and tells an answer that comes too late', () => {
+it('forgets', () => {
   const reset = vi.fn();
   expect(onForget(reset)).toBe(reset);
-  const still = samePerson();
-  expect(still()).toBe(true);
   forgetPerson();
   expect(reset).toHaveBeenCalledOnce();
-  expect(still()).toBe(false);
+});
+
+it('every request goes through the API client, which drops the answers to someone who has left', () => {
+  const asks = files.filter((f) => /(?<![\w.#])fetch\(|globalThis\.fetch|XMLHttpRequest\(|EventSource\(|sendBeacon\(/.test(readFileSync(join(SRC, f), 'utf8').replace(/^\s*(?:\/\/|\*|\/\*).*$/gm, '')));
+  // The stream ends with the screens that follow it.
+  expect(asks.sort()).toEqual(['lib/api.js', 'lib/live.js']);
 });

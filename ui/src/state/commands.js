@@ -36,14 +36,15 @@ function goToBoard() {
   const key = issueUi.contextProject;
   const last = lastBoardAnywhere();
   if (key) navigate(boardHref(key, lastBoard(key) ?? undefined));
-  else if (last) navigate(boardHref(last.project, last.board));
+  // Someone else may have used this browser, or your access is gone.
+  else if (last && listed(last.project)) navigate(boardHref(last.project, last.board));
   else navigate('/projects');
 }
 
 /** The pages of the project or space in view, or of the last project. */
 function goToPages() {
   if (pageUi.space) return navigate(basePath({ space: pageUi.space }));
-  const key = issueUi.contextProject || issueUi.lastProject;
+  const key = issueUi.contextProject || listed(issueUi.lastProject)?.key;
   navigate(key ? pagesHref({ project: key }) : '/projects');
 }
 

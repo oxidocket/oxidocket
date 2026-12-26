@@ -5,7 +5,7 @@
 // explain the failure in a toast.
 import { api } from '../lib/api.js';
 import { createIssueStore } from '../lib/issueStore.js';
-import { onForget, samePerson } from '../lib/forget.js';
+import { onForget } from '../lib/forget.js';
 import { createPrefetcher, issuePaths } from '../lib/prefetch.js';
 import { toast } from './toasts.svelte.js';
 import { isRetryable } from '../lib/connection.js';
@@ -87,12 +87,11 @@ export async function editIssue(ref, changes, optimistic = {}) {
  * @param {string} projectKey @param {string[]} keys @param {any} changes @param {any} [optimistic]
  */
 export async function bulkEdit(projectKey, keys, changes, optimistic = {}) {
-  const still = samePerson();
   const releases = keys.map((k) => issueStore.stage(k, optimistic));
   try {
     const updated = await api.post(`/projects/${encodeURIComponent(projectKey)}/issues/bulk-update`, { issues: keys, changes });
     releases.forEach((r) => r({ silent: true }));
-    if (still()) issueStore.putMany(updated);
+    issueStore.putMany(updated);
     toast.success(`Updated ${updated.length} ${updated.length === 1 ? 'issue' : 'issues'}`);
     return true;
   } catch (e) {

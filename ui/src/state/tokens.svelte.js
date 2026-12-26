@@ -5,6 +5,8 @@
 // page shows in the notice at once.
 import { api } from '../lib/api.js';
 import { serverNow } from '../lib/clock.js';
+import { onForget } from '../lib/forget.js';
+import { withNew } from '../lib/lists.js';
 import { addDismissed, nextExpiry, parseDismissed, toWarnAbout } from '../lib/tokenExpiry.js';
 import { live } from './live.svelte.js';
 import { session } from './session.svelte.js';
@@ -49,6 +51,7 @@ function show(owner) {
   clearTimeout(expiring);
   Object.assign(tokens, empty(), { owner });
 }
+onForget(() => show(null));
 
 /** Load the tokens and the policy. A load under way is shared, unless `force` says its answer is out of date. */
 export function loadTokens({ force = false } = {}) {
@@ -93,7 +96,7 @@ const path = (id) => `/me/tokens/${encodeURIComponent(id)}`;
 
 /** Create a token. Its secret is only in the answer, never in the store. */
 export async function createToken(body) {
-  const { token: secret, ...info } = await change(api.post('/me/tokens', body), (items, { token: _secret, ...created }) => [created, ...items]);
+  const { token: secret, ...info } = await change(api.post('/me/tokens', body), (items, { token: _secret, ...created }) => withNew(items, created, { first: true }));
   return { secret, info };
 }
 

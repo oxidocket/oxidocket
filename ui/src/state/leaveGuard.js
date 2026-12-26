@@ -23,9 +23,19 @@ export function watchUnsaved(dirty) {
 /** Is anything in this tab not saved, on this screen or kept from another? */
 export const anythingUnsaved = () => [...watched].filter((dirty) => dirty()).length > 0 || hasDrafts();
 
-/** Cancel, where something was written. @returns {Promise<boolean>} whether it may go */
-export const askDiscard = (title = 'Discard your changes?') =>
-  confirmAction({ title, body: 'What you wrote will be gone.', confirmLabel: 'Discard', cancelLabel: 'Keep editing', danger: true });
+/**
+ * Cancel, where something was written. `sent`: it is being saved, and that goes on.
+ * @param {{ title?: string, sent?: boolean }} [about]
+ * @returns {Promise<boolean>} whether it may go
+ */
+export const askDiscard = ({ title = 'Discard your changes?', sent = false } = {}) =>
+  confirmAction({
+    ...(sent
+      ? { title: 'Stop editing?', body: 'What you sent is still being saved. What you wrote since then, or what can’t be saved, will be gone.', confirmLabel: 'Stop editing' }
+      : { title, body: 'What you wrote will be gone.', confirmLabel: 'Discard' }),
+    cancelLabel: 'Keep editing',
+    danger: true,
+  });
 
 /**
  * Guard against leaving while there are unsaved edits. Call it while the

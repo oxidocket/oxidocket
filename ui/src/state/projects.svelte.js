@@ -3,8 +3,9 @@
 // The projects the user can see, archived ones included (screens that list
 // active work leave those out). Shared by the sidebar, palette and Projects screen.
 import { api } from '../lib/api.js';
-import { onForget, samePerson } from '../lib/forget.js';
+import { onForget } from '../lib/forget.js';
 import { live } from './live.svelte.js';
+import { withNew } from '../lib/lists.js';
 
 export const projects = $state({
   /** @type {any[]} */ items: [],
@@ -22,22 +23,18 @@ export function loadProjects({ force = false } = {}) {
   }
   if (projects.status === 'ready' && !force) return Promise.resolve();
   if (projects.status !== 'ready') projects.status = 'loading';
-  const still = samePerson();
   inflight = api
     .list('/projects?limit=100&archived=true')
     .then((items) => {
-      if (!still()) return;
       projects.items = items;
       projects.status = 'ready';
       projects.error = '';
     })
     .catch((e) => {
-      if (!still()) return;
       projects.status = 'error';
       projects.error = e.message;
     })
     .finally(() => {
-      if (!still()) return;
       inflight = null;
       if (!again) return;
       again = false;
@@ -53,7 +50,9 @@ export function followProjects(userId) {
 
 export async function createProject(body) {
   const p = await api.post('/projects', body);
-  projects.items = [...projects.items, p].sort((a, b) => a.name.localeCompare(b.name));
+  projects.items = withNew(projects.items, p).toSorted((a, b) => a.name.localeCompare(b.name));
+  // A list asked for before may lack it.
+  if (inflight) again = true;
   return p;
 }
 

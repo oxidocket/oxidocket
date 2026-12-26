@@ -3,10 +3,11 @@
 <script>
   // What someone wrote and can't save here any more, or not now: say why, and
   // let them read it, copy it or go on. Shows nothing when there is nothing.
-  import { tick } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import Button from './Button.svelte';
   import Icon from './Icon.svelte';
   import { copyText } from '../lib/clipboard.js';
+  import { watchDrafts } from '../lib/drafts.js';
   import { confirmAction } from '../state/confirm.svelte.js';
 
   /** `draft`: its key, for `load` and `clear`; `why` it can't be saved, or `href` or `oncontinue`, how to go on writing.
@@ -21,7 +22,9 @@
     const key = draft;
     let here = true;
     tick().then(() => here && (kept = load(key)));
-    return () => (here = false);
+    // It was on its way when this appeared, and has arrived.
+    const stop = watchDrafts(() => untrack(() => kept && !load(key) && (kept = null)));
+    return () => ((here = false), stop());
   });
   const title = $derived(kept?.title.trim() ?? '');
 

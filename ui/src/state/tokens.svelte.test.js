@@ -59,6 +59,20 @@ describe('the token store', () => {
     expect(shown()).toEqual(['a']);
   });
 
+  it('lists a new token once, when a list with it comes before the answer', async () => {
+    serve([token('a', 3)]);
+    follow();
+    await settle();
+    const answer = held(api.post);
+    const creating = createToken({ name: 'b' });
+    serve([token('b', 30), token('a', 3)]);
+    emit({ kind: 'token.updated' });
+    await settle();
+    answer({ ...token('b', 30), token: 'secret' });
+    await creating;
+    expect(tokens.items.map((t) => t.id)).toEqual(['b', 'a']);
+  });
+
   it('warns or stops warning after a token is created, edited or revoked', async () => {
     serve([token('a', 3)]);
     follow();
