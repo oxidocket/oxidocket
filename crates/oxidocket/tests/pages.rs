@@ -333,7 +333,7 @@ async fn every_operation_checks_the_role_in_a_space(pool: PgPool) {
         "project": { "key": null, "id": uuid::Uuid::now_v7() }
     });
     let logs = Logs::default();
-    let _guard = logs.capture();
+    let _guard = logs.capture_statements(app.db()).await;
     let counted = async |by: &TestUser, method: &Method, path: &str, body: &Value| {
         let before = logs.statements();
         let res = send(&app, by, method.clone(), path, body.clone()).await;
@@ -1757,26 +1757,13 @@ async fn fill(pool: &PgPool, project: &str, n: i32) {
 
 /// How many statements `work` sends to the database.
 async fn statements<T>(pool: &PgPool, work: impl Future<Output = T>) -> (usize, T) {
-    // What is logged at all is decided for the process: one at a time, and
-    // other tests may just have switched it off.
-    static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _one = ONE.lock().await;
-    for _ in 0..100 {
-        let logs = Logs::default();
-        let guard = logs.capture();
-        let count = || logs.text().matches("sqlx::query: ").count();
-        sqlx::query("SELECT 1").execute(pool).await.unwrap();
-        if count() == 0 {
-            continue;
-        }
-        let before = count();
-        let out = work.await;
-        let n = count() - before;
-        drop(guard);
-        assert!(n > 3, "statements are logged");
-        return (n, out);
-    }
-    panic!("statements are not logged");
+    let logs = Logs::default();
+    let _guard = logs.capture_statements(pool).await;
+    let before = logs.statements();
+    let out = work.await;
+    let n = logs.statements() - before;
+    assert!(n > 3, "statements are logged");
+    (n, out)
 }
 
 /// Everyone who writes in the project waits for these: they may not take one
@@ -1961,7 +1948,10 @@ async fn the_texts_of_a_project_have_a_limit(pool: PgPool) {
         res.assert_status(409);
         assert_eq!(res.json["type"], "page_text_quota_exceeded");
         // How to recover without losing anything.
-        assert!(res.text().contains("move pages to another project"));
+        assert!(
+            res.text()
+                .contains("the owner of the space can move pages elsewhere")
+        );
     }
     assert_eq!(
         titles(&app, &t.viewer, "SEC").await,

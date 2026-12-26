@@ -1,21 +1,44 @@
 // SPDX-License-Identifier: MPL-2.0
 
 // Unsaved edits: leaving the screen (a link, a tab, the palette) asks first,
-// and closing or reloading the page gets the browser's own warning.
+// and closing or reloading the page gets the browser's own warning. Signing
+// out asks too (signOut.js).
+import { hasDrafts } from '../lib/drafts.js';
 import { confirmAction } from './confirm.svelte.js';
 import { navigate, setLeaveGuard } from './nav.svelte.js';
+
+const watched = new Set();
+/**
+ * Have signing out ask about text on the screen: `dirty` is called when it
+ * matters, and brings the draft up to date. The browser asks as well, before
+ * it closes or reloads the page. Returns the cleanup.
+ * @param {() => boolean} dirty
+ */
+export function watchUnsaved(dirty) {
+  const warn = (ev) => dirty() && ev.preventDefault();
+  watched.add(dirty);
+  addEventListener('beforeunload', warn);
+  return () => (removeEventListener('beforeunload', warn), watched.delete(dirty));
+}
+/** Is anything in this tab not saved, on this screen or kept from another? */
+export const anythingUnsaved = () => [...watched].filter((dirty) => dirty()).length > 0 || hasDrafts();
+
+/** Cancel, where something was written. @returns {Promise<boolean>} whether it may go */
+export const askDiscard = (title = 'Discard your changes?') =>
+  confirmAction({ title, body: 'What you wrote will be gone.', confirmLabel: 'Discard', cancelLabel: 'Keep editing', danger: true });
 
 /**
  * Guard against leaving while there are unsaved edits. Call it while the
  * screen is dirty (e.g. inside an `$effect`); it returns the cleanup.
  * @param {string} body what would be lost, e.g. "Your changes to this board are not saved yet."
+ * @param {(href?: string) => boolean} [dirty] asked on the way out (to `href`, if that is known), by a screen that only knows then
  */
-export function guardUnsaved(body) {
-  const warn = (ev) => ev.preventDefault();
-  addEventListener('beforeunload', warn);
+export function guardUnsaved(body, dirty = () => true) {
   const stop = setLeaveGuard((href) => {
+    if (!dirty(href)) return true;
     confirmAction({ title: 'Leave without saving?', body, confirmLabel: 'Leave', cancelLabel: 'Keep editing', danger: true }).then((yes) => yes && (stop(), navigate(href, { force: true })));
     return false;
   });
-  return () => (removeEventListener('beforeunload', warn), stop());
+  const forget = watchUnsaved(() => dirty());
+  return () => (forget(), stop());
 }

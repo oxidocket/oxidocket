@@ -33,6 +33,27 @@ function endsInAddress(text) {
   return end > 0 && start + end === text.length;
 }
 
+/** A text with its addresses spelled so that they are only text. */
+const hideStart = (text) => text.replace(/:\/\/$/, '&#58;//').replace(/\.$/, '&#46;');
+const hideAddresses = (text) => text.replace(/(https?):(?=\/\/)/gi, '$1&#58;').replace(/(www)\./gi, '$1&#46;');
+
+/**
+ * `out`, the text of `node` as written, with the address at its end in `<…>`
+ * if what follows (`joinedTo`, see `note`) would become part of it.
+ */
+function closeAddress(out, node, state, before) {
+  // The start of an address, which goes on after it.
+  if (node.goesOn && /(?:https?:\/\/|www\.)$/i.test(node.value)) return hideStart(out);
+  if (!node.joinedTo || !endsInAddress(node.value)) return out;
+  const { start } = [...bareLinks(node.value)].at(-1);
+  const address = node.value.slice(start);
+  // After a letter it is no address to the parser.
+  if (/[\p{L}\p{N}]$/u.test(node.value.slice(0, start) || before)) return out;
+  if (address.includes('@') || address.includes('>')) return out;
+  const written = writeAddress(address, state);
+  return out.slice(0, out.length - written.length) + (/^www\./i.test(address) ? `[${written}](http://${written})` : `<${written}>`);
+}
+
 /** An address as it is, but for a `|` that would end its table cell. */
 const writeAddress = (text, state) => (state.stack.includes('tableCell') ? text.replaceAll('|', '\\|') : text);
 
@@ -58,10 +79,10 @@ function writeLink(node, parent, state, info) {
     const { previous, next, afterNext } = beside(node, parent);
     const joins = endsInAddress(lastText(previous));
     // All that follows up to the next space must be punctuation, which is no part of the address.
-    const after = next?.type === 'text' ? next.value : next && next.type !== 'break' ? info.after || 'x' : '';
+    const after = next?.type === 'text' ? next.value : next && next.type !== 'break' ? (next.type === 'image' ? 'x' : info.after || 'x') : '';
     const ends = /^[.,;:!?)]*(\s|$)/.exec(after);
     const alone = !/[\p{L}\p{N}_/@.-]$/u.test(info.before) && ends && (ends[1] || !afterNext || afterNext.type === 'break' || !after);
-    if (alone && !joins) return writeAddress(text, state);
+    if (alone && !joins && !(node.joinedTo && !next)) return writeAddress(text, state);
     // Only `<` ends the address before it.
     if (joins && text === node.url && !text.includes('@')) return `<${writeAddress(text, state)}>`;
   }
@@ -82,15 +103,85 @@ function writeBreak(node, parent, state, info) {
   return written === '\\\n' && spaces ? '  \n' : written;
 }
 
+/** An item as `defaultHandlers.listItem` wrote it, `written`, where its first line would say something else. */
+function keepItem(node, written) {
+  const [first] = node.children;
+  // `* ***` would be a rule and no list, and layout blocks do not see that `- ```` starts code.
+  if (first?.type === 'html') return written.replace(/^(\* +)\*{3}/, '$1---');
+  // As would three bullets with nothing after them.
+  if (first?.type === 'list') return written.replace(/^([-*]) (?=\1 \1[ \t]*(?:\n|$))/, '$1\n  ');
+  return first?.type === 'code' ? written.replace(/^\S+ +/, (marker) => `${marker.trimEnd()}\n${' '.repeat(marker.length)}`) : written;
+}
+
+/** Whether the first line of a list or quote has bullets only. (Code starts on the next, see `keepItem`.) */
+function startsEmpty({ type, children }) {
+  if (['list', 'listItem', 'blockquote'].includes(type)) return !children.length || startsEmpty(children[0]);
+  return type === 'code';
+}
+
+/** What needs a blank line after a paragraph: a list that starts with an empty item or not with 1, and anything after HTML; and a table after a list, whose last text would take it in. */
+function blankLineBefore(left, right) {
+  if (left.type === 'list' && right.type === 'table') return 1;
+  if (left.type !== 'paragraph') return undefined;
+  const late = ['list', 'blockquote'].includes(right.type) && (startsEmpty(right) || (right.ordered && (right.start ?? 1) !== 1));
+  return late || left.children[0]?.type === 'html' || /^</.test(left.children[0]?.value) ? 1 : undefined;
+}
+
 /**
- * The editor puts an empty paragraph before a heading, rule or other block
- * that starts a list item. Written out, it could end the item.
+ * Change a tree from the editor to what Markdown can say. The editor has empty
+ * paragraphs: places to type, and one before a list or other block that starts
+ * an item. Written out, one could end the item or part a list. And `- [ ]`
+ * without a text is no task but says `[ ]`.
  */
-function dropEmptyStart(item) {
-  const [first, second] = item.children;
-  if (typeof item.checked === 'boolean' || first?.type !== 'paragraph' || first.children?.length || !second || second.type === 'list') return;
-  // `- ---` would be a rule and no list.
-  item.children.splice(0, 2, second.type === 'thematicBreak' ? { type: 'html', value: '***' } : second);
+function prepareTree(node) {
+  if (['paragraph', 'heading', 'layoutFigure', 'tableCell'].includes(node.type)) return void prepare(node);
+  if (!node.children) return;
+  node.children.forEach(prepareTree);
+  if (!['listItem', 'blockquote', 'layoutColumn'].includes(node.type)) return;
+  const isEmpty = (n) => n?.type === 'paragraph' && !n.children.length;
+  if (node.type === 'listItem' && isEmpty(node.children[0])) node.checked = null;
+  node.children = node.children.filter((n) => !isEmpty(n));
+  // The serializer would change the bullets of a list that has a rule in it.
+  if (node.type === 'listItem' && node.children[0]?.type === 'thematicBreak') node.children[0] = { type: 'html', value: '***' };
+}
+
+const BLANK = /^[ \t\n]*$/;
+
+/**
+ * Make a block of text ready to be written: without what nobody sees at its
+ * ends (spaces, and line breaks at its end), and with a note on each text that
+ * something other than a space or a line end comes right after.
+ */
+function prepare(block) {
+  // Milkdown gives an empty paragraph no `children`, which the task handler reads.
+  const children = (block.children ??= []);
+  const blank = (n) => n?.type === 'text' && BLANK.test(n.value);
+  while (children.at(-1)?.type === 'break' || blank(children.at(-1))) children.pop();
+  while (blank(children[0])) children.shift();
+  const [first, last] = [children[0], children.at(-1)];
+  if (last?.type === 'text') last.value = last.value.slice(0, trimBack(last.value, last.value.length, ' \t\n'));
+  if (first?.type === 'text') first.value = first.value.replace(/^[ \t]+/, '');
+  note(children, null, false, false);
+}
+
+/** Note on all in `nodes` whether what comes `after` them, or after it, would join an address at its end, and what is in a link. */
+function note(nodes, after, outside, inLink) {
+  nodes.forEach((node, i) => {
+    const next = nodes[i + 1] ?? after;
+    node.goesOn = !!next && next.type !== 'break';
+    node.joinedTo = joins(next, outside && i === nodes.length - 1);
+    node.inLink = inLink;
+    if (!node.children) return;
+    if (node.type === 'link') note(node.children, null, false, true);
+    else note(node.children, next, true, inLink);
+  });
+}
+function joins(next, outside) {
+  if (!next || next.type === 'break' || next.type === 'html') return false;
+  // Beside a text, only something of its own kind that knows of the address before it.
+  if (next.type === 'text') return outside && !/^[\s<]/.test(next.value);
+  // This is written as `<…>`, which ends the address before it.
+  return outside || !(next.type === 'link' && !next.title && next.children[0]?.value === next.url && isBareLink(next.url));
 }
 
 /** Spaces at the edges of a line mean nothing in Markdown; the serializer would keep them as `&#x20;`. */
@@ -105,7 +196,7 @@ function trimEdges(text) {
     .join('\n');
 }
 
-const FLOW = new Set(['root', 'blockquote', 'listItem']);
+const FLOW = new Set(['root', 'blockquote', 'listItem', 'layoutColumn']);
 
 // ---- reading -----------------------------------------------------------
 
@@ -269,7 +360,7 @@ function blockNode(block, inner) {
     case 'table':
       return { type: 'layoutTable', attrs: block.attrs, children: inner(block.table) };
     default:
-      return { type: 'layoutColumns', children: block.columns.map((c) => ({ type: 'layoutColumn', children: inner(c) })) };
+      return { type: 'layoutColumns', children: block.columns.map((c) => ({ type: 'layoutColumn', children: c ? inner(c) : [{ type: 'paragraph', children: [] }] })) };
   }
 }
 
@@ -281,12 +372,12 @@ const inText = (pattern) => ({ inConstruct: 'phrasing', notInConstruct: SPANS, .
 // Characters that mean nothing where they stand are not escaped: `2 * 3`,
 // `~/.config`, `[WIP]`, `R&D`. These replace remark's broader patterns.
 const TUNED = [
-  inText({ character: '*', before: '\\S' }),
-  inText({ character: '*', after: '\\S' }),
-  inText({ character: '_', before: '\\S' }),
-  inText({ character: '_', after: '\\S' }),
-  // A `~` can only end a strikethrough after something that is not a space.
-  inText({ character: '~', before: '\\S' }),
+  // (`_compiled` is what the serializer makes of `before` and `after`. With
+  // those it would leave out one of two in a row, but `\**` can still end bold.)
+  ...['*', '_'].map((c) => inText({ character: c, _compiled: new RegExp(`(?<=\\S)\\${c}|\\${c}(?=\\S)`, 'g') })),
+  // A `~` can only end a strikethrough after something that is not a space, and
+  // beside one it would make a longer fence.
+  inText({ character: '~', _compiled: /(?<=\S)~|~(?=~)/g }),
   { atBreak: true, character: '~', after: '~~' },
   { atBreak: true, character: '[', after: '(?:[ \\txX]\\]|[^\\]]+\\]:)' },
   { character: '&', after: '(?:#\\d{1,7}|#[xX][\\da-fA-F]{1,6}|[A-Za-z][A-Za-z\\d]{1,31});', inConstruct: ['phrasing', 'titleQuote', 'destinationLiteral', 'destinationRaw'] },
@@ -326,27 +417,30 @@ function toMarkdownExtension(reader) {
     extensions: [
       {
         ...taskItems,
+        join: [blankLineBefore],
         handlers: {
-          // Milkdown gives an empty paragraph no `children`, which the task handler reads.
           paragraph: (node, parent, state, info) =>
-            escapeFences(trimEdges(taskItems.handlers.paragraph(node.children ? node : Object.assign(node, { children: [] }), parent, state, info)), depth > 0),
+            escapeFences(trimEdges(taskItems.handlers.paragraph(node, parent, state, info)), depth > 0),
           heading: (node, parent, state, info) => trimEdges(defaultHandlers.heading(node, parent, state, info)),
           link: writeLink,
           break: writeBreak,
-          listItem: (node, parent, state, info) => (dropEmptyStart(node), defaultHandlers.listItem(node, parent, state, info)),
+          listItem: (node, parent, state, info) => keepItem(node, defaultHandlers.listItem(node, parent, state, info)),
           escapedAt: (node) => node.value.replaceAll('@', '\\@'),
           layoutFigure: (node, _, state, info) =>
             inside(() => {
               const image = state.handle({ type: 'image', url: node.image.src, alt: node.image.alt, title: node.image.title || null }, node, state, { ...info, before: '\n', after: '\n' });
               const exit = state.enter('phrasing');
-              const caption = escapeFences(state.containerPhrasing(node, { ...info, before: '\n', after: '\n' }).trim(), true);
+              const caption = trimEdges(state.containerPhrasing(node, { ...info, before: '\n', after: '\n' }))
+                .trim()
+                // Any `::` at the start of a line would end the figure.
+                .replace(/^( {0,3}):(?=:)/gm, '$1\\:');
               exit();
               return writeBlock({ kind: 'figure', attrs: node.attrs, image, caption });
             }),
           layoutFile: (node) => writeBlock({ kind: 'file', attrs: node.attrs, label: node.label }),
           layoutTable: (node, _, state, info) => writeBlock({ kind: 'table', attrs: node.attrs, table: state.handle(node.children[0], node, state, info) }),
           layoutColumns: (node, _, state, info) =>
-            inside(() => writeBlock({ kind: 'columns', columns: node.children.map((c) => state.containerFlow(c, info).trim()) })),
+            inside(() => writeBlock({ kind: 'columns', columns: node.children.map((c) => state.containerFlow(c, info).replace(/^\n+|\n+$/g, '')) })),
         },
       },
     ],
@@ -360,6 +454,8 @@ function toMarkdownExtension(reader) {
         const edges = (i) => ({ before: i ? '\n' : info.before, after: i < lines.length - 1 ? '\n' : info.after });
         return lines.map((line, i) => text({ ...node, value: line }, parent, state, { ...info, ...edges(i) })).join('\n');
       }
+      // Addresses mean nothing in a link, but would run on into what follows.
+      if (node.inLink && (node.joinedTo || /[<[\]]/.test(value)) && /https?:\/\/|www\./i.test(value)) return hideAddresses(write(node, parent, state, info));
       let out = '';
       let at = 0;
       const piece = (from, to) => {
@@ -379,7 +475,7 @@ function toMarkdownExtension(reader) {
         at = end;
       }
       piece(at, value.length);
-      return at || out ? out : write(node, parent, state, info);
+      return at || out ? closeAddress(out, node, state, info.before) : write(node, parent, state, info);
     },
   };
 }
@@ -402,6 +498,11 @@ export function oxidocketMarkdown() {
         this.parser = (source, file) => {
           reader.definitions ||= /^ {0,3}\[[^\]]+\]:/m.test(source);
           return parse(String(source), file);
+        };
+        const write = this.compiler;
+        this.compiler = (tree, file) => {
+          prepareTree(tree);
+          return write(tree, file);
         };
       },
   );

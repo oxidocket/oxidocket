@@ -110,6 +110,23 @@ pub async fn unavailable<'e>(
     .await
 }
 
+/// Whether `person` could give their space this name. Why not is not said.
+pub async fn available(
+    db: impl PgExecutor<'_>,
+    key: &SecretKey,
+    person: Uuid,
+    name: &str,
+) -> ApiResult<bool> {
+    let open: bool = sqlx::query_scalar(
+        "SELECT NOT EXISTS (SELECT 1 FROM space_names n WHERE name_bidx = $1 AND NOT name_open_to(n, $2))",
+    )
+    .bind(username_index(key, name).as_slice())
+    .bind(person)
+    .fetch_one(db)
+    .await?;
+    Ok(open && !is_reserved(name))
+}
+
 /// Give the space of `owner` a name, and hold the one it had. False if the name
 /// is not for them.
 pub(super) async fn set(

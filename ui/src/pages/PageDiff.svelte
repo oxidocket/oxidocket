@@ -22,7 +22,7 @@
 </script>
 
 {#snippet line(row)}
-  <div class="line {row.type}">
+  <div class="line {row.type}" dir="auto">
     <span class="sign" aria-hidden="true">{{ add: '+', del: '−', change: '±', same: '' }[row.type]}</span>
     {#if row.type === 'add'}<ins><span class="visually-hidden">{'Added: '}</span>{row.text || ' '}</ins>
     {:else if row.type === 'del'}<del><span class="visually-hidden">{'Removed: '}</span>{row.text || ' '}</del>

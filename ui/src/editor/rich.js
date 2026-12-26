@@ -4,9 +4,9 @@
 // (the engine, its node views and its keys). RichEditor sees only this API.
 import {
   createCodeBlockCommand,
-  insertHrCommand,
   removeLinkCommand,
   setLinkCommand,
+  splitListItemCommand,
   toggleBlockquoteCommand,
   toggleBulletListCommand,
   toggleEmphasisCommand,
@@ -28,18 +28,40 @@ import { gapCursor } from '@milkdown/prose/gapcursor';
 import { InputRule } from '@milkdown/prose/inputrules';
 import { Fragment, Slice } from '@milkdown/prose/model';
 import { Plugin, PluginKey, Selection } from '@milkdown/prose/state';
-import { isInTable } from '@milkdown/prose/tables';
+import { isInTable, selectedRect } from '@milkdown/prose/tables';
 import { Decoration, DecorationSet } from '@milkdown/prose/view';
-import { parserCtx, serializerCtx } from '@milkdown/core';
+import { commandsCtx, parserCtx, serializerCtx } from '@milkdown/core';
 import { $inputRule, $prose } from '@milkdown/utils';
 import { bareLinks, trimBack } from '../lib/bareLinks.js';
 import { isSafeHref } from '../lib/markdown.js';
 import { findMentions } from '../lib/mentions.js';
 import { createEngine } from './engine.js';
+import { expressible, isWhole, pasteWhole } from './expressible.js';
 import { plainEnds } from './keepSource.js';
 import { addColumnAfter, deleteColumn, deleteRow, deleteTable } from './tableCommands.js';
 import { viewedNode } from './schema.js';
 import { nodeViews } from './views.js';
+
+/**
+ * A rule at the caret and a line to type on after it; after the table or
+ * figure where neither can stand in it. (Milkdown's command fails in an empty
+ * item and on a selection.)
+ */
+function insertRule({ tr, schema }, dispatch) {
+  const { hr, paragraph } = schema.nodes;
+  tr.deleteSelection();
+  let { $from } = tr.selection;
+  let depth = $from.depth;
+  while (depth > 1 && !$from.node(depth - 1).canReplaceWith($from.indexAfter(depth - 1), $from.indexAfter(depth - 1), hr)) depth--;
+  const { parent, parentOffset } = $from;
+  if (['paragraph', 'heading'].includes(parent.type.name) && depth === $from.depth && parentOffset < parent.content.size) {
+    tr.split($from.pos);
+    $from = tr.doc.resolve($from.pos);
+  }
+  const after = depth ? $from.after(depth) : $from.pos;
+  tr.insert(after, [hr.create(), paragraph.create()]);
+  dispatch(tr.setSelection(Selection.near(tr.doc.resolve(after + 2))).scrollIntoView());
+}
 
 /** Toolbar actions (toolbar.js) as Milkdown commands or ProseMirror ones. */
 const COMMANDS = {
@@ -52,7 +74,7 @@ const COMMANDS = {
   tasks: [toggleTaskListCommand],
   quote: [toggleBlockquoteCommand],
   codeblock: [createCodeBlockCommand],
-  rule: [insertHrCommand],
+  rule: insertRule,
   text: [turnIntoTextCommand],
   h1: [wrapInHeadingCommand, 1],
   h2: [wrapInHeadingCommand, 2],
@@ -131,6 +153,29 @@ const looksPlugin = (lookup) =>
       }),
   );
 
+/** Enter over text whose deletion leaves no line to split (ProseMirror's own command throws): a new line in its place. */
+function deleteBlocks(view) {
+  const { tr } = view.state;
+  if (tr.selection.empty || tr.selection.node || tr.deleteSelection().selection.$from.depth) return false;
+  const { $to } = tr.selection;
+  view.dispatch(tr.insert($to.pos, view.state.schema.nodes.paragraph.create()).setSelection(Selection.near(tr.doc.resolve($to.pos))).scrollIntoView());
+  return true;
+}
+
+/** Enter in a done task: the task that is new is still to do. */
+function splitDoneTask(ctx, { state, dispatch }) {
+  const { $from, empty } = state.selection;
+  const item = $from.depth > 1 && $from.node(-1);
+  if (!empty || !item || item.attrs.checked !== true || !$from.parent.content.size) return false;
+  const start = $from.before(-1);
+  return ctx.get(commandsCtx).get(splitListItemCommand.key)()(state, (tr) => {
+    // At the start of the text, the new one is the empty one above.
+    const above = $from.parentOffset === 0 && $from.index(-1) === 0;
+    const at = above ? start : tr.selection.$from.before(-1);
+    dispatch(tr.setNodeMarkup(at, null, { ...tr.doc.nodeAt(at).attrs, checked: false }));
+  });
+}
+
 /** Text after the last block, so there is always somewhere to type below a table, code or a figure. */
 function typeBelow(view) {
   const { doc, schema, tr } = view.state;
@@ -177,10 +222,10 @@ export async function mountRich({ root, value, attributes, remoteImages, lookup,
   engine = await createEngine({
     root,
     value,
-    extend: [watch, looksPlugin(lookup), taskCheckboxPlugin, escapedAtRule, taskRule, $prose(() => gapCursor()), ...nodeViews({ remoteImages, node: viewedNode })].flat(),
+    extend: [expressible, watch, looksPlugin(lookup), taskCheckboxPlugin, escapedAtRule, taskRule, $prose(() => gapCursor()), ...nodeViews({ remoteImages, node: viewedNode })].flat(),
     view: {
       attributes,
-      handleKeyDown: (_, e) => onkey(e),
+      handleKeyDown: (view, e) => onkey(e) || (e.key === 'Enter' && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey && (deleteBlocks(view) || splitDoneTask(engine.ctx, view))),
       clipboardTextParser: (text, $context, plain) => (plain ? undefined : markdownSlice(text)),
       clipboardTextSerializer: (slice) => {
         const { schema } = engine.view.state;
@@ -190,7 +235,7 @@ export async function mountRich({ root, value, attributes, remoteImages, lookup,
         const doc = schema.topNodeType.createAndFill(null, slice.content);
         return doc ? engine.ctx.get(serializerCtx)(doc).trimEnd() : slice.content.textBetween(0, slice.content.size, '\n\n');
       },
-      handlePaste: (view, e) => {
+      handlePaste: (view, e, slice) => {
         const data = e.clipboardData;
         const text = data?.getData('text/plain') ?? '';
         const { selection } = view.state;
@@ -201,10 +246,11 @@ export async function mountRich({ root, value, attributes, remoteImages, lookup,
         }
         // Code editors add HTML that is only colors: the text is what was copied.
         if (text && data.getData('vscode-editor-data')) {
-          view.dispatch(view.state.tr.replaceSelection(markdownSlice(text)).scrollIntoView());
+          const read = markdownSlice(text);
+          if (!pasteWhole(view, read)) view.dispatch(view.state.tr.replaceSelection(read).scrollIntoView());
           return true;
         }
-        return false;
+        return pasteWhole(view, slice);
       },
       handleClick: (_, __, e) => {
         const href = (e.metaKey || e.ctrlKey) && e.target.closest?.('a[href]')?.href;
@@ -248,8 +294,10 @@ export async function mountRich({ root, value, attributes, remoteImages, lookup,
     /** Insert text at the caret as if typed: one undo step. */
     insertText(text) {
       const { tr, selection } = view.state;
-      const code = selection.$from.parent.type.spec.code;
-      (code ? [text] : text.split('\n')).forEach((line, i) => {
+      const { parent } = selection.$from;
+      // One cell, caption or code block stays one; `expressible` sees to the line ends.
+      const whole = parent.type.spec.code || isWhole(selection);
+      (whole ? [text] : text.split('\n')).forEach((line, i) => {
         if (i) tr.split(tr.selection.from);
         if (line) tr.insertText(line);
       });
@@ -258,6 +306,11 @@ export async function mountRich({ root, value, attributes, remoteImages, lookup,
     run(action, payload) {
       const command = COMMANDS[action];
       view.focus();
+      if (action === 'table' && isInTable(view.state)) {
+        // The new table goes after this one, not into it or in its place.
+        const { tableStart, table } = selectedRect(view.state);
+        view.dispatch(view.state.tr.setSelection(Selection.near(view.state.doc.resolve(tableStart + table.content.size), -1)));
+      }
       if (typeof command === 'function') command(view.state, view.dispatch);
       else engine.run(command[0], payload ?? command[1]);
     },

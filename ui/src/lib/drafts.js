@@ -8,6 +8,9 @@
 // different user signs in to the tab, so nobody ever sees someone else's
 // unsent text (session.svelte.js calls setDraftOwner / clearAllDrafts).
 
+/** Said when a save is done and writing went on meanwhile. */
+export const STILL_UNSAVED = 'What you wrote since then is not saved yet.';
+
 const PREFIX = 'oxidocket.draft.';
 const OWNER = 'oxidocket.draftOwner';
 let owner = null;
@@ -22,17 +25,41 @@ function storage() {
   }
 }
 
+/** The names of the stored entries with this beginning. */
+function stored(prefix) {
+  const s = storage();
+  return Array.from({ length: s?.length ?? 0 }, (_, i) => s.key(i)).filter((k) => k?.startsWith(prefix));
+}
+
+/** Whether anything unsaved is kept in this tab, for any screen. */
+export function hasDrafts() {
+  try {
+    return !!owner && stored(`${PREFIX}${owner}.`).length > 0;
+  } catch {
+    return false;
+  }
+}
+
+/** The fields of an issue that have a draft. @returns {string[]} */
+export function draftFields(issueKey) {
+  try {
+    const start = key(issueKey, '');
+    return owner ? stored(start).map((k) => k.slice(start.length)).filter((f) => !f.endsWith(baseField(''))).sort((a, b) => b.localeCompare(a)) : [];
+  } catch {
+    return [];
+  }
+}
+
+/** The text of a field, as `KeptDraft` shows it. @returns {{ title: string, body: string } | null} */
+export function keptText(issueKey, field) {
+  const body = loadDraft(issueKey, field);
+  return body === null ? null : { title: '', body };
+}
+
 /** Remove every draft in this tab (sign-out, account switch). */
 export function clearAllDrafts() {
   try {
-    const s = storage();
-    if (!s) return;
-    const doomed = [];
-    for (let i = 0; i < s.length; i++) {
-      const k = s.key(i);
-      if (k?.startsWith(PREFIX)) doomed.push(k);
-    }
-    doomed.forEach((k) => s.removeItem(k));
+    stored(PREFIX).forEach((k) => storage()?.removeItem(k));
   } catch {
     /* nothing stored */
   }
@@ -82,6 +109,16 @@ export function clearDraft(issueKey, field) {
   } catch {
     /* nothing to clear */
   }
+}
+
+/**
+ * `sent` was saved, and more was written meanwhile: what is left to send, if
+ * it only follows it. A text that changed in other ways stays whole.
+ */
+export function restAfter(sent, now) {
+  const start = sent.trimEnd();
+  if (now.trimEnd() === start) return '';
+  return now.startsWith(start) && /^\s/.test(now.slice(start.length)) ? now.slice(start.length).trimStart() : now;
 }
 
 // A draft that remembers the version it was based on (`{ updatedAt, text }`),

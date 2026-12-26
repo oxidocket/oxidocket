@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: MPL-2.0 -->
 
   <script>
-    // Your inbox: what happened on issues you're involved in, grouped by issue.
+    // Your inbox: what happened on issues you're involved in, and to your personal space, grouped by what it is about.
     // j/k (or ↓/↑) move between entries, Enter opens one, r marks it read.
     import Avatar from '../components/Avatar.svelte';
     import Button from '../components/Button.svelte';
@@ -10,11 +10,12 @@
     import Skeleton from '../components/Skeleton.svelte';
     import Tabs from '../components/Tabs.svelte';
     import { relativeTime, formatDateTime } from '../lib/format.js';
-    import { describeNotification, groupByIssue } from '../lib/notificationText.js';
+    import { describeNotification, groupBySubject } from '../lib/notificationText.js';
     import { tooltip } from '../lib/tooltip.js';
     import { navigate, page } from '../state/nav.svelte.js';
     import { notifications, loadInbox, markRead, markAllRead } from '../state/notifications.svelte.js';
-    import { registerCommands } from '../state/registry.svelte.js';
+    import { loadSpaces, mySpace, spaces } from '../state/spaces.svelte.js';
+  import { registerCommands } from '../state/registry.svelte.js';
 
     $effect(() => {
       page.title = notifications.unread ? `Notifications (${notifications.unread})` : 'Notifications';
@@ -26,6 +27,10 @@
     ];
     let tab = $state('all');
 
+    $effect(() => {
+      loadSpaces();
+    });
+
     // Load on open, when the tab changes, and when something new arrives.
     $effect(() => {
       notifications.rev;
@@ -33,13 +38,11 @@
       loadInbox({ unreadOnly });
     });
 
-    const groups = $derived(groupByIssue(notifications.items));
-    // Comment notifications open at the comment.
-  const issueHref = (n) => `/issues/${encodeURIComponent(n.issue.key)}${n.comment_id ? `#comment-${n.comment_id}` : ''}`;
+    const groups = $derived(groupBySubject(notifications.items, spaces.status === 'ready' ? mySpace() : undefined));
 
     function open(n) {
       if (!n.read_at) markRead([n.id]);
-      navigate(issueHref(n));
+      navigate(n.href);
     }
 
   /** @type {HTMLElement} */ let list = $state();
@@ -102,12 +105,12 @@
         {/if}
       {:else}
         <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-        <div class="groups" bind:this={list} onkeydown={onKey} role="feed" aria-label="Notifications by issue" aria-busy={notifications.loading}>
-          {#each groups as g (g.issue.id)}
-            <section class="group" aria-labelledby="g-{g.issue.id}">
+        <div class="groups" bind:this={list} onkeydown={onKey} role="feed" aria-label="Notifications by subject" aria-busy={notifications.loading}>
+          {#each groups as g (g.subject.id)}
+            <article class="group" aria-labelledby="g-{g.subject.id}">
               <header class="ghead">
-                <h2 id="g-{g.issue.id}">
-                  <a href="/issues/{encodeURIComponent(g.issue.key)}"><span class="mono key">{g.issue.key}</span> {g.issue.summary}</a>
+                <h2 id="g-{g.subject.id}">
+                  {#if g.subject.home}<a href={g.subject.home}>{#if g.subject.key}<span class="mono key">{g.subject.key}</span>{' '}{/if}{g.subject.title}</a>{:else}{g.subject.title}{/if}
                 </h2>
                 {#if g.unread}
                   <Button size="sm" variant="ghost" onclick={() => markRead(g.items.filter((n) => !n.read_at).map((n) => n.id))}>Mark read</Button>
@@ -120,7 +123,7 @@
                     <a
                       class="entry"
                       class:unread={!n.read_at}
-                      href={issueHref(n)}
+                      href={n.href}
                       data-entry={n.id}
                       onclick={(e) => {
                         if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
@@ -132,6 +135,7 @@
                       <Avatar user={n.actor} size={24} decorative />
                       <span class="what">
                         <span><strong>{d.who}</strong> {d.text}</span>
+                        {#if d.quote}<span class="quote" dir="auto">{d.quote}</span>{/if}
                         {#if d.more}<span class="more">{d.more}</span>{/if}
                       </span>
                       <time datetime={n.updated_at} {@attach tooltip(formatDateTime(n.updated_at))}>{relativeTime(n.updated_at)}</time>
@@ -140,7 +144,7 @@
                   </li>
                 {/each}
               </ul>
-            </section>
+            </article>
           {/each}
         </div>
         {#if notifications.next}
@@ -152,6 +156,13 @@
 </div>
 
 <style>
+  .quote {
+    padding-left: var(--space-2-5);
+    border-left: 2px solid var(--border-strong);
+    color: var(--text);
+    overflow-wrap: anywhere;
+    white-space: pre-line;
+  }
   .keys {
     display: flex;
     align-items: center;

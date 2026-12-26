@@ -16,7 +16,10 @@ use super::{
 use crate::{
     auth::authz::ProjectRole,
     error::{ApiError, ApiResult},
-    work::{access::ProjectAccess, rank::Placement},
+    work::{
+        access::{ProjectAccess, ProjectKind},
+        rank::Placement,
+    },
 };
 
 /// Present, but perhaps null.
@@ -126,22 +129,20 @@ pub async fn move_page(
         move_texts(w, target.id, &ids).await?;
         tree::check_text(w.conn, target.id).await?;
         // Two entries, one in the log of each project. Neither names the
-        // other: not everyone who reads one may know of it.
-        let pages = ids.len();
-        w.audit(
-            "page.move_out",
-            source.id,
-            page.id,
-            json!({ "pages": pages }),
-        )
-        .await?;
-        w.audit(
-            "page.move_in",
-            target.id,
-            page.id,
-            json!({ "pages": pages }),
-        )
-        .await?;
+        // other: not everyone who reads one may know of it. That pages went to
+        // a space, or came from one, is said, or a project could lose them
+        // without a trace.
+        let entry = |other: &ProjectAccess| {
+            let mut data = json!({ "pages": ids.len() });
+            if other.kind == ProjectKind::Personal {
+                data["other_side"] = "a personal space".into();
+            }
+            data
+        };
+        w.audit("page.move_out", source.id, page.id, entry(target))
+            .await?;
+        w.audit("page.move_in", target.id, page.id, entry(source))
+            .await?;
         // An event of its own for those who follow the project it left.
         w.publish_to_project(
             source.id,

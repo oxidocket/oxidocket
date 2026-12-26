@@ -39,6 +39,7 @@ export const instance = $state({
   signup: { enabled: false, mode: 'off', allowed_domains: /** @type {string[]} */ ([]) },
   default_theme: 'dark',
   default_project_visibility: 'private',
+  personal_spaces_enabled: true,
 });
 
 /** Take a GET /instance body. */

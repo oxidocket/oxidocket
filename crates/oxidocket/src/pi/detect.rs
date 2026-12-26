@@ -102,6 +102,17 @@ pub fn alias_indexes(key: &SecretKey, kind: &str, value: &str) -> Vec<[u8; 32]> 
 /// for diagnostics that must never carry personal data and need nothing
 /// recovered (job errors, audit copies).
 pub fn redact(text: &str) -> String {
+    replace_all(text, |f| {
+        detector(f.kind).map_or("[removed]", |d| d.redacted)
+    })
+}
+
+/// Whether `text` still has a letter or digit once every value is taken out.
+pub fn says_more(text: &str) -> bool {
+    replace_all(text, |_| "").contains(char::is_alphanumeric)
+}
+
+fn replace_all(text: &str, with: impl Fn(&Found) -> &'static str) -> String {
     let found = find_all(text);
     if found.is_empty() {
         return text.to_owned();
@@ -110,7 +121,7 @@ pub fn redact(text: &str) -> String {
     let mut at = 0;
     for f in found {
         out.push_str(&text[at..f.range.start]);
-        out.push_str(detector(f.kind).map_or("[removed]", |d| d.redacted));
+        out.push_str(with(&f));
         at = f.range.end;
     }
     out.push_str(&text[at..]);

@@ -326,8 +326,8 @@ the test vectors in `crates/oxidocket/tests/fixtures/mentions.json`.
 - The notices `space_opened` and `space_reassigned` belong to the person who owned the
   space at the time. Nothing may delete, hide or filter them, also not a cleanup job.
   Deleting a space would (`notifications.project_id`): whoever adds that must keep them.
-- `audit::record` stores the owner at the time. In a space, an entry about a page does
-  not say which one, as `pi/find` gives the ids of pages that hold an address.
+- `audit::record` stores the owner at the time. `pages::Writer::audit` records nothing
+  about pages in a space: that is not for administrators.
 - What ends access to a space without an event on its topic must end open
   streams too (`api::events`: an administrator's hour, the instance setting).
 
@@ -512,6 +512,26 @@ place. On read, each reference is replaced by its address.
   the pages belong to. Trash, history and editing are `?view=` in the address,
   so no title can collide with them. `state/pageTrees.svelte.js` holds the
   shared tree of each project, `state/openPage.svelte.js` the page on screen.
+- Personal spaces use the same page screens. `ui/src/spaces/` has only what is theirs
+  (creating, settings, the notice of an administrator's hour), `state/spaces.svelte.js`
+  the list and each space. Never say that something is shared with nobody, or why a
+  name is not available, unless the server said so.
+- The router returns to the reading position on Back, on every screen
+  (`lib/scrollMemory.js`). A screen that loads its text calls `contentReady()`
+  once it is there, and does not scroll while `returningToPlace()`.
+- Nobody loses text, on pages and on issues alike. Drafts are kept per tab
+  (`lib/drafts.js`). `guardUnsaved` asks before leaving, `signOut` before
+  signing out; a session that ends by itself does not ask. When an editor has
+  to close (access, trash, move, switched off), `KeptDraft.svelte` shows what
+  was written, to read and copy. What is typed during a save stays unsaved in
+  the open editor. A new place for long text follows the same rules: the editor
+  and its draft stay until the server has answered, an answer that comes late
+  touches only its own text, and Cancel asks (`askDiscard`). Test it for a slow
+  and a refused save, leaving, another item in the same editor, lost access, a
+  deleted item and signing out (`issues/detail/leaving.svelte.test.js`), with
+  `focusoutOnRemoval`: a browser takes the focus from an editor while it closes.
+- State shared between screens is made with `makeShared` (`lib/shared.svelte.js`):
+  a `$derived` never wakes for state that was made inside it.
 - Boards live in `ui/src/boards/` (screens) and `ui/src/lib/board/`
   (framework-free, tested logic: the board model, the live store, keyboard
   drag, backlog, column editor). Drag and drop (pointer and keyboard) is
@@ -522,7 +542,10 @@ place. On read, each reference is replaced by its address.
 - **Text is Markdown.** `issues/Markdown.svelte` shows it and
   `editor/RichEditor.svelte` edits it, both with `styles/markdown.css`. The
   editor's value is always Markdown, and text nobody touched is kept byte for
-  byte. Its engine (Milkdown, `editor/rich.js`) is loaded when an editor is
+  byte. The screen shows what will be saved: what Markdown cannot say is
+  changed as it comes in (`editor/expressible.js`), and the only differences
+  allowed are the list in `editor/accepted.js`. A new command, node or way to
+  paste goes into `editor/randomEdits.js`, whose test checks this. Its engine (Milkdown, `editor/rich.js`) is loaded when an editor is
   used; import it only dynamically. A source mode is always there, and texts
   too heavy for the engine (`lib/denseText.js`) open in it. Everything that
   reads a text while someone types or saves takes time in proportion to its

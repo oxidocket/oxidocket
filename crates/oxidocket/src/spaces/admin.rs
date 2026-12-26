@@ -119,6 +119,10 @@ pub async fn open(
 ) -> ApiResult<Space> {
     let mut errors = FieldErrors::default();
     let reason = errors.text("reason", &request.reason, 1, MAX_REASON);
+    // Erasing the addresses in it must not leave the owner without a reason.
+    if !reason.is_empty() && !pi::says_more(&reason) {
+        errors.add("reason", "must say more than an email address");
+    }
     errors.finish()?;
     ensure_on(w.conn).await?;
     get(w.conn, w.secret, Some(admin), id).await?;
@@ -240,7 +244,7 @@ pub async fn reassign(
         notifications::space_reassigned(w.conn, w.events, old_owner, viewer, id).await?;
     }
     w.announce(id, &["owner"]).await?;
-    w.tell(new_owner, id).await?;
+    w.tell_all(id).await?;
     get(w.conn, w.secret, viewer, id).await
 }
 

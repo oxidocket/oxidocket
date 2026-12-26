@@ -3,6 +3,10 @@
 Everyone can have one personal space for pages, at `/u/<name>`. This page is for
 the people who keep one, and for administrators.
 
+You find yours in the sidebar as **My space** (or press `g` then `m`), and those shared with
+you below it. **Spaces** (`/u`) also has those that everyone can read. The gear in your space
+leads to its name, who can read it and whom you share it with.
+
 ## Who can read your space
 
 It is private until you share it: with single people, who can read or also write,
@@ -40,9 +44,15 @@ as before.
 
 After 7 days without a break, or at once if the account is deleted, an administrator
 can give the space to someone else, who then owns it and everything in it. If you come
-back, you find a notification that says who gave it away and when, together with all
-earlier ones. You cannot read the space any more unless its new owner shares it with
+back, you find a notification that says who gave it away and when (without a name if it was
+done with the master admin API key, or that administrator's account is deleted), together with
+all earlier ones. You cannot read the space any more unless its new owner shares it with
 you, but you can create a new one.
+
+## In the API
+
+`GET /spaces` lists the spaces of others that you can read. `shared_with=me` leaves out
+those that you can read only because everyone can, and `own=true` adds your own.
 
 ## Names
 
@@ -51,12 +61,17 @@ up is held for 90 days: only the person who had it can take it back. One person 
 have five names on hold. Some names (`admin`, `support`, `system` and others) are not
 allowed for spaces. Accounts can use them, but then need another name for their space.
 
+`GET /me/space/name?name=...` says whether you could have a name, and nothing else.
+
 **What others can find out.** Someone who tries a name learns whether it is taken, but
 not by what. For a private space the answers are the same as for one that does not exist,
 after the same number of database queries. A tiny difference in time remains (about 0.2 ms
-when we measured it), which someone with very many requests could still notice.
+when we measured it), which someone who is signed on can notice with some dozens of requests.
 
 ## For administrators
+
+**Administration > Spaces** is the screen for all of this; the switch is in
+**Administration > Settings**. In the API:
 
 - `GET /admin/spaces` lists the spaces with their names and owners, not how they are
   shared.
@@ -78,13 +93,16 @@ Nothing is deleted, also not from the trash. Switch it on again, and everything 
 - that a space was created, renamed (not from what to what), or made readable for
   everyone or private again;
 - whom it is shared with, and as what;
-- who opened it and why (with email addresses removed), and who gave it to whom;
-- that someone moved a page to the trash, restored it, deleted it, or moved it into or
-  out of the space. It does not say which page.
+- who opened it and why (with email addresses removed), and who gave it to whom.
+
+What happens to the pages in a space is not in it: not when one is written, moved within
+the space, put in the trash or deleted. A page that moves between a space and a project
+leaves an entry in the log of the project, which says that it went to or came from "a personal
+space", but not whose.
 
 **Finding an email address** (`POST /admin/pi/find`, see
 [Personal data at rest](operations.md#personal-data-at-rest)) also searches the pages in
 personal spaces, because an address must be erased everywhere. It gives the short id of
-such a page, but not its title, or whose space it is in. The audit log does not name the
-page either, so the two cannot be matched. The exception is a page that was ever in a
-project: the entries of that project have its id.
+such a page, but not its title, or whose space it is in. The audit log does not
+name the page either. The exception is a page that was ever in a project: the entries of
+that project have its id.

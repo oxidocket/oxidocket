@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 
 // Words for notifications: what happened, from the reader's point of view.
+import { basePath } from './pages/paths.js';
 
-const ORDER = ['mentioned', 'assigned', 'resolved', 'commented', 'updated'];
+// Those about a personal space first: they are the ones nobody can switch off.
+const ORDER = ['space_opened', 'space_reassigned', 'mentioned', 'assigned', 'resolved', 'commented', 'updated'];
 
 const FIELD_NAMES = {
   due_date: 'due date',
@@ -29,6 +31,10 @@ function phrase(reason, n) {
       return 'commented';
     case 'updated':
       return n.fields?.length ? `changed ${fieldList(n.fields)}` : 'changed it';
+    case 'space_opened':
+      return 'opened your personal space to read it';
+    case 'space_reassigned':
+      return 'gave your personal space to someone else while your account was not active';
     default:
       return reason;
   }
@@ -39,12 +45,14 @@ export const sortReasons = (reasons = []) => [...reasons].sort((a, b) => ORDER.i
 
 /**
  * One notification as words.
- * @returns {{ who: string, text: string, more: string }}
+ * @returns {{ who: string, text: string, more: string, quote?: string }}
  *   `who` the actor, `text` the main thing ("mentioned you"), `more` the rest
- *   ("also commented · 3 updates").
+ *   ("also commented · 3 updates"). What someone wrote is in `quote`.
  */
 export function describeNotification(n) {
-  const who = n.actor?.display_name || n.actor?.username || 'Someone';
+  // Only administrators do these. Without a name, it was the master key or the account is deleted.
+  const who = n.actor?.display_name || n.actor?.username || (n.space ? 'An administrator' : 'Someone');
+  if (n.space) return { who, text: phrase(sortReasons(n.reasons)[0], n), more: accessText(n.space.access_expires_at), quote: n.space.reason ?? '' };
   const [first, ...rest] = sortReasons(n.reasons);
   const text = phrase(first, n);
   const parts = [];
@@ -59,6 +67,13 @@ export function describeNotification(n) {
   return { who, text, more: parts.join(' · ') };
 }
 
+/** How long an administrator can read, or could. */
+function accessText(until, now = Date.now()) {
+  if (!until) return '';
+  const time = new Date(until).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+  return Date.parse(until) > now ? `They can read it until ${time}` : `They could read it until ${time}`;
+}
+
 /** "3 comments", "4 updates" (edits only) or "5 changes" (a mix). */
 export function eventCount({ events, comments = 0 }) {
   if (comments === events) return `${events} comments`;
@@ -66,13 +81,29 @@ export function eventCount({ events, comments = 0 }) {
   return `${events} changes`;
 }
 
-/** Group notifications by issue, keeping the newest-first order of each group's first entry. */
-export function groupByIssue(items = []) {
+/**
+ * What a notification is about. Another kind (a page) needs only a case here.
+ * `mine`: your personal space, as you may have lost the one it is about (null), or undefined while we do not know.
+ * @returns {{ id: string, title: string, key?: string, home: string|null, href: string }}
+ *   `home` where the thing itself is, `href` where this notification leads
+ */
+export function subjectOf(n, mine) {
+  if (n.space) {
+    const home = mine?.id === n.space.id ? basePath({ space: mine.name }) : null;
+    return { id: n.space.id, title: mine === undefined || home ? 'Your personal space' : 'Your former personal space', home, href: home ?? '/u' };
+  }
+  const home = `/issues/${encodeURIComponent(n.issue.key)}`;
+  return { id: n.issue.id, key: n.issue.key, title: n.issue.summary, home, href: home + (n.comment_id ? `#comment-${n.comment_id}` : '') };
+}
+
+/** Group notifications by what they are about, keeping the newest-first order of each group's first entry. */
+export function groupBySubject(items = [], mine) {
   const groups = new Map();
   for (const n of items) {
-    const g = groups.get(n.issue.id) ?? { issue: n.issue, items: [] };
-    g.items.push(n);
-    groups.set(n.issue.id, g);
+    const subject = subjectOf(n, mine);
+    const g = groups.get(subject.id) ?? { subject, items: [] };
+    g.items.push({ ...n, href: subject.href });
+    groups.set(subject.id, g);
   }
   return [...groups.values()].map((g) => ({ ...g, unread: g.items.filter((n) => !n.read_at).length }));
 }

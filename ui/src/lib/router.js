@@ -3,6 +3,11 @@
 // A tiny History-API router. Pure matching logic plus a small controller that
 // owns `popstate` and same-origin link clicks. Reactive state lives in
 // `state/nav.svelte.js`; this module stays framework-free so it is testable.
+//
+// Each history entry has a name in `history.state`, with the address one came
+// from: Back returns to the reading position (scrollMemory.js), and a screen
+// that is done can go back instead of showing the same address twice.
+import { createScrollMemory } from './scrollMemory.js';
 
 /**
  * @typedef {{ path: string, name: string, [k: string]: any }} RouteDef
@@ -88,6 +93,11 @@ export function shouldIntercept(event, a, origin) {
  * @param {{ win?: any, onChange: (loc: Location) => void, guard?: (href: string) => boolean }} opts
  */
 export function createRouter(routes, { win = globalThis.window, onChange, guard }) {
+  const memory = win ? createScrollMemory(win) : null;
+  const here = () => win.location.pathname + win.location.search + win.location.hash;
+  /** @param {string|null} from */
+  const newEntry = (from) => ({ entry: Math.random().toString(36).slice(2), from });
+
   const resolve = () => {
     const { pathname, search, hash } = win.location;
     const m = matchRoute(routes, pathname) ?? { route: null, params: {} };
@@ -104,9 +114,12 @@ export function createRouter(routes, { win = globalThis.window, onChange, guard 
   function navigate(href, { replace = false, scroll = true } = {}) {
     const url = new URL(href, win.location.href);
     const target = url.pathname + url.search + url.hash;
-    const current = win.location.pathname + win.location.search + win.location.hash;
+    const current = here();
     if (target !== current) {
-      win.history[replace ? 'replaceState' : 'pushState'](null, '', target);
+      memory.note();
+      const state = replace ? (win.history.state ?? newEntry(null)) : newEntry(current);
+      win.history[replace ? 'replaceState' : 'pushState'](state, '', target);
+      memory.arrive(state.entry);
       if (!url.hash && scroll) win.scrollTo?.(0, 0);
     }
     emit();
@@ -115,28 +128,47 @@ export function createRouter(routes, { win = globalThis.window, onChange, guard 
   /**
    * What is shown has another path by now (a page was renamed): put it in the
    * address bar. Nobody goes anywhere, so there is no history entry, no
-   * scrolling and no question about unsaved edits; query and fragment stay.
+   * scrolling and no question about unsaved edits; the fragment stays, and the
+   * query too, unless `to` has another.
    */
-  function correct(path) {
+  function correct(to) {
     const { pathname, search, hash } = win.location;
-    if (path === pathname) return;
-    win.history.replaceState(null, '', path + search + hash);
+    const [path, query] = to.split('?');
+    const next = path + (query === undefined ? search : `?${query}`);
+    if (next === pathname + search) return;
+    win.history.replaceState(win.history.state, '', next + hash);
     emit(true);
   }
 
-  /** `navigate`, unless the guard keeps the user where they are. */
+  /**
+   * `navigate`, unless the guard keeps the user where they are. `backIf(from)`:
+   * go back instead, when that is where one came from.
+   * @param {{ replace?: boolean, scroll?: boolean, force?: boolean, backIf?: (from: string) => boolean }} [opts]
+   */
   function go(href, opts = {}) {
     if (!opts.force && !allowed(href)) return;
+    const from = win.history.state?.from;
+    if (from && opts.backIf?.(from)) return win.history.back();
     navigate(href, opts);
   }
 
+  /** The browser went to an entry: Back, Forward, a reload, or an address typed by hand. */
+  function enter() {
+    const known = win.history.state?.entry;
+    if (!known) win.history.replaceState(newEntry(null), '', here());
+    if (!memory.arrive(win.history.state?.entry, { back: !!known }) && known && !win.location.hash) win.scrollTo?.(0, 0);
+  }
+
   const onPop = () => {
-    const now = win.location.pathname + win.location.search + win.location.hash;
+    const now = here();
     if (shown && now !== shown && !allowed(now)) {
       // Undo the history step; the guard decides whether to come back here.
-      win.history.pushState(null, '', shown);
+      const state = newEntry(now);
+      win.history.pushState(state, '', shown);
+      memory.arrive(state.entry);
       return;
     }
+    enter();
     emit();
   };
   const onClick = (event) => {
@@ -150,12 +182,18 @@ export function createRouter(routes, { win = globalThis.window, onChange, guard 
     navigate: go,
     correct,
     resolve,
+    memory,
     start() {
+      // The browser would restore the place before the content is there.
+      if ('scrollRestoration' in win.history) win.history.scrollRestoration = 'manual';
+      memory.start();
+      enter();
       win.addEventListener('popstate', onPop);
       win.addEventListener('click', onClick);
       emit();
     },
     stop() {
+      memory.stop();
       win.removeEventListener('popstate', onPop);
       win.removeEventListener('click', onClick);
     },

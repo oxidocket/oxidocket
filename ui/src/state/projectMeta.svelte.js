@@ -5,6 +5,7 @@
 // One instance per project key, shared and kept fresh over SSE while any
 // screen follows it.
 import { api } from '../lib/api.js';
+import { makeShared } from '../lib/shared.svelte.js';
 import { live } from './live.svelte.js';
 import { session } from './session.svelte.js';
 import { loadProjects, projects } from './projects.svelte.js';
@@ -88,10 +89,12 @@ class ProjectMeta {
     this.key = key;
   }
 
-  load({ force = false } = {}) {
+  /** `quiet`: what is shown stays until there is an answer. */
+  load({ force = false, quiet = false } = {}) {
     if (this.#loading) return this.#loading;
     if (this.status === 'ready' && !force) return Promise.resolve();
-    if (this.status !== 'ready') this.status = 'loading';
+    const missing = this.status === 'missing';
+    if (this.status !== 'ready' && !quiet) this.status = 'loading';
     const k = encodeURIComponent(this.key);
     const tickets = () => orNothing(Promise.all([api.get(`/projects/${k}/workflow`), api.get(`/projects/${k}/issue-types`)]));
     this.#loading = Promise.all([api.get(`/projects/${k}`), api.get(`/projects/${k}/members`), this.ticketsOn ? tickets() : null])
@@ -106,6 +109,8 @@ class ProjectMeta {
         this.status = 'ready';
         this.error = '';
         this.ensureSubscribed();
+        // Your access came back: the sidebar should know it again.
+        if (missing) loadProjects({ force: true });
       })
       .catch((e) => {
         // Signed out underneath us: keep showing what we have while the user
@@ -113,7 +118,12 @@ class ProjectMeta {
         if (e?.status === 401 && this.status === 'ready') return;
         this.status = e?.status === 404 ? 'missing' : 'error';
         // Gone or no longer visible: the sidebar should forget it too.
-        if (e?.status === 404) loadProjects({ force: true });
+        if (e?.status === 404) {
+          this.project = null;
+          this.#unsubscribe?.();
+          this.#unsubscribe = null;
+          loadProjects({ force: true });
+        }
         this.error = e?.message ?? '';
       })
       .finally(() => (this.#loading = null));
@@ -175,11 +185,20 @@ class ProjectMeta {
     return this.members.find((m) => m.user.id === id)?.user ?? null;
   }
 
+  /** Nothing tells us that access came back, so whoever returns to the tab, or asks, finds out. */
+  recheck = () => {
+    if (this.status === 'missing') this.load({ quiet: true });
+  };
+
   /** Keep this project's settings fresh while at least one screen follows it. */
   follow() {
-    if (this.#followers++ === 0 && this.project) this.#subscribe();
+    if (this.#followers++ === 0) {
+      globalThis.addEventListener?.('focus', this.recheck);
+      if (this.project) this.#subscribe();
+    }
     return () => {
       if (--this.#followers === 0) {
+        globalThis.removeEventListener?.('focus', this.recheck);
         this.#unsubscribe?.();
         this.#unsubscribe = null;
       }
@@ -210,6 +229,6 @@ const cache = new Map();
 /** The shared metadata for a project key (case-insensitive). Call `.load()`. */
 export function projectMeta(key) {
   const k = String(key).toUpperCase();
-  if (!cache.has(k)) cache.set(k, new ProjectMeta(k));
+  if (!cache.has(k)) cache.set(k, makeShared(() => new ProjectMeta(k)));
   return cache.get(k);
 }

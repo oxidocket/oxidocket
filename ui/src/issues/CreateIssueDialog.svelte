@@ -5,6 +5,7 @@
   // Type a summary and press Enter; pick type, status, assignee, priority and
   // labels without leaving the keyboard. "Create another" keeps the dialog
   // open with the same choices for a quick run of issues.
+  import { untrack } from 'svelte';
   import Dialog from '../components/Dialog.svelte';
   import Button from '../components/Button.svelte';
   import Input from '../components/Input.svelte';
@@ -12,15 +13,18 @@
   import Icon from '../components/Icon.svelte';
   import Lozenge from '../components/Lozenge.svelte';
   import PickButton from './PickButton.svelte';
+  import KeptDraft from '../components/KeptDraft.svelte';
   import RichEditor from '../editor/RichEditor.svelte';
   import TypeIcon from './TypeIcon.svelte';
   import PriorityIcon from './PriorityIcon.svelte';
   import { api, ApiError } from '../lib/api.js';
+  import { STILL_UNSAVED, saveBasedDraft } from '../lib/drafts.js';
   import { focusFirstInvalid } from '../lib/forms.js';
   import { pickCreateProject } from '../lib/home.js';
   import { canCreateIssues } from '../lib/projects.js';
   import { issueUi, rememberProject } from '../state/issueUi.svelte.js';
-  import { confirmAction, confirmState } from '../state/confirm.svelte.js';
+  import { confirmState } from '../state/confirm.svelte.js';
+  import { askDiscard, watchUnsaved } from '../state/leaveGuard.js';
   import { writesPaused } from '../state/instance.svelte.js';
   import { projectMeta } from '../state/projectMeta.svelte.js';
   import { projects, loadProjects } from '../state/projects.svelte.js';
@@ -45,6 +49,8 @@
   let parent = $state('');
   let another = $state(false);
   let busy = $state(false);
+  /** The project you were writing for and may not create issues in any more. */
+  let ended = $state('');
   let errors = $state({});
   let count = $state(0);
   /** @type {HTMLFormElement} */ let form = $state();
@@ -66,6 +72,7 @@
     loadPeople();
     requested = req.projectKey ?? '';
     projectKey = pickCreateProject({ requested, last: issueUi.lastProject, creatable });
+    ended = '';
     summary = description = '';
     labels = [];
     parent = req.parent ?? '';
@@ -81,7 +88,10 @@
   // Only projects you can create in: fall back to the first one when the
   // requested project (e.g. the one you are viewing) is not among them.
   $effect(() => {
-    if (open && creatable.length && !creatable.some((p) => p.key === projectKey)) projectKey = pickCreateProject({ requested, last: issueUi.lastProject, creatable });
+    if (!open || !creatable.length || creatable.some((p) => p.key === projectKey)) return;
+    // Never quietly into another project than the one it was written for.
+    if (untrack(() => dirty)) ended = projectKey;
+    projectKey = pickCreateProject({ requested, last: issueUi.lastProject, creatable });
   });
 
   // Defaults from the project: first standard type and first status.
@@ -98,9 +108,11 @@
   /** Typed something? Then closing asks first. */
   const dirty = $derived(!!(summary.trim() || description.trim()));
 
+  $effect(() => watchUnsaved(() => (editor?.flush(), open && dirty)));
+
   async function requestClose() {
     editor?.flush();
-    if (dirty && !(await confirmAction({ title: 'Discard this issue?', body: 'What you typed will be lost.', confirmLabel: 'Discard', cancelLabel: 'Keep editing', danger: true }))) return;
+    if (dirty && !(await askDiscard('Discard this issue?'))) return;
     summary = description = '';
     open = false;
   }
@@ -130,7 +142,11 @@
       const issue = issueStore.put(await api.post(`/projects/${encodeURIComponent(projectKey)}/issues`, body));
       rememberProject(projectKey);
       count += 1;
-      toast.success(`Created ${issue.key}`, { action: { label: 'Open', run: () => navigate(`/issues/${encodeURIComponent(issue.key)}`) } });
+      // What was written since it was sent waits at the new issue.
+      editor?.flush();
+      const more = description.trim() && description.trimEnd() !== body.description.trimEnd();
+      if (more) saveBasedDraft(issue.key, 'description', description, { updatedAt: issue.updated_at, text: issue.description ?? '' });
+      toast.success(`Created ${issue.key}${more ? `. ${STILL_UNSAVED}` : ''}`, { action: { label: 'Open', run: () => navigate(`/issues/${encodeURIComponent(issue.key)}`) } });
       if (another) {
         summary = description = '';
         summaryInput?.focus();
@@ -153,7 +169,7 @@
     if (open && e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
       e.preventDefault();
       form?.requestSubmit();
-    } else if (open && dirty && e.key === 'Escape' && !e.defaultPrevented && !confirmState.request) {
+    } else if (open && e.key === 'Escape' && !e.defaultPrevented && !confirmState.request && (editor?.flush(), dirty)) {
       // Pickers and editors handle their own Escape first.
       e.preventDefault();
       requestClose();
@@ -170,7 +186,7 @@
           label="Project"
           items={creatable.map((p) => ({ id: p.key, label: p.name, hint: p.key }))}
           value={projectKey}
-          onselect={(k) => (projectKey = k)}
+          onselect={(k) => ((projectKey = k), (ended = ''))}
         >
           <Icon name="projects" size={15} />{creatable.find((p) => p.key === projectKey)?.name ?? 'Choose a project'}
         </PickButton>
@@ -182,7 +198,9 @@
 
     {#if !creatable.length && projects.status === 'ready'}
       <p class="muted">You need to be a member of a project to create issues in it.</p>
+      <KeptDraft draft={projectKey} load={() => (dirty ? { title: summary, body: description } : null)} clear={() => (summary = description = '')} why="You can’t create this issue any more." />
     {:else}
+      {#if ended}<p class="error" role="alert">You can’t create issues in {ended} any more. This one now goes to {creatable.find((p) => p.key === projectKey)?.name}.</p>{/if}
       <Input
         bind:ref={summaryInput}
         bind:value={summary}
@@ -238,7 +256,7 @@
       {#if count && another}<span class="muted">({count} created)</span>{/if}
     </label>
     <Button variant="ghost" onclick={requestClose}>Cancel</Button>
-    <Button variant="primary" type="submit" form="create-issue" loading={busy} disabled={!meta || writesPaused()}>Create issue</Button>
+    <Button variant="primary" type="submit" form="create-issue" loading={busy} disabled={!meta || !creatable.length || writesPaused()}>Create issue</Button>
   {/snippet}
 </Dialog>
 

@@ -74,3 +74,38 @@ describe('a project without tickets', () => {
     expect(await meta.loadBoards()).toEqual([{ id: 'b' }]);
   });
 });
+
+describe('access that ends and comes back', () => {
+  it('is followed again, and asked about only while a screen shows it', async () => {
+    const focus = new EventTarget();
+    vi.stubGlobal('addEventListener', focus.addEventListener.bind(focus));
+    vi.stubGlobal('removeEventListener', focus.removeEventListener.bind(focus));
+    const stopped = vi.fn();
+    live.subscribe.mockReturnValue(stopped);
+    const meta = projectMeta(server.key);
+    await meta.load();
+    const leave = meta.follow();
+    const usual = api.get.getMockImplementation();
+    const none = async () => {
+      throw new ApiError(404, { status: 404 });
+    };
+    api.get.mockImplementation(none);
+    live.subscribe.mockClear();
+    await meta.load({ force: true });
+    expect(meta).toMatchObject({ status: 'missing', project: null });
+    expect(stopped).toHaveBeenCalledTimes(1);
+    api.get.mockImplementation(usual);
+    focus.dispatchEvent(new Event('focus'));
+    await vi.waitFor(() => expect(meta.status).toBe('ready'));
+    expect(live.subscribe).toHaveBeenCalledTimes(1);
+
+    api.get.mockImplementation(none);
+    await meta.load({ force: true });
+    leave();
+    api.get.mockClear();
+    focus.dispatchEvent(new Event('focus'));
+    expect(api.get).not.toHaveBeenCalled();
+    live.subscribe.mockReturnValue(() => {});
+    vi.unstubAllGlobals();
+  });
+});

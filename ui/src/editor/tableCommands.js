@@ -87,6 +87,27 @@ export const deleteColumn = inTable((rect, rows, state, dispatch) => {
   return rebuild(state, dispatch, rect, left, caret, (attrs) => movedSort(attrs, rect.left, rect.right - rect.left));
 });
 
+/**
+ * Put `pasted` (rows of cells) into the table from the selected cell on, and
+ * make it larger if they need it; or fill all selected cells with them.
+ */
+export const pasteCells = (pasted) =>
+  inTable((rect, rows, state, dispatch) => {
+    const fill = !!state.selection.$anchorCell;
+    const bottom = fill ? rect.bottom : rect.top + pasted.length;
+    const right = fill ? rect.right : rect.left + pasted[0].length;
+    const width = Math.max(rows[0].length, right);
+    const empty = (x) => rows[1][0].type.createAndFill({ alignment: rows[0][x]?.attrs.alignment ?? null });
+    const all = Array.from({ length: Math.max(rows.length, bottom) }, (_, y) =>
+      Array.from({ length: width }, (_, x) => {
+        const cell = rows[y]?.[x] ?? empty(x);
+        if (y < rect.top || y >= bottom || x < rect.left || x >= right) return cell;
+        return cell.type.createAndFill(cell.attrs, pasted[(y - rect.top) % pasted.length][(x - rect.left) % pasted[0].length].content);
+      }),
+    );
+    return rebuild(state, dispatch, rect, all, { row: rect.top, column: rect.left });
+  });
+
 /** Add a column to the right of the selection. */
 export const addColumnAfter = inTable((rect, rows, state, dispatch) => {
   const wider = rows.map((cells) => [...cells.slice(0, rect.right), cells[rect.right - 1].type.createAndFill({ alignment: null }), ...cells.slice(rect.right)]);
