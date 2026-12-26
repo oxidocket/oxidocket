@@ -61,7 +61,7 @@
   let toolbar = $state();
   let width = $state(800);
 
-  const NOTHING_ON = { on: {}, style: 'text', href: '', inTable: false, empty: true };
+  const NOTHING_ON = { on: {}, style: 'text', href: '', inTable: false, order: () => null, empty: true };
   let format = $state.raw(NOTHING_ON);
   let linking = $state(false);
   /** Where a popover for the caret stands. */

@@ -3,7 +3,7 @@
 <script>
   // The only place untrusted Markdown becomes HTML: renderMarkdown sanitises
   // it (lib/markdown.js). Never render issue text with {@html} anywhere else.
-  import { onDestroy } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import '../styles/markdown.css';
   import { renderMarkdown } from '../lib/markdown.js';
   import { session } from '../state/session.svelte.js';
@@ -11,7 +11,7 @@
   import { mentionResolver, requestMentions } from '../state/mentions.svelte.js';
 
   /** `project` (key): resolve @mentions of people who can see it into chips.
-   * `still`: its files are only shown as cards, without their sizes and previews.
+   * `still`: its files are only cards, and its tables are only shown, without a way to sort or filter them.
    * @type {{ source: string|null|undefined, empty?: string, compact?: boolean, project?: string, still?: boolean }} */
   let { source, empty = '', compact = false, project = '', still = false } = $props();
   const names = $derived(project ? mentionNames(source) : []);
@@ -34,6 +34,17 @@
     files.then((views) => views.update(here), (e) => console.warn('Files are shown as links only', e));
   });
   onDestroy(() => files?.then((views) => views.destroy(), () => {}));
+  // What sorts and filters tables is loaded for a text that has one. Without it they are tables.
+  let TableReader = $state.raw(null);
+  let reader = $state();
+  const hasTables = $derived(!still && html.includes('<table'));
+  $effect(() => {
+    if (hasTables && !TableReader) import('../tables/TableReader.svelte').then((m) => (TableReader = m.default), () => {});
+  });
+  $effect.pre(() => {
+    void html;
+    untrack(() => reader?.hold());
+  });
 </script>
 
 <!-- A boundary, so one unrenderable comment never takes down the feed around it. -->
@@ -47,3 +58,10 @@
     <pre class="markdown-fallback">{source}</pre>
   {/snippet}
 </svelte:boundary>
+{#if hasTables && TableReader && box}
+  <!-- One of its own: if sorting fails, the text is still there. -->
+  <svelte:boundary onerror={(e) => console.warn('Tables cannot be sorted', e)}>
+    <TableReader bind:this={reader} {box} {html} source={source ?? ''} />
+    {#snippet failed()}{/snippet}
+  </svelte:boundary>
+{/if}

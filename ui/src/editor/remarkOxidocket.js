@@ -22,6 +22,7 @@ import { visit } from 'unist-util-visit';
 import { bareLinks, isBareLink, trimBack } from '../lib/bareLinks.js';
 import { mapDenseDelimiters } from '../lib/denseText.js';
 import { looksLikeBlock, parseAroundBlocks, writeBlock } from '../lib/layoutBlocks.js';
+import { stripBidi } from '../lib/text.js';
 import { literalUrl, literalUrlFromMarkdown } from './literalUrl.js';
 
 /** Whether a text ends in an address that whatever is written next would become part of. */
@@ -282,6 +283,17 @@ function squareTables(tree) {
 /** `[label]` in a text, as definitions are found by it. */
 const labelOf = (label) => label.trim().replace(/\s+/g, ' ').toLowerCase().toUpperCase();
 
+/** Without the characters that turn text around, also those written as references, as the reading view has it. */
+function withoutBidi(tree) {
+  visit(tree, (node) => {
+    for (const part of [node, node.image]) for (const key of ['value', 'alt', 'title', 'label']) if (part?.[key] && node.type !== 'definition') part[key] = stripBidi(part[key]);
+  });
+  // The editor has no empty texts.
+  visit(tree, (node) => {
+    if (node.children) node.children = node.children.filter((n) => n.type !== 'text' || n.value);
+  });
+}
+
 /** A parser that knows layout blocks, around `parse` (remark's own). */
 function layoutParser(parse) {
   const read = (source, file, columns) => {
@@ -325,6 +337,7 @@ function layoutParser(parse) {
   };
   return (source, file) => {
     const tree = read(source, file, true);
+    if (source.includes('&#') || stripBidi(source) !== source) withoutBidi(tree);
     squareTables(tree);
     wrapHtml(tree);
     return tree;

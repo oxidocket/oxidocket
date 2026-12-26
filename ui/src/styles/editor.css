@@ -36,7 +36,11 @@
   display: table;
 }
 .ProseMirror .tableWrapper {
+  margin: 0 0 var(--space-3);
   overflow-x: auto;
+}
+.ProseMirror .md-table .tableWrapper {
+  margin: 0;
 }
 .ProseMirror :is(td, th) {
   position: relative;
@@ -118,6 +122,13 @@
 }
 .ProseMirror figcaption {
   position: relative;
+}
+.ProseMirror th:is(.sorted-asc, .sorted-desc) > :last-child::after {
+  content: ' ↑' / '';
+  color: var(--text-muted);
+}
+.ProseMirror th.sorted-desc > :last-child::after {
+  content: ' ↓' / '';
 }
 .ProseMirror .table-note {
   margin: var(--space-1) 0 0;
