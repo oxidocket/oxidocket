@@ -119,7 +119,10 @@ const OWN_CONNECTIONS: u32 = 5;
 /// that hold one while they wait for another can wait for each other. Close it
 /// at the end, or the database cannot be deleted.
 pub async fn own_pool(pool: PgPool) -> PgPool {
-    let options = pool.connect_options().as_ref().clone();
+    own_pool_with(pool.connect_options().as_ref().clone()).await
+}
+
+pub async fn own_pool_with(options: sqlx::postgres::PgConnectOptions) -> PgPool {
     sqlx::postgres::PgPoolOptions::new()
         .max_connections(OWN_CONNECTIONS)
         .connect_with(options)

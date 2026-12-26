@@ -223,6 +223,15 @@ docs/                    this file, API and admin guides
 - A job that needs a lock which others can hold for long limits its wait
   (`db::wait_for_locks`) and returns `jobs::Busy`. It then goes back to the queue
   instead of keeping a worker, and that does not count as an attempt.
+- **No joins for thousands of rows.** After an import, or after a large deletion,
+  PostgreSQL thinks for a minute or longer that the tables are almost empty. For a
+  join it then compares every row with every other, which took 22 million block
+  reads instead of 300,000 to delete 3,000 pages. So a statement that deletes, moves,
+  restores or prunes a list of things reads one table, by ids in an array:
+  `= ANY($1)`, or `= ANY(ARRAY(SELECT ...))` for ids from another table, not
+  `IN (SELECT ...)`. A trigger copies the ids of its transition table to an array
+  first (`attachment_refs_delete_owned`), because PostgreSQL does not know its size
+  either. `tests/page_attachments.rs` measures this with old statistics.
 - Each team owns a migration number range and creates files named
   `NNNN_description.sql` inside it. Never edit a migration after it is merged.
 
@@ -321,9 +330,6 @@ raw text decides, in code too: a reference that is missed loses the file.
   text changed: the current version gets the new number, so its history skips
   one. A move that would search more than 32 MiB of text for ids is refused
   (409 `move_too_large`).
-- A trigger that uses its transition table for thousands of rows copies the ids
-  to an array first (`attachment_refs_delete_owned`). PostgreSQL does not know
-  the size of the table, and may compare every row with every other.
 - Uploads and downloads hold one chunk in memory, and neither a transaction nor
   a connection while the client sends or receives. An upload reserves its space
   in the project first, so the quota holds for parallel uploads.

@@ -175,9 +175,9 @@ pub async fn move_page(
 async fn move_texts(w: &mut Writer<'_>, project_id: Uuid, pages: &[Uuid]) -> ApiResult<()> {
     sqlx::query(
         "UPDATE pi_values SET project_id = $1
-          WHERE (owner_table = 'pages' AND owner_id IN (SELECT id::text FROM unnest($2) AS id))
-             OR (owner_table = 'page_versions' AND owner_id IN (
-                    SELECT id::text FROM page_versions WHERE page_id = ANY($2)))",
+          WHERE (owner_table = 'pages' AND owner_id = ANY($2::uuid[]::text[]))
+             OR (owner_table = 'page_versions' AND owner_id = ANY(ARRAY(
+                    SELECT id::text FROM page_versions WHERE page_id = ANY($2))))",
     )
     .bind(project_id)
     .bind(pages)

@@ -595,24 +595,25 @@ async fn hold(conn: &mut PgConnection, a: &mut Activity) -> ApiResult<Option<Uui
 
 /// SQL: lock the files that the rows `$1` of a table refer to, and those of the
 /// rows in a second one that go with them. Each lookup has its own index: with an
-/// `OR` over both, PostgreSQL reads the references of all texts there are.
+/// `OR` over both, PostgreSQL reads the references of all texts there are. And each
+/// is a list of ids, not a join (docs/ARCHITECTURE.md, Database).
 macro_rules! files_of {
     ($table:literal $(, $with:literal, $of:literal)?) => {
         concat!(
-            "SELECT 1 FROM attachments WHERE id IN (
+            "SELECT 1 FROM attachments WHERE id = ANY(ARRAY(
                  SELECT attachment_id FROM attachment_refs WHERE owner_table = '",
             $table,
             "' AND owner_id = ANY($1)",
             $(
-                " UNION ALL SELECT attachment_id FROM attachment_refs WHERE owner_table = '",
+                " UNION SELECT attachment_id FROM attachment_refs WHERE owner_table = '",
                 $with,
-                "' AND owner_id IN (SELECT id FROM ",
+                "' AND owner_id = ANY(ARRAY(SELECT id FROM ",
                 $with,
                 " WHERE ",
                 $of,
-                " = ANY($1))",
+                " = ANY($1)))",
             )?
-            ") ORDER BY id FOR KEY SHARE"
+            ")) ORDER BY id FOR KEY SHARE"
         )
     };
 }
@@ -655,7 +656,8 @@ pub async fn before_delete(
             files_of!("comments"),
             // By the ticket, for which there is an index.
             "SELECT 1 FROM notifications
-              WHERE issue_id IN (SELECT issue_id FROM comments WHERE id = ANY($1)) AND comment_id = ANY($1)
+              WHERE issue_id = ANY(ARRAY(SELECT issue_id FROM comments WHERE id = ANY($1)))
+                AND comment_id = ANY($1)
               ORDER BY id FOR UPDATE",
         ],
     };

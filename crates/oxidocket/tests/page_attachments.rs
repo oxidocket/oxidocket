@@ -12,9 +12,13 @@ mod work_support;
 
 use attachment_support::{comment, count, done, edit, id, link, page, send, upload, upload_bytes};
 use axum::http::Method;
-use common::{TestApp, TestResponse, TestUser, blocks_touched, own_pool};
-use log_support::{Logs, statements};
-use oxidocket::attachments::{self, moves::MAX_REWRITE};
+use common::{TestApp, TestResponse, TestUser, blocks_touched, own_pool_with};
+use log_support::Logs;
+use oxidocket::attachments::{
+    self,
+    import::{ImportedFile, insert_files},
+    moves::MAX_REWRITE,
+};
 use portability_support::run_jobs;
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -344,16 +348,124 @@ async fn a_restored_version_has_its_files(pool: PgPool) {
 
 // ----------------------------------------------------------- many at a time
 
-/// Rows for a first look, and then two sizes to compare.
+/// How many pages, or versions, there are at a time.
 const SIZES: [i32; 3] = [2, 1000, 3000];
 
-/// `blocks` were touched for each of the [`SIZES`]. Three times the rows are
-/// about three times the work, not nine times.
-fn assert_in_line(what: &str, blocks: &[i64]) {
-    let [_, some, many] = blocks else {
-        panic!("{blocks:?}")
+/// What PostgreSQL knows about the tables when many rows were just added.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Statistics {
+    /// Nothing about them: they are from before, when the tables were almost
+    /// empty. So it is right after an import, until the autovacuum comes by.
+    Old,
+    /// The same, but the tables were large before: they hardly had a row in many
+    /// blocks. So it is after something else that is as large was deleted.
+    Emptied,
+    New,
+}
+use Statistics::{Emptied, New, Old};
+
+impl Statistics {
+    /// Call it before the rows are added, and again after.
+    async fn gather(self, pool: &PgPool, are_added: bool) {
+        // Only here, not whenever the autovacuum gets to it.
+        let alone = "DO $$ DECLARE t regclass; BEGIN
+            FOR t IN SELECT c.oid FROM pg_class c WHERE relkind = 'r' AND relnamespace = 'public'::regnamespace
+            LOOP EXECUTE format('ALTER TABLE %s SET (autovacuum_enabled = off)', t); END LOOP; END $$";
+        if !are_added {
+            sqlx::raw_sql(alone).execute(pool).await.unwrap();
+        }
+        if !are_added || self == New {
+            let sql = match self {
+                Emptied => "VACUUM (ANALYZE, TRUNCATE off)",
+                Old | New => "VACUUM (ANALYZE)",
+            };
+            sqlx::raw_sql(sql).execute(pool).await.unwrap();
+        }
+    }
+}
+
+/// What the database does for a request, in the triggers too. None of this
+/// depends on what else the computer does.
+#[derive(Debug)]
+struct Work {
+    statements: usize,
+    blocks: i64,
+    /// The most rows that a plan handled.
+    rows: f64,
+}
+
+async fn measure<T>(pool: &PgPool, work: impl Future<Output = T>) -> (Work, T) {
+    let logs = Logs::default();
+    let (blocks, out) = blocks_touched(pool, async {
+        let _guard = logs.capture();
+        work.await
+    })
+    .await;
+    let work = Work {
+        statements: logs.statements(),
+        blocks,
+        rows: rows_handled(&logs.text()),
     };
-    assert!(*many < some * 4, "{what}: {blocks:?} blocks");
+    (work, out)
+}
+
+/// What was done for each of the [`SIZES`] took the same number of statements, fewer
+/// blocks than the limit, and no comparison of every row with every other. Such a
+/// comparison in memory touches no block, so both are looked at. Which plan is
+/// used differs from run to run, and one that is fine can touch three times what
+/// another does: so the limits are for each row, some times more than any of
+/// these takes, and far less than the square of the rows does.
+fn assert_in_line(what: &str, statistics: Statistics, work: &[Work], blocks: impl Fn(i64) -> i64) {
+    assert_eq!(work.len(), SIZES.len());
+    for (one, n) in work.iter().zip(SIZES) {
+        let said = format!("{what} of {n}, {statistics:?} statistics: {work:?}");
+        assert_eq!(one.statements, work[0].statements, "{said}");
+        assert!(one.blocks < blocks(n.into()), "{said}");
+        assert!(one.rows < f64::from(n + 1000) * 100.0, "{said}");
+    }
+}
+
+/// The limit of blocks for something that is done with `n` pages or versions.
+fn for_each(n: i64) -> i64 {
+    (n + 100) * 1000
+}
+
+/// [`own_pool`], with the plans of all but the quickest statements in the log,
+/// those of triggers and foreign keys too. One that compares thousands of rows
+/// with each other takes far longer than this limit on any computer.
+async fn explained_pool(pool: PgPool) -> PgPool {
+    let options = pool.connect_options().as_ref().clone().options([
+        ("session_preload_libraries", "auto_explain"),
+        ("auto_explain.log_min_duration", "5"),
+        ("auto_explain.log_nested_statements", "on"),
+        ("auto_explain.log_analyze", "on"),
+        ("auto_explain.log_timing", "off"),
+        ("auto_explain.log_level", "notice"),
+    ]);
+    own_pool_with(options).await
+}
+
+/// The most rows that the steps of one of the logged plans handled together,
+/// those they threw away included.
+fn rows_handled(plans: &str) -> f64 {
+    let after = |line: &str, what: &str| -> Option<f64> {
+        let rest = line.split_once(what)?.1;
+        let end = rest.find(|c: char| c != '.' && !c.is_ascii_digit());
+        rest[..end.unwrap_or(rest.len())].parse().ok()
+    };
+    let (mut most, mut sum, mut loops) = (0.0_f64, 0.0, 0.0);
+    for line in plans.lines() {
+        if line.starts_with("Query Text: ") {
+            sum = 0.0;
+        } else if let Some(rows) = after(line, "(actual rows=") {
+            loops = after(line, " loops=").unwrap();
+            sum += rows * loops;
+        } else if line.trim_start().starts_with("Rows Removed by") {
+            sum += after(line, ": ").unwrap() * loops;
+        }
+        most = most.max(sum);
+    }
+    most
 }
 
 /// `n` old versions of a page, each with a reference to every one of `files`.
@@ -377,7 +489,7 @@ async fn old_versions(app: &TestApp, page: Uuid, n: i32, files: &[Uuid]) {
 }
 
 /// `n` pages below `parent`, each with a version and a reference of both to
-/// every one of `files`.
+/// every one of `files`, and with all else that goes along with a page.
 async fn children(app: &TestApp, parent: Uuid, n: i32, files: &[Uuid]) {
     sqlx::query(
         "WITH pages AS (
@@ -388,10 +500,23 @@ async fn children(app: &TestApp, parent: Uuid, n: i32, files: &[Uuid]) {
              RETURNING id),
          versions AS (
              INSERT INTO page_versions (id, page_id, version, title, body)
-             SELECT gen_random_uuid(), id, 1, 'n', '' FROM pages RETURNING id)
-         INSERT INTO attachment_refs
-         SELECT f, 'pages', id FROM pages, unnest($3) f
-          UNION ALL SELECT f, 'page_versions', id FROM versions, unnest($3) f",
+             SELECT gen_random_uuid(), id, 1, 'n', '' FROM pages RETURNING id),
+         owners AS (
+             SELECT 'pages' AS of, id FROM pages UNION ALL SELECT 'page_versions', id FROM versions),
+         mentions AS (
+             INSERT INTO attachment_mentions SELECT of, id, gen_random_uuid() FROM owners),
+         addresses AS (
+             INSERT INTO pi_values (id, kind, owner_table, owner_id, owner_column, value_ct, value_bidx)
+             SELECT gen_random_uuid(), 'email', of, id::text, 'body', '', '' FROM owners),
+         words AS (INSERT INTO page_words SELECT id, '' FROM pages),
+         links AS (
+             INSERT INTO text_links (project_id, page_id, to_page)
+             SELECT p.project_id, g.id, 'x' FROM pages g, public.pages p WHERE p.id = $1),
+         news AS (
+             INSERT INTO notifications (id, user_id, page_id, project_id, reasons)
+             SELECT gen_random_uuid(), m.user_id, g.id, m.project_id, ARRAY['mentioned']
+               FROM pages g, public.pages p JOIN project_members m USING (project_id) WHERE p.id = $1)
+         INSERT INTO attachment_refs SELECT f, of, id FROM owners, unnest($3) f",
     )
     .bind(parent)
     .bind(n)
@@ -401,31 +526,47 @@ async fn children(app: &TestApp, parent: Uuid, n: i32, files: &[Uuid]) {
     .unwrap();
 }
 
-/// `n` files that only this page refers to.
-async fn own_files(app: &TestApp, page: Uuid, n: i32) {
-    sqlx::query(
-        "WITH contents AS (
-             INSERT INTO attachment_contents SELECT gen_random_uuid() FROM generate_series(1, $2)
-             RETURNING id),
-         files AS (
-             INSERT INTO attachments (id, content_id, project_id, name_ct, media_type, size_bytes, state)
-             SELECT c.id, c.id, p.project_id, '', '', 1, 'ready' FROM contents c, pages p WHERE p.id = $1
-             RETURNING id)
-         INSERT INTO attachment_refs SELECT id, 'pages', $1 FROM files",
-    )
-    .bind(page)
-    .bind(n)
-    .execute(app.db())
-    .await
-    .unwrap();
+/// `n` files that only this page refers to, and `n` that `other` refers to too.
+async fn files_of(app: &TestApp, page: Uuid, other: Uuid, n: i32) {
+    let project_id = sqlx::query_scalar("SELECT project_id FROM pages WHERE id = $1")
+        .bind(page)
+        .fetch_one(app.db())
+        .await
+        .unwrap();
+    let files: Vec<ImportedFile> = (0..2 * n)
+        .map(|_| ImportedFile {
+            id: Uuid::now_v7(),
+            content_id: Uuid::now_v7(),
+            project_id,
+            uploaded_by: None,
+            name: "a".into(),
+            size_bytes: 1,
+            sha256: String::new(),
+            created_at: chrono::Utc::now(),
+        })
+        .collect();
+    let mut conn = app.db().acquire().await.unwrap();
+    insert_files(&mut conn, &app.state.config.secret_key, &files)
+        .await
+        .unwrap();
+    let ids: Vec<Uuid> = files.iter().map(|f| f.id).collect();
+    for (owner, ids) in [(page, &ids[..]), (other, &ids[ids.len() / 2..])] {
+        sqlx::query(
+            "INSERT INTO attachment_refs (attachment_id, owner_table, owner_id)
+             SELECT unnest($1::uuid[]), 'pages', $2",
+        )
+        .bind(ids)
+        .bind(owner)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    }
 }
 
-/// Everyone who writes in the project waits for these. Counting statements does
-/// not show work that grows with the square of the rows inside one of them, so
-/// the blocks they touch are counted too.
+/// Everyone who writes in the project waits for these.
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn thousands_of_references_go_in_a_few_statements(pool: PgPool) {
-    let pool = own_pool(pool).await;
+    let pool = explained_pool(pool).await;
     let app = TestApp::new(pool.clone());
     let t = team(&app, "BLK").await;
     let mut files = Vec::new();
@@ -433,63 +574,53 @@ async fn thousands_of_references_go_in_a_few_statements(pool: PgPool) {
         files.push(upload(&app, &t.member, "BLK").await);
     }
     let refs = "attachment_refs";
-    let mut counts = Vec::new();
-    let mut work = [Vec::new(), Vec::new(), Vec::new()];
-    for n in SIZES {
-        // A save looks at the oldest 100 beyond the newest 1,000 versions: the
-        // first one, which is too young to go, and 99 of these.
-        let mut p = page(&app, &t.member, "BLK", &Value::Null, "").await;
-        old_versions(&app, id(&p), n, &files).await;
-        old_versions(&app, id(&p), 999, &[]).await;
-        assert_eq!(count(app.db(), refs).await, i64::from(n) * 5);
-        p["version"] = json!(p["version"].as_i64().unwrap() + i64::from(n) + 999);
-        let save = statements(edit(&app, &t.member, &p, "x"));
-        let (blocks, (prune, _)) = blocks_touched(&pool, save).await;
-        work[0].push(blocks);
-        assert_eq!(count(app.db(), refs).await, i64::from(n - n.min(99)) * 5);
-        // The same trigger, for all the others at once.
-        let delete = sqlx::query("DELETE FROM page_versions WHERE page_id = $1").bind(id(&p));
-        let (blocks, res) = blocks_touched(&pool, delete.execute(&pool)).await;
-        res.unwrap();
-        work[1].push(blocks);
-        assert_eq!(count(app.db(), refs).await, 0);
+    for statistics in [Old, New, Emptied] {
+        let mut work = [(); 5].map(|()| Vec::new());
+        for n in SIZES {
+            // A save looks at the oldest 100 beyond the newest 1,000 versions: the
+            // first one, which is too young to go, and 99 of these.
+            let mut p = page(&app, &t.member, "BLK", &Value::Null, "").await;
+            statistics.gather(&pool, false).await;
+            old_versions(&app, id(&p), n, &files).await;
+            old_versions(&app, id(&p), 999, &[]).await;
+            statistics.gather(&pool, true).await;
+            assert_eq!(count(app.db(), refs).await, i64::from(n) * 5);
+            p["version"] = json!(p["version"].as_i64().unwrap() + i64::from(n) + 999);
+            let (prune, _) = measure(&pool, edit(&app, &t.member, &p, "x")).await;
+            assert_eq!(count(app.db(), refs).await, i64::from(n - n.min(99)) * 5);
+            // The same trigger, for all the others at once.
+            let delete = sqlx::query("DELETE FROM page_versions WHERE page_id = $1").bind(id(&p));
+            let (versions, res) = measure(&pool, delete.execute(&pool)).await;
+            res.unwrap();
+            assert_eq!(count(app.db(), refs).await, 0);
 
-        let top = page(&app, &t.member, "BLK", &Value::Null, "").await;
-        children(&app, id(&top), n, &files).await;
-        assert_eq!(count(app.db(), refs).await, i64::from(n) * 10);
-        trash(&app, &t.member, &top).await;
-        let path = format!("/pages/{}?permanent=true", id(&top));
-        let delete = statements(done(&app, &t.admin, Method::DELETE, &path, Value::Null));
-        let (blocks, (purge, _)) = blocks_touched(&pool, delete).await;
-        work[2].push(blocks);
-        assert_eq!(count(app.db(), refs).await, 0);
-        counts.push([prune, purge]);
-    }
-    assert!(counts.iter().all(|c| *c == counts[0]), "{counts:?}");
-    for (what, blocks) in ["prune", "versions", "purge"].iter().zip(&work) {
-        assert_in_line(what, blocks);
-    }
-    pool.close().await;
-}
-
-/// The rows that all steps of the logged plans handled, those they threw away
-/// included.
-fn rows_handled(plans: &str) -> f64 {
-    let after = |line: &str, what: &str| -> Option<f64> {
-        let rest = line.split_once(what)?.1;
-        let end = rest.find(|c: char| c != '.' && !c.is_ascii_digit());
-        rest[..end.unwrap_or(rest.len())].parse().ok()
-    };
-    let (mut sum, mut loops) = (0.0, 0.0);
-    for line in plans.lines() {
-        if let Some(rows) = after(line, "(actual rows=") {
-            loops = after(line, " loops=").unwrap();
-            sum += rows * loops;
-        } else if line.trim_start().starts_with("Rows Removed by") {
-            sum += after(line, ": ").unwrap() * loops;
+            let top = page(&app, &t.member, "BLK", &Value::Null, "").await;
+            statistics.gather(&pool, false).await;
+            children(&app, id(&top), n, &files).await;
+            statistics.gather(&pool, true).await;
+            assert_eq!(count(app.db(), refs).await, i64::from(n) * 10);
+            let (trashed, ()) = measure(&pool, trash(&app, &t.member, &top)).await;
+            let path = format!("/pages/{}/restore", id(&top));
+            let restore = done(&app, &t.member, Method::POST, &path, Value::Null);
+            let (restored, _) = measure(&pool, restore).await;
+            trash(&app, &t.member, &top).await;
+            let path = format!("/pages/{}?permanent=true", id(&top));
+            let delete = done(&app, &t.admin, Method::DELETE, &path, Value::Null);
+            let (purge, _) = measure(&pool, delete).await;
+            assert_eq!(count(app.db(), refs).await, 0);
+            let done = [prune, versions, trashed, restored, purge];
+            for (work, one) in work.iter_mut().zip(done) {
+                work.push(one);
+            }
+        }
+        let [prune, rest @ ..] = &work;
+        // It removes 99 versions, however many there are.
+        assert_in_line("prune", statistics, prune, |_| 10_000);
+        for (what, work) in ["versions", "trash", "restore", "purge"].iter().zip(rest) {
+            assert_in_line(what, statistics, work, for_each);
         }
     }
-    sum
+    pool.close().await;
 }
 
 /// What a statement deleted is in memory: to compare all of it with each
@@ -497,6 +628,7 @@ fn rows_handled(plans: &str) -> f64 {
 /// rows and kept.
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn a_trigger_does_not_compare_every_reference_with_every_version(pool: PgPool) {
+    let pool = explained_pool(pool).await;
     let app = TestApp::new(pool.clone());
     let t = team(&app, "BLK").await;
     let mut files = Vec::new();
@@ -504,19 +636,8 @@ async fn a_trigger_does_not_compare_every_reference_with_every_version(pool: PgP
         files.push(upload(&app, &t.member, "BLK").await);
     }
     let mut conn = pool.acquire().await.unwrap();
-    sqlx::raw_sql(
-        "LOAD 'auto_explain';
-         SET plan_cache_mode = force_generic_plan;
-         SET auto_explain.log_min_duration = 0;
-         SET auto_explain.log_nested_statements = on;
-         SET auto_explain.log_analyze = on;
-         SET auto_explain.log_timing = off;
-         SET auto_explain.log_level = notice",
-    )
-    .execute(&mut *conn)
-    .await
-    .unwrap();
-    let mut each = Vec::new();
+    let kept = "SET plan_cache_mode = force_generic_plan; SET auto_explain.log_min_duration = 0";
+    sqlx::raw_sql(kept).execute(&mut *conn).await.unwrap();
     for n in [2, 3000] {
         let p = page(&app, &t.member, "BLK", &Value::Null, "").await;
         old_versions(&app, id(&p), n, &files).await;
@@ -530,10 +651,11 @@ async fn a_trigger_does_not_compare_every_reference_with_every_version(pool: PgP
         drop(guard);
         let plans = logs.text();
         assert!(plans.contains("DELETE FROM attachment_refs"), "{plans}");
-        each.push(rows_handled(&plans) / f64::from(n));
+        let rows = rows_handled(&plans);
+        assert!(rows < f64::from(n) * 100.0, "{rows} rows for {n} versions");
     }
-    assert!(each[1] < each[0] * 2.0, "{each:?} rows for each version");
-    conn.close().await.unwrap();
+    drop(conn);
+    pool.close().await;
 }
 
 // ------------------------------------------------- moves to another project
@@ -896,7 +1018,7 @@ async fn a_move_that_does_not_fit_changes_nothing(pool: PgPool) {
 /// takes long, so that has a limit.
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn a_move_with_many_files_and_versions_is_quick_or_refused(pool: PgPool) {
-    let pool = own_pool(pool).await;
+    let pool = explained_pool(pool).await;
     let app = TestApp::new(pool.clone());
     let t = two_projects(&app).await;
     let (own, shared) = (
@@ -906,36 +1028,33 @@ async fn a_move_with_many_files_and_versions_is_quick_or_refused(pool: PgPool) {
     let task = issue(&app, &t.member, "OLD", "x").await;
     comment(&app, &t.member, &task, &link(shared)).await;
     let body = format!("{} {}", link(own), link(shared));
-    let (mut counts, mut work) = (Vec::new(), Vec::new());
-    for n in SIZES {
-        let top = page(&app, &t.member, "OLD", &Value::Null, &body).await;
-        children(&app, id(&top), n, &[own, shared]).await;
-        own_files(&app, id(&top), n).await;
-        let going = statements(move_to(&app, &t.admin, &top, "NEW"));
-        let (blocks, (took, res)) = blocks_touched(&pool, going).await;
-        res.assert_status(200);
-        counts.push(took);
-        work.push(blocks);
-        done(
-            &app,
-            &t.admin,
-            Method::DELETE,
-            &format!("/pages/{}", id(&top)),
-            Value::Null,
-        )
-        .await;
-        let path = format!("/pages/{}?permanent=true", id(&top));
-        // Its own file went along, so the next page needs another one.
-        done(&app, &t.admin, Method::DELETE, &path, Value::Null).await;
-        sqlx::query("UPDATE attachments SET project_id = $1::uuid WHERE id = $2")
-            .bind(t.id())
-            .bind(own)
+    let stays = page(&app, &t.member, "OLD", &Value::Null, "").await;
+    for statistics in [Old, New, Emptied] {
+        let mut work = Vec::new();
+        for n in SIZES {
+            let top = page(&app, &t.member, "OLD", &Value::Null, &body).await;
+            statistics.gather(&pool, false).await;
+            children(&app, id(&top), n, &[own, shared]).await;
+            files_of(&app, id(&top), id(&stays), n).await;
+            statistics.gather(&pool, true).await;
+            let (took, res) = measure(&pool, move_to(&app, &t.admin, &top, "NEW")).await;
+            res.assert_status(200);
+            work.push(took);
+            trash(&app, &t.admin, &top).await;
+            let path = format!("/pages/{}?permanent=true", id(&top));
+            done(&app, &t.admin, Method::DELETE, &path, Value::Null).await;
+            // As before: its own file went along, and the others are left over.
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                "UPDATE attachments SET project_id = '{}' WHERE id = '{own}';
+                 DELETE FROM attachments WHERE id NOT IN ('{own}', '{shared}')",
+                t.id()
+            )))
             .execute(&pool)
             .await
             .unwrap();
+        }
+        assert_in_line("move", statistics, &work, for_each);
     }
-    assert!(counts.iter().all(|c| *c == counts[0]), "{counts:?}");
-    assert_in_line("move", &work);
 
     // Text of about the limit, then more.
     let top = page(&app, &t.member, "OLD", &Value::Null, &link(shared)).await;
