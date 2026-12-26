@@ -48,6 +48,8 @@ export function shownFor({ state, reason, content_url: url, truncated }) {
 const POLL = 5000;
 /** With a live stream, asking is only for what it may have missed. */
 const POLL_LIVE = 30_000;
+/** The stream does not tell what happened before it had the topic. */
+const POLL_FIRST = 2000;
 /** `setTimeout` runs at once if it is to wait longer than this. */
 const LONGEST = 2 ** 31 - 1;
 
@@ -100,9 +102,10 @@ export function followPreview(id, onchange) {
     failures = 0;
     const { state, reason, retry_at: retryAt } = answer;
     const busy = state === 'waiting' || state === 'converting';
+    const first = busy && !unfollow;
     listen(busy);
     onchange(shownFor(answer));
-    if (busy) later(liveState.status === 'live' ? POLL_LIVE : POLL, look);
+    if (busy) later(first ? POLL_FIRST : liveState.status === 'live' ? POLL_LIVE : POLL, look);
     // Once: if the server still says so after we asked, there is no use in asking on.
     else if (state === 'available') method === 'get' ? ask('post') : later(POLL, look);
     else if (state === 'failed' && reason === 'unavailable') {

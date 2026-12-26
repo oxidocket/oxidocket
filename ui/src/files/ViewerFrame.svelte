@@ -10,11 +10,11 @@
 
   /**
    * @type {{ label: string, href: string, full?: boolean, tall?: number,
-   *          pages?: import('svelte').Snippet, zoom?: import('svelte').Snippet, more?: import('svelte').Snippet,
+   *          pages?: import('svelte').Snippet, zoom?: import('svelte').Snippet, more?: import('svelte').Snippet, last?: import('svelte').Snippet,
    *          under?: import('svelte').Snippet, children: import('svelte').Snippet }}
    * `href`: the file itself, to download. `tall`: height of a page for a width of 1.
    */
-  let { label, href, full = false, tall = Math.SQRT2, pages, zoom, more, under, children } = $props();
+  let { label, href, full = false, tall = Math.SQRT2, pages, zoom, more, last, under, children } = $props();
 </script>
 
 <div class="viewer" class:full>
@@ -30,6 +30,7 @@
       <a class="download" {href} download target="_blank" rel="noopener" aria-label="Download {label}" {@attach tooltip(full ? '' : 'Download')}>
         <Icon name="download" size={16} />
       </a>
+      {@render last?.()}
     </div>
   </div>
   {@render under?.()}
@@ -89,6 +90,7 @@
   }
   .more {
     grid-area: more;
+    justify-self: end;
   }
   .download {
     display: grid;
@@ -108,7 +110,13 @@
       grid-template: 'name name more' var(--control-md) 'pages . zoom' var(--control-md) / auto minmax(0, 1fr) auto;
     }
   }
-  @container (max-width: 270px) {
+  @container (max-width: 330px) {
+    .bar {
+      grid-template: 'name more' var(--control-md) 'pages pages' var(--control-md) / minmax(0, 1fr) auto;
+      gap: 0;
+      padding-inline: var(--space-1);
+    }
+    .name .md-file-type,
     .zoom {
       display: none;
     }
@@ -118,6 +126,16 @@
     height: min((100cqw - 20px) * var(--tall) + 24px, 72vh, 680px);
     min-height: 120px;
     background: var(--surface-3);
+  }
+  /* Around the pages: they would hide the outline of what scrolls. */
+  .body:has(> :global([data-pages]:focus-visible))::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    z-index: 3;
+    outline: 2px solid var(--focus);
+    outline-offset: -2px;
+    pointer-events: none;
   }
   :global([data-theme='dark']) .body {
     background: var(--overlay);

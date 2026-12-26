@@ -147,7 +147,12 @@
   let at = $state(0);
   /** @type {{ show: (index: number) => void, settle: () => void }} */ let viewer = $state();
   let full = $state(false);
-  /** @type {HTMLElement} */ let frame = $state();
+  // Safari does not focus a button that is clicked.
+  /** @type {HTMLElement|null} */ let opener = null;
+  const enlarge = ({ currentTarget }) => {
+    opener = currentTarget;
+    full = true;
+  };
 
   // Another block took us in: what scrolls has lost its place.
   $effect(() => {
@@ -160,7 +165,6 @@
     if (!full || !doc) return;
     let app = null;
     let left = false;
-    const opener = document.activeElement;
     import('./FullView.svelte').then(({ default: FullView }) => {
       if (left) return;
       app = mount(FullView, {
@@ -185,9 +189,9 @@
 </script>
 
 {#if framed}
-  <div class="frame" bind:this={frame}>
+  <div class="frame">
     {#if doc && PdfView}
-      <PdfView bind:this={viewer} {doc} {label} {href} cut={shown?.cut} start={at} paused={full} onpage={(index) => (at = index)} ontoggle={() => (full = true)} />
+      <PdfView bind:this={viewer} {doc} {label} {href} cut={shown?.cut} start={at} paused={full} onpage={(index) => (at = index)} ontoggle={enlarge} />
     {:else}
       <ViewerFrame {label} {href} {tall}>
         <div class="paper" style:aspect-ratio="1 / {tall}">{#if near}<Spinner size={22} label="Loading {label}" />{/if}</div>

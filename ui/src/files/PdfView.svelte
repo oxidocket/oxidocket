@@ -14,7 +14,7 @@
 
   /**
    * @type {{ doc: any, label: string, href: string, cut?: boolean, full?: boolean, paused?: boolean, start?: number,
-   *          onpage?: (index: number) => void, ontoggle: () => void }}
+   *          onpage?: (index: number) => void, ontoggle: (e: MouseEvent) => void }}
    * `cut`: the document is only the beginning of the file. `paused`: the full-screen view shows it now.
    * `start`: the page to begin with, from 0. `ontoggle`: into or out of the full-screen view.
    */
@@ -36,7 +36,7 @@
   let current = $state(untrack(() => clampPage(start)));
 
   // The place that stays where it is when sizes change: `at` pixels below the top.
-  let hold = { place: { index: current, part: 0 }, at: GAP };
+  let hold = untrack(() => ({ place: { index: current, part: 0 }, at: GAP }));
   let middle = 0.5;
   // Where we scrolled to ourselves: that is no reason to look where we are.
   let expected = -1;
@@ -148,6 +148,8 @@
       '=': () => step(1),
       '-': () => step(-1),
       0: () => zoomTo('width'),
+      // Some browsers would go back, away from a text that is being written.
+      Backspace: () => {},
       ...(!wide && { ArrowRight: () => goTo(current + 1), ArrowLeft: () => goTo(current - 1) }),
     }[e.key];
     if (!does) return;
@@ -163,7 +165,6 @@
   /** @type {import('./findText.js').Hit[]} */ let hits = $state.raw([]);
   /** @type {import('./findText.js').Hit|null} */ let found = $state.raw(null);
   /** @type {HTMLInputElement} */ let field = $state();
-  /** @type {IconButton} */ let bar = $state();
   let search = 0;
   let timer;
   const hitsByPage = $derived(Map.groupBy(hits, (h) => h.page));
@@ -287,6 +288,8 @@
   {/snippet}
   {#snippet more()}
     <IconButton icon="search" size="sm" label="Search in this document" tip={!full} aria-expanded={finding} onclick={toggleFind} />
+  {/snippet}
+  {#snippet last()}
     <IconButton icon={full ? 'x' : 'maximize'} size="sm" label={full ? 'Close the full-screen view' : 'Full screen'} tip={!full} onclick={ontoggle} />
   {/snippet}
   {#snippet under()}
@@ -302,7 +305,7 @@
   {/snippet}
 
   <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions (it scrolls, by keyboard too) -->
-  <div class="scroller" role="region" aria-label="Pages of {label}" tabindex="0" data-autofocus bind:this={scroller} {@attach measure} onscroll={scrolled} onwheel={wheel} onkeydown={key}>
+  <div class="scroller" role="region" aria-label="Pages of {label}" tabindex="0" data-autofocus data-pages bind:this={scroller} {@attach measure} onscroll={scrolled} onwheel={wheel} onkeydown={key}>
     <div class="pages" style:width="{spread}px" style:height="{layout.height}px">
       {#each drawn as index (index)}
         <div class="place" style:top="{layout.tops[index]}px" style:left="{(spread - layout.sizes[index].width) / 2}px">
@@ -338,7 +341,7 @@
     overflow-anchor: none;
   }
   .scroller:focus-visible {
-    outline-offset: -2px;
+    outline: none;
   }
   .pages,
   .place {

@@ -594,6 +594,28 @@ place. On read, each reference is replaced by its address.
   refers to with `work::markdown_refs`. Both share the test vectors in
   `crates/oxidocket/tests/fixtures/markdown_blocks.json`, and
   `markdown_generated.json` compares them over generated documents.
+- **Files in a text** live in `ui/src/files/`. `lib/markdown.js` writes a
+  plain link for each file; `fileViews.svelte.js` adds the size and the
+  preview to it, in the reading view and in the editor. Whatever fails, that
+  link stays, with a short message. Only `preview.js` knows the preview
+  endpoints. A document someone reads stays open when the text around it is
+  drawn again.
+- **PDFs are drawn by PDF.js** (`files/pdfDocument.js`), which is loaded when a
+  preview comes near the view; import it only dynamically. A document is
+  untrusted, also one that our converter made:
+  - The CSP stays as it is: no WebAssembly, no eval, a worker from our own
+    address. PDF.js has JavaScript versions of its decoders. `ui/vite-pdfjs.js`
+    copies them, its fonts and its character maps next to our own files.
+  - Scripts, forms and XFA are off. Do not use PDF.js's own viewer, which
+    brings them back. Links go through `safeHref`, only to `http(s)` and
+    `mailto`, and only when the reader clicks them.
+  - Each document has its own worker, which is ended if it takes longer than
+    30 seconds. At most 8 pages exist at a time and at most 1000 are shown.
+    Canvases, images, pieces of text and links have limits too.
+  - The file is loaded in parts (`Range`), through `lib/api.js`.
+  - A new version of PDF.js needs a look at its changes, and the PDFs with JPEG
+    2000, PostScript functions and fonts that are not embedded in a real
+    browser: the unit tests cannot draw.
 - Import and export screens live in `ui/src/portability/` (logic in
   `ui/src/lib/portability/`, tested): `ExportPanel` follows an export job to
   its download (project settings, admin console); the admin console's

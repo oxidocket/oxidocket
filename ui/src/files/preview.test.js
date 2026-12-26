@@ -90,14 +90,17 @@ describe('followPreview', () => {
   it('looks by itself, often without a stream and rarely with one', async () => {
     says = answer('converting');
     await follow();
-    await vi.advanceTimersByTimeAsync(29_000);
-    expect(asked()).toHaveLength(1);
-    await vi.advanceTimersByTimeAsync(1000);
+    // What happened before the stream had the topic was not heard.
+    await vi.advanceTimersByTimeAsync(2000);
     expect(asked()).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(29_000);
+    expect(asked()).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(asked()).toHaveLength(3);
     liveState.status = 'reconnecting';
     await event('resync');
     await vi.advanceTimersByTimeAsync(5000);
-    expect(asked()).toHaveLength(4);
+    expect(asked()).toHaveLength(5);
   });
 
   it('leaves a stream that was refused, so that the rest of the page gets it back', async () => {
