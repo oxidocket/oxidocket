@@ -55,6 +55,175 @@ it('puts lines into a cell from an insertion, and into every selected cell', () 
   expect(rich.getMarkdown()).toBe('| a | b |\n|---|---|\n| l1 l2 | l1 l2 |');
 });
 
+const GRID = '| h | i | j |\n|---|---|---|\n| 1 | 2 | 3 |\n| 4 | 5 | 6 |\n| 7 | 8 | 9 |';
+/** The words in the cells, row by row: `h,i,j/1,2,3`. */
+const cellsShown = () => {
+  const rows = [];
+  rich.view.state.doc.descendants((node) => void (/^table_(header_)?row$/.test(node.type.name) && rows.push(node.content.content.map((c) => c.textContent).join())));
+  return rows.join('/');
+};
+/** Select the cells from the one with the text `from` to the one with `to`. */
+function selectCells(from, to) {
+  const at = {};
+  rich.view.state.doc.descendants((node, pos) => void (/^table_(cell|header)$/.test(node.type.name) && (at[node.textContent] = pos)));
+  rich.view.dispatch(rich.view.state.tr.setSelection(CellSelection.create(rich.view.state.doc, at[from], at[to])));
+}
+/** What the editor puts on the clipboard for cells, or for part of the text of one cell. */
+function copyFrom(from, to) {
+  rich.setMarkdown('| one two | b | c |\n|---|---|---|\n| d | e | f |\n| g | h | i |');
+  const { view } = rich;
+  if (to) selectCells(from, to);
+  else {
+    let at;
+    view.state.doc.descendants((node, pos) => void (node.isText && node.text.includes(from) && (at = pos + node.text.indexOf(from))));
+    view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, at, at + from.length)));
+  }
+  const { dom, text } = view.serializeForClipboard(view.state.selection.content());
+  return { 'text/html': dom.innerHTML, 'text/plain': text };
+}
+// How each program writes the cells it copies.
+const PROGRAMS = {
+  'a web page': (rows) => `<table>${rows.map((r) => `<tr>${r.map((c) => `<td>${c}</td>`).join('')}</tr>`).join('')}</table>`,
+  'a web page with a header': (rows) => `<table><thead><tr>${rows[0].map((c) => `<th>${c}</th>`).join('')}</tr></thead><tbody>${rows.slice(1).map((r) => `<tr>${r.map((c) => `<td>${c}</td>`).join('')}</tr>`).join('')}</tbody></table>`,
+  Excel: (rows) => `<html xmlns:x="urn:schemas-microsoft-com:office:excel"><head><style>td{mso-ignore:padding}</style></head><body link=blue><table border=0 cellpadding=0 width=64 style='border-collapse:collapse'><!--StartFragment--><col width=64>${rows.map((r) => `\n <tr height=20>\n${r.map((c) => `  <td height=20 class=xl65 style='height:15pt'>${c}</td>\n`).join('')} </tr>`).join('')}<!--EndFragment--></table></body></html>`,
+  'Google Sheets': (rows) => `<meta charset='utf-8'><google-sheets-html-origin><style type="text/css"><!--td {border: 1px solid #cccccc;}--></style><table xmlns="http://www.w3.org/1999/xhtml" cellspacing="0" data-sheets-root="1"><colgroup><col width="100"/></colgroup><tbody>${rows.map((r) => `<tr style="height:21px;">${r.map((c) => `<td style="overflow:hidden;" data-sheets-value="{}">${c}</td>`).join('')}</tr>`).join('')}</tbody></table></google-sheets-html-origin>`,
+  Word: (rows) => `<html xmlns:w="urn:schemas-microsoft-com:office:word"><body lang=EN-US><!--StartFragment-->\n<table class=MsoTableGrid border=1>${rows.map((r, y) => `\n <tr style='mso-yfti-irow:${y}'>${r.map((c) => `\n  <td width=208 valign=top>\n  <p class=MsoNormal style='margin-bottom:0in'>${c}<o:p></o:p></p>\n  </td>`).join('')}\n </tr>`).join('')}\n</table>\n<!--EndFragment--></body></html>`,
+};
+const HTML_OF = (program) => (rows) => ({ 'text/html': PROGRAMS[program](rows), 'text/plain': rows.map((r) => r.join('\t')).join('\n') });
+const COPIED = [
+  ['one cell', [['A']]],
+  ['one row', [['A', 'B']]],
+  ['one column', [['A'], ['B']]],
+  ['a block', [['A', 'B'], ['C', 'D']]],
+  ['a row with an empty cell', [['A', '']]],
+  ['a column that ends empty', [['A'], ['']]],
+];
+const EDITOR = { 'one cell': ['d', 'd', [['d']]], 'one row': ['d', 'e', [['d', 'e']]], 'one column': ['d', 'g', [['d'], ['g']]], 'a block': ['d', 'h', [['d', 'e'], ['g', 'h']]], 'a header': ['b', 'c', [['b', 'c']]], 'a header cell': ['b', 'b', [['b']]], 'a column with its header': ['b', 'h', [['b'], ['e'], ['h']]], 'a table': ['one two', 'i', [['one two', 'b', 'c'], ['d', 'e', 'f'], ['g', 'h', 'i']]] };
+const PASTES = [
+  ...Object.keys(PROGRAMS).flatMap((program) => COPIED.map(([what, rows]) => [what, program, () => HTML_OF(program)(rows), rows])),
+  ...Object.entries(EDITOR).map(([what, [from, to, rows]]) => [what, 'the editor', () => copyFrom(from, to), rows]),
+];
+/** The grid with `rows` put in from a row and column on. */
+function gridWith(rows, top, left) {
+  const grid = GRID.split('\n').filter((_, y) => y !== 1).map((l) => l.slice(2, -2).split(' | '));
+  rows.forEach((row, y) => row.forEach((text, x) => {
+    grid[top + y] ??= [];
+    grid[top + y][left + x] = text;
+  }));
+  const width = Math.max(...grid.map((r) => r.length));
+  return grid.map((r) => Array.from({ length: width }, (_, x) => r[x] ?? '').join()).join('/');
+}
+
+it.each(PASTES)('writes %s copied from %s, and no other cell', (_, __, copy, rows) => {
+  const data = copy();
+  for (const [text, top, left] of [['h', 0, 0], ['2', 1, 1], ['4', 2, 0], ['7', 3, 0], ['9', 3, 2]]) {
+    caretAfter(GRID, text);
+    const before = rich.view.state.doc;
+    paste(rich.view, data);
+    // One cell at a caret is its text.
+    const put = rows.length === 1 && rows[0].length === 1 ? [[text + rows[0][0]]] : rows;
+    expect(cellsShown()).toBe(gridWith(put, top, left));
+    press(rich.view, 'Mod-z');
+    expect(rich.view.state.doc.eq(before)).toBe(true);
+  }
+  // Selected cells are filled, and only they.
+  rich.setMarkdown(GRID);
+  selectCells('1', '5');
+  paste(rich.view, data);
+  const at = (y, x) => rows[y % rows.length][x % rows[0].length];
+  expect(cellsShown()).toBe(gridWith([[at(0, 0), at(0, 1)], [at(1, 0), at(1, 1)]], 1, 0));
+});
+
+it.each([['one', 'a header'], ['d', 'a cell']])('puts the word %j copied from inside %s in the text', (word) => {
+  const data = copyFrom(word);
+  for (const [text, top, left] of [['h', 0, 0], ['2', 1, 1], ['9', 3, 2]]) {
+    caretAfter(GRID, text);
+    paste(rich.view, data);
+    expect(cellsShown()).toBe(gridWith([[text + word]], top, left));
+  }
+  rich.setMarkdown(GRID);
+  selectCells('5', '6');
+  paste(rich.view, data);
+  expect(cellsShown()).toBe(gridWith([[word, word]], 2, 1));
+  for (const [markdown, expected] of [['- xy', `- x${word}y`], [FIGURE.replace('cap', 'xy'), FIGURE.replace('cap', `x${word}y`)], ['xy', `x${word}y`]]) {
+    caretAfter(markdown, 'x');
+    paste(rich.view, data);
+    expect(rich.getMarkdown()).toBe(expected);
+  }
+});
+
+it.each([['one', '| one two | b |\n|---|---|\n| c | d |'], ['c', '| one two | b |\n|---|---|\n| c | d |'], ['one', '- one two'], ['one', '> one two'], ['one', 'one two']])('gives other programs the word %j from %j as it is', (word, markdown) => {
+  caretAfter(markdown, word);
+  const { view } = rich;
+  const { to } = view.state.selection;
+  expect(view.serializeForClipboard(view.state.doc.slice(to - word.length, to, true)).text).toBe(word);
+});
+
+it.each(PASTES)('makes a table of %s copied from %s', (_, __, copy, rows) => {
+  const data = copy();
+  rich.setMarkdown('');
+  paste(rich.view, data);
+  const shown = [...rows, ...(rows.length === 1 ? [rows[0].map(() => '')] : [])];
+  expect(cellsShown()).toBe(shown.map((r) => r.join()).join('/'));
+});
+
+it.each([
+  ['paragraphs', '<p class=MsoNormal>B<o:p></o:p></p>\n<p class=MsoNormal>C</p>', 'B C'],
+  ['a list', 'B<ul><li>C</li><li>D</li></ul>E', 'B C D E'],
+  ['a table', '<table><tr><td>B</td><td>C</td></tr></table>', 'B C'],
+  ['bold in the middle', '<p>B <b>C</b> D</p>', 'B C D'],
+  ['a heading, code and a rule', '<h2>B</h2><hr><pre>C\nD</pre>', 'B C D'],
+])('keeps a pasted cell with %s one cell', (_, html, text) => {
+  const data = { 'text/html': `<table><tr><td>A</td><td>${html}</td></tr><tr><td>X</td><td>Y</td></tr></table>` };
+  rich.setMarkdown('');
+  paste(rich.view, data);
+  expect(cellsShown()).toBe(`A,${text}/X,Y`);
+  caretAfter(GRID, '4');
+  paste(rich.view, data);
+  expect(cellsShown()).toBe(gridWith([['A', text], ['X', 'Y']], 2, 0));
+});
+
+it.each([['---'], ['*** '], ['|2x2| '], ['- '], ['# '], ['> '], ['1. '], ['```'], ['``` '], ['[ ] ']])('takes %j typed in a cell or caption for text', (typed) => {
+  for (const markdown of ['| a | b |\n|---|---|\n| x | 2 |', ':::figure\n![i](/a.png)\nx\n:::']) {
+    caretAfter(markdown, 'x');
+    const { view } = rich;
+    press(view, 'Backspace');
+    const kinds = () => {
+      const all = [];
+      view.state.doc.descendants((node) => void (node.isBlock && all.push(node.type.name)));
+      return all;
+    };
+    const before = kinds();
+    type(view, typed);
+    expect(kinds()).toEqual(before);
+    expect(view.state.selection.$from.parent.textContent).toBe(typed);
+  }
+});
+
+it('formats no text elsewhere when a `*` replaces a selected block', () => {
+  rich.setMarkdown('2 \\* 3\n\n::file[a]{ref=0197f0a2-1111-7abc-8def-0123456789ab}');
+  const { view } = rich;
+  view.dispatch(view.state.tr.setSelection(NodeSelection.create(view.state.doc, view.state.doc.firstChild.nodeSize)));
+  type(view, '*');
+  expect(view.state.doc.firstChild.textContent).toBe('2 * 3');
+  expect(rich.getMarkdown()).toMatch(/^2 \\?\* 3\n/);
+});
+
+it('still makes blocks of what is typed elsewhere', () => {
+  rich.setMarkdown('');
+  type(rich.view, '- a');
+  expect(rich.getMarkdown()).toBe('- a');
+  rich.setMarkdown('');
+  type(rich.view, '---');
+  expect(rich.view.state.doc.firstChild.type.name).toBe('hr');
+});
+
+it('makes one line of the description of a pasted image', () => {
+  rich.setMarkdown('');
+  paste(rich.view, { 'text/html': '<img src="/b.png" alt="x\ny" title="t\nu">' });
+  expect(rich.getMarkdown()).toBe('![x y](/b.png "t u")');
+});
+
 it('gives a pasted table with merged or missing cells a cell in every place', () => {
   rich.setMarkdown('');
   paste(rich.view, { 'text/html': '<table><tr><td colspan="2">w</td></tr><tr><td rowspan="2">1<br>x</td><td>2</td></tr><tr></tr></table>' });
@@ -70,6 +239,66 @@ it.each([
   paste(rich.view, { 'text/html': html });
   expect(rich.getMarkdown()).toMatch(expected);
   expect(performance.now() - start).toBeLessThan(2000);
+});
+
+it('takes a cell said to go on below the table for one of its row', () => {
+  rich.setMarkdown('');
+  paste(rich.view, { 'text/html': '<table><tr><td>a</td></tr><tr><td rowspan="3">b</td></tr></table>' });
+  rich.view.state.doc.descendants((node) => void (node.type.name === 'table_cell' && expect(node.attrs.rowspan).toBe(1)));
+  expect(cellsShown()).toBe('a/b');
+});
+
+it('writes the cells of a table block that is copied as a whole', () => {
+  rich.setMarkdown(':::table{sort=1 dir=asc}\n| A | B |\n|---|---|\n| C | D |\n:::');
+  const { view } = rich;
+  const { dom, text } = view.serializeForClipboard(NodeSelection.create(view.state.doc, 0).content());
+  caretAfter(GRID, '1');
+  paste(view, { 'text/html': dom.innerHTML, 'text/plain': text });
+  expect(cellsShown()).toBe(gridWith([['A', 'B'], ['C', 'D']], 1, 0));
+});
+
+it('caps how many cells a merged one becomes, and takes `rowspan=0` for one row', () => {
+  rich.setMarkdown('');
+  paste(rich.view, { 'text/html': '<table><tr><td colspan="900" rowspan="0">a</td></tr><tr><td>b</td></tr></table>' });
+  const table = rich.view.state.doc.firstChild;
+  expect(table.firstChild.childCount).toBe(50);
+  expect(table.textContent).toBe('ab');
+});
+
+it.each([['a rule', { 'text/html': '<hr>' }], ['a file card', { 'text/plain': '::file[a]{ref=0197f0a2-1111-7abc-8def-0123456789ab}' }]])('puts nothing in a cell or caption for %s, and takes nothing out', (_, data) => {
+  for (const [markdown, text] of [[TABLE, '1'], [FIGURE, 'cap']]) {
+    caretAfter(markdown, text);
+    const before = rich.view.state.doc;
+    paste(rich.view, data);
+    expect(rich.view.state.doc.eq(before)).toBe(true);
+  }
+});
+
+it.each([[':::'], ['::file'], ['::::columns']])('keeps the figure whole with %j in its caption', (text) => {
+  caretAfter(FIGURE, 'cap');
+  press(rich.view, 'Shift-Enter');
+  type(rich.view, text);
+  const shown = accepted(rich.view.state.doc);
+  rich.setMarkdown(rich.getMarkdown());
+  expect(accepted(rich.view.state.doc)).toEqual(shown);
+});
+
+it('has a line to type on in an empty column', () => {
+  rich.setMarkdown('::::columns\n:::column\n:::\n:::column\nb\n:::\n::::');
+  rich.view.dispatch(rich.view.state.tr.setSelection(TextSelection.create(rich.view.state.doc, 3)));
+  type(rich.view, 'a');
+  expect(rich.getMarkdown()).toBe('::::columns\n:::column\na\n:::\n:::column\nb\n:::\n::::');
+});
+
+it('saves a line break before the first word', () => {
+  caretAfter('x', 'x');
+  press(rich.view, 'Backspace');
+  press(rich.view, 'Shift-Enter');
+  type(rich.view, 'a');
+  const shown = accepted(rich.view.state.doc);
+  expect(rich.getMarkdown()).toBe('\\\na');
+  rich.setMarkdown(rich.getMarkdown());
+  expect(accepted(rich.view.state.doc)).toEqual(shown);
 });
 
 it('forgets the sort of a table when its column is pasted away', () => {
@@ -251,13 +480,47 @@ it('adds one line after a rule at the end', () => {
   expect(rich.view.state.doc.childCount).toBe(3);
 });
 
-it('puts a rule in place of a selected file card', () => {
-  rich.setMarkdown('::file[a]{ref=0197f0a2-1111-7abc-8def-0123456789ab}');
+it('puts a rule after a selected file card or rule', () => {
+  const card = '::file[a]{ref=0197f0a2-1111-7abc-8def-0123456789ab}';
+  for (const [markdown, expected] of [[card, `${card}\n\n---\n\nb`], [`---\n\n${FIGURE}`, `---\n\n---\n\nb\n\n${FIGURE}`]]) {
+    rich.setMarkdown(markdown);
+    const { view } = rich;
+    view.dispatch(view.state.tr.setSelection(NodeSelection.create(view.state.doc, 0)));
+    rich.run('rule');
+    type(view, 'b');
+    expect(rich.getMarkdown()).toBe(expected);
+  }
+});
+
+it('puts a rule after a block selected in an item', () => {
+  rich.setMarkdown('- a\n\n  ---\n- c');
   const { view } = rich;
-  view.dispatch(view.state.tr.setSelection(NodeSelection.create(view.state.doc, 0)));
+  let at;
+  view.state.doc.descendants((node, pos) => void (node.type.name === 'hr' && (at = pos)));
+  view.dispatch(view.state.tr.setSelection(NodeSelection.create(view.state.doc, at)));
   rich.run('rule');
   type(view, 'b');
-  expect(rich.getMarkdown()).toBe('---\n\nb');
+  expect(rich.getMarkdown()).toBe('- a\n\n  ---\n\n  ---\n\n  b\n- c');
+});
+
+it('goes on in a line of its own after a typed rule, not in the block below', () => {
+  const card = '::file[a]{ref=0197f0a2-1111-7abc-8def-0123456789ab}';
+  for (const [markdown, expected] of [[`x\n\n${card}`, `---\n\nb\n\n${card}`], ['x', '---\n\nb'], ['x\n\ny', '---\n\nb\n\ny'], ['> x', '> ---\n>\n> b'], ['- a\n\n  x\n- c', '- a\n\n  ---\n\n  b\n- c']]) {
+    caretAfter(markdown, 'x');
+    press(rich.view, 'Backspace');
+    type(rich.view, '---');
+    type(rich.view, 'b');
+    expect(rich.getMarkdown()).toBe(expected);
+  }
+  rich.setMarkdown('');
+  type(rich.view, '---');
+  expect(rich.view.state.doc.childCount).toBe(2);
+  // Before a text, it goes on in that.
+  caretAfter('xy', 'x');
+  press(rich.view, 'Backspace');
+  type(rich.view, '---');
+  type(rich.view, 'b');
+  expect(rich.getMarkdown()).toBe('---\n\nby');
 });
 
 it('puts a rule in place of what is selected', () => {

@@ -88,7 +88,7 @@ export const deleteColumn = inTable((rect, rows, state, dispatch) => {
 });
 
 /**
- * Put `pasted` (rows of cells) into the table from the selected cell on, and
+ * Put `pasted` (rows of what is in a cell) into the table from the selected cell on, and
  * make it larger if they need it; or fill all selected cells with them.
  */
 export const pasteCells = (pasted) =>
@@ -102,7 +102,7 @@ export const pasteCells = (pasted) =>
       Array.from({ length: width }, (_, x) => {
         const cell = rows[y]?.[x] ?? empty(x);
         if (y < rect.top || y >= bottom || x < rect.left || x >= right) return cell;
-        return cell.type.createAndFill(cell.attrs, pasted[(y - rect.top) % pasted.length][(x - rect.left) % pasted[0].length].content);
+        return cell.type.createAndFill(cell.attrs, pasted[(y - rect.top) % pasted.length][(x - rect.left) % pasted[0].length]);
       }),
     );
     return rebuild(state, dispatch, rect, all, { row: rect.top, column: rect.left });

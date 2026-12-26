@@ -1,9 +1,13 @@
 // @vitest-environment jsdom
 // SPDX-License-Identifier: MPL-2.0
 import { writeFileSync } from 'node:fs';
+import { closeHistory, redo, undo, undoDepth } from '@milkdown/prose/history';
 import { afterAll, beforeAll, expect, it } from 'vitest';
+import { renderMarkdown } from '../lib/markdown.js';
 import { accepted } from './accepted.js';
+import { strayed } from './outside.js';
 import { edit, generateDocument, random } from './randomEdits.js';
+import { seenIn, seenInHtml } from './readingView.js';
 import { mountRich } from './rich.js';
 import { fakeLayout } from './testing.js';
 
@@ -26,8 +30,50 @@ beforeAll(async () => {
 afterAll(() => [screen, reader].forEach((rich) => rich.destroy()));
 
 const show = (doc) => JSON.stringify(accepted(doc));
+/** What the reading view makes of `markdown`, with the rows of a sorted table where they are in the editor. */
+const read = (markdown) => renderMarkdown(markdown.replace(/^( {0,3}:::table)\{.*\}/gm, '$1'), { remoteImages: true, mentions: (name) => ({ username: name }) });
 
-it('writes what is on the screen, whatever was done to it', () => {
+/** A document in full, but for the numbers Milkdown writes on list items as it goes. */
+const exact = (doc) => JSON.stringify(doc, (name, value) => (name === 'label' || name === 'listType' ? undefined : value));
+
+/** Undo all that was done since the history had `depth` steps, and do it again: what is wrong with that, or null. */
+function undoes(view, before, depth) {
+  const after = view.state.doc;
+  let steps = 0;
+  for (; undoDepth(view.state) > depth; steps++) undo(view.state, view.dispatch);
+  if (exact(view.state.doc) !== exact(before)) return `undo gives ${exact(view.state.doc)}`;
+  for (; steps; steps--) redo(view.state, view.dispatch);
+  return exact(view.state.doc) === exact(after) ? null : `redo gives ${exact(view.state.doc)}`;
+}
+
+/** What one edit did wrong, by the rule it breaks: `{ rule, shown, got }`, or null. */
+function wrong(rich, run) {
+  const { view } = rich;
+  let about;
+  let depth;
+  run((what) => {
+    view.dispatch(closeHistory(view.state.tr));
+    depth = undoDepth(view.state);
+    about = { ...what, state: view.state };
+  });
+  if (thrown) throw thrown;
+  const { doc } = view.state;
+  doc.check();
+  const written = rich.getMarkdown();
+  reader.setMarkdown(written);
+  const [shown, saved] = [show(doc), show(reader.view.state.doc)];
+  if (shown !== saved) return { rule: 'saves what is shown', written, shown, got: saved };
+  // Undo and redo are edits of what came before.
+  if (/^Mod-[zy]$/.test(about.what)) return null;
+  const stray = strayed(about, doc);
+  if (stray) return { rule: 'changes nothing else', written, shown, got: stray };
+  const back = undoes(view, about.state.doc, depth);
+  if (back) return { rule: 'can be undone', written, shown: exact(about.state.doc), got: back };
+  const [seen, html] = [JSON.stringify(seenIn(doc)), JSON.stringify(seenInHtml(read(written)))];
+  return seen === html ? null : { rule: 'reads as it is shown', written, shown: seen, got: html };
+}
+
+it('writes and reads what is on the screen, and changes and undoes only what was edited', () => {
   const failed = [];
   let edits = 0;
   for (let seed = FROM; seed < FROM + COUNT; seed++) {
@@ -37,24 +83,17 @@ it('writes what is on the screen, whatever was done to it', () => {
     const clipboard = {};
     const done = [];
     for (let n = 1 + pick(6); n > 0; n--) {
-      const before = screen.view.state.doc;
-      let written;
-      let error = null;
+      const before = screen.view.state.doc.toString();
+      let found;
       try {
-        edit(screen, pick, clipboard, done);
-        if (thrown) throw thrown;
-        screen.view.state.doc.check();
-        written = screen.getMarkdown();
+        found = wrong(screen, (ready) => edit(screen, pick, clipboard, done, ready));
       } catch (e) {
-        thrown = null;
-        error = e.stack.split('\n').slice(0, 5).join('\n');
+        found = { rule: 'does not fail', got: e.stack.split('\n').slice(0, 5).join('\n') };
       }
+      thrown = null;
       edits++;
-      if (!error) {
-        reader.setMarkdown(written);
-        if (show(screen.view.state.doc) === show(reader.view.state.doc)) continue;
-      }
-      failed.push({ seed, markdown, done, error, before: before.toString(), written, screen: show(screen.view.state.doc), saved: error ? '' : show(reader.view.state.doc) });
+      if (!found) continue;
+      failed.push({ seed, markdown, done, before, ...found });
       break;
     }
   }

@@ -35,7 +35,7 @@ function plugins(markdown) {
     ...nodesAndMarks,
     ...commonmark.commands,
     ...gfm.commands,
-    ...commonmark.inputRules,
+    ...without(commonmark.inputRules, commonmark.insertHrInputRule),
     ...commonmark.markInputRules,
     ...gfm.inputRules,
     ...gfm.markInputRules,
