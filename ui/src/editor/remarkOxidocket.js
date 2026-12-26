@@ -173,12 +173,14 @@ function prepareTree(node) {
 const BLANK = /^[ \t\n]*$/;
 const INLINE_TAG = /^<\/?(?:a|abbr|b|bdi|bdo|br|cite|code|del|dfn|em|i|img|ins|kbd|mark|q|s|samp|small|span|strong|sub|sup|time|u|var)\b/i;
 
+/** A character as a reference, which means only itself. */
+const spelled = (char) => ({ type: 'written', value: char === '\u00a0' ? '&nbsp;' : `&#x${char.codePointAt(0).toString(16)};` });
+
 /** Write a space at the start of the text at `i`, such as a no-break space, so that it is not taken for one that means nothing. */
 function keepSpace(nodes, i) {
   const node = nodes[i];
   if (node?.type !== 'text' || !/^\s/.test(node.value)) return;
-  const code = node.value.charCodeAt(0);
-  nodes.splice(i, 1, { type: 'written', value: code === 0xa0 ? '&nbsp;' : `&#x${code.toString(16)};` }, ...(node.value.length > 1 ? [{ ...node, value: node.value.slice(1) }] : []));
+  nodes.splice(i, 1, spelled(node.value[0]), ...(node.value.length > 1 ? [{ ...node, value: node.value.slice(1) }] : []));
 }
 
 /** A line end, too, breaks the line. */
@@ -214,7 +216,7 @@ function freeBreaks(nodes) {
  */
 function prepare(block) {
   // Milkdown gives an empty paragraph no `children`, which the task handler reads.
-  const children = (block.children = freeBreaks(block.children ?? []));
+  const children = (block.children = spellEdges(freeBreaks(block.children ?? [])));
   const blank = (n) => n?.type === 'text' && BLANK.test(n.value);
   while (children.at(-1)?.type === 'break' || blank(children.at(-1))) children.pop();
   while (blank(children[0])) children.shift();
@@ -230,9 +232,38 @@ function prepare(block) {
 
 const firstText = (node) => (node?.children ? firstText(node.children[0]) : node?.type === 'text' ? node.value : '');
 const EMPHASIS = ['strong', 'emphasis'];
+/** Whether what stands between these two starts or ends within a word. */
+const isPartOfWord = (previous, next) => isWord(lastText(previous).at(-1)) || isWord(firstText(next)[0]);
 /** Whether there is bold or italic in `nodes` that starts or ends within a word. */
 const hasPartOfWord = (nodes) =>
-  nodes.some((n, i) => (EMPHASIS.includes(n.type) && (isWord(firstText(nodes[i + 1])[0]) || isWord(lastText(nodes[i - 1]).at(-1)))) || (n.children && hasPartOfWord(n.children)));
+  nodes.some((n, i) => (EMPHASIS.includes(n.type) && isPartOfWord(nodes[i - 1], nodes[i + 1])) || (n.children && hasPartOfWord(n.children)));
+
+/**
+ * `*a **b**c*d`: the reading view cannot tell which `*` ends what, and with a
+ * letter on both sides `_` is no way out. A letter written as a reference is
+ * one on neither side.
+ */
+function spellEdges(nodes) {
+  const beside = new Set();
+  nodes.forEach((node, i) => {
+    if (!node.children) return;
+    const isUnclear = EMPHASIS.includes(node.type) && isPartOfWord(nodes[i - 1], nodes[i + 1]) && hasPartOfWord(node.children);
+    node.children = spellEdges(isUnclear ? spellBeside(node.children, new Set(node.children.filter((n) => EMPHASIS.includes(n.type)))) : node.children);
+    if (isUnclear) beside.add(node);
+  });
+  return beside.size ? spellBeside(nodes, beside) : nodes;
+}
+/** `nodes` with the letters right before and after each of `marked` as references. @param {any[]} nodes @param {Set<any>} marked */
+function spellBeside(nodes, marked) {
+  return nodes.flatMap((node, i) => {
+    // Part of an address has to stay what it is.
+    if (node.type !== 'text' || [...bareLinks(node.value)].length) return [node];
+    const chars = [...node.value];
+    const first = marked.has(nodes[i - 1]) && isWord(chars[0]) ? [spelled(chars.shift())] : [];
+    const last = marked.has(nodes[i + 1]) && isWord(chars.at(-1)) ? [spelled(chars.pop())] : [];
+    return [...first, ...(chars.length ? [{ ...node, value: chars.join('') }] : []), ...last];
+  });
+}
 
 /** Note on all in `nodes` whether what comes `after` them, or after it, would join an address at its end, and what is in a link. */
 function note(nodes, after, outside, inLink) {
@@ -243,7 +274,7 @@ function note(nodes, after, outside, inLink) {
     node.inLink = inLink;
     if (!node.children) return;
     // The reading view would end `*a **b**c*` too early, but not `_a **b**c_`.
-    if (EMPHASIS.includes(node.type) && hasPartOfWord(node.children) && !isWord(lastText(nodes[i - 1]).at(-1)) && !isWord(firstText(next)[0])) node.marker = '_';
+    if (EMPHASIS.includes(node.type) && hasPartOfWord(node.children) && !isPartOfWord(nodes[i - 1], next)) node.marker = '_';
     if (node.type === 'link') note(node.children, null, false, true);
     else note(node.children, next, true, inLink);
   });
@@ -470,6 +501,9 @@ const ANY_BRACKET = inText({ character: '[' });
 const broad = (p) =>
   ('*_~['.includes(p.character) && p.inConstruct === 'phrasing') || (p.atBreak && '~['.includes(p.character)) || (p.character === '&' && p.inConstruct?.includes('phrasing'));
 
+/** To the reading view, a line like the one below a table's header makes a table of the line before it, or ends a heading. */
+const escapeDelimiters = (text) => text.replace(/^( {0,3})\|(?=[-:| \t]*$)/gm, '$1\\|');
+
 /** Escape a line that would start (or, `inside` one, end) a layout block. */
 const escapeFences = (text, inside) =>
   text
@@ -505,8 +539,8 @@ function toMarkdownExtension(reader) {
         join: [blankLineBefore],
         handlers: {
           paragraph: (node, parent, state, info) =>
-            escapeFences(trimEdges(taskItems.handlers.paragraph(node, parent, state, info)), depth > 0),
-          heading: (node, parent, state, info) => escapeFences(trimEdges(defaultHandlers.heading(node, parent, state, info)), depth > 0),
+            escapeDelimiters(escapeFences(trimEdges(taskItems.handlers.paragraph(node, parent, state, info)), depth > 0)),
+          heading: (node, parent, state, info) => escapeDelimiters(escapeFences(trimEdges(defaultHandlers.heading(node, parent, state, info)), depth > 0)),
           link: writeLink,
           break: writeBreak,
           listItem: (node, parent, state, info) => keepItem(node, defaultHandlers.listItem(node, parent, state, info)),
@@ -566,7 +600,7 @@ function toMarkdownExtension(reader) {
         if (isAfterLetter(value, start, info.before)) continue;
         piece(at, start);
         const address = value.slice(start, end);
-        hidden = (node.joinedTo && end === value.length && /[[\]]/.test(address)) || (address.includes('*') && EMPHASIS.some((type) => state.stack.includes(type)));
+        hidden = (node.joinedTo && end === value.length && /[[\]`\\]/.test(address)) || (address.includes('*') && EMPHASIS.some((type) => state.stack.includes(type)));
         out += hidden ? hideAddresses(write({ ...node, value: address }, parent, state, between(start, end))) : writeAddress(address, state);
         at = end;
       }
