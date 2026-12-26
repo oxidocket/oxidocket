@@ -7,6 +7,9 @@
   // The rich engine is large, so it is loaded when it is needed. Until then an
   // empty editor is a plain text field you can type in, and one with text
   // shows the reading view and keeps what you type.
+  //
+  // `text` is what is edited. It names files that are still on their way by an
+  // id of this tab (uploads/uploads.svelte.js); `value` never does.
   import { onDestroy, untrack } from 'svelte';
   import Button from '../components/Button.svelte';
   import IconButton from '../components/IconButton.svelte';
@@ -14,11 +17,21 @@
   import PausedNote from '../components/PausedNote.svelte';
   import Markdown from '../issues/Markdown.svelte';
   import { isHeavy } from '../lib/denseText.js';
+  import { fileIds, renamedFiles, withoutFiles } from '../lib/attachments.js';
   import { mentionNames } from '../lib/mentions.js';
   import { typedText } from '../lib/typeahead.js';
   import { writesPaused } from '../state/instance.svelte.js';
   import { mentionResolver, requestMentions } from '../state/mentions.svelte.js';
+  import { guardUnsaved, watchUnsaved } from '../state/leaveGuard.js';
   import { session } from '../state/session.svelte.js';
+  import { errorText } from '../state/issues.svelte.js';
+  import { toast } from '../state/toasts.svelte.js';
+  import { holdsFiles, pastedFiles, takePictures } from '../uploads/fromClipboard.js';
+  import { askAbout, bringHere, strangersIn } from '../uploads/strangers.svelte.js';
+  import UploadList from '../uploads/UploadList.svelte';
+  import { cleanText, follow, take, takeKnown, uploadOf, uploadsIn, watchUploads, withRealIds } from '../uploads/uploads.svelte.js';
+  import BlockBar from './BlockBar.svelte';
+  import FieldPanel from './FieldPanel.svelte';
   import LinkPanel from './LinkPanel.svelte';
   import MentionList from './MentionList.svelte';
   import { MentionSuggest } from './mentionSuggest.svelte.js';
@@ -31,7 +44,8 @@
   /** @type {{ value?: string, label: string, placeholder?: string, saveLabel?: string, saving?: boolean,
    *           autofocus?: boolean, minRows?: number, onsave?: (text: string) => void, oncancel?: () => void,
    *           hideActions?: boolean, error?: string, project?: string, ondraft?: (text: string) => void }}
-   * `project` (key) turns on @mention suggestions for people who can see it.
+   * `project` (key or id) turns on files, and @mention suggestions for people who can see it.
+   * `hideActions`: whoever saves asks `ready()` first.
    * `ondraft` gets each text as it is written, at once: on the way out, the effects of a
    * parent no longer run, so a draft kept by one would lack the last words. */
   let {
@@ -61,7 +75,7 @@
   let toolbar = $state();
   let width = $state(800);
 
-  const NOTHING_ON = { on: {}, style: 'text', href: '', inTable: false, order: () => null, empty: true };
+  const NOTHING_ON = { on: {}, style: 'text', href: '', inTable: false, order: () => null, columns: 0, block: null, empty: true };
   let format = $state.raw(NOTHING_ON);
   let linking = $state(false);
   /** Where a popover for the caret stands. */
@@ -102,7 +116,12 @@
   // ---- value ------------------------------------------------------------
   // Writing Markdown takes longer the longer the text: wait for a pause in
   // the typing, and never leave (save, blur, unmount) without writing.
-  let shown = untrack(() => value);
+  let text = $state(untrack(() => value));
+  /** `project`, also on the way out: then the issue it is read from can be gone. */
+  let home = untrack(() => project);
+  $effect.pre(() => void (home = project));
+  /** What `value` was when we last wrote or took it. */
+  let sent = untrack(() => value);
   let timer = null;
   let cost = 0;
   function changed() {
@@ -115,43 +134,60 @@
     if (typedAhead && !rich) {
       const typed = typedAhead;
       typedAhead = '';
-      write(value.replace(/\n+$/, '') + typed);
+      write(text.replace(/\n+$/, '') + typed);
     }
     rich?.settle();
     if (timer === null || !rich) return;
     clearTimeout(timer);
     timer = null;
     const start = performance.now();
-    const text = rich.getMarkdown();
+    const written = rich.getMarkdown();
     cost = performance.now() - start;
-    write(text);
+    write(written);
   }
-  function write(text) {
-    shown = text;
-    if (text === value) return;
-    value = text;
-    ondraft?.(text);
+  function write(written) {
+    text = written;
+    publish();
   }
+  function publish() {
+    const clean = cleanText(text, home);
+    if (clean === sent) return;
+    value = sent = clean;
+    ondraft?.(clean);
+  }
+  // A file has arrived, or will not.
+  $effect(() => {
+    void cleanText(text, project);
+    untrack(() => value === sent && publish());
+  });
   // Another text from outside: a draft, or an empty field after posting.
   $effect(() => {
-    if (!rich || value === shown) return;
-    shown = value;
-    if (!isHeavy(value)) return rich.setMarkdown(value);
+    if (value !== sent) untrack(takeOver);
+  });
+  function takeOver() {
+    // A page that moved, with its files: what is on its way here stays.
+    text = renamedFiles(sent, value, withRealIds(text, project)) ?? value;
+    sent = value;
+    for (const id of fileIds(value)) known.add(id);
+    clearTimeout(timer);
+    timer = null;
+    if (!rich) return;
+    if (!isHeavy(text)) return rich.setMarkdown(text);
     unload();
     phase = 'heavy';
-  });
+  }
 
   // ---- the rich surface ----------------------------------------------------
   const RICH = 'rich';
   $effect(() => {
     // Once it is source, it stays so while someone types, until they ask.
-    if (mode === RICH && holder && (value || wantsFocus) && !untrack(() => unavailable)) load();
+    if (mode === RICH && holder && (text || wantsFocus) && !untrack(() => unavailable)) load();
   });
 
   async function load() {
     const root = untrack(() => holder);
     if (!root || untrack(() => phase === 'loading' || phase === 'ready')) return;
-    if (isHeavy(value)) {
+    if (isHeavy(text)) {
       tried = phase === 'heavy';
       return standBack('heavy');
     }
@@ -160,10 +196,11 @@
     try {
       const { mountRich } = await import('./rich.js');
       if (mode !== RICH || holder !== root) return;
-      const text = value;
+      const started = text;
       const surface = await mountRich({
         root,
-        value: text,
+        value: started,
+        files,
         attributes,
         remoteImages: () => session.prefs.remote_images === true,
         lookup: mentionResolver(project),
@@ -177,9 +214,8 @@
       if (mode !== RICH || holder !== root) return void surface.destroy();
       const focused = wantsFocus || editor.contains(document.activeElement);
       const caret = source?.caret();
-      shown = text;
       rich = surface;
-      if (value !== text) surface.setMarkdown((shown = value));
+      if (text !== started) surface.setMarkdown(text);
       phase = 'ready';
       queueMicrotask(() => arrive(focused, caret));
     } catch (e) {
@@ -198,17 +234,19 @@
       if (wantsFocus || typed) source?.focus();
       if (typed) source?.insertText(typed);
       wantsFocus = false;
+      putHeld();
     });
   }
 
   function arrive(focused, caret) {
     if (!rich) return;
-    if (focused) rich.focus(caret === 0 && value ? 'start' : 'end');
+    if (focused) rich.focus(caret === 0 && text ? 'start' : 'end');
     if (typedAhead) rich.insertText(typedAhead);
     const action = pendingAction;
     wantsFocus = false;
     typedAhead = pendingAction = '';
     if (action) act(action);
+    putHeld();
   }
 
   function unload() {
@@ -220,10 +258,193 @@
     rich?.destroy();
     rich = null;
     linking = false;
+    asking = '';
     format = NOTHING_ON;
     phase = 'idle';
   }
-  onDestroy(unload);
+  onDestroy(() => {
+    unload();
+    settleSave(false);
+    // Nobody sees them any more; the draft does not name them.
+    uploadsIn(fileIds(text), home).filter((u) => u.isUnderWay).forEach((u) => u.stop());
+  });
+
+  // ---- files --------------------------------------------------------------
+  const ids = $derived(project ? fileIds(text) : []);
+  const uploads = $derived(uploadsIn(ids, project));
+  /** Not there yet, or failed. */
+  const coming = $derived(uploads.filter((u) => u.state !== 'done'));
+  const isBusy = $derived(coming.some((u) => u.isUnderWay));
+  // What was saved with the text is known to be fine; the rest may come from anywhere.
+  const known = new Set(untrack(() => ids));
+  const strangers = $derived(strangersIn(ids, project));
+  $effect(() => {
+    follow(ids, project);
+    askAbout(ids.filter((id) => !known.has(id)), project);
+  });
+  // The draft is kept without them, so leaving would lose them.
+  $effect(() => {
+    if (!isBusy) return;
+    return hideActions ? watchUnsaved(() => isBusy) : guardUnsaved('Files are still being uploaded.', () => isBusy);
+  });
+  /** What rich.js and its views need to know of files. */
+  const files = {
+    get: (id) => uploadOf(id, project),
+    watch: watchUploads,
+    onalt: () => ask('alt'),
+    outside: (copied) => withRealIds(copied, project),
+    ofData(html) {
+      if (!project) return html;
+      const took = takePictures(html, (file, kind) => takeKnown(file, kind, project).id);
+      if (took.lost) toast.error(`${took.lost === 1 ? 'A picture' : `${took.lost} pictures`} could not be pasted. Copy ${took.lost === 1 ? 'it' : 'them'} one by one, or add the file.`);
+      return took.html;
+    },
+  };
+
+  /** Files that wait for the editor to load. */
+  let held = [];
+  let dragging = $state(false);
+  /** @type {HTMLInputElement} */ let picker = $state();
+  async function add(list, point) {
+    const taken = await take(list, project);
+    if (!taken.length || !editor) return;
+    held.push(...taken.map(({ id, name, isImage }) => ({ id, name, isImage })));
+    if (rich || plain) putHeld(point);
+    if (!rich && mode === RICH && !unavailable) {
+      wantsFocus = true;
+      load();
+    }
+  }
+  function putHeld(point) {
+    if (!held.length) return;
+    const now = held;
+    held = [];
+    if (rich) rich.insertFiles(now, point);
+    else source.insertFiles(now);
+    flush();
+  }
+  const isText = (e) => !!e.target.closest?.('.text');
+  function onpaste(e) {
+    if (!project || !isText(e)) return;
+    const list = pastedFiles(e.clipboardData);
+    if (!list.length) return;
+    e.preventDefault();
+    e.stopPropagation();
+    add(list);
+  }
+  /** Files over the editor, and nothing of its own that is moved. */
+  const isDrop = (e) => !!project && holdsFiles(e.dataTransfer) && !rich?.isDragging;
+  function ondragover(e) {
+    if (!isDrop(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.dataTransfer.dropEffect = 'copy';
+    dragging = true;
+  }
+  function ondrop(e) {
+    if (!isDrop(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    dragging = false;
+    if (e.dataTransfer.files.length) add(e.dataTransfer.files, { left: e.clientX, top: e.clientY });
+  }
+  /** Beside the editor, the browser would open the file in place of the page. */
+  function besideIt(e) {
+    if (e.defaultPrevented || !project || !holdsFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'none';
+  }
+
+  function show(id) {
+    if (rich) rich.showFile(id);
+    else source?.showFile(id);
+  }
+  function remove(id) {
+    uploadOf(id, project)?.stop();
+    if (rich) {
+      flush();
+      rich.removeFile(id);
+      flush();
+    } else write(withoutFiles(text, [id]));
+  }
+  async function bring(stranger) {
+    try {
+      await bringHere(stranger, project);
+    } catch (e) {
+      toast.error(`${stranger.name} wasn't uploaded. ${errorText(e)}`);
+    }
+  }
+
+  // ---- the selected picture or file ------------------------------------------
+  let within = $state(false);
+  /** @type {'' | 'alt' | 'label'} */
+  let asking = $state('');
+  let blockSpot = $state.raw(null);
+  let blockBar = $state();
+  /** @type {HTMLElement} */ let top = $state();
+  function placeBar() {
+    const at = within && format.block && rich?.blockRect();
+    if (!at) return void (blockSpot = null);
+    const { box, room } = at;
+    const frame = editor.getBoundingClientRect();
+    const seen = holder.getBoundingClientRect();
+    // The toolbar stays in view on a page.
+    const first = Math.max(seen.top, top.getBoundingClientRect().bottom);
+    if (box.bottom < first + 8 || box.top > seen.bottom - 8) return void (blockSpot = null);
+    const above = box.top - BAR_HEIGHT - 6;
+    const bar = above >= first ? above : box.height > 3 * BAR_HEIGHT ? Math.max(box.top, first) + 6 : box.bottom + 6;
+    blockSpot = {
+      top: box.top - frame.top, left: box.left - frame.left, width: box.width, height: box.height, room,
+      bar: { top: bar - frame.top, left: Math.max(4, Math.min(box.left - frame.left, frame.width - 280)) },
+    };
+  }
+  const BAR_HEIGHT = 34;
+  $effect(() => {
+    void [format, width, within, text, uploads.map((u) => u.state)];
+    // Once it is drawn.
+    const frame = requestAnimationFrame(placeBar);
+    return () => cancelAnimationFrame(frame);
+  });
+  function arrange(id, payload) {
+    // A picture between paragraphs becomes a figure: about as large as it was.
+    if (format.block.kind === 'image' && id === 'caption') payload = rich.fittingWidth();
+    if (format.block.kind === 'image' && payload?.align && payload.align !== 'full') payload = { width: rich.fittingWidth(), ...payload };
+    rich.run(id, payload);
+  }
+  function ask(what) {
+    linking = false;
+    spot = `left: ${Math.max(8, Math.min(blockSpot?.left ?? 8, width - 372))}px; top: ${(blockSpot?.bar.top ?? 40) + BAR_HEIGHT + 4}px`;
+    asking = what;
+  }
+
+  // ---- saving while files are on their way -------------------------------------
+  /** Saving was asked for and waits: how it goes on. @type {null | ((go: boolean) => void)} */
+  let holding = $state.raw(null);
+  /**
+   * Whether to save now. While files are on their way it waits for them, says
+   * so, and lets the person decide; false if they want to go on writing, or
+   * if a save waits already.
+   */
+  export async function ready() {
+    flush();
+    if (holding) return false;
+    if (!coming.length) return true;
+    return new Promise((resolve) => (holding = resolve));
+  }
+  function settleSave(go) {
+    const resolve = holding;
+    holding = null;
+    resolve?.(go);
+  }
+  $effect(() => {
+    if (!holding || coming.length) return;
+    untrack(() => {
+      publish();
+      settleSave(true);
+    });
+  });
+  /** Whether files of this text are not there yet. */
+  export const isWaiting = () => coming.length > 0;
 
   function selected(next) {
     format = next;
@@ -247,7 +468,7 @@
     void [field, suggest.open, suggest.current?.active, project];
     rich?.refreshAttributes();
   });
-  const names = $derived(project ? mentionNames(value) : []);
+  const names = $derived(project ? mentionNames(text) : []);
   $effect(() => requestMentions(project, names));
   const found = $derived(names.filter((n) => mentionResolver(project)(n)).join());
   $effect(() => {
@@ -273,7 +494,7 @@
       mode = 'source';
     } else {
       phase = 'idle';
-      startsPlain = !value;
+      startsPlain = !text;
       mode = RICH;
     }
     rememberMode(mode);
@@ -286,8 +507,10 @@
     oncancel();
   }
 
-  function save() {
+  async function save() {
     flush();
+    // Nothing to wait for: at once.
+    if (!hideActions && (holding || coming.length) && !(await ready())) return;
     onsave?.(value);
   }
 
@@ -298,6 +521,10 @@
       e.preventDefault();
       flush();
       if (!writesPaused()) save();
+    } else if (e.key === 'Escape' && holding) {
+      e.preventDefault();
+      e.stopPropagation();
+      settleSave(false);
     } else if (e.key === 'Escape') {
       if (!oncancel) return flush(), false;
       e.preventDefault();
@@ -305,7 +532,10 @@
       cancel();
     } else if (e.key === 'F10' && e.altKey) {
       e.preventDefault();
-      toolbar?.focus();
+      (blockSpot ? blockBar : toolbar)?.focus();
+    } else if (e.key === 'Tab' && !e.shiftKey && blockSpot && blockBar) {
+      e.preventDefault();
+      blockBar.focus();
     } else return false;
     return true;
   }
@@ -343,26 +573,36 @@
   };
 </script>
 
-<svelte:window onpagehide={flush} />
+<svelte:window onpagehide={flush} onscroll={placeBar} ondragover={besideIt} ondrop={besideIt} />
 
 <div
   bind:this={editor}
   bind:clientWidth={width}
   class="editor"
   class:invalid={!!error}
+  class:dragging
   role="group"
   aria-label={label}
   style:--rows={minRows}
-  onfocusin={() => mode === RICH && phase === 'idle' && load()}
+  onfocusin={() => ((within = true), mode === RICH && phase === 'idle' && load())}
+  onfocusout={(e) => !editor.contains(e.relatedTarget) && (within = false)}
+  onpastecapture={onpaste}
+  ondragovercapture={ondragover}
+  ondropcapture={ondrop}
+  ondragleave={(e) => !editor.contains(e.relatedTarget) && (dragging = false)}
   onpointerenter={() => mode === RICH && phase === 'idle' && import('./rich.js').catch(() => {})}
 >
-  <div class="bar">
+  <div class="bar" bind:this={top}>
     {#if mode === RICH && !unavailable}
       <Toolbar bind:this={toolbar} {format} narrow={width < 520} controls="{uid}-text" onaction={act} onleave={() => rich?.focus('here')} />
     {:else}
       <span class="hint" role="status">{unavailable ?? `Markdown${project ? ' · @ to mention' : ''}`}</span>
     {/if}
     <span class="mode">
+      {#if project}
+        <IconButton icon="paperclip" size="sm" label="Add images or files" placement="bottom-end" onclick={() => picker.click()} />
+        <input bind:this={picker} type="file" multiple hidden onchange={() => (add([...picker.files]), (picker.value = ''))} />
+      {/if}
       <IconButton
         icon="braces"
         size="sm"
@@ -376,7 +616,7 @@
 
   {#if plain}
     <div class="text" class:as-rich={mode === RICH && !unavailable}>
-      <SourceArea bind:this={source} bind:value id="{uid}-text" rows={minRows} {project} {placeholder} {field} {onkey} />
+      <SourceArea bind:this={source} bind:value={() => text, write} id="{uid}-text" rows={minRows} {project} {placeholder} {field} {onkey} outside={files.outside} />
     </div>
   {:else if phase !== 'ready'}
     <!-- svelte-ignore a11y_no_noninteractive_tabindex (it takes the typing until the editor is there) -->
@@ -391,7 +631,8 @@
       bind:this={holder}
       onfocusout={() => (flush(), setTimeout(() => !rich?.focused && suggest.close(), 150))}
       oncompositionend={() => setTimeout(lookForMention, 30)}
-      onscroll={() => suggest.current && (spot = besideCaret())}
+      onscroll={() => (placeBar(), suggest.current && (spot = besideCaret()))}
+      onloadcapture={placeBar}
     ></div>
     {#if phase === 'ready'}
       {#if format.empty}<p class="placeholder" aria-hidden="true">{placeholder}</p>{/if}
@@ -404,15 +645,35 @@
           onclose={() => ((linking = false), rich?.focus('here'))}
         />
       {/if}
+      {#if blockSpot && format.block}
+        <BlockBar bind:this={blockBar} block={format.block} spot={blockSpot} onaction={arrange} onask={ask} onleave={() => rich?.focus('here')} />
+      {/if}
+      {#if asking && format.block}
+        <FieldPanel
+          {...asking === 'alt'
+            ? { title: 'Alt text', label: 'What the picture shows', hint: 'For people who cannot see it. Leave it empty if it adds nothing to the text.' }
+            : { title: 'Name of the file', label: 'Name', problem: 'Enter a name.', read: (name) => name.trim() || null }}
+          value={format.block[asking]}
+          action="Set"
+          style={spot}
+          onset={(said) => (rich.run('set', { [asking]: said }), (asking = ''))}
+          onclose={() => ((asking = ''), rich?.focus('here'))}
+        />
+      {/if}
     {/if}
   {/if}
 
+  {#if dragging}<p class="drop" aria-hidden="true">Drop files to add them</p>{/if}
+
+  {#if uploads.length || strangers.length}
+    <UploadList {uploads} {strangers} hold={!!holding} {saveLabel} onshow={show} onremove={remove} onbring={bring} onskip={() => settleSave(true)} onstay={() => (settleSave(false), focus())} />
+  {/if}
   {#if error}<p class="error" id="{uid}-err" role="alert">{error}</p>{/if}
   {#if !hideActions}
     <div class="actions">
       {#if writesPaused()}<PausedNote />{:else}<span class="keys"><Kbd keys="mod+enter" subtle /> to {saveLabel.toLowerCase()}</span>{/if}
       {#if oncancel}<Button size="sm" variant="ghost" onclick={cancel}>Cancel</Button>{/if}
-      <Button size="sm" variant="primary" loading={saving} disabled={writesPaused()} onclick={save}>{saveLabel}</Button>
+      <Button size="sm" variant="primary" loading={saving} disabled={writesPaused() || !!holding} onclick={save}>{saveLabel}</Button>
     </div>
   {/if}
 </div>
@@ -443,7 +704,28 @@
     background: var(--surface-2);
   }
   .mode {
+    display: flex;
     margin-left: auto;
+  }
+  .editor.dragging {
+    border-color: var(--accent);
+  }
+  .drop {
+    position: absolute;
+    inset: 37px 0 0;
+    z-index: 5;
+    display: flex;
+    align-items: flex-end;
+    justify-content: center;
+    margin: 0;
+    padding: var(--space-3);
+    border-radius: 0 0 var(--radius-md) var(--radius-md);
+    outline: 2px dashed var(--accent);
+    outline-offset: -4px;
+    background: color-mix(in srgb, var(--accent-soft) 55%, transparent);
+    color: var(--accent-soft-text);
+    font-weight: var(--weight-medium);
+    pointer-events: none;
   }
   .hint {
     padding-left: var(--space-2);

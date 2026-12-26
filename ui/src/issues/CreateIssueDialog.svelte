@@ -108,7 +108,7 @@
   const knownLabels = $derived(open ? issueStore.knownLabels() : []);
 
   /** Typed something? Then closing asks first. */
-  const dirty = $derived(!!(summary.trim() || description.trim()));
+  const dirty = $derived(!!(summary.trim() || description.trim() || editor?.isWaiting()));
 
   $effect(() => watchUnsaved(() => (editor?.flush(), open && dirty)));
 
@@ -130,6 +130,9 @@
       return focusFirstInvalid(form);
     }
     const mine = turn;
+    // Files on their way: the editor says so, and lets people decide.
+    if (editor && !(await editor.ready())) return;
+    if (busy || mine !== turn) return;
     const project = projectKey;
     busy = true;
     errors = {};

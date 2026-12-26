@@ -1,0 +1,308 @@
+// @vitest-environment jsdom
+// SPDX-License-Identifier: MPL-2.0
+
+// Files in the editor: from the paste to the text that is saved.
+import { Blob, File } from 'node:buffer';
+import { flushSync, mount, unmount } from 'svelte';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { api, ApiError } from '../lib/api.js';
+import { contentUrl } from '../lib/attachments.js';
+import { forgetPerson } from '../lib/forget.js';
+import { anythingUnsaved } from '../state/leaveGuard.js';
+import RichEditor from './RichEditor.svelte';
+import { rememberMode } from './mode.js';
+import { fakeLayout } from './testing.js';
+
+const id = (n) => `0197f0a2-0000-4abc-8def-${String(n).padStart(12, '0')}`;
+const HOME = id(900);
+const PNG = Uint8Array.from('\x89PNG\r\n\x1a\n', (c) => c.charCodeAt(0));
+const png = (name = 'a.png') => new File([PNG], name, { type: 'image/png' });
+const pdf = (name = 'r.pdf') => new File(['%PDF-1.7'], name);
+
+let mounted;
+let sent;
+let others;
+beforeEach(() => {
+  fakeLayout();
+  const kept = new Map();
+  vi.stubGlobal('localStorage', { getItem: (k) => kept.get(k) ?? null, setItem: (k, v) => kept.set(k, v) });
+  Element.prototype.showPopover ??= () => {};
+  // What jsdom does not have.
+  document.elementFromPoint ??= () => null;
+  vi.stubGlobal('Blob', Blob);
+  vi.stubGlobal('File', File);
+  URL.createObjectURL = () => 'blob:here';
+  URL.revokeObjectURL = () => {};
+  sent = [];
+  others = {};
+  vi.spyOn(api, 'delete').mockResolvedValue(null);
+  vi.spyOn(api, 'get').mockImplementation(async (path, options) => {
+    if (path.endsWith('/usage')) return { files: 0, bytes: 0, max_bytes: 1e9, max_file_bytes: 1e8 };
+    if (options?.blob) return new Blob([PNG]);
+    if (path.startsWith('/projects/')) return { id: HOME };
+    const file = others[path.split('/').pop()];
+    if (file) return file;
+    throw new ApiError(404, { type: 'not_found' });
+  });
+  vi.spyOn(api, 'upload').mockImplementation(
+    (path, file, options) =>
+      new Promise((resolve, reject) => {
+        options.signal.addEventListener('abort', () => reject(new DOMException('x', 'AbortError')));
+        const { length } = sent;
+        sent.push({ path, file, ...options, done: () => resolve({ id: id(length + 1), inline: true }), refuse: (status, problem) => reject(new ApiError(status, problem)) });
+      }),
+  );
+});
+afterEach(async () => {
+  if (mounted) await unmount(mounted);
+  mounted = null;
+  forgetPerson();
+  document.body.replaceChildren();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+function show(value, more = {}) {
+  let current = $state(value);
+  let project = $state('OXI');
+  const drafts = [];
+  const app = mount(RichEditor, {
+    target: document.body,
+    props: { label: 'Text', get project() { return project; }, get value() { return current; }, set value(v) { current = v; }, ondraft: (t) => drafts.push(t), ...more },
+  });
+  mounted = app;
+  flushSync();
+  return { app, drafts, set: (v) => ((current = v), flushSync()), move: (p) => ((project = p), flushSync()), get value() { return current; } };
+}
+const settled = async (ms = 20) => {
+  await new Promise((done) => setTimeout(done, ms));
+  flushSync();
+};
+const surface = () => document.querySelector('.rich:not([hidden]) .ProseMirror');
+const ready = () => vi.waitFor(() => (surface() ? surface() : Promise.reject(new Error('not ready'))), { timeout: 4000 });
+const area = () => document.querySelector('textarea');
+function send(type, target, data) {
+  const e = new Event(type, { bubbles: true, cancelable: true });
+  const transfer = { getData: () => '', types: ['Files'], files: [], ...data };
+  Object.defineProperty(e, type === 'paste' ? 'clipboardData' : 'dataTransfer', { value: transfer });
+  Object.assign(e, { clientX: 5, clientY: 5 });
+  target.dispatchEvent(e);
+  return e;
+}
+const button = (name, among = document) => [...among.querySelectorAll('button')].find((b) => (b.getAttribute('aria-label') ?? b.textContent).trim() === name);
+const list = () => document.querySelector('.uploads')?.textContent.replace(/\s+/g, ' ').trim() ?? '';
+const IMG = (n) => `![](${contentUrl(id(n))})`;
+
+/** Both modes, with text in them. */
+async function open(mode, value, more) {
+  rememberMode(mode);
+  const at = show(value, more);
+  if (mode === 'rich') await ready();
+  await settled();
+  return { at, field: () => (mode === 'rich' ? surface() : area()) };
+}
+
+describe.each(['rich', 'source'])('%s', (mode) => {
+  it('takes pasted files, and saves them only once they are there', async () => {
+    const { at, field } = await open(mode, 'Hello');
+    expect(send('paste', field(), { files: [png(), pdf('My report.pdf')] }).defaultPrevented).toBe(true);
+    await settled();
+    expect(sent).toHaveLength(2);
+    at.app.flush();
+    expect(at.value.trim()).toBe('Hello');
+    expect(at.drafts.join()).not.toContain('/attachments/');
+    sent[0].done();
+    await settled();
+    expect(at.value.trim()).toMatch(mode === 'rich' ? /Hello/ : /^Hello/);
+    expect(at.value).toContain(IMG(1));
+    expect(at.value).not.toContain('::file');
+    sent[1].done();
+    await settled();
+    expect(at.value).toContain(`::file[My report.pdf]{ref=${id(2)}}`);
+    expect(list()).toBe('Only you can open new files until the text is saved.');
+  });
+
+  it('takes dropped and chosen files', async () => {
+    const { field } = await open(mode, 'Hello');
+    expect(send('dragover', field()).defaultPrevented).toBe(true);
+    flushSync();
+    expect(document.querySelector('.drop')).not.toBeNull();
+    send('drop', field(), { files: [png()] });
+    await settled();
+    expect(document.querySelector('.drop')).toBeNull();
+    const input = document.querySelector('input[type=file]');
+    Object.defineProperty(input, 'files', { value: [pdf()] });
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+    await settled();
+    expect(sent.map((s) => s.file.name)).toEqual(['a.png', 'r.pdf']);
+  });
+
+  it('can be canceled, tried again and removed', async () => {
+    const { at, field } = await open(mode, 'Hello');
+    send('paste', field(), { files: [png()] });
+    await settled();
+    button('Cancel the upload of a.png').click();
+    await settled();
+    expect(sent[0].signal.aborted).toBe(true);
+    expect(list()).toContain('Not uploaded.');
+    button('Try to upload a.png again').click();
+    await settled();
+    sent[1].refuse(409, { type: 'attachment_quota_exceeded' });
+    await settled();
+    expect(list()).toContain('There is no space left for files here.');
+    button('Remove a.png from the text').click();
+    await settled();
+    at.app.flush();
+    expect(at.value.trim()).toBe('Hello');
+    expect(document.querySelector('.uploads')).toBeNull();
+  });
+
+  it('waits with saving, says so, and saves by itself', async () => {
+    const onsave = vi.fn();
+    const { field } = await open(mode, 'Hello', { onsave });
+    send('paste', field(), { files: [png()] });
+    await settled();
+    button('Save').click();
+    await settled();
+    expect(onsave).not.toHaveBeenCalled();
+    expect(list()).toContain('Not saved yet: waiting for 1 file.');
+    sent[0].done();
+    await settled();
+    expect(onsave).toHaveBeenCalledOnce();
+    expect(onsave.mock.calls[0][0]).toContain(IMG(1));
+  });
+
+  it('asks what to do when a file fails while saving waits', async () => {
+    const onsave = vi.fn();
+    const { field } = await open(mode, 'Hello', { onsave });
+    send('paste', field(), { files: [png()] });
+    await settled();
+    button('Save').click();
+    await settled();
+    sent[0].refuse(500, {});
+    await settled();
+    expect(list()).toContain('Not saved yet: 1 file could not be uploaded.');
+    button('Keep editing').click();
+    await settled();
+    expect(onsave).not.toHaveBeenCalled();
+    button('Save').click();
+    await settled();
+    button('Save without it').click();
+    await settled();
+    expect(onsave).toHaveBeenCalledOnce();
+    expect(onsave.mock.calls[0][0].trim()).toBe('Hello');
+  });
+
+  it('takes a text from outside, and what is on its way stays when a page moves', async () => {
+    const { at, field } = await open(mode, `Hello\n\n${IMG(50)}`);
+    send('paste', field(), { files: [png()] });
+    await settled();
+    at.set(at.value.replace(id(50), id(60)));
+    await settled();
+    at.move('NEW');
+    await settled();
+    // Sent again to the new project.
+    expect(sent.map((s) => s.path)).toEqual(['/projects/OXI/attachments', '/projects/NEW/attachments']);
+    expect(sent[0].signal.aborted).toBe(true);
+    sent[1].done();
+    await settled();
+    expect(at.value).toContain(IMG(60));
+    expect(at.value).toContain(IMG(2));
+    expect(at.value).not.toContain(id(50));
+    at.set('');
+    await settled();
+    at.app.flush();
+    expect(at.value).toBe('');
+  });
+
+  it('says when a file belongs to another project, and brings it here', async () => {
+    const { at, field } = await open(mode, 'Hello');
+    others[id(70)] = { id: id(70), name: 'theirs.png', project_id: id(901) };
+    others[id(71)] = { id: id(71), name: 'ours.png', project_id: HOME };
+    at.app.focus();
+    at.app.insertText(' x');
+    at.set(`Hello ${IMG(70)} ${IMG(71)} ${IMG(72)}`);
+    await settled();
+    // What comes from outside is a saved text or a draft: known.
+    expect(list()).toBe('');
+    at.set('Hello');
+    if (mode === 'rich') {
+      send('paste', field(), { types: ['text/plain'], getData: (t) => (t === 'text/plain' ? `${IMG(80)} ${IMG(81)}` : '') });
+    } else {
+      field().value = `${IMG(80)} ${IMG(81)}`;
+      field().dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    await settled(300);
+    expect(list()).toContain('This file was deleted, or it belongs to a place you cannot see.');
+  });
+});
+
+it('uploads a file of another project here', async () => {
+  const { at, field } = await open('source', '');
+  others[id(70)] = { id: id(70), name: 'theirs.png', project_id: id(901) };
+  field().value = `Hello ${IMG(70)}`;
+  field().dispatchEvent(new Event('input', { bubbles: true }));
+  await settled(50);
+  expect(list()).toContain('theirs.png This file belongs to another project');
+  button('Upload it here').click();
+  await settled(50);
+  expect(sent.map((s) => [s.path, s.file.name])).toEqual([['/projects/OXI/attachments', 'theirs.png']]);
+  sent[0].done();
+  await settled();
+  expect(at.value).toBe(`Hello ${IMG(1)}`);
+});
+
+it('leaves the text of an office program alone, and takes the pictures in it', async () => {
+  const { at, field } = await open('rich', 'x');
+  const data = `data:image/png;base64,${btoa(String.fromCharCode(...PNG))}`;
+  const html = `<p>Some <b>text</b></p><img src="${data}" alt="Chart"><img src="file:///tmp/x.png"><img src="https://img.example/y.png">`;
+  send('paste', field(), { files: [png('all.png')], types: ['Files', 'text/html'], getData: (t) => (t === 'text/html' ? html : '') });
+  await settled();
+  expect(sent.map((s) => s.file.name)).toEqual(['Chart.png']);
+  sent[0].done();
+  await settled();
+  at.app.flush();
+  expect(at.value).toContain('**text**');
+  expect(at.value).toContain(`![Chart](${contentUrl(id(1))})`);
+  expect(at.value).toContain('https://img.example/y.png');
+  expect(at.value).not.toContain('data:');
+});
+
+it('stops its uploads when it goes, and the draft does not name them', async () => {
+  const { at, field } = await open('rich', 'Hello');
+  send('paste', field(), { files: [png()] });
+  await settled();
+  expect(anythingUnsaved()).toBe(true);
+  const { app } = at;
+  const go = app.ready();
+  await settled();
+  await unmount(app);
+  mounted = null;
+  expect(await go).toBe(false);
+  expect(sent[0].signal.aborted).toBe(true);
+  expect(at.value).not.toContain('/attachments/');
+  expect(anythingUnsaved()).toBe(false);
+});
+
+it('shows nothing of files without a project', async () => {
+  rememberMode('source');
+  show('Hello', { project: '' });
+  expect(button('Add images or files')).toBeUndefined();
+  expect(send('paste', area(), { files: [png()] }).defaultPrevented).toBe(false);
+});
+
+it('copies the ids that the server gave', async () => {
+  const { at, field } = await open('source', '');
+  send('paste', field(), { files: [png()] });
+  await settled();
+  sent[0].done();
+  await settled();
+  const mine = field().value;
+  expect(mine).not.toContain(id(1));
+  field().setSelectionRange(0, mine.length);
+  const setData = vi.fn();
+  const e = new Event('copy', { bubbles: true, cancelable: true });
+  e.clipboardData = { setData };
+  field().dispatchEvent(e);
+  expect(setData).toHaveBeenCalledWith('text/plain', at.value);
+});

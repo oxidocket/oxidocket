@@ -2,14 +2,15 @@
 
 <script>
   // Markdown as text: the editor's source mode.
+  import { filesAsText } from './fileText.js';
   import { insertMention } from '../lib/mentions.js';
   import { keepEnds } from './keepSource.js';
   import MentionList from './MentionList.svelte';
   import { MentionSuggest } from './mentionSuggest.svelte.js';
 
-  /** `onkey` returns whether it used the key. `field`: attributes for the textarea.
-   * @type {{ value: string, id: string, rows: number, project: string, placeholder: string, field: Record<string, any>, onkey: (e: KeyboardEvent) => boolean }} */
-  let { value = $bindable(), id, rows, project, placeholder, field, onkey } = $props();
+  /** `onkey` returns whether it used the key. `field`: attributes for the textarea. `outside`: text as it is copied.
+   * @type {{ value: string, id: string, rows: number, project: string, placeholder: string, field: Record<string, any>, onkey: (e: KeyboardEvent) => boolean, outside?: (text: string) => string }} */
+  let { value = $bindable(), id, rows, project, placeholder, field, onkey, outside = (text) => text } = $props();
 
   /** @type {HTMLTextAreaElement} */ let area = $state();
   let composing = false;
@@ -62,10 +63,34 @@
     area?.focus();
     area?.setSelectionRange(area.value.length, area.value.length);
   }
+  /** Name files at the caret, `{ id, name, isImage }`. */
+  export function insertFiles(files) {
+    const { value: now, selectionStart, selectionEnd } = area;
+    insertText(filesAsText(files, now.slice(0, selectionStart), now.slice(selectionEnd)));
+  }
+  /** Select where a file is named. */
+  export function showFile(id) {
+    const at = area.value.toLowerCase().indexOf(id);
+    if (at < 0) return;
+    const from = area.value.lastIndexOf('\n', at) + 1;
+    const end = area.value.indexOf('\n', at);
+    area.focus();
+    area.setSelectionRange(from, end < 0 ? area.value.length : end);
+  }
+  function oncopy(e) {
+    const selected = area.value.slice(area.selectionStart, area.selectionEnd);
+    const real = outside(selected);
+    if (real === selected) return;
+    e.preventDefault();
+    e.clipboardData.setData('text/plain', real);
+    if (e.type === 'cut') insertText('');
+  }
   /** Insert text at the caret as if typed: one undoable insertion. */
   export function insertText(text) {
     area?.focus();
-    if (!document.execCommand?.('insertText', false, text)) write(area.value + text);
+    if (document.execCommand?.(text ? 'insertText' : 'delete', false, text)) return;
+    const { value: now, selectionStart, selectionEnd } = area;
+    write(now.slice(0, selectionStart) + text + now.slice(selectionEnd));
   }
 </script>
 
@@ -84,6 +109,8 @@
   oninput={() => (write(area.value), check())}
   onkeydown={(e) => suggest.key(e) || onkey(e)}
   onclick={check}
+  {oncopy}
+  oncut={oncopy}
   onkeyup={(e) => (e.key.startsWith('Arrow') || e.key === 'Home' || e.key === 'End') && !suggest.open && check()}
   onblur={() => setTimeout(suggest.close, 150)}
   oncompositionstart={() => (composing = true)}

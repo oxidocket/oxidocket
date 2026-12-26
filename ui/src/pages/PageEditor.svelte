@@ -12,6 +12,7 @@
   import PausedNote from '../components/PausedNote.svelte';
   import RichEditor from '../editor/RichEditor.svelte';
   import { api } from '../lib/api.js';
+  import { renamedFiles } from '../lib/attachments.js';
   import { STILL_UNSAVED } from '../lib/drafts.js';
   import { clearPageDraft, loadPageDraft, newPageKey, savePageDraft } from '../lib/pages/drafts.js';
   import { baseFrom, changedFields, clashes, rebase, savePage } from '../lib/pages/edit.js';
@@ -68,6 +69,13 @@
   // Saved from an earlier visit: nothing here is unsaved any more.
   $effect(() => {
     if (theirs && !updating && !changed(baseFrom(theirs), draft)) base = baseFrom(theirs);
+  });
+  // Moved to another project: its files have other ids there, and nothing else is new in the text.
+  $effect(() => {
+    const mine = theirs && untrack(() => renamedFiles(base.body, theirs.body, body));
+    if (typeof mine !== 'string') return;
+    base = { ...base, body: theirs.body };
+    body = mine;
   });
   const place = $derived(atTop ? null : (parent ?? (after?.parent_id ? home.store.tree.byId.get(after.parent_id) : null)));
 
@@ -184,11 +192,14 @@
 
   async function save() {
     if (saving || writesPaused()) return;
-    const now = settle();
-    if (!now.title.trim()) {
+    if (!settle().title.trim()) {
       titleError = 'Give the page a title.';
       return void titleField?.focus();
     }
+    // Files on their way: the editor says so, and lets people decide.
+    if (editor && !(await editor.ready())) return;
+    if (saving || gone) return;
+    const now = settle();
     updating = true;
     const name = page?.title;
     try {

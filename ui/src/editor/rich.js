@@ -220,7 +220,7 @@ function typeBelow(view) {
 }
 
 /**
- * @param {{ root: HTMLElement, value: string, attributes: () => Record<string, string>, files?: import('./views.js').Files & { ofData?: (html: string) => string },
+ * @param {{ root: HTMLElement, value: string, attributes: () => Record<string, string>, files?: import('./views.js').Files & { ofData?: (html: string) => string, outside?: (text: string) => string },
  *   remoteImages: () => boolean, lookup: (name: string) => any,
  *   onkey: (e: KeyboardEvent) => boolean, onchange: () => void, onselect: (format: any) => void }} options
  */
@@ -275,6 +275,11 @@ export async function mountRich({ root, value, attributes, remoteImages, lookup,
         return doc ? engine.ctx.get(serializerCtx)(doc).trimEnd() : slice.content.textBetween(0, slice.content.size, '\n\n');
       },
       transformPastedHTML: (html) => files?.ofData?.(html) ?? html,
+      transformCopied: (slice) => {
+        const text = files?.outside ? JSON.stringify(slice.toJSON()) : '';
+        const real = text && files.outside(text);
+        return real === text ? slice : Slice.fromJSON(engine.view.state.schema, JSON.parse(real));
+      },
       handlePaste: (view, e, slice) => {
         const data = e.clipboardData;
         const text = data?.getData('text/plain') ?? '';
@@ -378,6 +383,10 @@ export async function mountRich({ root, value, attributes, remoteImages, lookup,
       const list = items.map(({ id, name, isImage }) => ({ ref: id, src: contentUrl(id), name: labelFor(name), isImage }));
       insertFiles(list)(view.state, view.dispatch);
       view.focus();
+    },
+    /** Whether something is dragged from this text. */
+    get isDragging() {
+      return !!view.dragging;
     },
     /** Take a file out of the text, wherever it is named. */
     removeFile: (id) => removeFile(id)(view.state, view.dispatch),
