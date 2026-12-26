@@ -83,11 +83,11 @@ async fn initialize_then_list_then_call(pool: PgPool) {
 
     let found = call(&app, &key, "search_issues", json!({ "text": "login" })).await;
     assert_eq!(found.ok()["items"][0]["key"], "OXI-1");
-    // The text content is the same data as JSON.
-    assert_eq!(
-        serde_json::from_str::<Value>(&found.text).unwrap(),
-        found.data
-    );
+    // The text content is the same data as JSON, with the same notice.
+    let mut as_text = serde_json::from_str::<Value>(&found.text).unwrap();
+    assert!(as_text.as_object_mut().unwrap().remove("notice").is_some());
+    assert!(found.marked);
+    assert_eq!(as_text, found.data);
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
@@ -320,8 +320,14 @@ async fn malformed_requests_get_protocol_errors(pool: PgPool) {
         assert_eq!(res.json["error"]["code"], -32600, "{id}");
     }
 
-    // Bodies have a small limit, and the refusal is a JSON-RPC error too.
-    let big = "x".repeat(300 * 1024);
+    // Bodies have a limit, and the refusal is a JSON-RPC error too. Without a
+    // key nothing of them is read.
+    let big = "x".repeat(3 * 1024 * 1024);
+    app.post("/mcp")
+        .json(json!({ "jsonrpc": "2.0", "id": 1, "method": "ping", "params": { "pad": &big } }))
+        .send()
+        .await
+        .assert_status(401);
     let res = app
         .post("/mcp")
         .token(&key)

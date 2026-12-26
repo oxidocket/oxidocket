@@ -40,6 +40,8 @@ pub struct Reply {
     pub is_error: bool,
     pub text: String,
     pub data: Value,
+    /// Whether the text and the data both say that people wrote it.
+    pub marked: bool,
 }
 
 impl Reply {
@@ -69,13 +71,20 @@ pub async fn call(app: &TestApp, key: &TestUser, tool: &str, args: Value) -> Rep
     res.assert_status(200);
     let result = &res.json["result"];
     assert!(result.is_object(), "no result: {}", res.text());
+    // Compared without the notice, which most results have.
+    let mut data = result["structuredContent"].clone();
+    let in_data = data
+        .as_object_mut()
+        .is_none_or(|d| d.remove("notice").is_some());
+    let in_text = result["content"].to_string().contains("written by people");
     Reply {
+        marked: in_data && in_text,
         is_error: result["isError"].as_bool().expect("isError"),
         text: result["content"][0]["text"]
             .as_str()
             .unwrap_or_default()
             .to_owned(),
-        data: result["structuredContent"].clone(),
+        data,
     }
 }
 

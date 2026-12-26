@@ -35,10 +35,6 @@ use crate::{
     work,
 };
 
-/// Bytes of a request: the longest body, every character escaped as a pair of
-/// `\uXXXX`, fits.
-const MAX_REQUEST: usize = 3 * 1024 * 1024;
-
 fn writer<'c>(state: &'c AppState, conn: &'c mut PgConnection, user: &AuthUser) -> Writer<'c> {
     Writer {
         conn,
@@ -468,5 +464,5 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(list_versions))
         .routes(routes!(get_version))
         .routes(routes!(restore_version))
-        .layer(DefaultBodyLimit::max(MAX_REQUEST))
+        .layer(DefaultBodyLimit::max(crate::pages::MAX_REQUEST))
 }

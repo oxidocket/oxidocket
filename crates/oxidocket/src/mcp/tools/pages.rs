@@ -3,17 +3,18 @@
 //! The tools for pages: their input schemas and what each does.
 //!
 //! What a key may reach is decided in the REST handlers (`pages::access`,
-//! `search::guard::page_scope_of`), also for personal spaces. Here a page is
-//! only put in the form an agent can use: its text in parts, and only where it
-//! was asked for, so that a grant to write does not show what is there.
+//! `search::guard::page_scope`), also for personal spaces. Here a page is only
+//! put in the form an agent can use: its text in parts, and only where it was
+//! asked for. A key that may create pages but not read them learns nothing of
+//! what is there from the answer.
 
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use super::{Ctx, Tool, parse, project_key};
+use super::{Ctx, MAX_CURSOR, MAX_NAME, Tool, parse, project_key};
 use crate::{
-    auth::grants,
+    auth::grants::{self, Grant},
     mcp::{api::ToolError, origin},
     pages::{MAX_BODY, MAX_TITLE, paths},
     search::quick::MAX_QUERY_LEN,
@@ -38,6 +39,9 @@ const LIST_MAX: u32 = 200;
 const PART_DEFAULT: usize = 20_000;
 const PART_MAX: usize = 50_000;
 
+/// The most characters of an address: it has the names of all pages above.
+const MAX_ADDRESS: usize = 8_000;
+
 const PAGE_REF: &str = "The page's `id` or `short_id`.";
 const PLACE: &str = "Project key such as `OXI`, or project id. A personal space, if this key may use them: its id, `~name` for the space at `/u/name`, or `~me` for the key owner's own.";
 
@@ -46,25 +50,25 @@ pub(super) fn schema(kind: Kind) -> Value {
         Kind::Search => (
             json!(["query"]),
             json!({
-                "query": { "type": "string", "minLength": 3, "maxLength": MAX_QUERY_LEN,
-                    "description": "Words that must all appear in the title or text; the beginning of a word is enough." },
-                "project": { "type": "string", "description": format!("Search only here. {PLACE}") },
+                "query": { "type": "string", "minLength": 1, "maxLength": MAX_QUERY_LEN,
+                    "description": "Words that must all appear in the title or text; the beginning of a word is enough. At least 3 characters, or 1 in a script without spaces, such as Chinese." },
+                "project": { "type": "string", "maxLength": MAX_NAME, "description": format!("Search only here. {PLACE}") },
                 "limit": { "type": "integer", "minimum": 1, "maximum": SEARCH_MAX, "default": SEARCH_DEFAULT }
             }),
         ),
         Kind::List => (
             json!([]),
             json!({
-                "project": { "type": "string", "description": format!("List its top level. {PLACE}") },
-                "parent": { "type": "string", "description": format!("List what is directly below this page. {PAGE_REF}") },
+                "project": { "type": "string", "maxLength": MAX_NAME, "description": format!("List its top level. {PLACE}") },
+                "parent": { "type": "string", "maxLength": MAX_NAME, "description": format!("List what is directly below this page. {PAGE_REF}") },
                 "limit": { "type": "integer", "minimum": 1, "maximum": LIST_MAX, "default": LIST_DEFAULT },
-                "cursor": { "type": "string", "description": "`next_cursor` of the previous page of the same list." }
+                "cursor": { "type": "string", "maxLength": MAX_CURSOR, "description": "`next_cursor` of the previous page of the same list." }
             }),
         ),
         Kind::Get => (
             json!(["page"]),
             json!({
-                "page": { "type": "string",
+                "page": { "type": "string", "maxLength": MAX_ADDRESS,
                     "description": "The page's `id`, `short_id` or address, e.g. `/p/k7m2qx9a` or `https://…/projects/OXI/pages/guides/install-k7m2qx9a`." },
                 "offset": { "type": "integer", "minimum": 0, "default": 0,
                     "description": "Where in the text to start, in characters: `next_offset` of the previous part." },
@@ -74,17 +78,17 @@ pub(super) fn schema(kind: Kind) -> Value {
         Kind::Create => (
             json!(["project", "title"]),
             json!({
-                "project": { "type": "string", "description": PLACE },
+                "project": { "type": "string", "maxLength": MAX_NAME, "description": PLACE },
                 "title": { "type": "string", "minLength": 1, "maxLength": MAX_TITLE },
                 "body": { "type": "string", "maxLength": MAX_BODY, "description": "Markdown." },
-                "parent": { "type": "string", "format": "uuid", "description": "The `id` of the page to put it under. Default: the top level." },
-                "after": { "type": "string", "format": "uuid", "description": "The `id` of the page to put it after, under the same parent. Default: last." }
+                "parent": { "type": "string", "format": "uuid", "maxLength": MAX_NAME, "description": "The `id` of the page to put it under. Default: the top level." },
+                "after": { "type": "string", "format": "uuid", "maxLength": MAX_NAME, "description": "The `id` of the page to put it after, under the same parent. Default: last." }
             }),
         ),
         Kind::Update => (
             json!(["page", "version"]),
             json!({
-                "page": { "type": "string", "description": PAGE_REF },
+                "page": { "type": "string", "maxLength": MAX_NAME, "description": PAGE_REF },
                 "version": { "type": "integer", "description": "The `version` you read. The change is refused if the page has another one by now." },
                 "title": { "type": "string", "minLength": 1, "maxLength": MAX_TITLE },
                 "body": { "type": "string", "maxLength": MAX_BODY,
@@ -94,16 +98,16 @@ pub(super) fn schema(kind: Kind) -> Value {
         Kind::Move => (
             json!(["page", "parent"]),
             json!({
-                "page": { "type": "string", "description": PAGE_REF },
-                "parent": { "type": ["string", "null"], "format": "uuid",
+                "page": { "type": "string", "maxLength": MAX_NAME, "description": PAGE_REF },
+                "parent": { "type": ["string", "null"], "format": "uuid", "maxLength": MAX_NAME,
                     "description": "The `id` of the page to put it under, in the same project; null for the top level." },
-                "before": { "type": "string", "format": "uuid", "description": "The `id` of the page to put it before, under the new parent." },
-                "after": { "type": "string", "format": "uuid", "description": "The `id` of the page to put it after, under the new parent. Default: last." }
+                "before": { "type": "string", "format": "uuid", "maxLength": MAX_NAME, "description": "The `id` of the page to put it before, under the new parent." },
+                "after": { "type": "string", "format": "uuid", "maxLength": MAX_NAME, "description": "The `id` of the page to put it after, under the new parent. Default: last." }
             }),
         ),
         Kind::Delete => (
             json!(["page"]),
-            json!({ "page": { "type": "string", "description": PAGE_REF } }),
+            json!({ "page": { "type": "string", "maxLength": MAX_NAME, "description": PAGE_REF } }),
         ),
     };
     json!({
@@ -316,7 +320,13 @@ async fn create(ctx: &Ctx<'_>, tool: &Tool, args: CreateArgs) -> Result<Value, T
         .api
         .call(tool.grant, &grants::CREATE_PAGE, &params, &[], body)
         .await?;
-    Ok(json!({ "page": outline(page) }))
+    if ctx.ident.grants.contains(&Grant::PagesRead) {
+        return Ok(json!({ "page": outline(page) }));
+    }
+    // The path has the titles above it, and its slug a number if another page
+    // has the same title.
+    let short = page["short_id"].as_str().unwrap_or_default();
+    Ok(json!({ "page": { "id": page["id"], "path": format!("/p/{short}") } }))
 }
 
 #[derive(Debug, Deserialize)]
@@ -347,7 +357,7 @@ async fn update(ctx: &Ctx<'_>, tool: &Tool, args: UpdateArgs) -> Result<Value, T
         .call(tool.grant, &grants::UPDATE_PAGE, &params, &[], patch)
         .await
         .map_err(|mut e| {
-            // The page as it is now, without its text: reading is another grant.
+            // The page as it is now, without its text, which may be long.
             if let Some(data) = &mut e.data {
                 data["current"] = outline(data["current"].take());
                 e.message.push_str("; read it again and redo the change");

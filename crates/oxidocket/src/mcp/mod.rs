@@ -25,6 +25,7 @@
 //!   A grant is never more than a ceiling.
 
 mod api;
+mod content;
 mod rpc;
 pub mod tools;
 
@@ -48,14 +49,16 @@ use self::{
 use crate::{
     auth::{self, TokenIdentity},
     error::ApiError,
+    pages,
     state::AppState,
     users::resolve::Directory,
 };
 
 /// Protocol versions this server speaks, newest first.
 pub const PROTOCOL_VERSIONS: [&str; 2] = ["2025-11-25", "2025-06-18"];
-/// A tool call is small: names, ids and some Markdown.
-pub const MAX_BODY_BYTES: usize = 256 * 1024;
+/// The longest text of a page fits, so whoever sends a longer one is told so by
+/// the tool. Read only from those with a valid key.
+pub const MAX_BODY_BYTES: usize = pages::MAX_REQUEST;
 /// All the REST calls of one tool call together get this long, so that even
 /// a slow `update_issue` answers (with what was saved) before the 60 second
 /// limit on the whole request.
@@ -154,15 +157,7 @@ async fn handle(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    // Read with our own limit so that an oversized body gets a JSON-RPC error.
-    let Ok(body) = axum::body::to_bytes(body, MAX_BODY_BYTES).await else {
-        return no_store(rpc_failure(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            rpc::INVALID_REQUEST,
-            &format!("the request is larger than {} KiB", MAX_BODY_BYTES / 1024),
-        ));
-    };
-    match serve(&state, &dispatch, &headers, &body).await {
+    match serve(&state, &dispatch, &headers, body).await {
         Ok(res) | Err(res) => no_store(res),
     }
 }
@@ -173,7 +168,7 @@ async fn serve(
     state: &AppState,
     dispatch: &Dispatch,
     headers: &HeaderMap,
-    body: &[u8],
+    body: Body,
 ) -> Result<Response, Response> {
     if !origin_allowed(headers, &state.config.public_url) {
         return Err(rpc_failure(
@@ -207,7 +202,18 @@ async fn serve(
             ));
         }
     }
-    let value: Value = serde_json::from_slice(body).map_err(|_| {
+    // Read with our own limit so that an oversized body gets a JSON-RPC error.
+    // Without all of it, the id of the request is not known.
+    let body = axum::body::to_bytes(body, MAX_BODY_BYTES)
+        .await
+        .map_err(|_| {
+            rpc_failure(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                rpc::INVALID_REQUEST,
+                &format!("the request is larger than {} MiB", MAX_BODY_BYTES >> 20),
+            )
+        })?;
+    let value: Value = serde_json::from_slice(&body).map_err(|_| {
         rpc_failure(
             StatusCode::BAD_REQUEST,
             rpc::PARSE_ERROR,
@@ -292,24 +298,36 @@ fn initialize(ident: &TokenIdentity, params: &Value) -> Value {
 }
 
 /// A tool result the agent can read: JSON as text, plus `structuredContent`.
-fn tool_result(outcome: Result<Value, api::ToolError>) -> Value {
-    match outcome {
-        Ok(data) => json!({
-            "content": [{ "type": "text", "text": data.to_string() }],
-            "structuredContent": data,
-            "isError": false,
-        }),
-        Err(e) => {
-            let mut res = json!({
-                "content": [{ "type": "text", "text": e.message }],
-                "isError": true,
-            });
-            if let Some(data) = e.data {
-                res["structuredContent"] = data;
-            }
-            res
+/// `marked`: it may have text of people in it, and says so.
+fn tool_result(outcome: Result<Value, api::ToolError>, marked: bool) -> Value {
+    let (message, mut data) = match outcome {
+        Ok(data) => (None, Some(data)),
+        Err(e) => (Some(e.message), e.data),
+    };
+    if let Some(data) = &mut data {
+        content::show_all(data);
+        if marked {
+            data["notice"] = json!(content::NOTICE);
         }
     }
+    let is_error = message.is_some();
+    let mut texts = match message {
+        Some(message) => vec![content::shown(&message).unwrap_or(message)],
+        None => vec![data.as_ref().unwrap_or(&Value::Null).to_string()],
+    };
+    // A message can name people, statuses and the like.
+    if is_error && marked {
+        texts.push(content::NOTICE.to_owned());
+    }
+    let texts: Vec<Value> = texts
+        .into_iter()
+        .map(|text| json!({ "type": "text", "text": text }))
+        .collect();
+    let mut result = json!({ "content": texts, "isError": is_error });
+    if let Some(data) = data {
+        result["structuredContent"] = data;
+    }
+    result
 }
 
 async fn call_tool(ctx: &Ctx<'_>, params: Value) -> RpcResult {
@@ -321,13 +339,16 @@ async fn call_tool(ctx: &Ctx<'_>, params: Value) -> RpcResult {
     };
     // The key must hold the grant. (REST re-checks it for every call it makes.)
     if !ctx.ident.grants.contains(&tool.grant) {
-        return Ok(tool_result(Err(api::ToolError::new(format!(
+        let refused = Err(api::ToolError::new(format!(
             "this API key was not granted `{}`, which the tool {name} needs. The key's owner can create a key with that grant in Settings > API tokens.",
             tool.grant.as_str()
-        )))));
+        )));
+        return Ok(tool_result(refused, false));
     }
     let args = params.get("arguments").cloned().unwrap_or(Value::Null);
-    Ok(tool_result(tool.run(ctx, args).await))
+    let outcome = tool.run(ctx, args).await;
+    let marked = outcome.is_err() || tool.returns_text();
+    Ok(tool_result(outcome, marked))
 }
 
 #[cfg(test)]

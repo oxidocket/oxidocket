@@ -28,6 +28,9 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(25);
 /// The largest REST response a tool will read.
 const MAX_RESPONSE: usize = 4 * 1024 * 1024;
 
+/// The longest address that a request can have is a little more.
+const MAX_URI: usize = 60_000;
+
 /// A tool failure, shown to the agent as an MCP tool error (`isError`).
 #[derive(Debug)]
 pub struct ToolError {
@@ -153,6 +156,9 @@ impl Api<'_> {
                 q.append_pair(k, v);
             }
             uri = format!("{uri}?{}", q.finish());
+        }
+        if uri.len() > MAX_URI {
+            return Err(ToolError::new("the arguments are too long"));
         }
         let mut req = Request::builder()
             .method(route.method.clone())

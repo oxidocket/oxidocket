@@ -301,6 +301,32 @@ async fn arguments_are_checked(pool: PgPool) {
             "project not found",
         ),
         ("search_pages", json!({ "query": "ab" }), "3 characters"),
+        // Far more than fits in an address: refused in plain words as well.
+        (
+            "search_pages",
+            json!({ "query": "x".repeat(70_000) }),
+            "query: at most 200 characters",
+        ),
+        (
+            "search_pages",
+            json!({ "query": "plan", "project": format!("~{}", "x".repeat(70_000)) }),
+            "project: at most 320 characters",
+        ),
+        (
+            "list_pages",
+            json!({ "project": "OXI", "cursor": "x".repeat(70_000) }),
+            "cursor: at most 1000 characters",
+        ),
+        (
+            "get_page",
+            json!({ "page": format!("/p/{}", "x".repeat(70_000)) }),
+            "page: at most 8000 characters",
+        ),
+        (
+            "create_page",
+            json!({ "project": "OXI", "title": "x", "body": "д".repeat(200_001) }),
+            "body: at most 200000 characters",
+        ),
         (
             "search_pages",
             json!({ "query": "x".repeat(201) }),
@@ -342,7 +368,7 @@ async fn a_long_page_is_read_in_parts(pool: PgPool) {
     let app = TestApp::new(pool);
     let t = team(&app, "OXI").await;
     let k = key(&app, &t.member).await;
-    let body: String = ('а'..='я').cycle().take(45_000).collect();
+    let body: String = ('а'..='я').cycle().take(60_000).collect();
     let p = page(
         &app,
         &t.member,
@@ -360,7 +386,7 @@ async fn a_long_page_is_read_in_parts(pool: PgPool) {
         )
         .await;
         let page = &r.ok()["page"];
-        assert_eq!(page["body_length"], 45_000);
+        assert_eq!(page["body_length"], 60_000);
         assert_eq!(page["offset"], offset);
         assert_eq!(page["version"], 1);
         read.push_str(page["body"].as_str().unwrap());
@@ -370,7 +396,7 @@ async fn a_long_page_is_read_in_parts(pool: PgPool) {
     assert_eq!(read, body);
     assert_eq!(parts, 3, "20,000 characters at a time");
     // More at once, but never more than the limit.
-    for (asked, given) in [(10, 10), (30_000, 30_000), (1_000_000, 45_000)] {
+    for (asked, given) in [(10, 10), (30_000, 30_000), (1_000_000, 50_000)] {
         let args = json!({ "page": id(&p), "max_chars": asked });
         let r = call(&app, &k, "get_page", args).await;
         let body = r.ok()["page"]["body"].as_str().unwrap().chars().count();
@@ -475,6 +501,95 @@ async fn the_owners_role_decides(pool: PgPool) {
             );
         }
     }
+}
+
+/// The longest text there can be, in a script of two bytes a character.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn the_longest_text_can_be_written(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "OXI").await;
+    let k = key(&app, &t.member).await;
+    let args = json!({ "project": "OXI", "title": "Long", "body": "д".repeat(200_000) });
+    let made = call(&app, &k, "create_page", args).await;
+    let args = json!({ "page": made.ok()["page"]["id"], "max_chars": 1 });
+    let r = call(&app, &k, "get_page", args).await;
+    assert_eq!(r.ok()["page"]["body_length"], 200_000);
+}
+
+/// Who may create pages but not read them learns no title, path or sibling.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn creating_alone_shows_nothing_of_what_is_there(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "OXI").await;
+    let parent = page(&app, &t.member, "OXI", json!({ "title": "Zqxparent" })).await;
+    let sibling = json!({ "title": "Plan", "parent_id": id(&parent) });
+    page(&app, &t.member, "OXI", sibling).await;
+    let k = app.mcp_key(&t.member, &["pages.create"]).await;
+    let args = json!({ "project": "OXI", "title": "Plan", "parent": id(&parent) });
+    let r = call(&app, &k, "create_page", args).await;
+    let made = r.ok()["page"].clone();
+    let short: String = sqlx::query_scalar("SELECT short_id FROM pages WHERE id = $1::uuid")
+        .bind(id(&made))
+        .fetch_one(app.db())
+        .await
+        .unwrap();
+    let expected = json!({ "id": id(&made), "path": format!("/p/{short}") });
+    assert_eq!(r.data, json!({ "page": expected }));
+}
+
+/// What is in the trash is in no list, and not counted.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn the_trash_is_not_listed(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "OXI").await;
+    let k = key(&app, &t.member).await;
+    let parent = page(&app, &t.member, "OXI", json!({ "title": "Parent" })).await;
+    let mut gone = vec![page(&app, &t.member, "OXI", json!({ "title": "Gone" })).await];
+    for title in ["Kept below", "Gone below"] {
+        let body = json!({ "title": title, "parent_id": id(&parent) });
+        gone.push(page(&app, &t.member, "OXI", body).await);
+    }
+    gone.remove(1);
+    for p in &gone {
+        let args = json!({ "page": id(p) });
+        call(&app, &k, "delete_page", args).await.ok();
+    }
+    let get = async |path: String| rest(&app, &t.member, Method::GET, &path, json!({})).await;
+    let tool = async |args: Value| call(&app, &k, "list_pages", args).await.ok().clone();
+    for top in [
+        get("/projects/OXI/pages/top".into()).await,
+        tool(json!({ "project": "OXI" })).await,
+    ] {
+        assert_eq!(titles(&top), ["Parent"]);
+        assert_eq!(top["items"][0]["children"], 1);
+    }
+    for below in [
+        get(format!("/pages/{}/children", id(&parent))).await,
+        tool(json!({ "parent": id(&parent) })).await,
+    ] {
+        assert_eq!(titles(&below), ["Kept below"]);
+    }
+}
+
+/// One person cannot run any number of searches at once.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn searches_at_once_are_limited_for_each_person(pool: PgPool) {
+    use oxidocket::search::guard::{Class, acquire, settings};
+    let app = TestApp::new(pool);
+    let t = team(&app, "OXI").await;
+    let mut running = Vec::new();
+    for _ in 0..settings().per_user {
+        running.push(acquire(app.db(), t.member.id, Class::Search).await.unwrap());
+    }
+    let search = async || {
+        app.get("/api/v1/search/pages?q=plan")
+            .token(&t.member)
+            .send()
+            .await
+    };
+    search().await.assert_status(429);
+    drop(running);
+    search().await.assert_status(200);
 }
 
 // ------------------------------------------------- pages and tickets apart
@@ -639,7 +754,7 @@ async fn an_administrators_hour_is_not_for_tools(pool: PgPool) {
     // In person the administrator reads it now.
     rest(
         &app,
-        &root,
+        &app.in_person(&root).await,
         Method::GET,
         &format!("/pages/{}", id(&p)),
         json!({}),
@@ -712,6 +827,74 @@ async fn texts_are_marked_as_content(pool: PgPool) {
     for key in ["body", "email"] {
         assert!(r.data["page"]["created_by"].get(key).is_none());
     }
+}
+
+/// Every result with text or names of people says so, also as data and in an
+/// error. What is hidden in the text is shown.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn every_result_is_marked_and_hides_nothing(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "OXI").await;
+    let k = app.mcp_key(&t.admin, &ALL_GRANTS).await;
+    let body =
+        json!({ "title": "Zqx\u{202E}plan", "body": "zqxtext\u{E0041}\u{E0042} 👩\u{200D}💻" });
+    let p = page(&app, &t.member, "OXI", body).await;
+    let issue = json!({ "summary": "zqxissue", "description": "a\u{200B}b" });
+    create_issue(&app, &t.member, "OXI", issue).await;
+    for (tool, args) in [
+        ("search_pages", json!({ "query": "zqxtext" })),
+        ("list_pages", json!({ "project": "OXI" })),
+        ("get_page", json!({ "page": id(&p) })),
+        ("create_page", json!({ "project": "OXI", "title": "New" })),
+        ("move_page", json!({ "page": id(&p), "parent": null })),
+        (
+            "update_page",
+            json!({ "page": id(&p), "version": 9, "body": "x" }),
+        ),
+        ("get_page", json!({ "page": "nothing" })),
+        ("search_issues", json!({ "text": "zqxissue" })),
+        ("get_issue", json!({ "issue": "OXI-1" })),
+        (
+            "update_issue",
+            json!({ "issue": "OXI-1", "priority": "high" }),
+        ),
+        ("find_users", json!({ "query": "oxi_member" })),
+    ] {
+        let r = call(&app, &k, tool, args).await;
+        assert!(r.marked, "{tool}: {}", r.text);
+        for hidden in ['\u{202E}', '\u{E0041}', '\u{200B}'] {
+            let all = format!("{}{}", r.text, r.data);
+            assert!(!all.contains(hidden), "{tool}: {all:?}");
+        }
+    }
+    let r = call(&app, &k, "get_page", json!({ "page": id(&p) })).await;
+    let page = &r.ok()["page"];
+    assert_eq!(page["title"], "Zqx[U+202E]plan");
+    assert_eq!(
+        page["body"],
+        "zqxtext[U+E0041 and 1 more hidden character] 👩\u{200D}💻"
+    );
+    // Counted in the text as it is stored, which `offset` goes by.
+    assert_eq!(page["body_length"], 13);
+    let r = call(&app, &k, "get_issue", json!({ "issue": "OXI-1" })).await;
+    assert!(r.ok().to_string().contains("a[U+200B]b"), "{}", r.data);
+}
+
+/// A search takes what the server can find: one character of some scripts.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn short_words_of_dense_scripts_are_found(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "OXI").await;
+    page(&app, &t.member, "OXI", json!({ "title": "会议记录" })).await;
+    let k = key(&app, &t.member).await;
+    for query in ["会议", "会"] {
+        let r = call(&app, &k, "search_pages", json!({ "query": query })).await;
+        assert_eq!(titles(r.ok()), ["会议记录"]);
+    }
+    let res = rpc(&app, &k, "tools/list", json!({})).await;
+    let tools = res.json["result"]["tools"].as_array().unwrap();
+    let search = tools.iter().find(|t| t["name"] == "search_pages").unwrap();
+    assert_eq!(search["inputSchema"]["properties"]["query"]["minLength"], 1);
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
