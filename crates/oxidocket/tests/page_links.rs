@@ -757,6 +757,7 @@ async fn words_follow_the_text(pool: PgPool) {
     assert_eq!(found("OXI-42").await, 1);
     delete(&app, by, &path).await;
     assert_eq!(found("OXI-42").await, 0);
+    assert_eq!(found("ada@example.com").await, 0);
     post(&app, by, &format!("{path}/restore"), Value::Null).await;
     assert_eq!(found("OXI-42").await, 1);
     delete(&app, by, &path).await;
@@ -782,7 +783,7 @@ async fn any_text_can_be_saved_and_found(pool: PgPool) {
     let t = team(&app, "BIG").await;
     let worst = worst_text();
     let end: String = worst.chars().skip(197_990).take(8).collect();
-    page(&app, &t.member, "BIG", "Worst", &worst).await;
+    let p = page(&app, &t.member, "BIG", "Worst", &worst).await;
     page(&app, &t.member, "BIG", "One word", &"x".repeat(200_000)).await;
     let more: i32 = sqlx::query_scalar("SELECT max(cardinality(more)) FROM page_words")
         .fetch_one(app.db())
@@ -795,6 +796,12 @@ async fn any_text_can_be_saved_and_found(pool: PgPool) {
         assert_eq!(find(&app, &t.viewer, &q).await, [hit("Worst", "body")]);
     }
     assert_eq!(find(&app, &t.viewer, "needles").await, []);
+    edit(&app, &t.member, &p, "short").await;
+    let left: i32 = sqlx::query_scalar("SELECT max(cardinality(more)) FROM page_words")
+        .fetch_one(app.db())
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
     assert_eq!(
         find(&app, &t.viewer, &"x".repeat(150)).await,
         [hit("One word", "body")]
@@ -980,16 +987,14 @@ async fn hidden_text_is_never_compared(pool: PgPool) {
         let (restricted, plan) = page_plan(&app, &t.member, q, "EXPLAIN").await;
         assert!(restricted);
         assert!(!plan.contains("Bitmap"), "{q}: {plan}");
-        // The second form of the match is inside the same `CASE`.
-        for line in plan
-            .lines()
-            .filter(|l| l.contains("w.words @@") && l.contains("CASE"))
-        {
-            let case = line
-                .find("CASE WHEN ((g.project_id = ANY")
-                .unwrap_or(usize::MAX);
-            assert!(case < line.find("@@").unwrap(), "{q}: {line}\n{plan}");
-        }
+        // The first form of the match; the second is inside the same `CASE`.
+        let matches: Vec<&str> = plan.lines().filter(|l| l.contains("words @@ '")).collect();
+        assert_eq!(matches.len(), 1, "{q}: {plan}");
+        let case = matches[0].find("CASE WHEN ((g.project_id = ANY");
+        assert!(
+            case.is_some_and(|at| at < matches[0].find("@@").unwrap()),
+            "{q}: {plan}"
+        );
     }
 }
 

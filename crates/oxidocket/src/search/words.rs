@@ -28,8 +28,6 @@
 
 use std::collections::HashSet;
 
-use crate::pi::reference;
-
 /// Characters of a word that count.
 const MAX_WORD: usize = 64;
 /// Characters between two words that still belong together (`::`, `://`).
@@ -116,8 +114,9 @@ fn runs(text: &str) -> Vec<Run> {
         let dense = is_dense(c);
         let letter = c.is_alphanumeric() || (is_accent(c) && last.is_some());
         if !dense && !letter {
-            // A reference stands for an address: nothing goes on across it.
-            gap = gap.filter(|_| !c.is_whitespace() && !reference::is_part(c));
+            // A reference to an address is longer than any joint, so nothing
+            // goes on across it.
+            gap = gap.filter(|_| !c.is_whitespace());
             gap = gap.map(|n| n + 1).filter(|n| *n <= MAX_JOINT);
             last = None;
             continue;
@@ -326,6 +325,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
+    use crate::pi::reference;
 
     fn found(q: &str, text: &str) -> bool {
         let query = Query::new(q);
