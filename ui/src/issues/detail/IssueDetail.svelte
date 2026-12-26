@@ -117,7 +117,7 @@
         issue = i;
         status = 'ready';
         onready?.();
-        recordView(i.key);
+        recordView({ issue: i.key });
       })
       .catch((e) => {
         if (key !== issueKey) return;

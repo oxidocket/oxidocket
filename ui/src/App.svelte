@@ -17,6 +17,7 @@
   import { loadProjects, resetProjects } from './state/projects.svelte.js';
   import { resetSpaces } from './state/spaces.svelte.js';
   import { resetPageTrees } from './state/pageTrees.svelte.js';
+  import { paletteSearch } from './search/palette.svelte.js';
   import { answerConfirm } from './state/confirm.svelte.js';
   import { boundCommands } from './state/commands.js';
   import { createKeymap, isMacPlatform } from './lib/keymap.js';
@@ -59,6 +60,7 @@
       resetProjects();
       resetSpaces();
       resetPageTrees();
+      paletteSearch.reset();
       // A question about the screen that is gone.
       answerConfirm(false);
     }

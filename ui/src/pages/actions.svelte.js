@@ -58,7 +58,7 @@ export function loadPageCommands() {
   if (base?.space || (base && hasPages(projects.items.find((p) => p.key === base.project)))) homeOf(base)?.store.load();
 }
 
-/** Palette entries for pages of the project in view whose titles match. (Search over all pages comes with the search index.) */
+/** Palette entries for pages of the project in view whose titles match. The search of all pages (search/palette.svelte.js) comes later and leaves these out. */
 export function pageCommands(query) {
   const here = baseInView();
   const home = here && query.trim() ? homeOf(here) : null;
@@ -66,6 +66,7 @@ export function pageCommands(query) {
   const { store, base, name } = home;
   return findPages(store.tree, query, { limit: 20 }).map(({ node, line }) => ({
     id: `page-${node.id}`,
+    pageId: node.id,
     title: node.title,
     group: 'Pages',
     icon: 'page',

@@ -17,6 +17,7 @@
   import { tooltip } from '../lib/tooltip.js';
   import { writesPaused } from '../state/instance.svelte.js';
   import { contentReady, navigate, returningToPlace } from '../state/nav.svelte.js';
+  import { recordView } from '../search/recent.js';
   import { registerCommands } from '../state/registry.svelte.js';
   import { copyLink, newPage, pageMenu, pageUi } from './actions.svelte.js';
   import Contents from './Contents.svelte';
@@ -55,6 +56,10 @@
   // An address with a section: go there once the text is in place. The text
   // renders at once, but pictures and fonts may still push it down.
   const id = $derived(page.id);
+  const trashed = $derived(!!page.deleted_at);
+  $effect(() => {
+    if (!trashed) recordView({ page: id });
+  });
   $effect(() => {
     void id;
     const { hash } = location;
