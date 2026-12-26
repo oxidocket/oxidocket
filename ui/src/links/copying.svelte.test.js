@@ -8,7 +8,8 @@ vi.mock('../lib/api.js', async (original) => ({ ...(await original()), api: { ge
 
 const { api } = await import('../lib/api.js');
 const { forgetPerson } = await import('../lib/forget.js');
-const { noteFiles } = await import('../state/references.svelte.js');
+const { chipsIn } = await import('../lib/referenceChips.js');
+const { noteFiles, refsKnown } = await import('../state/references.svelte.js');
 const { mountRich } = await import('../editor/rich.js');
 const { cleanPasted } = await import('../editor/pastedHtml.js');
 const { default: Markdown } = await import('../issues/Markdown.svelte');
@@ -32,7 +33,8 @@ afterEach(async () => {
 const box = () => document.querySelector('.markdown');
 async function show(source) {
   app = mount(Markdown, { target: document.body, props: { source } });
-  await new Promise((done) => setTimeout(done, 60));
+  // Until all that it refers to has been looked up, and shows.
+  await vi.waitFor(() => (flushSync(), expect(refsKnown(chipsIn(box()))).toBe(true)));
   flushSync();
 }
 /** Copy a range, by default everything. Returns what the clipboard has, if it was not left to the browser. */

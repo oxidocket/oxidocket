@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { api, ApiError } from '../lib/api.js';
+import { api } from '../lib/api.js';
 import { smallerCopy } from './photos.js';
 import { contentUrl } from '../lib/attachments.js';
 import { bytes, chunk, credentials, png } from './testFiles.js';
 import { testPhotos } from './testPhotos.js';
+import { uploadId as id, uploadsByHand } from './testUploads.js';
 import { cleanText, follow, forgetUploads, take, uploadOf, uploadsIn, watchUploads } from './uploads.svelte.js';
 
 vi.mock('./photos.js', async (original) => ({ ...(await original()), smallerCopy: vi.fn() }));
@@ -12,33 +13,24 @@ vi.mock('./photos.js', async (original) => ({ ...(await original()), smallerCopy
 const PNG = '\x89PNG\r\n\x1a\n';
 const picture = (name = 'a.png') => new File([bytes(PNG)], name);
 const pdf = (name = 'r.pdf') => new File(['%PDF-1.7'], name);
-const settled = () => new Promise((done) => setTimeout(done, 20));
 
 /** Loaded with the first picture. */
 beforeAll(() => import('./place.js'));
 
-/** What was sent, to be answered by the test. */
 let sent;
+let settled;
 let usage;
 beforeEach(() => {
-  sent = [];
+  ({ sent, settled } = uploadsByHand());
   usage = { files: 0, bytes: 0, max_bytes: 1e9, max_file_bytes: 25 * 2 ** 20 };
   vi.spyOn(api, 'get').mockImplementation(async () => usage);
   vi.spyOn(api, 'delete').mockResolvedValue(null);
-  vi.spyOn(api, 'upload').mockImplementation(
-    (path, file, options) =>
-      new Promise((resolve, reject) => {
-        options.signal.addEventListener('abort', () => reject(new DOMException('x', 'AbortError')));
-        sent.push({ path, file, ...options, done: (id, more) => resolve({ id, inline: true, ...more }), refuse: (status, problem, headers) => reject(new ApiError(status, problem, headers)) });
-      }),
-  );
 });
 afterEach(() => {
   forgetUploads();
   vi.restoreAllMocks();
   vi.useRealTimers();
 });
-const id = (n) => `0197f0a2-0000-4abc-8def-${String(n).padStart(12, '0')}`;
 
 describe('when the person signs out', () => {
   it('stops what runs, and starts afresh for the next one', async () => {
@@ -103,7 +95,6 @@ describe('an upload', () => {
     const [upload] = await take([pdf()], 'OXI');
     await settled();
     sent[0].refuse(429, { title: 'x' }, new Headers({ 'retry-after': '0' }));
-    await settled();
     await settled();
     expect([upload.state, sent.length]).toEqual(['running', 2]);
   });
