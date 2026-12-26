@@ -367,6 +367,7 @@ describe('what cameras write in their own ways', () => {
   });
   it('are asked about when another program moved them', async () => {
     expect((await look(inJpeg(panasonic({ 0x25: 'F54 serial', 0x6d: 'Quillhaven' }, undefined, 5000))))[0]).toBe('unsure');
+    expect((await look(inJpeg(nikon('FRN', 'Lantern Church').replace(be(72) + be(26), be(72) + be(5000)))))[0]).toBe('unsure');
     // The values are in the notes, but others than the entries mean.
     expect((await look(inJpeg(panasonic({ 0x25: 'F54 serial', 0x6d: 'Quillhaven' }, undefined, -32))))[0]).toBe('unsure');
   });
