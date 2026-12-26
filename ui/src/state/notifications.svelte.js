@@ -21,52 +21,81 @@ export const notifications = $state({
   failed: null,
   /** Bumped whenever the server says something changed (the inbox refetches). */
   rev: 0,
-  /** Bumped when a new notification arrives live (the bell announces it). */
+  /** Bumped when something new arrived live and is counted (the bell announces it). */
   arrived: 0,
 });
 
-/** The number the server gave, or the last one: it can be too busy to count. */
-const counted = (unread) => unread ?? notifications.unread;
+// Answers come in any order: one that was asked for before the last one that
+// counted, or before something was marked read, is old.
+let asked = 0;
+let answered = 0;
+const settle = (unread) => {
+  answered = ++asked;
+  notifications.unread = unread;
+};
 
 /** Fetch the unread count (bell badge). */
 export async function refreshUnread() {
+  const mine = ++asked;
   try {
     const { unread } = await api.get('/notifications/unread-count');
-    notifications.unread = counted(unread);
+    if (mine < answered) return;
+    answered = mine;
+    notifications.unread = unread ?? 0;
   } catch {
     /* the badge keeps its last value */
   }
 }
+
+/** The badge and the inbox ask at most this often, however much arrives. */
+const PAUSE = 2000;
 
 /**
  * Follow the signed-in user's notifications for as long as the returned
  * function is not called (the shell does this once).
  */
 export function followNotifications(userId) {
+  let busy = false;
+  let changed = false;
+  let news = false;
+  let pause;
+  // Now, or when the last answer is there and the pause is over.
+  async function refresh() {
+    if (busy) return;
+    busy = true;
+    const arrived = news;
+    changed = news = false;
+    notifications.rev++;
+    await refreshUnread();
+    if (arrived) notifications.arrived++;
+    pause = setTimeout(() => {
+      busy = false;
+      if (changed) refresh();
+    }, PAUSE);
+  }
   refreshUnread();
-  return live.subscribe([`user:${userId}`], (ev) => {
-    if (ev.kind === 'resync') {
-      refreshUnread();
-      notifications.rev++;
-      return;
-    }
-    if (ev.kind === 'notification.created') {
-      // Without a number: it may belong to an entry that is counted already.
-      notifications.unread = ev.data?.unread ?? Math.max(1, notifications.unread);
-      notifications.rev++;
-      notifications.arrived++;
-    } else if (ev.kind === 'notifications.read') {
-      notifications.unread = counted(ev.data?.unread);
-      notifications.rev++;
-    }
+  const stop = live.subscribe([`user:${userId}`], (ev) => {
+    // The events say that something changed, never how many are unread.
+    if (!['resync', 'notification.created', 'notifications.read'].includes(ev.kind)) return;
+    changed = true;
+    news ||= ev.kind === 'notification.created';
+    refresh();
   });
+  return () => {
+    stop();
+    clearTimeout(pause);
+    busy = true;
+  };
 }
 
 /** Load the first page (or `more` for the next one). */
 let seq = 0;
+/** Asks for the count again. */
+let later;
 /** Whether the list has only what is unread. */
 let ofUnread = false;
 onForget(() => {
+  clearTimeout(later);
   Object.assign(notifications, { unread: 0, items: [], next: null, loading: false, loaded: false, failed: null });
 });
 export async function loadInbox({ more = false, unreadOnly = false } = {}) {
@@ -104,13 +133,15 @@ export async function markRead(ids) {
   if (ids !== null && !changed) return;
   notifications.items = before.map((n) => (hit(n) ? { ...n, read_at: now } : n));
   const unreadBefore = notifications.unread;
-  notifications.unread = ids === null ? 0 : Math.max(0, unreadBefore - changed);
+  settle(ids === null ? 0 : Math.max(0, unreadBefore - changed));
   try {
-    const res = await api.post('/notifications/read', ids === null ? { all: true } : { ids });
-    notifications.unread = counted(res.unread);
+    const { unread } = await api.post('/notifications/read', ids === null ? { all: true } : { ids });
+    settle(unread ?? notifications.unread);
+    // `null`: they are marked, but counting took too long.
+    if (unread === null) later = setTimeout(refreshUnread, PAUSE);
   } catch (e) {
     notifications.items = before;
-    notifications.unread = unreadBefore;
+    settle(unreadBefore);
     failToast(`Couldn't mark notifications read`, e);
   }
 }

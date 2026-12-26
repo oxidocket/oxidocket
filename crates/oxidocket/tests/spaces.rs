@@ -1052,7 +1052,7 @@ async fn an_administrator_reads_a_space_for_an_hour(pool: PgPool) {
     // The owner is told, by whom and why.
     let (kind, event) = bell.next().await;
     assert_eq!(kind, "notification.created");
-    assert_eq!(event["data"]["unread"], 1);
+    assert_eq!(event["data"]["space_id"], s["id"]);
     let inbox = get(&app, &w.ada, "/notifications").await.json;
     let n = &inbox["items"][0];
     assert_eq!(n["reasons"], json!(["space_opened"]));

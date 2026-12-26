@@ -9,9 +9,8 @@ vi.mock('../lib/api.js', async (original) => ({ ...(await original()), api: { ge
 vi.mock('../state/live.svelte.js', () => ({ live: { subscribe: vi.fn(() => () => {}) }, liveState: { status: 'live' } }));
 
 const { api, ApiError } = await import('../lib/api.js');
-const { live } = await import('../state/live.svelte.js');
 const { toasts } = await import('../state/toasts.svelte.js');
-const { followNotifications, notifications, refreshUnread } = await import('../state/notifications.svelte.js');
+const { notifications } = await import('../state/notifications.svelte.js');
 const { session } = await import('../state/session.svelte.js');
 const { resetSpaces } = await import('../state/spaces.svelte.js');
 const { default: Notifications } = await import('./Notifications.svelte');
@@ -72,20 +71,7 @@ it('lists the other pages one entry stands for, and says how many it does not li
     ['Restore', '/projects/OPS/pages/g2'],
     ['On call', '/projects/OPS/pages/g3'],
   ]);
-  expect(others.textContent).toContain('and 5 more mentions');
-});
-
-it('says something about pages that cannot be named any more, and leads nowhere', async () => {
-  api.post.mockResolvedValue({ marked: 1, unread: 0 });
-  await start(mention({ page: null, more_pages_count: 7, events: 27 }));
-  const entry = document.querySelector('[data-entry]');
-  expect([entry.tagName, entry.hasAttribute('href')]).toEqual(['BUTTON', false]);
-  expect(document.querySelector('article h2').textContent.trim()).toBe('Several pages');
-  expect(entry.textContent).toContain('Root mentioned you 7 times in pages');
-  const before = location.href;
-  entry.click();
-  await vi.waitFor(() => (flushSync(), expect(api.post).toHaveBeenCalledWith('/notifications/read', { ids: ['mentioned'] })));
-  expect(location.href).toBe(before);
+  expect(others.textContent).toContain('These are the newest of 7 other pages.');
 });
 
 it('offers to try again when the server is too busy, and keeps what is there', async () => {
@@ -109,23 +95,4 @@ it('offers to try again when the server is too busy, and keeps what is there', a
   again().click();
   await vi.waitFor(() => (flushSync(), expect(entries()).toHaveLength(1)));
   expect(again()).toBeUndefined();
-});
-
-it('keeps the last known number when the server cannot count', async () => {
-  let hear;
-  live.subscribe.mockImplementation((_, fn) => ((hear = fn), () => {}));
-  await start();
-  api.get.mockResolvedValue({ unread: 4 });
-  followNotifications('a');
-  await vi.waitFor(() => expect(notifications.unread).toBe(4));
-  hear({ kind: 'notification.created', data: { unread: null } });
-  hear({ kind: 'notifications.read', data: { unread: null } });
-  expect(notifications.unread).toBe(4);
-  api.get.mockRejectedValue(new ApiError(503, {}));
-  await refreshUnread();
-  expect([notifications.unread, toasts.items]).toEqual([4, []]);
-  notifications.unread = 0;
-  // There is at least the one.
-  hear({ kind: 'notification.created', data: { unread: null } });
-  expect(notifications.unread).toBe(1);
 });

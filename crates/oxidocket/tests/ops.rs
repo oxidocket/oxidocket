@@ -256,6 +256,69 @@ async fn workers_finish_in_flight_jobs_and_claim_nothing_after_shutdown(pool: Pg
     assert_eq!(later.attempts, 0, "an unstarted job keeps its attempts");
 }
 
+/// Jobs that never end take half of the workers at most, if one person caused
+/// them all. Everyone else's still run.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn one_person_does_not_get_all_workers(pool: PgPool) {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    };
+    use tokio::sync::Semaphore;
+
+    let mut state = AppState::new(pool.clone(), Config::for_tests("postgres://unused"));
+    let mut config = Config::for_tests("postgres://unused");
+    config.workers = 4;
+    state.config = Arc::new(config);
+    let (stuck, release) = (Arc::new(AtomicUsize::new(0)), Arc::new(Semaphore::new(0)));
+    let mut registry = jobs::JobRegistry::default();
+    let (n, r) = (stuck.clone(), release.clone());
+    registry.register("held", move |_state, job| {
+        let (n, r) = (n.clone(), r.clone());
+        async move {
+            if job.payload["hold"] == true {
+                n.fetch_add(1, SeqCst);
+                r.acquire().await?.forget();
+            }
+            Ok(json!({}))
+        }
+    });
+    state.jobs = Arc::new(registry);
+    let one = uuid::Uuid::now_v7();
+    for _ in 0..8 {
+        jobs::enqueue_unnamed(&pool, "held", json!({ "hold": true }), one)
+            .await
+            .unwrap();
+    }
+    let workers = jobs::spawn_workers(&state, 4);
+    let done = async |n: i64| {
+        let count = || {
+            sqlx::query_scalar("SELECT count(*) FROM jobs WHERE status = 'succeeded'")
+                .fetch_one(&pool)
+        };
+        tokio::time::timeout(DEADLINE, async {
+            while count().await.unwrap_or(0) < n {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("they run");
+    };
+    for _ in 0..5 {
+        let other = uuid::Uuid::now_v7();
+        jobs::enqueue_unnamed(&pool, "held", json!({}), other)
+            .await
+            .unwrap();
+    }
+    done(5).await;
+    assert_eq!(stuck.load(SeqCst), 2);
+    // The places are free again after each of them.
+    release.add_permits(8);
+    done(13).await;
+    state.shutdown.begin();
+    jobs::drain(workers).await;
+}
+
 /// Regression: a worker that passed its shutdown check just before SIGTERM
 /// could still claim (and run) a job afterwards. A claim that lands after
 /// shutdown began must hand the job back untouched.

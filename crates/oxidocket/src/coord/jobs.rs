@@ -7,8 +7,18 @@
 //! * Handlers are registered by `kind` in [`crate::app::job_registry`].
 //! * Claims use `FOR UPDATE SKIP LOCKED`; a crashed pod's jobs are re-queued
 //!   once their lease (`locked_until`) expires. Handlers must be idempotent.
+//! * Workers take turns: next is a job of the person and kind that were
+//!   served the longest ago, so a thousand jobs of one person hold up those of
+//!   others by one job each time. And one person's jobs of a kind take at most
+//!   half of a pod's workers, however long each of them is.
 
-use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    future::Future,
+    pin::Pin,
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -92,6 +102,47 @@ pub type Handler = Arc<dyn Fn(AppState, Job) -> HandlerFuture + Send + Sync>;
 #[error("{0}")]
 pub struct Permanent(pub String);
 
+/// Whose job it is (nil: the server's own), and its kind.
+type Turn = (Uuid, String);
+
+/// The jobs that run on this pod, by whose they are.
+#[derive(Default)]
+struct Running {
+    count: Mutex<HashMap<Turn, usize>>,
+    /// Held while a worker claims, so that two do not take the last place.
+    claiming: tokio::sync::Mutex<()>,
+}
+
+impl Running {
+    fn change(&self, turn: &Turn, change: impl FnOnce(&mut usize)) {
+        let mut count = self.count.lock().unwrap_or_else(PoisonError::into_inner);
+        let n = count.entry(turn.clone()).or_default();
+        change(n);
+        if *n == 0 {
+            count.remove(turn);
+        }
+    }
+
+    /// Those with `max` jobs or more. The server's own jobs have no limit.
+    fn at_limit(&self, max: usize) -> (Vec<Uuid>, Vec<String>) {
+        let count = self.count.lock().unwrap_or_else(PoisonError::into_inner);
+        count
+            .iter()
+            .filter(|((by, _), n)| !by.is_nil() && **n >= max)
+            .map(|(turn, _)| turn.clone())
+            .unzip()
+    }
+}
+
+/// A running job's place, until it is dropped.
+struct Place<'a>(&'a Running, Turn);
+
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        self.0.change(&self.1, |n| *n -= 1);
+    }
+}
+
 /// Kinds that share a per-pod concurrency limit.
 #[derive(Clone)]
 struct Lane {
@@ -103,6 +154,7 @@ struct Lane {
 pub struct JobRegistry {
     handlers: HashMap<&'static str, Handler>,
     lanes: Vec<Lane>,
+    running: Arc<Running>,
 }
 
 impl JobRegistry {
@@ -186,17 +238,18 @@ pub async fn enqueue_with_attempts<'e>(
     created_by: Option<Uuid>,
     max_attempts: i32,
 ) -> sqlx::Result<Uuid> {
-    insert(db, kind, payload, created_by, max_attempts, None).await
+    insert(db, kind, payload, created_by, created_by, max_attempts).await
 }
 
-/// [`enqueue`] for a job that is not due before `run_at`.
-pub async fn enqueue_at<'e>(
+/// [`enqueue`] for a job that is nobody's to look up, although `caused_by`
+/// caused it: it only takes its turn as theirs.
+pub async fn enqueue_unnamed<'e>(
     db: impl PgExecutor<'e>,
     kind: &str,
     payload: Value,
-    run_at: DateTime<Utc>,
+    caused_by: Uuid,
 ) -> sqlx::Result<Uuid> {
-    insert(db, kind, payload, None, DEFAULT_ATTEMPTS, Some(run_at)).await
+    insert(db, kind, payload, None, Some(caused_by), DEFAULT_ATTEMPTS).await
 }
 
 async fn insert<'e>(
@@ -204,13 +257,13 @@ async fn insert<'e>(
     kind: &str,
     payload: Value,
     created_by: Option<Uuid>,
+    caused_by: Option<Uuid>,
     max_attempts: i32,
-    run_at: Option<DateTime<Utc>>,
 ) -> sqlx::Result<Uuid> {
     let id = Uuid::now_v7();
     sqlx::query(
-        "WITH j AS (INSERT INTO jobs (id, kind, payload, created_by, max_attempts, run_at)
-                    VALUES ($1, $2, $3, $4, $5, COALESCE($7, now())))
+        "WITH j AS (INSERT INTO jobs (id, kind, payload, created_by, max_attempts, caused_by)
+                    VALUES ($1, $2, $3, $4, $5, $7))
          SELECT pg_notify($6, '')",
     )
     .bind(id)
@@ -219,7 +272,7 @@ async fn insert<'e>(
     .bind(created_by)
     .bind(max_attempts)
     .bind(CHANNEL)
-    .bind(run_at)
+    .bind(caused_by.unwrap_or_default())
     .execute(db)
     .await?;
     Ok(id)
@@ -318,17 +371,58 @@ pub async fn set_progress(db: &PgPool, id: Uuid, progress: f32) -> sqlx::Result<
     Ok(())
 }
 
-async fn claim(db: &PgPool, worker: &str, skip: &[&str]) -> sqlx::Result<Option<Job>> {
+#[derive(sqlx::FromRow)]
+struct Claimed {
+    #[sqlx(flatten)]
+    job: Job,
+    caused_by: Uuid,
+}
+
+/// Of each person and kind the first jobs that are due (more than one, as
+/// other pods claim at the same time), those served the longest ago first.
+/// Jumps over what waits behind them, so a long queue costs nothing. Then it
+/// tries one after the other until it gets one (a join could lock, or read,
+/// all of them).
+async fn claim(
+    db: impl PgExecutor<'_>,
+    worker: &str,
+    skip: &[&str],
+    (busy, busy_kinds): (Vec<Uuid>, Vec<String>),
+) -> sqlx::Result<Option<Claimed>> {
     sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "UPDATE jobs SET status = 'running', attempts = attempts + 1, locked_by = $1,
-                locked_until = now() + make_interval(secs => $2)
-          WHERE id = (SELECT id FROM jobs WHERE status = 'queued' AND run_at <= now() AND kind <> ALL($3)
-                       ORDER BY run_at FOR UPDATE SKIP LOCKED LIMIT 1)
-      RETURNING {JOB_COLUMNS}"
+        "WITH RECURSIVE turn AS (
+             (SELECT caused_by, kind FROM jobs WHERE status = 'queued' ORDER BY caused_by, kind LIMIT 1)
+             UNION ALL
+             SELECT n.caused_by, n.kind FROM turn t CROSS JOIN LATERAL (
+                 SELECT caused_by, kind FROM jobs
+                  WHERE status = 'queued' AND (caused_by, kind) > (t.caused_by, t.kind)
+                  ORDER BY caused_by, kind LIMIT 1) n
+         ), next AS MATERIALIZED (
+             SELECT j.id, j.run_at,
+                    (SELECT max(s.claimed_at) FROM jobs s
+                      WHERE s.caused_by = t.caused_by AND s.kind = t.kind AND s.claimed_at IS NOT NULL) AS served
+               FROM turn t CROSS JOIN LATERAL (
+                    SELECT id, run_at FROM jobs
+                     WHERE status = 'queued' AND caused_by = t.caused_by AND kind = t.kind AND run_at <= now()
+                     ORDER BY caused_by, kind, run_at LIMIT 8) j
+              WHERE t.kind <> ALL($3)
+                AND NOT EXISTS (SELECT 1 FROM unnest($4::uuid[], $5::text[]) AS b(caused_by, kind)
+                                 WHERE (b.caused_by, b.kind) = (t.caused_by, t.kind))
+         )
+         UPDATE jobs SET status = 'running', attempts = attempts + 1, locked_by = $1,
+                locked_until = now() + make_interval(secs => $2), claimed_at = clock_timestamp()
+          WHERE id = (SELECT j.id
+                        FROM (SELECT id FROM next ORDER BY served NULLS FIRST, run_at) n CROSS JOIN LATERAL (
+                             SELECT id FROM jobs WHERE id = n.id AND status = 'queued'
+                                FOR UPDATE SKIP LOCKED) j
+                       LIMIT 1)
+      RETURNING {JOB_COLUMNS}, caused_by"
     )))
     .bind(worker)
     .bind(LEASE.as_secs_f64())
     .bind(skip)
+    .bind(busy)
+    .bind(busy_kinds)
     .fetch_optional(db)
     .await
 }
@@ -409,13 +503,22 @@ async fn finish(
 
 /// Claim and run one job if available. Returns whether a job ran.
 pub async fn run_once(state: &AppState, worker: &str) -> sqlx::Result<bool> {
-    let (mut permits, full) = state.jobs.reserve();
-    let Some(job) = claim(&state.db, worker, &full).await? else {
-        return Ok(false);
+    let running = &*state.jobs.running;
+    let (job, _permit, _place) = {
+        // One at a time: a worker that only tries for a permit or a place must
+        // not make another one believe that it is taken.
+        let _claiming = running.claiming.lock().await;
+        let (mut permits, full) = state.jobs.reserve();
+        let busy = running.at_limit((state.config.workers / 2).max(1));
+        let Some(Claimed { job, caused_by }) = claim(&state.db, worker, &full, busy).await? else {
+            return Ok(false);
+        };
+        // Keep only the permit of the claimed job's lane (held until it ends).
+        permits.retain(|(lane, _)| lane.kinds.contains(&job.kind.as_str()));
+        let turn = (caused_by, job.kind.clone());
+        running.change(&turn, |n| *n += 1);
+        (job, permits.pop(), Place(running, turn))
     };
-    // Keep only the permit of the claimed job's lane (held until it ends).
-    permits.retain(|(lane, _)| lane.kinds.contains(&job.kind.as_str()));
-    let _permit = permits.pop();
     // The worker loop checks for shutdown before claiming, but a claim already
     // under way when SIGTERM arrives can still land. Never *start* a job once
     // shutdown has begun: hand it back untouched for another pod.
@@ -524,6 +627,63 @@ pub async fn drain(workers: Vec<JoinHandle<()>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A long queue of one person holds up nobody, and does not make claiming
+    /// slower. What takes their turn is the person and the kind.
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn people_take_turns_however_much_one_of_them_queued(db: PgPool) {
+        let [many, one] = [Uuid::now_v7(), Uuid::now_v7()];
+        let queue = async |by: Uuid, kind: &str, n: i32| {
+            sqlx::query(
+                "INSERT INTO jobs (id, kind, caused_by, run_at)
+                 SELECT gen_random_uuid(), $1, $2, now() - interval '1 hour' FROM generate_series(1, $3)",
+            )
+            .bind(kind)
+            .bind(by)
+            .bind(n)
+            .execute(&db)
+            .await
+            .expect("queued");
+        };
+        let next = async |full: &[&str], busy| {
+            let mut tx = db.begin().await.expect("tx");
+            let claimed = claim(&mut *tx, "w", full, busy).await.expect("claim");
+            let read: i64 = sqlx::query_scalar(
+                "SELECT sum(pg_stat_get_xact_tuples_returned(oid))::bigint FROM pg_class
+                  WHERE oid = 'jobs'::regclass
+                     OR oid IN (SELECT indexrelid FROM pg_index WHERE indrelid = 'jobs'::regclass)",
+            )
+            .fetch_one(&mut *tx)
+            .await
+            .expect("rows read");
+            tx.commit().await.expect("commit");
+            (claimed.map(|c| (c.caused_by, c.job.kind)), read)
+        };
+        let any = || (Vec::new(), Vec::new());
+        queue(many, "news", 20).await;
+        queue(many, "export", 1).await;
+        let (_, few) = next(&[], any()).await;
+        queue(many, "news", 5_000).await;
+        let (_, much) = next(&[], any()).await;
+        assert!(
+            few > 0 && much < 100,
+            "{much} rows, {few} with a short queue"
+        );
+        // Both kinds had their turn. Someone new is next, however late.
+        enqueue_unnamed(&db, "news", serde_json::json!({}), one)
+            .await
+            .expect("queued");
+        let news = |by| Some((by, "news".to_owned()));
+        assert_eq!(next(&[], any()).await.0, news(one));
+        assert_eq!(next(&[], any()).await.0, news(many));
+        // Not beyond their share, and not what has no room now.
+        queue(one, "news", 1).await;
+        let busy = || (vec![many], vec!["news".to_owned()]);
+        assert_eq!(next(&["news"], any()).await.0, None);
+        assert_eq!(next(&[], busy()).await.0, news(one));
+        assert_eq!(next(&[], busy()).await.0, None);
+        assert_eq!(next(&[], any()).await.0, news(many));
+    }
 
     #[test]
     fn attempts_are_spread_as_documented() {

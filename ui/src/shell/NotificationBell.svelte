@@ -28,7 +28,7 @@
   $effect(() => {
     const n = notifications.arrived;
     if (n > seen) {
-      said = `New notification. ${unreadText(notifications.unread)}.`;
+      said = `New notification.${count ? ` ${unreadText(count)}.` : ''}`;
       clearTimeout(clear);
       clear = setTimeout(() => (said = ''), 4000);
     }

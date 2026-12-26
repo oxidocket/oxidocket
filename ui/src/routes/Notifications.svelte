@@ -10,8 +10,8 @@
     import Kbd from '../components/Kbd.svelte';
     import Skeleton from '../components/Skeleton.svelte';
     import Tabs from '../components/Tabs.svelte';
-    import { formatCount, relativeTime, formatDateTime } from '../lib/format.js';
-    import { describeNotification, groupBySubject } from '../lib/notificationText.js';
+    import { relativeTime, formatDateTime } from '../lib/format.js';
+    import { describeNotification, groupBySubject, otherPages } from '../lib/notificationText.js';
     import { tooltip } from '../lib/tooltip.js';
     import { placeOf, titleOf } from '../pages/cards.js';
     import { navigate, page } from '../state/nav.svelte.js';
@@ -44,7 +44,7 @@
 
     function open(n) {
       if (!n.read_at) markRead([n.id]);
-      if (n.href) navigate(n.href);
+      navigate(n.href);
     }
     const plainClick = (e) => !(e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0);
 
@@ -131,13 +131,10 @@
                 {#each g.items as n (n.id)}
                   {@const d = describeNotification(n)}
                   <li>
-                    <!-- Without a page to open, it can still be marked read. -->
-                    <svelte:element
-                      this={n.href ? 'a' : 'button'}
+                    <a
                       class="entry"
                       class:unread={!n.read_at}
-                      href={n.href ?? undefined}
-                      type={n.href ? undefined : 'button'}
+                      href={n.href}
                       data-entry={n.id}
                       onclick={(e) => {
                         if (!plainClick(e)) return;
@@ -154,7 +151,7 @@
                       </span>
                       <time datetime={n.updated_at} {@attach tooltip(formatDateTime(n.updated_at))}>{relativeTime(n.updated_at)}</time>
                       <span class="visually-hidden">{n.read_at ? '' : ', unread'}</span>
-                    </svelte:element>
+                    </a>
                     {#if n.more_pages?.length}
                       <details class="others">
                         <summary>Other pages</summary>
@@ -163,7 +160,7 @@
                             <li><a href={p.path} onclick={(e) => plainClick(e) && markRead([n.id])}>{titleOf(p)}</a> <span class="place">{placeOf(p)}</span></li>
                           {/each}
                         </ul>
-                        {#if n.more_pages_count > n.more_pages.length}<p>and {formatCount(n.more_pages_count - n.more_pages.length)} more {n.more_pages_count - n.more_pages.length === 1 ? 'mention' : 'mentions'}</p>{/if}
+                        {#if n.more_pages_count > n.more_pages.length}<p>These are the newest of {otherPages(n.more_pages_count)}.</p>{/if}
                       </details>
                     {/if}
                   </li>
@@ -299,13 +296,6 @@
     padding: var(--space-3) var(--space-4) var(--space-3) var(--space-3);
     color: var(--text-muted);
     text-decoration: none;
-  }
-  button.entry {
-    width: 100%;
-    border: 0;
-    background: none;
-    font: inherit;
-    text-align: start;
   }
   .failed {
     display: flex;
