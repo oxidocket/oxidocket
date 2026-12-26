@@ -319,7 +319,7 @@ async fn every_operation_checks_the_role_in_a_space(pool: PgPool) {
     let app = TestApp::new(pool);
     let t = team(&app, "SEC").await;
     let root = app.admin("root1").await;
-    let visitor = app.admin("root2").await;
+    let visitor = app.in_person(&app.admin("root2").await).await;
     let space = post(&app, &t.admin, "/me/space", json!({})).await.json;
     let space = id(&space);
     add_member(&app, space, &t.admin, &t.member, "member").await;

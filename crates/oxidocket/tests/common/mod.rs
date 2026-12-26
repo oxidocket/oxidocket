@@ -243,7 +243,8 @@ impl TestApp {
             .email
     }
 
-    /// Insert an active local user (password `password123!`) with an API token.
+    /// Insert an active local user (password `password123!`) with an API token
+    /// that reaches all that its owner does, personal spaces included.
     pub async fn user(&self, username: &str) -> TestUser {
         self.create_user(username, false, &[]).await
     }
@@ -293,8 +294,8 @@ impl TestApp {
         let raw = token::generate(token::API_TOKEN_PREFIX);
         let scopes: Vec<String> = scopes.iter().map(|s| (*s).to_owned()).collect();
         sqlx::query(
-            "INSERT INTO api_tokens (id, user_id, name, token_hash, token_prefix, scopes)
-             VALUES ($1, $2, 'test', $3, $4, $5)",
+            "INSERT INTO api_tokens (id, user_id, name, token_hash, token_prefix, scopes, mcp_grants)
+             VALUES ($1, $2, 'test', $3, $4, $5, '{spaces.include}')",
         )
         .bind(Uuid::now_v7())
         .bind(id)
@@ -352,6 +353,16 @@ impl TestApp {
         cookie.value().to_owned()
     }
 
+    /// The user as they are signed on in a browser: what they do as `.token(..)`
+    /// is by a session.
+    pub async fn in_person(&self, user: &TestUser) -> TestUser {
+        TestUser {
+            id: user.id,
+            username: user.username.clone(),
+            token: format!("{SESSION}{}", self.session(user).await),
+        }
+    }
+
     pub fn get(&self, path: &str) -> RequestBuilder<'_> {
         self.request(Method::GET, path)
     }
@@ -377,6 +388,19 @@ impl TestApp {
     }
 }
 
+/// Marks the `token` of a user who is signed on.
+const SESSION: &str = "session ";
+
+impl TestUser {
+    /// The header that a request of theirs carries.
+    pub fn credential(&self) -> (header::HeaderName, String) {
+        match self.token.strip_prefix(SESSION) {
+            Some(cookie) => (header::COOKIE, format!("{}={cookie}", auth::SESSION_COOKIE)),
+            None => (header::AUTHORIZATION, format!("Bearer {}", self.token)),
+        }
+    }
+}
+
 pub struct RequestBuilder<'a> {
     app: &'a TestApp,
     builder: axum::http::request::Builder,
@@ -384,10 +408,14 @@ pub struct RequestBuilder<'a> {
 }
 
 impl RequestBuilder<'_> {
+    /// As the user: by their API token, or by a session if they are
+    /// [`TestApp::in_person`].
     pub fn token(mut self, user: &TestUser) -> Self {
-        self.builder = self
-            .builder
-            .header(header::AUTHORIZATION, format!("Bearer {}", user.token));
+        let (name, value) = user.credential();
+        if name == header::COOKIE {
+            self = self.header(auth::CSRF_HEADER, auth::CSRF_VALUE);
+        }
+        self.builder = self.builder.header(name, value);
         self
     }
 

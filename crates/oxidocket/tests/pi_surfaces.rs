@@ -236,7 +236,7 @@ pub async fn fixture(pool: PgPool) -> Fx {
     space.assert_status(201);
     let space = space.json["id"].as_str().unwrap().to_owned();
     app.post(&format!("/api/v1/admin/spaces/{space}/access"))
-        .token(&root)
+        .token(&app.in_person(&root).await)
         .json(json!({ "reason": format!("Asked by {}", A.space_reason) }))
         .send()
         .await

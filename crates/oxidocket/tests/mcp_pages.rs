@@ -96,7 +96,7 @@ async fn open_as_admin(app: &TestApp, root: &TestUser, space: &Value) {
     let path = format!("/admin/spaces/{}/access", id(space));
     rest(
         app,
-        root,
+        &app.in_person(root).await,
         Method::POST,
         &path,
         json!({ "reason": "ticket 7" }),
