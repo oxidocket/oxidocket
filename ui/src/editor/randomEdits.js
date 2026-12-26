@@ -59,7 +59,7 @@ const HTML = [
   '<table><tr><td><ul><li>a</li></ul></td><td><pre>x\ny</pre></td></tr></table>', '<pre>a\n\nb</pre>', '<blockquote><p>q</p></blockquote>', '<a href="https://x.io/?a=1&amp;b=(2)">l</a>', '<a href="javascript:alert(1)">bad</a>', '<img src="/b.png" alt="a] b">', '<img src="/b c.png" alt="x\ny" title="a &quot;b&quot;">', '<code>a`b</code>', '<code> a </code>', '<b> x </b>y', 'a<b>b</b>c', '<b><br>x</b>', '<i>x<br></i>y',
   '<h2></h2>', '<li>x</li>', '<div>a</div><div>b</div>', '<p>&nbsp;</p>', '<p>a</p><hr><p>b</p>', '<a href="/p/k7m2qx9a"><img src="/b.png"></a>', '<b>a<a href="/b">c</a></b>', '<del>a <code>c</code></del>', '<span data-raw-html>&lt;b&gt;</span>', '<span data-escaped-at>@</span>ada',
 ];
-const ACTIONS = ['bold', 'italic', 'strike', 'code', 'bullets', 'numbers', 'tasks', 'quote', 'codeblock', 'rule', 'text', 'h1', 'h2', 'h3', 'table', 'rowAfter', 'columnAfter', 'deleteRow', 'deleteColumn', 'deleteTable'];
+const ACTIONS = ['bold', 'italic', 'strike', 'code', 'bullets', 'numbers', 'tasks', 'quote', 'codeblock', 'rule', 'text', 'h1', 'h2', 'h3', 'table', 'rowAfter', 'columnAfter', 'deleteRow', 'deleteColumn', 'deleteTable', 'sortAsc', 'sortDesc', 'sortOff', 'asText', 'asNumber', 'asDate'];
 const KEYS = ['Enter', 'Enter', 'Enter', 'Shift-Enter', 'Shift-Enter', 'Backspace', 'Backspace', 'Backspace', 'Delete', 'Delete', 'Tab', 'Shift-Tab', 'Mod-Enter', 'Mod-]', 'Mod-[', 'Mod-z', 'Mod-y', 'Mod-Alt-4', 'Mod-Alt-6'];
 const LINKS = ['https://example.com/a', '/p/k7m2qx9a', 'mailto:ada@example.com', 'https://x.io/a(b', 'https://x.io/a b', ''];
 
@@ -154,7 +154,9 @@ export function edit(rich, pick, clipboard, done, ready = () => {}) {
   const what = run[kind]();
   const { from, to } = view.state.selection;
   done.push(`${kind} ${JSON.stringify(what)} @${from}-${to}${view.state.selection.$anchorCell ? ' cells' : view.state.selection.node ? ' node' : ''}`);
-  const start = (size) => ready({ kind, what, size, state: view.state });
+  const boxes = kind === 'task' ? view.dom.querySelectorAll('input[type=checkbox]') : [];
+  const box = boxes.length ? boxes[pick(boxes.length)] : null;
+  const start = (size) => ready({ kind, what, size, state: view.state, box: box && view.posAtDOM(box, 0) });
   if (kind === 'copy') {
     if (view.state.selection.empty) select(view, pick);
     start();
@@ -173,9 +175,6 @@ export function edit(rich, pick, clipboard, done, ready = () => {}) {
   else if (kind === 'insert') rich.insertText(what);
   else if (kind === 'own') {
     if (clipboard.data) paste(view, clipboard.data);
-  } else {
-    const box = view.dom.querySelectorAll('input[type=checkbox]');
-    if (box.length) box[pick(box.length)].click();
-  }
+  } else box?.click();
 }
 export { random };

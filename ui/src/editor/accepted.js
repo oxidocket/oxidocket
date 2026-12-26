@@ -53,6 +53,7 @@ function simplify({ type, attrs = {}, content = [] }) {
   if (!HOLDS_ONE.has(type)) children = children.filter((c) => c[0] !== 'paragraph' || c.at(-1).length);
   const kept = { ...attrs };
   if (type === 'list_item' && !(content[0].content?.length && simplify(content[0]).at(-1).length)) kept.checked = null;
-  for (const name of ['delimiter', 'label', 'spread', 'marker', 'listType', 'colwidth', 'id']) delete kept[name];
+  if (type === 'list_item') delete kept.label;
+  for (const name of ['delimiter', 'spread', 'marker', 'listType', 'colwidth', 'id']) delete kept[name];
   return [type, kept, children];
 }

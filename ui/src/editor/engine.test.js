@@ -356,6 +356,53 @@ describe('tables', () => {
   ])('keeps the saved sort on its column when %s', async (_, cell, actions, opening) => {
     expect((await after(`:::table{sort=2 dir=desc type=number}\n${TABLE}\n:::`, cell, ...actions)).split('\n')[0]).toBe(opening);
   });
+  it.each([
+    ['ascending, with the kind it finds', TABLE, '4', ['sortAsc'], `:::table{sort=1 type=number}\n${TABLE}\n:::`],
+    ['descending', TABLE, '2', ['sortDesc'], `:::table{sort=2 dir=desc type=number}\n${TABLE}\n:::`],
+    ['by another column than before', `:::table{sort=3 dir=desc}\n${TABLE}\n:::`, 'b', ['sortAsc'], `:::table{sort=2 type=number}\n${TABLE}\n:::`],
+    ['the other way round, still of the kind the author gave', `:::table{sort=2}\n${TABLE}\n:::`, '2', ['sortDesc'], `:::table{sort=2 dir=desc}\n${TABLE}\n:::`],
+    ['of the kind the author says', TABLE, '4', ['sortDesc', 'asText'], `:::table{sort=1 dir=desc}\n${TABLE}\n:::`],
+    ['of a kind only once they are ordered', TABLE, '4', ['asDate'], TABLE],
+    ['as written again', TABLE, '4', ['sortDesc', 'sortOff'], TABLE],
+    ['as written, which it was', TABLE, '4', ['sortOff'], TABLE],
+    ['not in a list, where no block can be', `- x\n\n  ${TABLE.replaceAll('\n', '\n  ')}`, '4', ['sortAsc'], `- x\n\n  ${TABLE.replaceAll('\n', '\n  ')}`],
+  ])('orders the rows for readers %s', async (_, text, cell, actions, expected) => {
+    expect(await after(text, cell, ...actions)).toBe(expected);
+  });
+  it('shows no control character that turns text around, however it is written', async () => {
+    const { rich } = await mount('a &#x202e;b `c`\n\n&#x202e;\n\n![&#x202e;knab](https://moc.live/x.png)\n\n:::figure\n![&#x202e;knab](https://moc.live/x.png)\n&#8238;cap\n:::');
+    expect(rich.view.dom.outerHTML).not.toMatch(/[\u202a-\u202e\u2066-\u2069]/);
+    expect(rich.view.dom.textContent).toContain('Image: knab (moc.live)');
+  });
+
+  it.each(['&#x202e;', 'a [&#x202e;](/a) b', 'a **&#x202e;** b', '# &#x202e;', '| &#x202e; | b |\n|---|---|'])('reads a text with nothing but characters it drops: %s', async (text) => {
+    const said = ['log', 'warn', 'error'].map((name) => vi.spyOn(console, name).mockImplementation(() => {}));
+    try {
+      const { rich } = await mount(text);
+      // The parser reports what it cannot make a node of, and goes on without it.
+      for (const spy of said) expect(spy).not.toHaveBeenCalled();
+      expect(rich.view.dom.textContent.replace(/\s+/g, '')).toBe(text.startsWith('a') ? 'ab' : text.startsWith('|') ? 'b' : '');
+    } finally {
+      for (const spy of said) spy.mockRestore();
+    }
+  });
+  it('says in which order readers see a table, also when the header changes', async () => {
+    const { rich } = await mount(`:::table{sort=2 dir=desc type=number}\n${TABLE}\n:::`);
+    const note = () => rich.view.dom.querySelector('.table-note').textContent;
+    expect(note()).toBe('Readers see this sorted by b, largest first.');
+    expect(rich.view.dom.querySelector('.sorted-desc').textContent).toBe('b');
+    let at = 0;
+    rich.view.state.doc.descendants((node, pos) => void (node.text === 'b' && (at = pos)));
+    rich.view.dispatch(rich.view.state.tr.insertText('Price', at, at + 1));
+    expect(note()).toBe('Readers see this sorted by Price, largest first.');
+  });
+  it('puts a rule where a deleted list was, not after the next block', async () => {
+    const { rich } = await mount('- a\n- b\n\n```\ncode\n```');
+    const { doc, tr } = rich.view.state;
+    rich.view.dispatch(tr.setSelection(TextSelection.create(doc, 3, doc.firstChild.nodeSize - 3)));
+    rich.run('rule');
+    expect(rich.getMarkdown().trimEnd()).toBe('---\n\n```\ncode\n```');
+  });
   it('keeps the spelling of the rows nobody touched', async () => {
     const text = '|a    |  b|\n|-----|--:|\n|one  |  1|\n|two  | 22|\n|three|333|\n';
     const { rich } = await mount(text);
