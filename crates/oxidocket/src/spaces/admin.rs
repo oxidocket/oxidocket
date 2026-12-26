@@ -119,6 +119,10 @@ pub async fn open(
 ) -> ApiResult<Space> {
     let mut errors = FieldErrors::default();
     let reason = errors.text("reason", &request.reason, 1, MAX_REASON);
+    // Erasing the addresses in it must not leave the owner without a reason.
+    if !reason.is_empty() && !pi::says_more(&reason) {
+        errors.add("reason", "must say more than an email address");
+    }
     errors.finish()?;
     ensure_on(w.conn).await?;
     get(w.conn, w.secret, Some(admin), id).await?;

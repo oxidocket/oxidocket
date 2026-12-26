@@ -1031,6 +1031,9 @@ async fn a_space_without_its_owner_goes_to_someone_else(pool: PgPool) {
     gone_for(&app, &w.ada, 8.0).await;
     // Meanwhile it can be read.
     patch(&app, &w.mem, &one, edit.clone())
+        // Nothing is left of these once the addresses are erased.
+        json!({ "reason": "ada@example.com" }),
+        json!({ "reason": "<ada@example.com>, eve@example.com." }),
         .await
         .assert_status(403);
     let seen = get(&app, &w.mem, "/spaces/ada").await.json;
