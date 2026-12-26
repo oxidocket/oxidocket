@@ -906,7 +906,8 @@ place. On read, each reference is replaced by its address.
     (`pdfReader.worker.js`, `pdfPainter.worker.js`). A page can take minutes to
     draw, however small the file is, so nothing is ever drawn in the page
     itself. A browser that cannot draw in a worker shows the card.
-  - A page may take 30 seconds. Then it is shown as far as it is drawn, with a
+  - A page may work for 30 seconds, not counting the turns of others, and for
+    two minutes in all. Then it is shown as far as it is drawn, with a
     note. The limit counts real time and is also checked for each message from
     the workers, because a document can keep timers from running
     (`patience.js`). A worker that does not answer after that is ended.
@@ -917,6 +918,16 @@ place. On read, each reference is replaced by its address.
     the whole tab down much more than twice. The other one gives up its place
     when it turns out to be costly, and is drawn again later, so a plain page
     does not wait until all costly ones are done.
+  - Costly pages take turns of half a second, and whoever has worked least is
+    next. So a page waits for each other one about as long as it works itself.
+    One whose turn is over keeps what it has drawn: `pace.js` holds the message
+    that PDF.js sends itself between two portions. PDF.js ends a portion only
+    after eleven orders, so `ui/vite-pdfjs.js` has it look at the clock after
+    each. A single order of the document can hold thousands, such as the tile
+    of a pattern, and nobody else gets a turn meanwhile: what it still wants to
+    draw after 3 seconds is left out (PDF.js may go on building its paths). A held page keeps its canvas (64 MB at
+    most, 16 on a phone). A document draws one page at a time, so there are
+    never more than three of them, and one on a phone.
     At most four documents are open, two on a phone; those out of view make
     room (`openDocuments.js`). At most 8 pages of a document exist at a time
     and at most 1000 are shown.
@@ -927,8 +938,8 @@ place. On read, each reference is replaced by its address.
       in paths, 64 megapixels of images. Many images on a page are made
       smaller, and large ones are unpacked one after the other. PDF.js cannot
       do that, and leaves out one that is too large without a word:
-      `ui/vite-pdfjs.js` changes two places in it, and the build fails when
-      one of them is gone.
+      `ui/vite-pdfjs.js` changes two places for that, and the build fails when
+      one of its places is gone.
     - Drawing (`pace.js`): each order has a price, the microseconds that it
       takes WebKit. One order may cost 250 ms, since nothing can interrupt it,
       and all dashed lines of a page 5 seconds. What does not fit is left out.

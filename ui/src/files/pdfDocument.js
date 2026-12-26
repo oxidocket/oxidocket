@@ -38,8 +38,8 @@ const PORTION = { chars: 4000, pieces: 200 };
 const PATIENCE = 30_000;
 /** How long a worker may take to answer after something was stopped. */
 const ANSWER = 5000;
-/** How long a page may draw without the permit to be costly, while others wait. */
-const BRIEF = 3000;
+/** The same for a page with the turns of others in between: at most four documents are open, and each may work for so long. */
+const PATIENCE_IN_ALL = 4 * PATIENCE;
 /** PDF.js counts in points, 72 to an inch, and CSS in pixels, 96 to an inch. */
 const PIXELS_PER_POINT = 96 / 72;
 
@@ -111,6 +111,7 @@ export async function openPdf(url, { signal, onproblem }) {
   painter.addEventListener('message', ({ data }) => {
     if (data?.lacks !== undefined && data.lacks === current?.number) current.lacks = true;
     if (data?.costly !== undefined && data.costly === current?.number) current.giveUp();
+    if (data?.held !== undefined && data.held === current?.number) current.held();
   });
   let drawings = 0;
   let started = false;
@@ -134,13 +135,13 @@ export async function openPdf(url, { signal, onproblem }) {
    * The answer of PDF.js, unless the document broke. `stop` is called when it
    * takes too long, and has to end the work; without it the document is closed.
    */
-  async function patiently(answer, stop) {
-    const end = patience.start(PATIENCE, () => {
+  async function patiently(answer, stop, limit = PATIENCE, resting) {
+    const end = patience.start(limit, () => {
       if (!stop) return broken.reject(new FileProblem('slow'));
       stop();
       // If not, `broken` tells the reader.
       stillThere().catch(() => {});
-    });
+    }, resting);
     try {
       return await Promise.race([answer, broken.promise]);
     } finally {
@@ -250,18 +251,33 @@ export async function openPdf(url, { signal, onproblem }) {
         draw: (canvasSize, distance, signal) =>
           enqueue(
             distance,
-            (permit, crowded) => {
+            (permit) => {
               const number = ++drawings;
               painter.postMessage({ drawing: number, permit });
               const drawing = draw(page, canvasSize, signal);
-              const mine = (current = { number, lacks: false, giveUp: drawing.giveUp });
-              const look = permit ? null : setInterval(() => crowded() && drawing.giveUp(), BRIEF);
-              return patiently(drawing.done, drawing.stop)
-                .then(({ canvas, complete }) => ({ canvas, complete: complete && !mine.lacks && !lacking.has(index) }))
-                .finally(() => {
-                  clearInterval(look);
-                  current = null;
-                });
+              /** Others have their turn. */
+              let resting = false;
+              const mine = (current = { number, lacks: false, giveUp: drawing.giveUp, held() {} });
+              const working = patiently(drawing.done, drawing.stop, PATIENCE, () => resting);
+              return {
+                done: patiently(working, drawing.stop, PATIENCE_IN_ALL)
+                  .then(({ canvas, complete }) => ({ canvas, complete: complete && !mine.lacks && !lacking.has(index) }))
+                  .finally(() => (current = null)),
+                hold: () =>
+                  new Promise((resolve) => {
+                    // Its message has just been counted: `patience.check`.
+                    mine.held = () => {
+                      resting = true;
+                      resolve();
+                    };
+                    painter.postMessage({ hold: number });
+                  }),
+                go() {
+                  patience.check();
+                  resting = false;
+                  painter.postMessage({ go: number });
+                },
+              };
             },
             signal,
             pdf,
@@ -349,7 +365,7 @@ function draw(page, { width, height }, signal) {
     .then(
       () => ({ canvas, complete: true }),
       (e) => {
-        if (stopped && begun && !givenUp && !signal.aborted) return { canvas, complete: false };
+        if (stopped && begun && !signal.aborted) return { canvas, complete: false };
         empty(canvas);
         if (signal.aborted) throw signal.reason;
         if (givenUp) throw COSTLY;

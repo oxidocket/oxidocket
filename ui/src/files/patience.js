@@ -14,7 +14,7 @@ export function createPatience({ resting, now = () => performance.now() }) {
     const passed = resting() ? 0 : time - last;
     last = time;
     for (const clock of [...clocks]) {
-      clock.left -= passed;
+      if (!clock.resting()) clock.left -= passed;
       if (clock.left <= 0 && clocks.delete(clock)) clock.end();
     }
   }
@@ -23,12 +23,13 @@ export function createPatience({ resting, now = () => performance.now() }) {
     check,
     /**
      * Call `end` once `limit` ms of work have passed. Time that is not the
-     * document's (`resting`) does not count.
+     * document's (`resting`) does not count, nor time in which this clock rests:
+     * call `check` before that changes.
      * @returns {() => void} stop
      */
-    start(limit, end) {
+    start(limit, end, resting = () => false) {
       check();
-      const clock = { left: limit, end };
+      const clock = { left: limit, end, resting };
       clocks.add(clock);
       const timer = setInterval(check, 500);
       return () => {

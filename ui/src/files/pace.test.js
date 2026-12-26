@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 let page;
 let time;
@@ -36,7 +36,7 @@ beforeEach(async () => {
   }
   vi.stubGlobal('OffscreenCanvasRenderingContext2D', Context);
   vi.stubGlobal('OffscreenCanvas', Canvas);
-  page = Object.assign(new EventTarget(), { createImageBitmap: async () => ({ waiting }), postMessage: vi.fn() });
+  page = Object.assign(new EventTarget(), { MessageChannel: class { port1 = {}; port2 = { postMessage: (data) => this.port1.onmessage?.({ data }) }; }, createImageBitmap: async () => ({ waiting }), postMessage: vi.fn() });
   vi.stubGlobal('self', page);
   vi.stubGlobal('Path2D', class { moveTo() {} lineTo() {} quadraticCurveTo() {} bezierCurveTo() {} closePath() {} rect() {} addPath() {} });
   vi.stubGlobal('performance', { now: () => (time += 0.01) });
@@ -493,4 +493,82 @@ it('waits sooner when a page is tiled with small pieces', () => {
   expect(reads).not.toHaveBeenCalled();
   tiled(1);
   expect(reads).toHaveBeenCalledTimes(1);
+});
+
+describe('while others have their turn', () => {
+  const tell = (data) => page.dispatchEvent(new MessageEvent('message', { data }));
+  /** As PDF.js does between two portions. */
+  function between() {
+    const channel = new page.MessageChannel();
+    const goOn = vi.fn();
+    channel.port1.onmessage = goOn;
+    return { goOn, next: () => channel.port2.postMessage(null) };
+  }
+
+  it('stops between two portions, when all is drawn, and goes on where it was', () => {
+    const context = large();
+    const { goOn, next } = between();
+    tell({ drawing: 1, permit: true });
+    next();
+    expect(goOn).toHaveBeenCalledOnce();
+    context.stroke(line(1));
+    expect(waiting).toBe(1);
+    let left;
+    page.postMessage.mockImplementation(() => (left = waiting));
+    tell({ hold: 1 });
+    expect(left).toBe(0);
+    expect(page.postMessage.mock.calls).toEqual([[{ held: 1 }]]);
+    next();
+    expect(goOn).toHaveBeenCalledOnce();
+    tell({ go: 1 });
+    expect(goOn).toHaveBeenCalledTimes(2);
+    next();
+    expect(goOn).toHaveBeenCalledTimes(3);
+  });
+
+  it('may be costly from then on, and keeps what it has spent', () => {
+    const context = large();
+    context.setLineDash([1, 1]);
+    tell({ drawing: 1, permit: false });
+    context.stroke(line(1.6e5));
+    tell({ hold: 1 });
+    tell({ go: 1 });
+    page.postMessage.mockClear();
+    // 5 seconds of dashes for the page as a whole.
+    for (let i = 0; i < 82; i++) context.stroke(line(1.6e5));
+    expect(strokes).toHaveLength(83);
+    expect(page.postMessage).not.toHaveBeenCalled();
+    context.stroke(line(1.6e5));
+    expect(page.postMessage.mock.calls).toEqual([[{ lacks: 1 }]]);
+  });
+
+  it('does not keep the next page when this one was given up', () => {
+    const { goOn, next } = between();
+    tell({ drawing: 1, permit: true });
+    tell({ hold: 1 });
+    next();
+    tell({ drawing: 2, permit: true });
+    expect(goOn).toHaveBeenCalledOnce();
+    next();
+    expect(goOn).toHaveBeenCalledTimes(2);
+  });
+
+  it('leaves out the rest of a single order of the document that takes seconds', () => {
+    const context = large();
+    const { next } = between();
+    tell({ drawing: 1, permit: true });
+    cost = 90;
+    // A pattern whose tile holds thousands of orders: PDF.js draws it at once.
+    for (let i = 0; i < 2000; i++) context.fillText('a', 0, 0);
+    expect(time).toBeGreaterThan(3000);
+    expect(time).toBeLessThan(6500);
+    expect(page.postMessage.mock.calls).toEqual([[{ lacks: 1 }]]);
+    const { length } = strokes;
+    next();
+    context.fillText('a', 0, 0);
+    expect(strokes).toHaveLength(length + 1);
+    // Many portions may take as long as they need.
+    for (let i = 0; i < 60; i++) (next(), context.fillText('a', 0, 0), context.fillText('a', 0, 0));
+    expect(strokes).toHaveLength(length + 121);
+  });
 });

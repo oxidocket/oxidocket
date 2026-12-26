@@ -346,32 +346,99 @@ describe('a document that takes too long', () => {
     expect(await drawing).toEqual({ canvas: again.params.canvas, complete: true });
   });
 
-  it('lets others go first when it takes long without the permit', async () => {
-    await open();
-    const holder = await drawPage();
-    const pages = [];
+  /** Two documents that both want the permit: the one that has it, and one that waits. */
+  async function rivals() {
+    const all = [];
     for (let i = 0; i < 2; i++) {
-      const document = await openPdf('/api/v1/b', { signal: leaving.signal, onproblem });
-      pages.push({ page: await document.page(0) });
-      pages[i].drawing = pages[i].page.draw(SIZE, () => i, leaving.signal);
-      await settle();
-      if (!i) {
-        // Nobody waits.
-        await vi.advanceTimersByTimeAsync(4000);
-        expect(pdfjs.renders).toHaveLength(2);
-      }
+      await open();
+      const painter = pdfjs.workers.at(-1);
+      all.push({ painter, ...(await drawPage()), told: () => painter.asked.splice(0).filter((m) => m !== 'ping') });
     }
-    const slow = pdfjs.renders.at(-1);
-    await vi.advanceTimersByTimeAsync(3000);
-    expect(slow.task.cancel).toHaveBeenCalled();
-    expect(pdfjs.renders).toHaveLength(3);
-    pdfjs.renders.at(-1).task.finish();
-    await pages[1].drawing;
-    expect(holder.task.cancel).not.toHaveBeenCalled();
-    holder.task.finish();
+    const [first, second] = all;
+    second.painter.say({ costly: 1 });
     await settle();
+    for (const { told } of all) told();
+    return { first, second };
+  }
+
+  it('lets costly pages take turns, and counts only the time they work', async () => {
+    const { first, second } = await rivals();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(first.told()).toEqual([{ hold: 1 }]);
+    // Until it has stopped, nobody else begins. An answer about another page is none.
+    first.painter.say({ held: 7 });
+    await settle();
+    expect(second.told()).toEqual([]);
+    first.painter.say({ held: 1 });
+    await settle();
+    expect(second.told()).toEqual([{ drawing: 2, permit: true }]);
+    first.task.frame();
+    pdfjs.renders.at(-1).task.frame();
+    let turns = 0;
+    // 25 seconds for each.
+    for (; turns < 50; turns++) {
+      await vi.advanceTimersByTimeAsync(500);
+      expect(second.told()).toEqual([{ hold: 2 }]);
+      second.painter.say({ held: 2 });
+      await settle();
+      expect(first.told()).toEqual([{ go: 1 }]);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(first.told()).toEqual([{ hold: 1 }]);
+      first.painter.say({ held: 1 });
+      await settle();
+      expect(second.told()).toEqual([{ go: 2 }]);
+    }
+    expect(first.task.cancel).not.toHaveBeenCalled();
+    // The second one works alone from here on, and ends after 30 seconds of its own.
+    await vi.advanceTimersByTimeAsync(500);
+    second.painter.say({ held: 2 });
+    await settle();
+    first.task.finish();
+    expect((await first.drawing).complete).toBe(true);
+    await vi.advanceTimersByTimeAsync(3500);
+    expect(second.painter.asked).toContainEqual({ go: 2 });
+    const { task } = pdfjs.renders[2];
+    expect(task.cancel).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(task.cancel).toHaveBeenCalled();
+    expect((await second.drawing).complete).toBe(false);
+  });
+
+  it('does not count the end of the turn of another page, either', async () => {
+    const { first, second } = await rivals();
+    for (let turns = 0; turns < 20; turns++) {
+      await vi.advanceTimersByTimeAsync(500);
+      first.painter.say({ held: 1 });
+      // It stops a little late.
+      await vi.advanceTimersByTimeAsync(750);
+      second.painter.say({ held: 2 });
+      await settle();
+    }
     pdfjs.renders.at(-1).task.finish();
-    expect((await pages[0].drawing).complete).toBe(true);
+    // 10 seconds until now.
+    await vi.advanceTimersByTimeAsync(19_000);
+    expect(first.task.cancel).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(first.task.cancel).toHaveBeenCalled();
+    await first.drawing.catch(() => {});
+  });
+  it('shows what there is of a page that others keep waiting for two minutes', async () => {
+    const { first, second } = await rivals();
+    first.task.frame();
+    await vi.advanceTimersByTimeAsync(500);
+    first.painter.say({ held: 1 });
+    await settle();
+    // The other one never ends, nor stops.
+    const other = pdfjs.renders.at(-1).task;
+    other.cancel = vi.fn();
+    await vi.advanceTimersByTimeAsync(118_000);
+    expect(other.cancel).toHaveBeenCalled();
+    expect(first.task.cancel).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(2000);
+    expect((await first.drawing).complete).toBe(false);
+    expect(second.painter.terminate).not.toHaveBeenCalled();
+    // So that the line is empty for the next test.
+    other.finish();
   });
 
   it('says so for a page of which there is nothing', async () => {

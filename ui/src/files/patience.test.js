@@ -58,3 +58,26 @@ it('gives each piece of work its own time', () => {
   patience.check();
   expect(end).not.toHaveBeenCalled();
 });
+
+it('has clocks that rest on their own', () => {
+  let time = 0;
+  const patience = createPatience({ resting: () => false, now: () => time });
+  const [slow, other] = [vi.fn(), vi.fn()];
+  let held = false;
+  const stops = [patience.start(100, slow, () => held), patience.start(150, other)];
+  time = 60;
+  patience.check();
+  held = true;
+  time = 140;
+  patience.check();
+  expect(slow).not.toHaveBeenCalled();
+  held = false;
+  time = 170;
+  patience.check();
+  expect(slow).not.toHaveBeenCalled();
+  expect(other).toHaveBeenCalledOnce();
+  time = 180;
+  patience.check();
+  expect(slow).toHaveBeenCalledOnce();
+  stops.forEach((stop) => stop());
+});

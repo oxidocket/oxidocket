@@ -29,12 +29,18 @@ export function pdfjsFiles() {
 }
 
 /**
+ * PDF.js looks at the clock only after every eleventh order when it draws. Each
+ * can take a quarter of a second, and others wait for their turn (`src/files/pace.js`).
+ */
+const CLOCK = [['const EXECUTION_STEPS = 10;', 'const EXECUTION_STEPS = 0;']];
+
+/**
  * PDF.js begins to unpack all images of a page at once: 40 scans in a file of
  * 500 KB need 16 GB then, and the tab crashes. So each one waits for its turn
  * (`imageTurn` in src/files/readerBudget.js). A new version of PDF.js that has
  * no such place ends the build, and not the protection.
  */
-const CHANGES = [
+const IMAGES = [
   [
     '    PDFImage.buildImage({\n      xref: this.xref,\n',
     `    // Changed by OxiDocket: one large image after the other.
@@ -47,14 +53,16 @@ const CHANGES = [
   // An image that is too large is left out without a word. The reader is told.
   ['      const msg = "Image exceeded maximum allowed size and was removed.";\n', '      globalThis.imageRemoved?.();\n'],
 ];
+const CHANGES = { 'pdf.worker.mjs': IMAGES.map(([place, added]) => [place, added + place]), 'pdf.renderer.mjs': CLOCK };
 export function pdfjsTurns() {
   return {
     name: 'pdfjs-turns',
     transform(code, id) {
-      if (!/pdfjs-dist\/legacy\/build\/pdf\.worker\.mjs/.test(id)) return null;
-      const changed = CHANGES.reduce((text, [place, added]) => {
-        if (text.split(place).length !== 2) throw new Error('PDF.js has changed: vite-pdfjs.js does not find the images of a page');
-        return text.replace(place, () => added + place);
+      const [, name] = /pdfjs-dist\/legacy\/build\/([\w.]+)/.exec(id) ?? [];
+      if (!CHANGES[name]) return null;
+      const changed = CHANGES[name].reduce((text, [place, instead]) => {
+        if (text.split(place).length !== 2) throw new Error(`PDF.js has changed: vite-pdfjs.js does not find its places in ${name}`);
+        return text.replace(place, () => instead);
       }, code);
       return { code: changed, map: null };
     },

@@ -63,23 +63,32 @@ const LARGEST_LETTER = 10_000;
 /** The edge of a letter is about so many times as long as the letter is high. */
 const AROUND = 5;
 
+/** Milliseconds for one order of the document, which PDF.js draws without a break. It can hold thousands: the tile of a pattern does. Nobody else gets a turn meanwhile. */
+const LONGEST_ORDER = 3000;
+
 let most = 32;
 let orders = 0;
 /** The price of what was ordered since the last wait. */
 let owed = 0;
+/** What was drawn on last. */
+let latest = null;
+/** When PDF.js went on drawing, and whether that is too long ago. */
+let began = 0;
+let late = false;
 
 /** Wait until everything is drawn. */
 function catchUp(context) {
   orders = owed = 0;
   if (!context?.canvas.width || !context.canvas.height) return;
-  const began = performance.now();
+  const asked = performance.now();
   context.getImageData(0, 0, 1, 1);
-  const took = performance.now() - began;
+  const took = performance.now() - asked;
   // To show a frame, the tab needs many short turns in the process that draws, and between orders that follow each other closely it gets one. Here it gets all.
   if (took > LONG) for (const until = performance.now() + took * REST; performance.now() < until; );
   // Without the permit, a page is cheap. What takes long then is the page of someone else, and each further wait would be another turn behind it.
   if (took > LONG && permit) most = Math.max(1, most >> 1);
   else if (took < SHORT || !permit) most = Math.min(4096, most * 2);
+  late = performance.now() - began > LONGEST_ORDER;
 }
 
 // ---- the budget of the page ------------------------------------------------
@@ -108,11 +117,54 @@ function pay(context, price) {
   return true;
 }
 self.addEventListener('message', ({ data }) => {
+  goOn();
+  if (data?.hold !== undefined) hold(data.hold);
+  if (data?.go !== undefined) {
+    permit = true;
+    release();
+  }
   if (data?.drawing === undefined) return;
+  release();
   ({ drawing, permit = true } = data);
   spent = dashed = 0;
   over = said = false;
 });
+
+// ---- taking turns ----------------------------------------------------------
+// PDF.js draws for 15 ms, sends itself a message, and goes on when that arrives.
+// While others have their turn, the message is kept. All that is drawn stays.
+/** @type {(() => void)[]|null} */
+let kept = null;
+function goOn() {
+  began = performance.now();
+  late = false;
+}
+/** Messages arrive only between two portions, so nothing is being drawn once all orders are carried out. */
+function hold(number) {
+  kept = [];
+  catchUp(latest);
+  self.postMessage({ held: number });
+}
+function release() {
+  const messages = kept ?? [];
+  kept = null;
+  for (const send of messages) send();
+}
+const { MessageChannel } = self;
+self.MessageChannel = class extends MessageChannel {
+  constructor() {
+    super();
+    const { port2 } = this;
+    const post = port2.postMessage;
+    port2.postMessage = (...message) => {
+      const send = () => {
+        goOn();
+        post.apply(port2, message);
+      };
+      kept ? kept.push(send) : send();
+    };
+  }
+};
 
 // ---- how long a path is ----------------------------------------------------
 /** `curved`: how much of the length is not straight. `start`: where closing the path leads back to.
@@ -228,6 +280,8 @@ for (const name of ORDERS) {
   const order = context[name];
   context[name] = function (...args) {
     if (over) return;
+    if (late) return lacks();
+    latest = this;
     let price = 0;
     const [what] = args;
     if (what instanceof Path2D && PRICE.corner[name]) {

@@ -7,7 +7,7 @@ const imports = (name) => [...readFileSync(`src/files/${name}`, 'utf8').matchAll
 
 it('is in both workers, and so are the budgets, all before PDF.js', () => {
   expect(imports('pdfReader.worker.js')).toEqual(['./pong.js', './readerLimits.js', 'pdfjs-dist/legacy/build/pdf.worker.mjs']);
-  expect(imports('pdfPainter.worker.js')).toEqual(['./pace.js', './pong.js', 'pdfjs-dist/legacy/build/pdf.renderer.min.mjs']);
+  expect(imports('pdfPainter.worker.js')).toEqual(['./pace.js', './pong.js', 'pdfjs-dist/legacy/build/pdf.renderer.mjs']);
 });
 
 it('answers only its own question', async () => {
