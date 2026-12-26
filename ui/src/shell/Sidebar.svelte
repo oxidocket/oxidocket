@@ -10,7 +10,7 @@
   import { tooltip } from '../lib/tooltip.js';
   import { isActive, nav } from '../state/nav.svelte.js';
   import { ui, toggleSidebar } from '../state/ui.svelte.js';
-  import { projects } from '../state/projects.svelte.js';
+  import { followProjects, projects } from '../state/projects.svelte.js';
   import { baseCommands } from '../state/commands.js';
   import { session } from '../state/session.svelte.js';
   import { instance } from '../state/instance.svelte.js';
@@ -53,6 +53,9 @@
   const activeBoards = $derived(activeKey ? projectMeta(activeKey).boards : null);
   $effect(() => {
     if (activeKey) projectMeta(activeKey).loadBoards().catch(() => {});
+  });
+  $effect(() => {
+    if (session.user?.id) return followProjects(session.user.id);
   });
   const createProject = () => baseCommands().find((c) => c.id === 'new-project')?.run();
 

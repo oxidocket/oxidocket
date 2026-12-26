@@ -21,6 +21,7 @@ const { crumbsFor } = await import('../shell/crumbs.js');
 const { confirmState, answerConfirm } = await import('../state/confirm.svelte.js');
 const { instance } = await import('../state/instance.svelte.js');
 const { nav, navigate, page: shellPage } = await import('../state/nav.svelte.js');
+const { projectMeta } = await import('../state/projectMeta.svelte.js');
 const { session } = await import('../state/session.svelte.js');
 const { default: Pages } = await import('./Pages.svelte');
 
@@ -123,6 +124,18 @@ describe.each(LOST)('when %s', (_, happens, says) => {
     expect(crumbsFor(nav, shellPage).at(-1).label).not.toBe('Edit');
     vi.unstubAllGlobals();
   });
+});
+it('opens the page again when your access is back', async () => {
+  const usual = api.get.getMockImplementation();
+  open(page.path, { key: project.key, path: 'install-x2345678' }, {});
+  await shows('Old text');
+  api.get.mockImplementation(async () => gone());
+  emit('revoked');
+  await shows('You can’t see this page any more');
+  await vi.waitFor(() => expect(projectMeta(project.key).status).toBe('missing'));
+  api.get.mockImplementation(usual);
+  emit('member.added');
+  await shows('Old text');
 });
 it('takes the letters of someone still typing for nothing else', async () => {
   const shortcut = vi.fn();

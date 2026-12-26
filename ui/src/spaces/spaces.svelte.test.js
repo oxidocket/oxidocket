@@ -14,6 +14,7 @@ const { answerConfirm, confirmState } = await import('../state/confirm.svelte.js
 const { correctAddress, navigate } = await import('../state/nav.svelte.js');
 const { session } = await import('../state/session.svelte.js');
 const { resetSpaces, spaceMeta } = await import('../state/spaces.svelte.js');
+const { people } = await import('../state/people.svelte.js');
 const { default: CreateSpace } = await import('./CreateSpace.svelte');
 const { default: SpaceSettings } = await import('./SpaceSettings.svelte');
 
@@ -117,5 +118,22 @@ describe('the settings of a space', () => {
   it('is honest about administrators', () => {
     expect(text()).toContain('An administrator can open your space for an hour');
     expect(text()).toContain('you would get no notification');
+  });
+});
+
+describe('whom to share it with', () => {
+  it('offers everyone but the owner and those who have it already', async () => {
+    const person = (id, name) => ({ id, username: id, display_name: name });
+    const [bob, eve] = [person('b', 'Bob'), person('e', 'Eve')];
+    Object.assign(people, { users: [support, bob, eve], loaded: true });
+    api.get.mockImplementation(async (path) => (path.endsWith('/members') ? [{ user: bob, role: 'viewer' }] : space()));
+    const meta = spaceMeta('sam');
+    await meta.load();
+    start(SpaceSettings, { meta });
+    document.querySelector('button[aria-label="Choose a person to share with"]').click();
+    await vi.waitFor(() => (flushSync(), expect(document.querySelectorAll('[role=option]').length).toBeGreaterThan(0)));
+    const offered = [...document.querySelectorAll('[role=option]')].map((o) => o.textContent.replace(/\s+/g, ' ').trim());
+    expect(offered).toHaveLength(1);
+    expect(offered[0]).toContain('Eve');
   });
 });

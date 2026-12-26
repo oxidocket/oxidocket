@@ -7,7 +7,8 @@ import { flushSync, mount, unmount } from 'svelte';
 import { fakeLayout } from '../editor/testing.js';
 
 vi.mock('../lib/api.js', async (original) => ({ ...(await original()), api: { get: vi.fn(), post: vi.fn(), patch: vi.fn(), delete: vi.fn(), list: vi.fn(async () => []) } }));
-vi.mock('../state/live.svelte.js', () => ({ live: { subscribe: () => () => {} }, liveState: { status: 'live' } }));
+const listeners = new Set();
+vi.mock('../state/live.svelte.js', () => ({ live: { subscribe: (topics, fn) => (listeners.add(fn), () => listeners.delete(fn)) }, liveState: { status: 'live' } }));
 
 const { api, ApiError } = await import('../lib/api.js');
 const { pageUi } = await import('../pages/actions.svelte.js');
@@ -78,6 +79,14 @@ describe('the project in view', () => {
     flushSync();
     expect(listed()).toContain('SECRET');
   });
+  it.each(['member.added', 'member.updated', 'member.removed', 'resync'])('follows your memberships (%s)', async (kind) => {
+    session.user = { id: 'a', username: 'ada' };
+    await reading('P1');
+    api.list.mockImplementation(async (path) => (path.startsWith('/projects') ? [project('P1'), project('NEW')] : []));
+    for (const tell of [...listeners]) tell({ kind, data: { user_id: 'a' } });
+    await vi.waitFor(() => (flushSync(), expect(listed()).toEqual(['P1', 'NEW'])));
+    session.user = null;
+  });
   it('says when it is archived', async () => {
     await reading('OLD');
     expect([...document.querySelectorAll('.nav-item.project')].at(-1).textContent).toContain('Archived');
@@ -106,6 +115,13 @@ describe('personal spaces', () => {
     await start(space({ id: 's2', name: 'bob', owner: bob, my_role: 'viewer', shared_with_me: true }), space());
     expect(links().map((l) => l.split(' ').at(-1))).toEqual(['/u/ada', '/u/bob']);
     expect(links()[0]).toContain('My space');
+  });
+  it('follows a rename, also of one that is shared with you', async () => {
+    const shared = { id: 's2', owner: bob, my_role: 'viewer', shared_with_me: true };
+    await start(space(), space({ ...shared, name: 'bob' }));
+    api.list.mockImplementation(async () => [space(), space({ ...shared, name: 'robert' })]);
+    for (const tell of [...listeners]) tell({ kind: 'space.updated', data: { space_id: 's2' } });
+    await vi.waitFor(() => expect(links().map((l) => l.split(' ').at(-1))).toEqual(['/u/ada', '/u/robert']));
   });
   it('offers to create one, unless they are switched off', async () => {
     await start();
