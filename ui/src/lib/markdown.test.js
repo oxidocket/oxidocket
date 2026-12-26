@@ -203,6 +203,26 @@ describe('hostile structure', () => {
   it('drops bidi override controls that can disguise text', () => {
     expect(renderMarkdown('safe \u202Eevil\u202C text \u2066x\u2069')).not.toMatch(/[\u202A-\u202E\u2066-\u2069]/);
   });
+
+  it('drops them also when they are written as references, wherever a text has any', () => {
+    const refs = ['&#x202e;', '&#8238;', '&#x202E;', '&#x2066;', '&#x2069;'];
+    for (const ref of refs) {
+      for (const text of [`${ref}knab`, `[${ref}knab](https://moc.live/x)`, `[a](https://moc.live/x "${ref}knab")`, `![${ref}knab](https://moc.live/x.png)`, `![${ref}knab](/x.png "${ref}")`, `:::figure\n![x](/x.png)\n${ref}knab\n:::`, `| ${ref}a |\n|---|\n| ${ref}b |`]) {
+        for (const remoteImages of [false, true]) {
+          expect(renderMarkdown(text, { remoteImages })).not.toMatch(/[\u202A-\u202E\u2066-\u2069]/);
+        }
+      }
+    }
+    // Words about them stay words.
+    expect(dom('`&#x202e;`').textContent.trim()).toBe('&#x202e;');
+  });
+
+  it('keeps the name of a remote image and its host apart', () => {
+    const a = dom('![שלום (evil.example)](https://img.example/x.png)').querySelector('a');
+    expect(a.textContent).toBe('Image: שלום (evil.example) (img.example)');
+    expect([...a.querySelectorAll('bdi')].map((b) => b.textContent)).toEqual(['שלום (evil.example)', 'img.example']);
+    expect(dom('<bdi>x</bdi>').querySelector('bdi')).toBeNull();
+  });
 });
 
 // A browser drops tabs and line ends from a URL, trims control characters and
@@ -294,7 +314,7 @@ describe('addresses that say one thing and go elsewhere', () => {
 
   it('writes the address the browser will use', () => {
     // `\` ends the host: this goes to evil.example, and says so.
-    expect(imagePolicy('https:/\t/evil.example\\@good.example/x.png', 'x', false).label).toBe('Image: x (evil.example)');
+    expect(imagePolicy('https:/\t/evil.example\\@good.example/x.png', 'x', false).host).toBe('evil.example');
     expect(dom('[a](<https://exa\tmple.com/x>)').querySelector('a').getAttribute('href')).toBe('https://example.com/x');
     for (const ok of ['/projects/A?x=1#y', '#top', 'https://example.com/a@b', 'http://example.com', 'mailto:ada@example.com']) expect(isSafeHref(ok)).toBe(true);
     for (const no of ['x/y', '?a', 'http://example.com/a.png', 'mailto:', '']) expect(isSafeSrc(no)).toBe(false);

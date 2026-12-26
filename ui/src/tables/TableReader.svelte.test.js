@@ -4,6 +4,7 @@ import { flushSync, mount, unmount } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fakeLayout } from '../editor/testing.js';
 import Markdown from '../issues/Markdown.svelte';
+import { setDraftOwner } from '../lib/drafts.js';
 
 const table = (rows, attrs) => {
   const text = ['| Name | Price |', '|---|---:|', ...rows.map((r) => `| ${r.join(' | ')} |`)].join('\n');
@@ -42,6 +43,8 @@ const pick = (label) => click(all('[role=dialog] label').find((l) => l.textConte
 
 beforeEach(() => {
   fakeLayout();
+  sessionStorage.clear();
+  setDraftOwner('ada');
   history.replaceState(null, '', '/issues/OXI-1');
 });
 afterEach(async () => {
@@ -175,16 +178,67 @@ describe('what a reader chose', () => {
     expect(column(1)[0]).toBe('$1,200');
   });
 
-  it('is left out where it does not fit the table', async () => {
+  it.each([99, 2, -1, 0.5])('is left out where it does not fit the table: column %s', async (column_) => {
     await show(table(ROWS));
     sort(1);
-    const state = JSON.parse(JSON.stringify(history.state));
-    for (const text of Object.values(state.tables)) for (const key of Object.keys(text)) text[key] = { sort: { column: 99, dir: 'asc' }, filters: { 42: { text: 'x' } } };
+    const [kept] = Object.keys(sessionStorage).filter((k) => sessionStorage.getItem(k).includes('sort'));
+    const stored = JSON.parse(sessionStorage.getItem(kept));
+    for (const key of Object.keys(stored)) stored[key] = { sort: { column: column_, dir: 'asc' }, filters: { [column_]: { text: 'x' } } };
+    sessionStorage.setItem(kept, JSON.stringify(stored));
     await leave();
-    history.replaceState(state, '');
     await show(table(ROWS));
     expect(column(1)[0]).toBe('$1,200');
+    expect(column(1)).toHaveLength(6);
   });
+
+  it('leaves the rest of the history entry alone, and none of its words in it', async () => {
+    history.replaceState({ scroll: 7 }, '');
+    await show(table(ROWS));
+    openFilter(0);
+    pick('Desk');
+    expect(history.state.scroll).toBe(7);
+    expect(JSON.stringify(history.state)).not.toMatch(/Desk|Name|Price/);
+  });
+
+  it('is not there for the next person in the tab', async () => {
+    await show(table(ROWS));
+    openFilter(0);
+    pick('Desk');
+    await leave();
+    setDraftOwner(null);
+    expect(JSON.stringify({ ...sessionStorage })).not.toContain('Desk');
+    setDraftOwner('grace');
+    await show(table(ROWS));
+    expect(column(0)).toHaveLength(6);
+  });
+
+  it('is kept for each of two tables with the same header', async () => {
+    await show(`${table(ROWS)}\n\n${table(ROWS)}`);
+    click(all('table')[1].rows[0].cells[1].querySelector('.md-sort'));
+    await leave();
+    await show(`${table(ROWS)}\n\n${table(ROWS)}`);
+    expect([column(1, 0)[0], column(1, 1)[0]]).toEqual(['$1,200', '$35']);
+  });
+});
+
+it('marks what is on, and reads the names of images', async () => {
+  await show(table([['![Oak](/a.png)', '1'], ['![Ash](/b.png)', '2'], ['Elm', '3'], ['Fir', '4'], ['Yew', '5']], '{sort=2 type=number}'));
+  expect(all('th')[1].className).toContain('md-by-number');
+  openFilter(0);
+  pick('Ash');
+  expect(all('.md-filter').map((b) => b.getAttribute('aria-label'))).toEqual(['Filter by Name (on)', 'Filter by Price']);
+  expect(column(1)).toEqual(['2']);
+});
+
+it('lists up to twelve values, and takes typed words for more', async () => {
+  const rows = (n) => table(Array.from({ length: n }, (_, i) => [`v${i}`, '1']));
+  await show(rows(12));
+  openFilter(0);
+  expect(all('[role=dialog] input[type=checkbox]')).toHaveLength(12);
+  await leave();
+  await show(rows(13));
+  openFilter(0);
+  expect(all('[role=dialog] input[type=checkbox]')).toHaveLength(0);
 });
 
 it('makes no control from what a text says', async () => {

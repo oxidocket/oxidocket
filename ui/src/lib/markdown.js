@@ -16,7 +16,7 @@ import { stripBidi } from './text.js';
 import { mapDenseDelimiters } from './denseText.js';
 import { parseAroundBlocks } from './layoutBlocks.js';
 import { extensionOf } from './fileNames.js';
-import { sortOrder } from './tableSort.js';
+import { FILTER_FROM, sortOrder } from './tableSort.js';
 import { ESCAPED_AT, linkMentions } from './mentions.js';
 
 const ESC = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
@@ -80,8 +80,9 @@ function safeSrc(address) {
 export const isSafeSrc = (address) => safeSrc(address) !== null;
 
 /**
- * What to show for an image: `{ src }` to load it, `{ href, label }` for a link
- * in its place, or null (alt text only). Loading a remote image tells its
+ * What to show for an image: `{ src }` to load it, `{ href, name, host }` for a
+ * link in its place, or null (alt text only). The host has to stand apart from
+ * the name (`<bdi>`), so that no letters written from the right move it. Loading a remote image tells its
  * server your IP address and when you read the text, so remote images are
  * links unless you allow them.
  */
@@ -89,7 +90,7 @@ export function imagePolicy(src, alt, remoteImages) {
   const to = safeSrc(src);
   if (!to) return null;
   if (remoteImages || to.ours) return { src: to.url };
-  return { href: to.url, label: `Image: ${alt || 'untitled'} (${new URL(to.url).host})` };
+  return { href: to.url, name: alt || 'untitled', host: new URL(to.url).host };
 }
 
 const marked = new Marked({
@@ -109,12 +110,13 @@ const marked = new Marked({
       const alt = plain(tokens);
       const show = imagePolicy(decode(href), alt, allowRemoteImages);
       if (!show) return escape(alt);
-      if (show.href) return `<a href="${escape(show.href)}">${escape(show.label)}</a>`;
+      if (show.href) return `<a href="${escape(show.href)}">Image: <bdi>${escape(show.name)}</bdi> (<bdi>${escape(show.host)}</bdi>)</a>`;
       const t = title ? ` title="${escape(decode(title))}"` : '';
       return `<img src="${escape(show.src)}" alt="${escape(alt)}"${t}>`;
     },
     table(token) {
-      return `<div class="md-grid">${Renderer.prototype.table.call(this, token)}</div>`;
+      // The room for a filter is there before the filter (styles/markdown.css).
+      return `<div class="md-grid${token.rows.length >= FILTER_FROM ? ' md-filterable' : ''}">${Renderer.prototype.table.call(this, token)}</div>`;
     },
     // `2026-01-31` and `OXI-12` are one word, also in a narrow column.
     tablecell(token) {
@@ -196,12 +198,12 @@ const textIn = (tokens) => tokens.map((t) => (t.tokens ? textIn(t.tokens) : (t.t
 const plain = (tokens) => decode(textIn(tokens));
 
 const ALLOWED_TAGS = [
-  'a', 'blockquote', 'br', 'code', 'del', 'div', 'em', 'figcaption', 'figure', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hr', 'img', 'input', 'li',
+  'a', 'bdi', 'blockquote', 'br', 'code', 'del', 'div', 'em', 'figcaption', 'figure', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hr', 'img', 'input', 'li',
   'ol', 'p', 'pre', 'span', 'strong', 'table', 'tbody', 'td', 'th', 'thead', 'tr', 'ul',
 ];
 const ALLOWED_ATTR = ['href', 'title', 'src', 'alt', 'start', 'type', 'checked', 'disabled', 'align', 'class', 'aria-sort'];
 // The only classes that survive: those of our own layout blocks. Users cannot write any.
-const LAYOUT_CLASS = /^md-(?:figure|table|grid|word|by-(?:text|number|date)|columns?|cols-[234]|file(?:-type|-name)?|view-(?:card|preview)|align-(?:left|center|right|full)|w-(?:25|33|50|66|75|100))$/;
+const LAYOUT_CLASS = /^md-(?:figure|table|grid|filterable|word|by-(?:text|number|date)|columns?|cols-[234]|file(?:-type|-name)?|view-(?:card|preview)|align-(?:left|center|right|full)|w-(?:25|33|50|66|75|100))$/;
 
 let purify = null;
 function purifier() {
@@ -287,7 +289,8 @@ export function renderMarkdown(source, { remoteImages = false, mentions } = {}) 
   markEscapes = !!mentions;
   try {
     const render = mentions ? (src) => withMentions(sanitizeMarkdown(src), mentions) : sanitizeMarkdown;
-    return renderSafely(defuseEmphasis(stripBidi(capNesting(String(source)))), render);
+    // Again at the end: `&#x202e;` in a text is one of these characters only now.
+    return stripBidi(renderSafely(defuseEmphasis(stripBidi(capNesting(String(source)))), render));
   } finally {
     allowRemoteImages = markEscapes = false;
   }

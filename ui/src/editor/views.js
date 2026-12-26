@@ -23,8 +23,11 @@ const el = (tag, className = '', text = '') => {
 function imageDom({ src, alt }, remoteImages) {
   const show = imagePolicy(src, alt, remoteImages);
   if (!show?.src) {
-    const chip = el('span', 'image-chip', show?.label ?? `Image: ${alt || src || 'untitled'}`);
-    if (show?.href) chip.title = show.href;
+    const chip = el('span', 'image-chip', show ? 'Image: ' : `Image: ${alt || src || 'untitled'}`);
+    if (show) {
+      chip.append(el('bdi', '', show.name), ' (', el('bdi', '', show.host), ')');
+      chip.title = show.href;
+    }
     return chip;
   }
   const img = el('img');

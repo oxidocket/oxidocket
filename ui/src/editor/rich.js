@@ -38,7 +38,7 @@ import { findMentions } from '../lib/mentions.js';
 import { createEngine } from './engine.js';
 import { expressible, isWhole, pasteWhole } from './expressible.js';
 import { plainEnds } from './keepSource.js';
-import { addColumnAfter, deleteColumn, deleteRow, deleteTable, orderForReaders, readersOrder } from './tableCommands.js';
+import { addColumnAfter, deleteColumn, deleteRow, deleteTable, orderForReaders, readAs, readersOrder } from './tableCommands.js';
 import { viewedNode } from './schema.js';
 import { nodeViews } from './views.js';
 
@@ -92,6 +92,9 @@ const COMMANDS = {
   sortAsc: orderForReaders('asc'),
   sortDesc: orderForReaders('desc'),
   sortOff: orderForReaders(null),
+  asText: readAs('text'),
+  asNumber: readAs('number'),
+  asDate: readAs('date'),
 };
 
 /** Which toolbar buttons are on, from Milkdown's description of the selection. */

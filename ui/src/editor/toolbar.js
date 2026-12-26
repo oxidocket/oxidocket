@@ -42,6 +42,12 @@ export const orderItems = ({ kind, dir, written }) => [
   { id: 'sortDesc', label: sentence(orderInWords(kind, 'desc')), checked: dir === 'desc' },
   { id: 'sortOff', label: 'As written', checked: written },
 ];
+/** What the values in the column are taken for, once readers get the table sorted by it. */
+export const kindItems = ({ kind }) => [
+  { id: 'asText', label: 'Text', checked: kind === 'text' },
+  { id: 'asNumber', label: 'Numbers', checked: kind === 'number' },
+  { id: 'asDate', label: 'Dates', checked: kind === 'date' },
+];
 const sentence = (words) => words[0].toUpperCase() + words.slice(1);
 
 /** What the Insert menu offers inside a table. */

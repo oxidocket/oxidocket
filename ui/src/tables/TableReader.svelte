@@ -5,9 +5,11 @@
   // (issues/Markdown.svelte loads this when there is one). What a reader
   // chooses is never written to the text. It stays when the text changes under
   // them, and with the entry in the browser's history: also after Back and a
-  // reload, but not when the page is opened anew.
+  // reload, but not when the page is opened anew. The entry has only a random
+  // name for it: the words themselves are kept like drafts, for this person.
   import { untrack } from 'svelte';
   import '../styles/tables.css';
+  import { keepForPerson, keptForPerson } from '../lib/drafts.js';
   import { ReaderTable } from './readerTable.js';
   import TableFilter from './TableFilter.svelte';
 
@@ -33,12 +35,24 @@
   /** @type {Record<string, import('./readerTable.js').Choice>} */
   let chosen = {};
 
-  /** Write the choices to this entry of the browser's history. */
+  const kept = (name) => `tables.${name}`;
+  const newName = () => [...crypto.getRandomValues(new Uint32Array(4))].map((n) => n.toString(36)).join('');
+
+  /** Keep the choices, and their name in this entry of the browser's history. */
   function keep(before = id) {
-    const { [before]: _, ...others } = history.state?.tables ?? {};
-    const all = Object.keys(chosen).length ? { ...others, [id]: chosen } : others;
-    if (!Object.keys(all).length && !history.state?.tables) return;
-    history.replaceState({ ...history.state, tables: all }, '');
+    const { [before]: name = newName(), ...others } = history.state?.tables ?? {};
+    const any = Object.keys(chosen).length > 0;
+    keepForPerson(kept(name), any ? JSON.stringify(chosen) : null);
+    if (!any && !history.state?.tables) return;
+    history.replaceState({ ...history.state, tables: any ? { ...others, [id]: name } : others }, '');
+  }
+  /** What was chosen here before, if it was the same person. */
+  function recall() {
+    try {
+      return JSON.parse(keptForPerson(kept(history.state?.tables?.[id]))) ?? {};
+    } catch {
+      return {};
+    }
   }
 
   /** The text is another: the same one after a change, or that of another page. */
@@ -51,7 +65,7 @@
     if (isChange) {
       if (Object.keys(chosen).length) keep(before);
     } else {
-      chosen = history.state?.tables?.[id] ?? {};
+      chosen = recall();
       open = null;
     }
   }

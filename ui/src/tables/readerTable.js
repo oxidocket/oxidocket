@@ -5,7 +5,7 @@
 // nothing a text says makes one. Rows that are filtered out leave the
 // document, so copying, printing and searching the page take what is shown.
 import { icons } from '../components/icons.js';
-import { columnValues, kindOf, orderInWords, sortOrder } from '../lib/tableSort.js';
+import { FILTER_FROM, columnValues, kindOf, orderInWords, sortOrder } from '../lib/tableSort.js';
 
 /** @typedef {{ column: number, dir: 'asc'|'desc' }} Sort */
 /** @typedef {{ values: string[] } | { text: string }} Filter */
@@ -13,8 +13,6 @@ import { columnValues, kindOf, orderInWords, sortOrder } from '../lib/tableSort.
 
 /** Up to so many different values can be picked from a list. */
 const FEW = 12;
-/** With fewer rows, all of them are in sight. */
-const FILTER_FROM = 5;
 
 const fold = (text) => text.normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase();
 
@@ -92,7 +90,6 @@ export class ReaderTable {
         break;
       }
     }
-    grid.classList.toggle('md-filterable', this.filterable);
     this.heads.forEach((head, column) => {
       const { name } = this.#columns[column];
       // Else the names of the buttons are read as part of the header, at every cell.
@@ -151,7 +148,7 @@ export class ReaderTable {
       if (counts.size > FEW) return null;
     }
     const values = [...counts.keys()];
-    return sortOrder(values, { dir: 'asc', type: kind }).map((n) => ({ value: values[n], count: counts.get(values[n]) }));
+    return sortOrder(values, { dir: 'asc', type: kind, own: true }).map((n) => ({ value: values[n], count: counts.get(values[n]) }));
   }
 
   /** The order that is shown. */
@@ -204,7 +201,7 @@ export class ReaderTable {
     if ('values' in filter) return (row) => filter.values.includes(texts[row]);
     const [, sign, operand] = /^\s*(<=|>=|[<>≤≥])\s*(\S.*)$/.exec(filter.text) ?? [];
     if (sign && kind !== 'text') {
-      const values = columnValues([...texts, operand], kind);
+      const values = columnValues(texts, kind, operand);
       const limit = values.pop();
       if (limit !== null) return (row) => values[row] !== null && COMPARE[sign](values[row], limit);
     }
@@ -216,7 +213,7 @@ export class ReaderTable {
     this.#hold(this.isFiltered);
     const { sort } = this.choice;
     const tests = Object.entries(this.choice.filters).map(([column, filter]) => this.#test(Number(column), filter));
-    const order = sort ? sortOrder(this.column(sort.column).texts, { dir: sort.dir, type: this.column(sort.column).kind }) : this.rows.map((_, i) => i);
+    const order = sort ? sortOrder(this.column(sort.column).texts, { dir: sort.dir, type: this.column(sort.column).kind, own: true }) : this.rows.map((_, i) => i);
     const rows = document.createDocumentFragment();
     this.shown = 0;
     for (const i of order) {

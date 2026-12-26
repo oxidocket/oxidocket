@@ -112,6 +112,9 @@
 .markdown .md-grid th {
   padding-right: 28px;
 }
+.markdown .md-grid:where(.md-filterable) th {
+  padding-right: 48px;
+}
 .markdown :is(th, td)[align='center'] {
   text-align: center;
 }
