@@ -267,30 +267,21 @@ describe('a document that takes too long', () => {
     expect(onproblem).not.toHaveBeenCalled();
   });
 
-  it('stops only the page that a worker complains about', async () => {
+  it('says that a page is not complete when a worker says so of this one', async () => {
     await open();
     const [reader, painter] = pdfjs.workers;
-    const first = await drawPage();
-    first.task.frame();
-    reader.say({ over: 1 });
-    painter.say({ over: 99 });
-    expect(first.task.cancel).not.toHaveBeenCalled();
-    reader.say({ over: 0 });
-    expect((await first.drawing).complete).toBe(false);
-    const second = await drawPage();
-    second.task.frame();
-    painter.say({ over: painter.asked.at(-1).drawing });
-    expect((await second.drawing).complete).toBe(false);
-    expect(onproblem).not.toHaveBeenCalled();
-  });
-
-  it('goes on with a page that lacks images, and says so', async () => {
-    await open();
-    const { drawing, task } = await drawPage();
-    pdfjs.workers[0].say({ lacks: 0 });
-    expect(task.cancel).not.toHaveBeenCalled();
-    task.finish();
-    expect((await drawing).complete).toBe(false);
+    const drawn = async (...said) => {
+      const { drawing, task } = await drawPage();
+      said.forEach(([worker, lacks]) => worker.say({ lacks }));
+      task.finish();
+      return (await drawing).complete;
+    };
+    expect(await drawn([reader, 1], [painter, 99])).toBe(true);
+    expect(await drawn([painter, 2])).toBe(false);
+    expect(await drawn()).toBe(true);
+    expect(await drawn([reader, 0])).toBe(false);
+    // PDF.js may have kept the list, and then the first worker says nothing.
+    expect(await drawn()).toBe(false);
   });
 
   it('says so for a page of which there is nothing', async () => {

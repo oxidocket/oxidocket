@@ -122,6 +122,31 @@ describe('files in a text', () => {
     expect(box.querySelector('[role=region]')).not.toBeNull();
   });
 
+  it('gives the focus to the note when it fails again', async () => {
+    await write(block());
+    await show({ kind: 'ready', url: CONTENT });
+    doc.opened[0].onproblem(new FileProblem('offline'));
+    await settle();
+    doc.open = async () => {
+      throw new FileProblem('offline');
+    };
+    box.querySelector('.note button').focus();
+    box.querySelector('.note button').click();
+    await settle();
+    await show({ kind: 'ready', url: CONTENT });
+    expect(document.activeElement).toBe(box.querySelector('.note button'));
+  });
+
+  it('gives each copy of a file a name of its own', async () => {
+    const names = () => [...box.querySelectorAll('[role=region]')].map((n) => n.getAttribute('aria-label'));
+    followPreview.mockImplementation((id, onchange) => (onchange({ kind: 'ready', url: CONTENT }), () => {}));
+    await write([block(), block(), block('other.pdf')].join('\n\n'));
+    expect(names()).toEqual(['Pages of report.pdf', 'Pages of report.pdf (2)', 'Pages of other.pdf']);
+    await write('Only words');
+    await write(block());
+    expect(names()).toEqual(['Pages of report.pdf']);
+  });
+
   it('takes the link away from a file that is gone, also when it goes while open', async () => {
     api.get.mockRejectedValue(new ApiError(404, {}));
     await write(block('a.zip', 'card'));
@@ -184,8 +209,11 @@ describe('files in a text', () => {
       const ask = (i) => [...box.querySelectorAll('.md-file')[i].querySelectorAll('button')].find((b) => b.textContent.includes('Show the document'));
       expect(open()).toBe(4);
       expect(ask(4)).toBeTruthy();
+      ask(4).focus();
       ask(4).click();
       await settle();
+      // The button is gone, and the focus is in what it brought.
+      expect(document.activeElement.getAttribute('aria-label')).toBe('Pages of 4.pdf');
       expect([open(), !!ask(4), !!ask(0)]).toEqual([4, false, true]);
       // The second one leaves the view, and makes room by itself.
       await see(1, false);

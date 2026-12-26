@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { WorkerMessageHandler } from 'pdfjs-dist/legacy/build/pdf.worker.min.mjs';
+import { WorkerMessageHandler } from 'pdfjs-dist/legacy/build/pdf.worker.mjs';
 import { getDocument, PDFWorker, VerbosityLevel } from 'pdfjs-dist/legacy/build/pdf.min.mjs';
 import { afterEach, describe, expect, it } from 'vitest';
-import { limitPages, LIMITS, roomFor, shrink } from './readerBudget.js';
+import { createTurns, limitPages, LIMITS, roomFor, shrink } from './readerBudget.js';
 
 /** Two ends of a connection, as between a page and its worker. */
 function connection() {
@@ -41,36 +41,47 @@ describe('with the real PDF.js', () => {
     task = getDocument({ data: pdf(contents, image), worker: PDFWorker.create({ port: page, verbosity: VerbosityLevel.ERRORS }), verbosity: VerbosityLevel.ERRORS, useWasm: false });
     const doc = await task.promise;
     const signs = (sign) => () => reader.sent.filter((m) => sign in m).map((m) => m[sign]);
-    return { doc, over: signs('over'), lacks: signs('lacks'), sent: () => reader.sent };
+    return { doc, lacks: signs('lacks'), sent: () => reader.sent };
   }
   const LINE = (n) => Array.from({ length: n }, (_, i) => `${i} 0 m 9 9 l S`).join('\n');
-  const settle = () => new Promise((resolve) => setTimeout(resolve, 200));
 
   it('counts the orders of each page for itself, also of two at a time', async () => {
-    const { doc, over } = await open([LINE(1500), LINE(1500), LINE(2500)], { orders: 2000 });
+    const { doc, lacks } = await open([LINE(1500), LINE(1500), LINE(2500)], { orders: 2000 });
     const [first, second] = await Promise.all([1, 2].map(async (n) => (await doc.getPage(n)).getOperatorList()));
     expect([first, second].map((list) => list.fnArray.length > 1400)).toEqual([true, true]);
-    expect(over()).toEqual([]);
-    const third = await doc.getPage(3);
-    third.getOperatorList().catch(() => {});
-    await settle();
-    expect(over()).toEqual([2]);
+    expect(lacks()).toEqual([]);
+    // It ends there, and does not fail: what is there can be drawn.
+    const third = await (await doc.getPage(3)).getOperatorList();
+    expect(third.lastChunk).toBe(true);
+    expect(third.fnArray.length).toBeLessThanOrEqual(2000);
+    expect(lacks()).toEqual([2]);
   });
 
   it('counts the points of a path, of which one order can have any number', async () => {
-    const { doc, over } = await open([`0 0 m ${'1 1 l 9 9 l '.repeat(2000)} S`], { pathBytes: 10_000 });
-    (await doc.getPage(1)).getOperatorList().catch(() => {});
-    await settle();
-    expect(over()).toEqual([0]);
+    const { doc, lacks } = await open([`0 0 m ${'1 1 l 9 9 l '.repeat(2000)} S`], { pathBytes: 10_000 });
+    expect((await (await doc.getPage(1)).getOperatorList()).fnArray).toHaveLength(0);
+    expect(lacks()).toEqual([0]);
   });
 
   it('leaves out images with too many pixels, and goes on', async () => {
-    const { doc, over, lacks, sent } = await open(['10 0 0 10 0 0 cm /I Do'], { pixels: 100 }, [20, 20]);
+    const { doc, lacks, sent } = await open(['10 0 0 10 0 0 cm /I Do'], { pixels: 100 }, [20, 20]);
     await (await doc.getPage(1)).getOperatorList();
-    expect([over(), lacks()]).toEqual([[], [0]]);
+    expect(lacks()).toEqual([0]);
     const images = sent().filter((m) => m.action === 'obj');
     expect(images).toHaveLength(1);
     expect(images[0].data).toEqual([expect.any(String), expect.anything(), 'Image', null]);
+  });
+
+  it('lets each image wait for its turn', async () => {
+    const { doc, sent } = await open(['10 0 0 10 0 0 cm /I Do'], {}, [20, 20]);
+    const asked = [];
+    const { imageTurn } = globalThis;
+    globalThis.imageTurn = (id, dict) => (asked.push([id, dict.get('Width')]), false);
+    await (await doc.getPage(1)).getOperatorList();
+    globalThis.imageTurn = imageTurn;
+    const [image] = sent().filter((m) => m.action === 'obj');
+    expect(asked).toEqual([[image.data[0], 20]]);
+    expect(image.data[3]).toBeNull();
   });
 
   it('knows an image when it sees one', async () => {
@@ -92,12 +103,42 @@ describe('images', () => {
     expect(sizes[0]).toBe(16e6);
     expect(sizes.at(-1)).toBe(2 ** 18);
     expect(used).toBeLessThan(LIMITS.pixels);
+    // A map of 800 tiles, too, each as it is.
+    used = 0;
+    for (let i = 0; i < 800; i++) used += Math.min(roomFor(used), 2 ** 16);
+    expect(used).toBe(800 * 2 ** 16);
+    expect(roomFor(1.9 * 2 ** 25)).toBe(2 ** 16);
+  });
+
+  it('take turns when they are large', async () => {
+    const turns = createTurns(100, 105);
+    const dict = (w, h, more = {}) => ({ get: (...names) => ({ W: w, H: h, ...more })[names[0]] });
+    const took = [];
+    const take = (id, ...size) => turns.take(id, dict(...size)).then((may) => took.push([id, may]));
+    take('a', 8, 8);
+    take('b', 6, 6);
+    take('c', 1, 1, { SMask: { dict: dict(9, 9) } });
+    take('alone', 105, 1);
+    take('huge', 11, 10);
+    take('mask', 1, 1, { Mask: { dict: dict(1e4, 1e4) } });
+    await new Promise((resolve) => setTimeout(resolve));
+    expect(took.sort()).toEqual([['a', true], ['b', true], ['huge', false], ['mask', false]]);
+    turns.done('a');
+    turns.done('a');
+    await Promise.resolve();
+    expect(took).toHaveLength(4);
+    turns.done('b');
+    await new Promise((resolve) => setTimeout(resolve));
+    expect(took.at(-1)).toEqual(['c', true]);
+    turns.done('c');
+    await new Promise((resolve) => setTimeout(resolve));
+    expect(took.at(-1)).toEqual(['alone', true]);
   });
 
   it('are made smaller by averages', () => {
     const rgb = { width: 4, height: 2, kind: 2, data: Uint8ClampedArray.from([0, 0, 0, 100, 0, 0, 9, 9, 9, 9, 9, 9, 0, 0, 0, 100, 0, 0, 9, 9, 9, 9, 9, 9]) };
     expect(shrink(rgb, 100)).toBe(rgb);
-    expect(shrink(rgb, 2)).toMatchObject({ width: 2, height: 1, kind: 2, dataLen: 6, data: Uint8ClampedArray.from([50, 0, 0, 9, 9, 9]) });
+    expect(shrink({ ...rgb }, 2)).toMatchObject({ width: 2, height: 1, kind: 2, dataLen: 6, data: Uint8ClampedArray.from([50, 0, 0, 9, 9, 9]) });
     const alpha = { width: 2, height: 2, kind: 3, data: Uint8ClampedArray.from([8, 8, 8, 0, 8, 8, 8, 0, 8, 8, 8, 200, 8, 8, 8, 200]) };
     expect([...shrink(alpha, 1).data]).toEqual([8, 8, 8, 100]);
     // One bit for a pixel, and whole bytes for a row.

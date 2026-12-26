@@ -14,14 +14,15 @@ export const LIMITS = {
 };
 /** The images of a page share this. One alone has all it needs; of many, each is small on the page. */
 const SHARE = 2 ** 25;
-/** No image gets smaller than this: 512 by 512. */
-const SMALLEST = 2 ** 18;
+/** No image gets smaller than this: 512 by 512, and 256 by 256 when there are many. */
+const SMALL = 2 ** 18;
+const SMALLEST = 2 ** 16;
 /** In PDF.js: a message that carries a part of a stream, and the kinds of image data. */
 const ENQUEUE = 4;
 const [GRAY_1BPP, RGB, RGBA] = [1, 2, 3];
 
 /** How many pixels an image may have when the page already has `used`. */
-export const roomFor = (used) => Math.max((SHARE - used) / 2, SMALLEST);
+export const roomFor = (used) => Math.max((SHARE - used) / 2, used < 1.5 * SHARE ? SMALL : SMALLEST);
 
 /** An image with at most `most` pixels: each is the average of a square. */
 export function shrink(image, most) {
@@ -35,7 +36,7 @@ export function shrink(image, most) {
     context.imageSmoothingQuality = 'high';
     context.drawImage(bitmap, 0, 0, w, h);
     bitmap.close();
-    return { ...image, width: w, height: h, bitmap: canvas.transferToImageBitmap() };
+    return Object.assign(image, { width: w, height: h, dataLen: w * h * 4, bitmap: canvas.transferToImageBitmap() });
   }
   if (![GRAY_1BPP, RGB, RGBA].includes(kind)) return image;
   const parts = kind === RGBA ? 4 : 3;
@@ -57,7 +58,46 @@ export function shrink(image, most) {
       for (let p = 0; p < parts; p++) small[to + p] = sums[kind === GRAY_1BPP ? 0 : p] / count;
     }
   }
-  return { ...image, width: w, height: h, data: small, dataLen: small.length, kind: kind === RGBA ? RGBA : RGB };
+  // The same object: PDF.js keeps it for other pages.
+  return Object.assign(image, { width: w, height: h, data: small, dataLen: small.length, kind: kind === RGBA ? RGBA : RGB });
+}
+
+/**
+ * Unpacked, one image can take half a gigabyte. So those that are unpacked at
+ * the same time have no more than `together` pixels, or there is only one, and
+ * that has no more than `most`.
+ */
+export function createTurns(together = 2 ** 25, most = 2 ** 27) {
+  const waiting = [];
+  /** @type {Map<string, number>} */
+  const busy = new Map();
+  let used = 0;
+  const next = () => {
+    while (waiting.length && (!busy.size || used + waiting[0].pixels <= together)) {
+      const { id, pixels, resolve } = waiting.shift();
+      busy.set(id, pixels);
+      used += pixels;
+      resolve(true);
+    }
+  };
+  const pixelsOf = (dict) => (dict?.get('W', 'Width') ?? 0) * (dict?.get('H', 'Height') ?? 0);
+  return {
+    limit: (pixels) => (most = pixels > 0 ? pixels : most),
+    /** Called by PDF.js, see vite-pdfjs.js. @returns {Promise<boolean>} false: it is too large */
+    async take(id, dict) {
+      // It is unpacked in the size of its mask, if that is larger.
+      const pixels = Math.max(...[dict, dict.get('SMask')?.dict, dict.get('Mask')?.dict].map(pixelsOf));
+      if (!(pixels <= most)) return false;
+      return new Promise((resolve) => {
+        waiting.push({ id, pixels, resolve });
+        next();
+      });
+    },
+    done(id) {
+      used -= busy.get(id) ?? 0;
+      if (busy.delete(id)) next();
+    },
+  };
 }
 
 const bytesOf = (args) => {
@@ -68,19 +108,22 @@ const bytesOf = (args) => {
 };
 
 /**
- * Keep the pages that `port` sends within `limits`. A page with too many orders
- * is reported once, as `{ over: pageIndex }`, and nothing more of it goes out.
- * One with too many images goes on without them: `{ lacks: pageIndex }`.
+ * Keep the pages that `port` sends within `limits`. A page that goes over ends
+ * there, or goes on without its last images, and is reported once, as
+ * `{ lacks: pageIndex }`.
  */
 export function limitPages(port, limits = LIMITS) {
+  const turns = createTurns();
+  globalThis.imageTurn = turns.take;
   /** What each page has cost since it was asked for, by the names PDF.js has for it. */
   const pages = new Map();
   const streams = new Map();
-  const fresh = (index) => ({ index, orders: 0, pathBytes: 0, pixels: 0, over: false, lacks: false });
+  const fresh = (index) => ({ index, orders: 0, pathBytes: 0, pixels: 0, ended: false, lacks: false });
   // Images that several pages use, or a font.
   const shared = fresh(null);
 
   port.addEventListener('message', ({ data }) => {
+    if (data?.action === 'GetDocRequest') turns.limit(data.data.evaluatorOptions?.maxImageSize);
     if (data?.action !== 'GetOperatorList') return;
     const page = fresh(data.data.pageIndex);
     pages.set(data.data.pageProxyId, page);
@@ -88,12 +131,12 @@ export function limitPages(port, limits = LIMITS) {
   });
 
   const send = port.postMessage.bind(port);
-  /** Whether `page` can pay for it; if not, `sign` says so once. */
-  const pays = (page, what, cost, sign) => {
+  /** Whether `page` can pay for it. */
+  const pays = (page, what, cost) => {
     page[what] += cost;
     if (page[what] <= limits[what]) return true;
-    if (!page[sign] && page.index !== null) send({ [sign]: page.index });
-    page[sign] = true;
+    if (!page.lacks && page.index !== null) send({ lacks: page.index });
+    page.lacks = true;
     return false;
   };
 
@@ -102,15 +145,21 @@ export function limitPages(port, limits = LIMITS) {
     if (stream === ENQUEUE && chunk?.fnArray) {
       const page = streams.get(streamId);
       if (page) {
-        pays(page, 'orders', chunk.fnArray.length, 'over');
-        pays(page, 'pathBytes', bytesOf(chunk.argsArray), 'over');
-        if (page.over) return;
+        if (page.ended) return;
+        const [orders, bytes] = [pays(page, 'orders', chunk.fnArray.length), pays(page, 'pathBytes', bytesOf(chunk.argsArray))];
+        if (!orders || !bytes) {
+          // For PDF.js the page ends here, so that it is drawn up to this place.
+          page.ended = true;
+          return send({ ...message, chunk: { ...chunk, fnArray: [], argsArray: [], length: 0, lastChunk: true } });
+        }
         if (chunk.lastChunk) streams.delete(streamId);
       }
-    } else if ((action === 'obj' || action === 'commonobj') && data.at(-2) === 'Image' && data.at(-1)) {
+    } else if ((action === 'obj' || action === 'commonobj') && data.at(-2) === 'Image') {
+      turns.done(data[0]);
       const page = action === 'obj' ? (pages.get(data[1]) ?? shared) : shared;
+      if (!data.at(-1)) return send(message);
       const image = shrink(data.at(-1), roomFor(page.pixels));
-      if (!pays(page, 'pixels', image.width * image.height, 'lacks')) return send({ ...message, data: data.with(-1, null) });
+      if (!pays(page, 'pixels', image.width * image.height)) return send({ ...message, data: data.with(-1, null) });
       return send({ ...message, data: data.with(-1, image) }, [image.bitmap ?? image.data.buffer]);
     }
     return send(message, transfer);

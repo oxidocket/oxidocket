@@ -101,14 +101,13 @@ export async function openPdf(url, { signal, onproblem }) {
   }
   /** The page that is being drawn, one at a time. Both workers say when it costs too much. */
   let current = null;
-  /** Pages with images that were left out. */
+  /** Pages that the first worker cut short. */
   const lacking = new Set();
   reader.addEventListener('message', ({ data }) => {
     if (data?.lacks !== undefined) lacking.add(data.lacks);
-    if (data?.over !== undefined && data.over === current?.index) current.stop();
   });
   painter.addEventListener('message', ({ data }) => {
-    if (data?.over !== undefined && data.over === current?.number) current.stop();
+    if (data?.lacks !== undefined && data.lacks === current?.number) current.lacks = true;
   });
   let drawings = 0;
   let started = false;
@@ -252,9 +251,9 @@ export async function openPdf(url, { signal, onproblem }) {
               const number = ++drawings;
               painter.postMessage({ drawing: number });
               const drawing = draw(page, canvasSize, signal);
-              current = { index, number, stop: drawing.stop };
+              const mine = (current = { number, lacks: false });
               return patiently(drawing.done, drawing.stop)
-                .then(({ canvas, complete }) => ({ canvas, complete: complete && !lacking.has(index) }))
+                .then(({ canvas, complete }) => ({ canvas, complete: complete && !mine.lacks && !lacking.has(index) }))
                 .finally(() => (current = null));
             },
             signal,

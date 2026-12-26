@@ -34,7 +34,7 @@ beforeEach(() => {
     size: SIZE,
     unit: 1,
     draw: vi.fn(async () => ({ canvas: document.createElement('canvas'), complete: true })),
-    text: vi.fn(async () => ({ text: '', starts: [], pieces: [] })),
+    text: vi.fn(async () => ({ text: '', starts: [], pieces: [], whole: true })),
     links: async () => [],
     release: vi.fn(),
   };
@@ -75,6 +75,40 @@ it('gives back the pictures of a page once it is drawn, and its canvas when it i
   app = null;
   expect(empty).toHaveBeenCalledWith(canvas);
   expect(doc.aPage.release).toHaveBeenCalledTimes(2);
+});
+
+it('says that it draws a page when that takes a moment, and only then', async () => {
+  let done;
+  doc.aPage.draw = () => new Promise((resolve) => (done = () => resolve({ canvas: document.createElement('canvas'), complete: true })));
+  await show();
+  const busy = () => [...box.querySelectorAll('.busy')].map((n) => [n.textContent, n.getAttribute('aria-live')]);
+  expect(busy()[0]).toEqual(['', 'polite']);
+  await settle(600);
+  // Read aloud for the page someone looks at.
+  expect(busy().slice(0, 2)).toEqual([['Drawing page 1…', 'polite'], ['Drawing page 2…', 'off']]);
+  done();
+  await settle();
+  expect(busy().map(([text]) => text)).toContain('');
+});
+
+it('says so when a page cannot be drawn again in another size', async () => {
+  vi.spyOn(console, 'warn').mockImplementation(() => {});
+  doc.pageCount = 1;
+  await show();
+  doc.aPage.draw = async () => {
+    throw new Error();
+  };
+  button('Zoom in').click();
+  await settle(200);
+  expect(box.querySelector('.partly').textContent).toContain('less sharp');
+  expect(box.querySelectorAll('canvas')).toHaveLength(1);
+});
+
+it('says so when not all of the text is there', async () => {
+  doc.pageCount = 1;
+  doc.aPage.text = async () => ({ text: '', starts: [], pieces: [], whole: false });
+  await show();
+  expect(box.querySelector('.partly').textContent).toContain('Not all text');
 });
 
 it('says what is wrong with a page', async () => {

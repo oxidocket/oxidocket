@@ -79,7 +79,9 @@ const line = (length, corners = 1) => {
 const begin = (drawing) => page.dispatchEvent(new MessageEvent('message', { data: { drawing } }));
 
 it('draws dashes that nobody can see as the line they look like', () => {
-  const { context } = new OffscreenCanvas();
+  const canvas = new OffscreenCanvas();
+  canvas.width = canvas.height = 1000;
+  const { context } = canvas;
   context.setLineDash([0.1, 0.3]);
   context.globalAlpha = 0.8;
   context.stroke(line(100));
@@ -98,11 +100,30 @@ it('stops a page with too many dashes, and begins anew with the next', () => {
   context.setLineDash([1, 1]);
   const path = line(80_000);
   for (let i = 0; i < 100; i++) context.stroke(path);
-  expect(page.postMessage.mock.calls).toEqual([[{ over: 7 }]]);
+  expect(page.postMessage.mock.calls).toEqual([[{ lacks: 7 }]]);
   expect(strokes).toHaveLength(51);
   begin(8);
   context.stroke(path);
   expect(strokes).toHaveLength(52);
+});
+
+it('leaves out what crosses the page too often, and all that such a frame should hold', () => {
+  const canvas = new OffscreenCanvas();
+  canvas.width = canvas.height = 1000;
+  const { context } = canvas;
+  begin(1);
+  // Two pixels for one, and a page is 1414 across.
+  context.fill(line(1.5e6));
+  expect(page.postMessage.mock.calls).toEqual([[{ lacks: 1 }]]);
+  expect(strokes).toHaveLength(0);
+  context.fill(line(1.3e6));
+  context.stroke(line(1.5e6));
+  expect(strokes).toHaveLength(2);
+  begin(2);
+  context.clip(line(1.5e6));
+  context.fill(line(1));
+  expect(strokes).toHaveLength(2);
+  expect(page.postMessage).toHaveBeenLastCalledWith({ lacks: 2 });
 });
 
 it('counts a path with many corners as many orders, also when it is part of another', () => {

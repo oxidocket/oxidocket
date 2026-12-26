@@ -101,7 +101,8 @@
   // The button that was pressed goes away. The focus goes on to what it brings.
   let follow = false;
   $effect(() => {
-    if (!follow || !(viewer || note)) return;
+    const brought = viewer || note;
+    if (!follow || !brought) return;
     follow = false;
     tick().then(() => {
       if (document.activeElement && document.activeElement !== document.body) return;

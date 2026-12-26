@@ -17,6 +17,8 @@ const [SHORT, LONG] = [5, 40];
 const PER_ORDER = 256;
 /** Pixels: a dash and its gap together, below which nobody sees them. */
 const FINEST = 1;
+/** How often the edges of one order may cross the page. WebKit stops for seconds when they are more: it draws an order in one go. */
+const MOST_CROSSINGS = { fill: 2000, clip: 2000, stroke: 40_000 };
 /** Dashes in one line, more than fit on a page; and on the whole page. */
 const [MOST_IN_LINE, MOST_DASHES] = [50_000, 2_000_000];
 
@@ -35,15 +37,20 @@ function catchUp(context) {
 }
 
 // ---- the budget of the page ------------------------------------------------
-/** The page tells which drawing begins; `over` answers with that. */
+/** The page tells which drawing begins; `lacks` answers with that. */
 let drawing = null;
 let dashes = 0;
 let over = false;
+let said = false;
+function lacks() {
+  if (!said) self.postMessage({ lacks: drawing });
+  said = true;
+}
 self.addEventListener('message', ({ data }) => {
   if (data?.drawing === undefined) return;
   drawing = data.drawing;
   dashes = 0;
-  over = false;
+  over = said = false;
 });
 
 // ---- how long a path is ----------------------------------------------------
@@ -104,7 +111,17 @@ for (const name of ORDERS) {
     if (over) return;
     let cost = 1;
     const path = args[0] instanceof Path2D ? args[0] : null;
-    if (path) cost += sizeOf(path).corners / PER_ORDER;
+    if (path && MOST_CROSSINGS[name]) {
+      const { corners, length } = sizeOf(path);
+      const crossings = (length * scaleOf(this.getTransform())) / Math.hypot(this.canvas.width, this.canvas.height);
+      if (crossings > MOST_CROSSINGS[name]) {
+        lacks();
+        // Without its frame, the rest would cover the page.
+        if (name === 'clip') over = true;
+        return;
+      }
+      cost += corners / PER_ORDER + crossings / 32;
+    }
     const pattern = name === 'stroke' ? this.getLineDash() : [];
     if (pattern.some((part) => part > 0)) {
       const more = strokeDashed(this, order, args, pattern);
@@ -112,7 +129,7 @@ for (const name of ORDERS) {
       dashes += more;
       if (dashes > MOST_DASHES) {
         over = true;
-        self.postMessage({ over: drawing });
+        lacks();
       }
     } else order.apply(this, args);
     orders += cost;

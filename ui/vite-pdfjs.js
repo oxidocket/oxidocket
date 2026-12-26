@@ -27,3 +27,27 @@ export function pdfjsFiles() {
     },
   };
 }
+
+/**
+ * PDF.js begins to unpack all images of a page at once: 40 scans in a file of
+ * 500 KB need 16 GB then, and the tab crashes. So each one waits for its turn
+ * (`imageTurn` in src/files/readerBudget.js). A new version of PDF.js that has
+ * no such place ends the build, and not the protection.
+ */
+const PLACE = '    PDFImage.buildImage({\n      xref: this.xref,\n';
+const TURN = `    // Changed by OxiDocket: one large image after the other.
+    if (globalThis.imageTurn && !(await globalThis.imageTurn(objId, dict))) {
+      this._sendImgData(objId, null, cacheGlobally);
+      return;
+    }
+`;
+export function pdfjsTurns() {
+  return {
+    name: 'pdfjs-turns',
+    transform(code, id) {
+      if (!/pdfjs-dist\/legacy\/build\/pdf\.worker\.mjs/.test(id)) return null;
+      if (code.split(PLACE).length !== 2) throw new Error('PDF.js has changed: vite-pdfjs.js finds no place to limit the images of a page');
+      return { code: code.replace(PLACE, TURN + PLACE), map: null };
+    },
+  };
+}
