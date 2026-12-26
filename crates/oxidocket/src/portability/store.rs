@@ -14,8 +14,9 @@ use serde_json::{Value, json};
 use sqlx::{PgConnection, PgExecutor, PgPool};
 use uuid::Uuid;
 
-use super::{CLEANUP_JOB, codec::CHUNK, format::ScopeKind};
+use super::{CLEANUP_JOB, format::ScopeKind};
 use crate::{
+    chunks::{CHUNK, ChunkTable},
     coord::jobs::Job,
     crypto::SecretKey,
     error::{ApiError, ApiResult},
@@ -102,25 +103,11 @@ pub async fn create(conn: &mut PgConnection, new: NewArchive<'_>) -> ApiResult<(
 }
 
 /// Archives hold personal data (an instance export carries every email
-/// address), so each chunk is sealed before it is stored. The associated data
-/// names the table, column, archive and position: chunks cannot be swapped,
-/// reordered or moved to another archive. Downloads return the original bytes.
-fn chunk_aad(archive_id: Uuid, seq: i32) -> Vec<u8> {
-    let mut aad = b"portability_chunks.data:".to_vec();
-    aad.extend_from_slice(archive_id.as_bytes());
-    aad.extend_from_slice(&seq.to_be_bytes());
-    aad
-}
-
-/// Open a stored chunk of `archive_id` at position `seq`.
-pub fn open_chunk(
-    key: &SecretKey,
-    archive_id: Uuid,
-    seq: i32,
-    sealed: &[u8],
-) -> Result<Vec<u8>, crate::crypto::SecretError> {
-    key.open(&chunk_aad(archive_id, seq), sealed)
-}
+/// address): their chunks are sealed. Downloads return the original bytes.
+const CHUNKS: ChunkTable = ChunkTable {
+    table: "portability_chunks",
+    owner: "archive_id",
+};
 
 pub async fn put_chunk(
     conn: &mut PgConnection,
@@ -129,14 +116,7 @@ pub async fn put_chunk(
     seq: i32,
     data: &[u8],
 ) -> ApiResult<()> {
-    let sealed = key.seal(&chunk_aad(id, seq), data);
-    sqlx::query("INSERT INTO portability_chunks (archive_id, seq, data) VALUES ($1, $2, $3)")
-        .bind(id)
-        .bind(seq)
-        .bind(sealed)
-        .execute(&mut *conn)
-        .await?;
-    Ok(())
+    Ok(CHUNKS.put(conn, key, id, seq, data).await?)
 }
 
 /// Record the final size and hash and schedule the archive's cleanup.
@@ -198,34 +178,13 @@ pub async fn lock(conn: &mut PgConnection, id: Uuid) -> ApiResult<Option<StoredA
     .await?)
 }
 
-async fn chunk(db: &PgPool, key: &SecretKey, id: Uuid, seq: i32) -> sqlx::Result<Option<Vec<u8>>> {
-    let sealed: Option<Vec<u8>> = sqlx::query_scalar(
-        "SELECT data FROM portability_chunks WHERE archive_id = $1 AND seq = $2",
-    )
-    .bind(id)
-    .bind(seq)
-    .fetch_optional(db)
-    .await?;
-    sealed
-        .map(|s| open_chunk(key, id, seq, &s))
-        .transpose()
-        .map_err(|e| sqlx::Error::Decode(Box::new(e)))
-}
-
 /// Stream an archive chunk by chunk (downloads hold one chunk at a time).
 pub fn stream(
     db: PgPool,
     key: SecretKey,
     id: Uuid,
 ) -> impl Stream<Item = Result<Bytes, sqlx::Error>> {
-    futures_util::stream::try_unfold(0i32, move |seq| {
-        let (db, key) = (db.clone(), key.clone());
-        async move {
-            Ok(chunk(&db, &key, id, seq)
-                .await?
-                .map(|d| (Bytes::from(d), seq + 1)))
-        }
-    })
+    CHUNKS.stream(db, key, id, 0..u64::MAX)
 }
 
 /// A blocking [`Read`] over a stored archive, for codec threads. Create it on
@@ -271,7 +230,7 @@ impl Read for ChunkReader {
         if self.pos == self.buf.len() {
             let next = self
                 .runtime
-                .block_on(chunk(&self.db, &self.key, self.id, self.seq))
+                .block_on(CHUNKS.get(&self.db, &self.key, self.id, self.seq))
                 .map_err(|e| {
                     let error = io::Error::other(e.to_string());
                     if let Ok(mut cause) = self.cause.lock() {

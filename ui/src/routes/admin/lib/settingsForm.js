@@ -17,7 +17,7 @@
 
 import { lifetimeText } from '../../../lib/tokenExpiry.js';
 
-export const KEYS = ['instance_name', 'logo_url', 'default_theme', 'default_project_visibility', 'banner', 'signup', 'session_ttl_hours', 'max_token_lifetime_days', 'maintenance'];
+export const KEYS = ['instance_name', 'logo_url', 'default_theme', 'default_project_visibility', 'banner', 'signup', 'session_ttl_hours', 'max_token_lifetime_days', 'max_attachment_mib', 'max_project_attachments_mib', 'maintenance'];
 
 export const KEY_LABELS = {
   instance_name: 'Instance name',
@@ -28,6 +28,8 @@ export const KEY_LABELS = {
   signup: 'Sign-up',
   session_ttl_hours: 'Session length',
   max_token_lifetime_days: 'Maximum API token lifetime',
+  max_attachment_mib: 'Largest file',
+  max_project_attachments_mib: 'Space per project',
   maintenance: 'Maintenance mode',
 };
 
@@ -43,6 +45,8 @@ export const FIELD_LABELS = {
   'signup.allowed_domains': 'Allowed domains',
   session_ttl_hours: 'Session length',
   max_token_lifetime_days: 'Maximum API token lifetime',
+  max_attachment_mib: 'Largest file',
+  max_project_attachments_mib: 'Space per project',
   'existing_tokens.action': 'Existing API tokens',
   'existing_tokens.days': 'Grace period',
   'maintenance.enabled': 'Maintenance mode',
@@ -90,6 +94,8 @@ export function toForm(s) {
     session_ttl_hours: String(s.session_ttl_hours ?? eff.session_ttl_hours ?? ''),
     max_token_lifetime: String(s.max_token_lifetime_days ?? 'none'),
     existing_tokens: undecided(),
+    max_attachment_mib: String(s.max_attachment_mib ?? ''),
+    max_project_attachments_mib: String(s.max_project_attachments_mib ?? ''),
     maintenance: {
       enabled: !!s.maintenance?.enabled,
       message: s.maintenance?.message ?? '',
@@ -98,9 +104,14 @@ export function toForm(s) {
   };
 }
 
+/** The number typed. Anything else goes to the server as typed, so its message shows inline. */
+function number(typed) {
+  const text = String(typed ?? '').trim();
+  return /^\d+$/.test(text) ? Number(text) : text;
+}
+
 /** The settings values a form describes, shaped like the API document. */
 export function formValues(f) {
-  const ttl = String(f.session_ttl_hours ?? '').trim();
   return {
     instance_name: f.instance_name.trim(),
     logo_url: f.logo_url.trim() || null,
@@ -109,9 +120,10 @@ export function formValues(f) {
     banner: f.banner_on ? { message: f.banner.message, severity: f.banner.severity, expires_at: localToIso(f.banner.expires) } : null,
     // The list is only edited (and shown) in `domains` mode.
     signup: f.signup_source === 'settings' ? { mode: f.signup.mode, allowed_domains: f.signup.mode === 'domains' ? parseDomains(f.signup.domains) : [] } : null,
-    // A non-number goes to the server as typed, so its message shows inline.
-    session_ttl_hours: f.ttl_source === 'settings' ? (/^\d+$/.test(ttl) ? Number(ttl) : ttl) : null,
+    session_ttl_hours: f.ttl_source === 'settings' ? number(f.session_ttl_hours) : null,
     max_token_lifetime_days: f.max_token_lifetime === 'none' ? null : Number(f.max_token_lifetime),
+    max_attachment_mib: number(f.max_attachment_mib),
+    max_project_attachments_mib: number(f.max_project_attachments_mib),
     maintenance: { enabled: !!f.maintenance.enabled, message: f.maintenance.message.trim() || null, expected_end_at: localToIso(f.maintenance.end) },
   };
 }
@@ -188,6 +200,12 @@ export function localErrors(f, base) {
   const add = (path, messages) => messages.length && (out[path] = messages);
   if (f.banner_on) add('banner.message', markdownErrors(f.banner.message, MAX_BANNER));
   if (f.maintenance.message.trim()) add('maintenance.message', markdownErrors(f.maintenance.message, MAX_MAINTENANCE_MESSAGE));
+  const file = number(f.max_attachment_mib);
+  const project = number(f.max_project_attachments_mib);
+  if (file > project && project >= 1) {
+    if ('max_attachment_mib' in toPatch(f, base)) add('max_attachment_mib', [`must not be more than the space per project (${project})`]);
+    else add('max_project_attachments_mib', [`must be at least the size of the largest file (${file})`]);
+  }
   if (mustDecide(f, base)) Object.assign(out, tokenActionErrors(f.existing_tokens));
   return out;
 }
@@ -215,6 +233,9 @@ function fieldValue(f, path) {
     'signup.allowed_domains': f.signup.domains,
     session_ttl_hours: [f.ttl_source, f.session_ttl_hours],
     max_token_lifetime_days: f.max_token_lifetime,
+    // Each is checked against the other.
+    max_attachment_mib: [f.max_attachment_mib, f.max_project_attachments_mib],
+    max_project_attachments_mib: [f.max_project_attachments_mib, f.max_attachment_mib],
     'existing_tokens.action': [f.max_token_lifetime, f.existing_tokens.action],
     'existing_tokens.days': [f.max_token_lifetime, f.existing_tokens],
     'maintenance.enabled': f.maintenance.enabled,
@@ -281,6 +302,9 @@ export function describeValue(key, v) {
       return v == null ? 'Follow the environment' : `${v} ${Number(v) === 1 ? 'hour' : 'hours'}`;
     case 'max_token_lifetime_days':
       return v == null ? 'No maximum' : lifetimeText(v);
+    case 'max_attachment_mib':
+    case 'max_project_attachments_mib':
+      return `${v} MiB`;
     case 'maintenance':
       if (!v?.enabled) return 'Off';
       return ['On', v.message && quoted(v.message), v.expected_end_at && `until ${when(v.expected_end_at)}`].filter(Boolean).join(', ');

@@ -114,6 +114,19 @@ pub async fn project(
     Ok(p)
 }
 
+/// Same as [`project`] for writes that belong to neither area, such as file
+/// uploads: also rejects archived projects.
+pub async fn active_project(
+    db: &PgPool,
+    user: &AuthUser,
+    ident: &str,
+    min: ProjectRole,
+) -> ApiResult<ProjectAccess> {
+    let p = project(db, user, ident, min).await?;
+    p.ensure_active()?;
+    Ok(p)
+}
+
 /// Same as [`project`] for everything that belongs to its tickets (issues,
 /// boards, issue types, workflow): also requires that they are on.
 pub async fn ticket_project(

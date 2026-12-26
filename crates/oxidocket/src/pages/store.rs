@@ -2,6 +2,7 @@
 
 //! Read, create and edit pages.
 
+use anyhow::Context as _;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -15,6 +16,7 @@ use super::{
     tree,
 };
 use crate::{
+    attachments::{self, Owner as Files},
     auth::authz::ProjectRole,
     crypto::SecretKey,
     error::{ApiError, ApiResult},
@@ -254,13 +256,17 @@ fn check_body(errors: &mut FieldErrors, body: &str) {
 pub(super) struct Text<'a> {
     pub title: &'a str,
     pub body: &'a str,
+    /// The bodies that the author of this save did not write: what the page
+    /// says until now, and a restored version. See `attachments::sync_refs`.
+    pub before: &'a [&'a str],
 }
 
 /// Write the title and body of a page, and the same as a new version. Every
 /// save goes through here with its final Markdown: a new page, an edit and a
 /// restored version. Whatever is derived from the text of a page (the files
 /// it refers to, the pages it links to) belongs here, once for the page and
-/// once for the version.
+/// once for the version. (A move to another project changes the ids of copied
+/// files in place, see `attachments::moves`.)
 ///
 /// Both texts are tokenized on their own: a stored reference only opens for
 /// the row it was written for, so one cannot be copied to the other.
@@ -300,17 +306,28 @@ pub(super) async fn save_text(
     .bind(w.actor)
     .execute(&mut *w.conn)
     .await?;
-    sqlx::query(
-        "DELETE FROM page_versions WHERE created_at < now() - make_interval(days => $3) AND id IN (
-             SELECT id FROM page_versions WHERE page_id = $1 AND version <= $2
-              ORDER BY version LIMIT $4)",
+    let old: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM (SELECT id, created_at FROM page_versions WHERE page_id = $1 AND version <= $2
+                          ORDER BY version LIMIT $4) v
+          WHERE created_at < now() - make_interval(days => $3)",
     )
     .bind(page_id)
     .bind(version - MAX_VERSIONS)
     .bind(VERSION_DAYS)
     .bind(PRUNE_LIMIT)
-    .execute(&mut *w.conn)
+    .fetch_all(&mut *w.conn)
     .await?;
+    let mut owners = vec![Files::Page(page_id)];
+    owners.extend(old.iter().copied().map(Files::PageVersion));
+    attachments::lock_files(w.conn, project_id, text.body, &owners).await?;
+    sqlx::query("DELETE FROM page_versions WHERE id = ANY($1)")
+        .bind(&old)
+        .execute(&mut *w.conn)
+        .await?;
+    let by = attachments::By::User(w.actor.context("a person saves a page")?);
+    for owner in [Files::Page(page_id), Files::PageVersion(version_id)] {
+        attachments::sync_refs(w.conn, project_id, owner, by, text.before, text.body).await?;
+    }
     tree::check_text(w.conn, project_id).await
 }
 
@@ -371,6 +388,7 @@ pub async fn create(w: &mut Writer<'_>, project_id: Uuid, new: NewPage) -> ApiRe
     let text = Text {
         title: &title,
         body: &new.body,
+        before: &[],
     };
     save_text(w, project_id, id, 1, &text).await?;
     let data = json!({ "parent_id": new.parent_id, "rank": rank, "version": 1 });
@@ -403,12 +421,14 @@ pub enum Edited {
 }
 
 /// Edit a live page. The writer holds the project's lock. An edit that changes
-/// nothing makes no version.
+/// nothing makes no version. `restored`: the text is an old version, not
+/// something that the user wrote.
 pub async fn update(
     w: &mut Writer<'_>,
     user: Uuid,
     page_id: Uuid,
     patch: PagePatch,
+    restored: bool,
 ) -> ApiResult<Edited> {
     let mut errors = FieldErrors::default();
     let title = patch.title.as_deref().map(|t| check_title(&mut errors, t));
@@ -478,7 +498,16 @@ pub async fn update(
     }
     let version = current.version + i32::from(text_changed);
     if text_changed {
-        let text = Text { title, body };
+        let restored = restored.then_some(body);
+        let before: Vec<&str> = [current.body.as_str()]
+            .into_iter()
+            .chain(restored)
+            .collect();
+        let text = Text {
+            title,
+            body,
+            before: &before,
+        };
         save_text(w, current.project.id, page_id, version, &text).await?;
     }
     let data = json!({ "version": version, "fields": fields });
