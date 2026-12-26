@@ -75,8 +75,6 @@
     requested = req.projectKey ?? '';
     projectKey = pickCreateProject({ requested, last: issueUi.lastProject, creatable });
     ended = '';
-    turn++;
-    busy = false;
     summary = description = '';
     labels = [];
     parent = req.parent ?? '';

@@ -128,6 +128,22 @@ it('keeps with the issue what is written on in its description', async () => {
   await settle();
   expect(loadBasedDraft('OXI-7', 'description')).toMatchObject({ text: 'and more', base: { text: '' } });
 });
+it('says what was wrong also when nobody writes here any more', async () => {
+  await send();
+  await giveUp();
+  sent.reject(new ApiError(422, { type: 'validation', status: 422, errors: { summary: ['is too long'] } }));
+  await settle();
+  expect(toasts.items.at(-1).message).toContain("The issue wasn't created");
+});
+it('an answer to the first does not free the second, which is on its way too', async () => {
+  await send();
+  const first = sent;
+  await giveUp();
+  await send('Second');
+  first.resolve(issue);
+  await settle();
+  expect(field().readOnly).toBe(true);
+});
 it('says nothing in the next one about what was wrong with the first', async () => {
   await send();
   await giveUp();

@@ -430,6 +430,18 @@ describe.each([
     answer.resolve({ ...page, id, title: 'My title', version: 2 });
     await vi.waitFor(() => expect(text()).not.toContain('kept in this tab'));
   });
+  if (call === 'post') {
+    it('is not sent again by who comes back before it is there', async () => {
+      start();
+      await write();
+      api.post.mockReturnValueOnce(new Promise(() => {}));
+      button(name).click();
+      await vi.waitFor(() => expect(api.post).toHaveBeenCalled());
+      leave();
+      start();
+      await vi.waitFor(() => (flushSync(), expect(button(name)?.disabled).toBe(true)));
+    });
+  }
   it('says what Cancel means while it is being saved', async () => {
     start();
     await write();
@@ -456,6 +468,17 @@ it('is on the screen again when you ask, or come back to the tab, after your acc
     ask();
     await shows('Old text');
   }
+});
+it('the pages of a project are there again when your access is', async () => {
+  open(`/projects/${project.key}/pages`, { key: project.key }, {});
+  await shows('Write your first page');
+  const get = api.get.getMockImplementation();
+  api.get.mockImplementation(async () => gone());
+  emit('revoked');
+  await shows('No project called');
+  api.get.mockImplementation(get);
+  button('Check again').click();
+  await shows('Write your first page');
 });
 it('gives back what you wrote when the page is back', async () => {
   edit();

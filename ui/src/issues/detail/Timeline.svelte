@@ -193,7 +193,7 @@ $effect(() => {
   }
 
   async function post(text) {
-    if (!text.trim() || sending !== null) return;
+    if (!text.trim()) return;
     const at = key;
     try {
       await sendNew(outgoing(at), text, () => api.post(`${base}/comments`, { body: text }), () => saveDraft(at, 'comment', restAfter(text, loadDraft(at, 'comment') ?? '')));

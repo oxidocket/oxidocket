@@ -922,6 +922,16 @@ it('a comment refused while you were away is in the box again', async () => {
   press('Add a comment', 'Comment');
   expect(commented()).toHaveLength(2);
 });
+it('a comment posted after you left leaves what you wrote behind it', async () => {
+  await write('Add a comment', 'my comment');
+  const sent = slow(api.post);
+  press('Add a comment', 'Comment');
+  await write('Add a comment', ' and the next');
+  await leave();
+  sent.resolve({ id: 'c9', created_at: '2026-01-03T00:00:00Z', author: ada, body: 'my comment' });
+  await settle();
+  expect(loadDraft(issue.key, 'comment').trim()).toBe('and the next');
+});
 it('a comment on its way keeps no other issue from its own', async () => {
   await bothSeen();
   await write('Add a comment', 'my comment');
@@ -1019,4 +1029,63 @@ it('someone writing on an issue that is deleted does not press shortcuts', async
   const e = new KeyboardEvent('keydown', { key: 'c', bubbles: true, cancelable: true });
   document.body.dispatchEvent(e);
   expect(e.defaultPrevented).toBe(true);
+});
+it('a description refused while you were back at it is still unsaved', async () => {
+  await writeAll();
+  const sent = slow(api.patch);
+  press('Description', 'Save');
+  await leave();
+  await goOn();
+  await write('Description', '');
+  await settle();
+  sent.reject(new Error('offline'));
+  await vi.waitFor(() => expect(toasts.items.at(-1)?.message).toContain(`${issue.key} wasn't updated`));
+  await settle();
+  expect(loadBasedDraft(issue.key, 'description').text).toContain('my last words');
+  expect(asks()).toBe(true);
+});
+it('a description that was saved already is no conflict with itself', async () => {
+  await writeAll();
+  api.patch.mockImplementationOnce(async (_, body) => { throw new ApiError(409, { type: 'stale', status: 409, current: { ...issue, description: body.description, updated_at: '2026-01-05T00:00:00Z' } }); });
+  press('Description', 'Save');
+  await vi.waitFor(() => (flushSync(), expect(editor('Description')).toBeNull()));
+  expect(api.patch).toHaveBeenCalledTimes(1);
+  expect(loadBasedDraft(issue.key, 'description')).toBeNull();
+});
+it('two descriptions on their way do not free each other', async () => {
+  await bothSeen();
+  await writeAll();
+  const first = slow(api.patch);
+  press('Description', 'Save');
+  props.issueKey = second();
+  await shows('Summary 2');
+  await vi.waitFor(() => (flushSync(), expect(button('Edit description')).toBeTruthy()));
+  button('Edit description').click();
+  await write('Description', ' for the second');
+  slow(api.patch);
+  press('Description', 'Save');
+  first.resolve({ ...issue, description: 'x', updated_at: '2026-01-03T00:00:00Z' });
+  await settle();
+  expect(button('Save', editor('Description')).disabled).toBe(true);
+});
+it.each([
+  ['a link', 'links', 'delete', () => button('Remove link to X-9'), [{ id: 'l1', kind: 'blocks', issue: { id: 'x', key: 'X-9', summary: 'Linked', status } }], [], 'X-9'],
+  ['watching', 'watchers', 'post', () => button('Watch'), [], [{ id: 'u9', username: 'grace', display_name: 'Grace' }], 'nobody watches'],
+])('what is refused after you went to another issue changes nothing there (%s)', async (_, section, call, press, here, there, wrong) => {
+  const usual = api.get.getMockImplementation();
+  api.get.mockImplementation(async (path) => (path.endsWith(`/${section}`) ? (path.includes(`/${issue.key}/`) ? here : there) : usual(path)));
+  await leave();
+  app = mount(IssueDetail, { target: document.body, props });
+  await bothSeen();
+  await vi.waitFor(() => (flushSync(), expect(press()).toBeTruthy()), { timeout: 4000 });
+  const sent = slow(api[call]);
+  press().click();
+  props.issueKey = second();
+  await shows('Summary 2');
+  await settle();
+  sent.reject(new Error('offline'));
+  await vi.waitFor(() => expect(toasts.items.at(-1)?.message).toMatch(/^Couldn't/));
+  flushSync();
+  if (section === 'links') expect(text()).not.toContain(wrong);
+  else expect(document.querySelector('.watchers [role=list]')?.getAttribute('aria-label')).toBe('1 watching');
 });
