@@ -2,6 +2,7 @@
 
 // The single gateway from the UI to the server. The UI talks ONLY to the
 // documented /api/v1 endpoints: anything the UI can do, an API client can do.
+import { noteServerTime } from './clock.js';
 
 export const BASE = '/api/v1';
 const MAX_PAGES = 50;
@@ -138,8 +139,10 @@ export function onReachability(handler) {
 }
 
 async function doFetch(path, init) {
+  const asked = Date.now();
   try {
     const res = await fetch(BASE + path, init);
+    noteServerTime(res.headers?.get('date'), asked);
     reachability?.(true);
     return res;
   } catch (e) {

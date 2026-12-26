@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 // What the screens of personal spaces say, where more than one says it.
+import { serverNow } from '../lib/clock.js';
 
 export const SPACE_VISIBILITY = [
   { id: 'private', label: 'Only people I choose', body: 'Nobody else can read it.' },
@@ -24,7 +25,7 @@ export const nameErrors = (errors = []) => errors.map((e) => (/taken|reserved/.t
 export const suggestions = (username) => ['', '-space', '-pages', '-2'].map((end) => username.slice(0, 64 - end.length) + end);
 
 /** The time left until `iso`, in words that change once a minute. */
-export function timeLeft(iso, now = Date.now()) {
+export function timeLeft(iso, now = serverNow()) {
   const minutes = Math.floor((Date.parse(iso) - now) / 60_000);
   return minutes < 1 ? 'Less than a minute left' : `${minutes} ${minutes === 1 ? 'minute' : 'minutes'} left`;
 }
