@@ -232,7 +232,8 @@ through `crate::pi`.
 **Project access in SQL**: the SQL function `project_role_of(user_id, project_id)`
 (migration 1003) returns `admin`, `member`, `viewer` or NULL. It covers personal
 spaces, where administrators have no role of their own: never replace it by a
-check of `is_admin`. `auth::authz` and
+check of `is_admin`. It runs for every project in lists and searches, so the rule
+for spaces is in `space_role_of`. `auth::authz` and
 every query that filters by visibility use it, so the rule lives in one place.
 A query that shows ticket content of several projects uses `ticket_role_of`
 instead (migration 1000): the same role, but NULL while the tickets are off.
@@ -290,6 +291,16 @@ the test vectors in `crates/oxidocket/tests/fixtures/mentions.json`.
   username, ask `spaces::names::unavailable`, not `users`.
 - The names of spaces are personal data (most are usernames): sealed, masked in
   logs, and never in an event or an audit entry.
+- Who a space is shared with is for its owner only. No response or event may tell
+  the others who follow it.
+- A hidden space, or a page in one, must cost the same number of queries as one that
+  does not exist. Find and check it in one query (`work::access::find_space`,
+  `pages::access::page`). `tests/spaces.rs` counts the statements.
+- The notices `space_opened` and `space_reassigned` belong to the person who owned the
+  space at the time. Nothing may delete, hide or filter them, also not a cleanup job.
+  Deleting a space would (`notifications.project_id`): whoever adds that must keep them.
+- `audit::record` stores the owner at the time. In a space, an entry about a page does
+  not say which one, as `pi/find` gives the ids of pages that hold an address.
 - What ends access to a space without an event on its topic must end open
   streams too (`api::events`: an administrator's hour, the instance setting).
 
