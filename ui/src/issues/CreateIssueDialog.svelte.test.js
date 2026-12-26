@@ -136,6 +136,21 @@ describe('a text from a page', () => {
     dialog().querySelector('form').requestSubmit();
     await vi.waitFor(() => expect(api.post).toHaveBeenCalledWith('/projects/LOAD/issues', expect.anything()));
   });
+  it('Enter that ends a word of an input method is left to it', async () => {
+    await from({ key: null, name: 'your space' }, [load]);
+    field().focus();
+    const e = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, isComposing: true });
+    field().dispatchEvent(e);
+    expect(e.defaultPrevented).toBe(false);
+    expect(document.activeElement).toBe(field());
+  });
+  it('asks where when it is sent without a project', async () => {
+    await from({ key: null, name: 'your space' }, [load]);
+    field().focus();
+    dialog().querySelector('form').requestSubmit();
+    await settle();
+    expect(document.activeElement).toBe(dialog().querySelector('.where button'));
+  });
   it('is not refused because its own project has no tickets', async () => {
     const own = { ...project, key: 'WIKI', tickets_enabled: false };
     Object.assign(nav, { route: { name: 'page' } });

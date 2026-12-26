@@ -57,12 +57,13 @@ it('is not there when nothing mentions it, or nobody can say', async () => {
   expect(document.body.textContent.trim()).toBe('');
 });
 
-it('drops what you cannot see any more', async () => {
+// Also when there are as many projects as before.
+it.each([[['p']], [['p', 'r']]])('drops what you cannot see any more (left: %j)', async (left) => {
   session.user = { id: 'u' };
   projects.items = [{ id: 'p' }, { id: 'q' }];
   await start({ items: [page('g1', 'Layoffs')], next_cursor: null });
   api.get.mockResolvedValue({ items: [], next_cursor: null });
-  projects.items = [{ id: 'p' }];
+  projects.items = left.map((id) => ({ id }));
   await settle(1600);
   expect(document.body.textContent).not.toContain('Layoffs');
   session.user = null;
