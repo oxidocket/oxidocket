@@ -9,7 +9,7 @@ import { fakeLayout } from '../editor/testing.js';
 vi.mock('../lib/api.js', async (original) => ({ ...(await original()), api: { get: vi.fn(), post: vi.fn(), patch: vi.fn(), delete: vi.fn(), list: vi.fn(async () => []) } }));
 vi.mock('../state/live.svelte.js', () => ({ live: { subscribe: () => () => {} }, liveState: { status: 'live' } }));
 
-const { api } = await import('../lib/api.js');
+const { api, ApiError } = await import('../lib/api.js');
 const { pageUi } = await import('../pages/actions.svelte.js');
 const { pageTree } = await import('../state/pageTrees.svelte.js');
 const { projectMeta } = await import('../state/projectMeta.svelte.js');
@@ -56,6 +56,24 @@ describe('the project in view', () => {
     projects.items = projects.items.slice(0, 2);
     await reading('FAR');
     expect(listed()).toEqual(['P0', 'P1', 'FAR']);
+  });
+  it('disappears again when your access ends, although you are still on its screen', async () => {
+    projects.items = projects.items.slice(0, 2);
+    await reading('SECRET');
+    await projectMeta('SECRET').load();
+    flushSync();
+    expect(listed()).toEqual(['P0', 'P1', 'SECRET']);
+    const get = api.get.getMockImplementation();
+    api.get.mockImplementation(async (path) => { if (path.startsWith('/projects/SECRET')) throw new ApiError(404, { status: 404 }); return get(path); });
+    api.list.mockResolvedValueOnce(projects.items);
+    await projectMeta('SECRET').load({ force: true });
+    flushSync();
+    expect(listed()).toEqual(['P0', 'P1']);
+    // And it is back when you may see it again.
+    api.get.mockImplementation(get);
+    await projectMeta('SECRET').load({ force: true });
+    flushSync();
+    expect(listed()).toContain('SECRET');
   });
   it('says when it is archived', async () => {
     await reading('OLD');
