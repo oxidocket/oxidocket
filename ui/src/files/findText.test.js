@@ -47,6 +47,8 @@ describe('finding text', () => {
     const divided = lines('an inter-', 'national well-', 'known co\u00ADop\u00AD', 'eration, pre- and post');
     expect(find('international', divided)).toEqual(['inter-\nnational']);
     expect(find('inter-national', divided)).toEqual(['inter-\nnational']);
+    // As someone copies it.
+    expect(find('inter- national', divided)).toEqual(['inter-\nnational']);
     expect(find('well-known', divided)).toEqual(['well-\nknown']);
     expect(find('cooperation', divided)).toEqual(['co\u00ADop\u00AD\neration']);
     expect(find('pre- and', divided)).toEqual(['pre- and']);

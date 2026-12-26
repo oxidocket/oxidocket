@@ -65,12 +65,15 @@ function fold(text) {
   return { folded, begins, ends };
 }
 
-const wordPattern = (word) => [...word].map((c) => (c === '-' ? `[-${DIVIDED}]` : c.replace(/[\\^$.*+?()[\]{}|/]/, '\\$&'))).join(`${DIVIDED}?`);
+const HYPHEN = `[-${DIVIDED}]`;
+const wordPattern = (word) => [...word].map((c) => (c === '-' ? HYPHEN : c.replace(/[\\^$.*+?()[\]{}|/]/, '\\$&'))).join(`${DIVIDED}?`);
 
 /** The words of a query, for `hitsIn`; null if there are none. */
 export function readQuery(query) {
   const words = fold(query).folded.split(/\s+/).filter(Boolean);
-  return words.length ? new RegExp(words.map(wordPattern).join('\\s+'), 'gu') : null;
+  // A divided word is copied with a space after its hyphen.
+  const between = (word) => (word.endsWith('-') ? '\\s*' : '\\s+');
+  return words.length ? new RegExp(words.map((word, n) => wordPattern(word) + (n < words.length - 1 ? between(word) : '')).join(''), 'gu') : null;
 }
 
 /** Where a page has the words. @returns {Hit[]} */
