@@ -50,12 +50,18 @@
 //!
 //! **Reading.** Every query only returns notifications about issues and pages that the
 //! user can still see, so losing access, or switching the project's tickets
-//! off, hides them. The inbox and the badge first find out which areas (tickets,
-//! pages) of which projects there are entries in, then ask for access to each
-//! of those once, and read the entries of the visible ones only (`seen!`). So
-//! hidden entries take no time and no room, however many they are. The badge
-//! counts to [`MAX_COUNTED`], and what is slow is given up ([`in_time`]). For
-//! this, an entry's `project_id` follows its page ([`pages_moved`]).
+//! off, hides them. Access is asked for once for each area (tickets, pages) of a
+//! project (the SQL function
+//! `notification_area_open`), and only for as many of them as a page of the inbox,
+//! or the badge, needs: `notification_areas` has them by their newest entry. For
+//! this, an entry's `project_id` follows its page (a trigger on `pages`).
+//!
+//! An area in which nothing can be shown is found out once ([`settle`]) and
+//! then left out, until something may have changed that (see the migration
+//! 1005). So hidden entries take no time and no room, however many they are.
+//! The badge counts to [`MAX_COUNTED`]. Everything here has a time limit
+//! ([`Limit`]), and what was found out until then is kept: whoever tries again
+//! gets further.
 //! New and changed entries are pushed on the user's `user:<id>` SSE topic.
 
 pub mod mentions;
@@ -86,27 +92,6 @@ use crate::{
     work::issues::Issue,
 };
 
-/// SQL: `$user` can open the area `$area` of the project `$project`.
-macro_rules! open_area {
-    ($user:literal, $area:literal, $project:literal) => {
-        concat!(
-            "CASE ",
-            $area,
-            " WHEN 'tickets' THEN ticket_role_of(",
-            $user,
-            ", ",
-            $project,
-            ") IS NOT NULL
-              WHEN 'pages' THEN page_role_of(",
-            $user,
-            ", ",
-            $project,
-            ") IS NOT NULL
-              ELSE true END"
-        )
-    };
-}
-
 /// SQL: the page `$id` is in the project that the notification `n` says (only
 /// for that one, access was checked), and not in the trash. A subquery by id,
 /// so that nothing makes the planner go through the pages of the project.
@@ -134,25 +119,17 @@ macro_rules! there {
     };
 }
 
-/// SQL, the start of a query: `area`s, the areas that `$1` has entries in
-/// (`$unread`: "" or a condition), and `seen`, those that they can open.
-/// It jumps from one to the next, whatever the number of entries.
+/// SQL, the start of a query: `seen`, those of the areas `$2` of the projects
+/// `$3` that `$1` can open, with their place `n` in these lists. They are asked
+/// for one by one, as far as the rest of the query needs them.
 macro_rules! seen {
-    ($unread:literal) => {
+    () => {
         concat!(
-            "WITH RECURSIVE areas AS (
-                 (SELECT area, project_id FROM notifications WHERE user_id = $1 ",
-            $unread,
-            "      ORDER BY area, project_id LIMIT 1)
-                 UNION ALL
-                 SELECT x.area, x.project_id FROM areas a CROSS JOIN LATERAL (
-                     SELECT area, project_id FROM notifications
-                      WHERE user_id = $1 AND (area, project_id) > (a.area, a.project_id) ",
-            $unread,
-            "         ORDER BY area, project_id LIMIT 1) x
-             ), seen AS MATERIALIZED (
-                 SELECT area, project_id FROM areas a WHERE ",
-            open_area!("$1", "a.area", "a.project_id"),
+            "WITH seen AS MATERIALIZED (
+                 SELECT a.n, a.area, a.project_id
+                   FROM unnest($2::text[], $3::uuid[]) WITH ORDINALITY AS a(area, project_id, n)
+                  WHERE ",
+            "notification_area_open($1, a.area, a.project_id)",
             ") "
         )
     };
@@ -174,7 +151,10 @@ const PORTION: usize = 1000;
 /// and how long it may take. What is left then stays unread.
 const CLEARING: Duration = Duration::from_secs(3);
 /// How long reading an inbox, or counting for its badge, may take.
-const TIMEOUT: &str = "2s";
+const READING: Duration = Duration::from_secs(2);
+/// How many areas are looked at first, and at most at once.
+const FEW_AREAS: usize = 16;
+const MANY_AREAS: usize = 512;
 
 /// The background job kind that turns activity into notifications.
 pub const JOB: &str = "notifications.fanout";
@@ -604,6 +584,10 @@ async fn fan_out(conn: &mut PgConnection, events: &Events, a: &Activity) -> ApiR
             };
             queue(conn, &rest).await?;
         }
+        let told: Vec<Uuid> = news.iter().map(|n| n.0).collect();
+        if !expect(conn, &told, project_id, "pages", a.at).await? {
+            return Ok(0);
+        }
         let shared: Vec<Uuid> = news.iter().filter(|n| n.1).map(|n| n.0).collect();
         users = news.iter().filter(|n| !n.1).map(|n| n.0).collect();
         // The only reason is that they are mentioned.
@@ -611,7 +595,7 @@ async fn fan_out(conn: &mut PgConnection, events: &Events, a: &Activity) -> ApiR
         delivered = upsert_all(conn, project_id, a, &users, &reasons).await?;
         delivered.extend(upsert_shared(conn, project_id, page, a, &shared).await?);
         users.extend(shared);
-    } else if !users.is_empty() {
+    } else if !users.is_empty() && expect(conn, &users, project_id, "tickets", a.at).await? {
         // `users` is in id order (above, and in `page_news`), so concurrent
         // jobs take the unread rows' locks in the same order and cannot deadlock.
         delivered = upsert_all(conn, project_id, a, &users, &reasons).await?;
@@ -745,49 +729,36 @@ async fn upsert_shared(
     Ok(entries.into_iter().map(|e| (e.0, e.1)).collect())
 }
 
-/// `pages` are in the project `to` now: so are the entries about them, and
-/// their place in an entry for many mentions goes to one of that project.
-pub async fn pages_moved(conn: &mut PgConnection, pages: &[Uuid], to: Uuid) -> sqlx::Result<()> {
-    sqlx::query("UPDATE notifications SET project_id = $2 WHERE page_id = ANY($1)")
-        .bind(pages)
-        .bind(to)
-        .execute(&mut *conn)
-        .await?;
-    // An unread entry joins the one that its reader has in the project, if any.
-    let left: Vec<Uuid> = sqlx::query_scalar(
-        "WITH old AS MATERIALIZED (
-             SELECT n.bundle, gen_random_uuid() AS new_bundle, n.user_id, n.actor_id, n.read_at,
-                    min(m.mentioned_at) AS first, max(m.mentioned_at) AS last
-               FROM notification_pages m JOIN notifications n ON n.bundle = m.bundle
-              WHERE m.page_id = ANY($1) AND n.project_id <> $2
-              GROUP BY n.id
-         ), new AS (
-             INSERT INTO notifications AS n (id, user_id, bundle, project_id, actor_id, reasons, created_at, updated_at, read_at)
-             SELECT gen_random_uuid(), user_id, new_bundle, $2, actor_id, ARRAY['mentioned'], first, last, read_at
-               FROM old ORDER BY user_id, actor_id
-             ON CONFLICT (user_id, actor_id, project_id) WHERE read_at IS NULL AND bundle IS NOT NULL
-             DO UPDATE SET id = EXCLUDED.id, updated_at = GREATEST(n.updated_at, EXCLUDED.updated_at)
-             RETURNING n.bundle, n.user_id, n.actor_id, n.read_at
-         )
-         UPDATE notification_pages m SET bundle = new.bundle
-           FROM old JOIN new ON new.bundle = old.new_bundle
-                             OR (old.read_at IS NULL AND new.read_at IS NULL
-                                 AND (new.user_id, new.actor_id) = (old.user_id, old.actor_id))
-          WHERE m.bundle = old.bundle AND m.page_id = ANY($1)
-         RETURNING old.bundle",
-    )
-    .bind(pages)
-    .bind(to)
-    .fetch_all(&mut *conn)
-    .await?;
+/// `users` may have something new to see in this area of the project. Returns
+/// whether the project is still there. Before any entry is written, so that
+/// everything takes these locks first, and in the same order.
+async fn expect(
+    conn: &mut PgConnection,
+    users: &[Uuid],
+    project_id: Uuid,
+    area: &str,
+    at: DateTime<Utc>,
+) -> sqlx::Result<bool> {
+    // Whoever deletes the project waits, or has done it.
+    let there: Option<i32> =
+        sqlx::query_scalar("SELECT 1 FROM projects WHERE id = $1 FOR KEY SHARE")
+            .bind(project_id)
+            .fetch_optional(&mut *conn)
+            .await?;
     sqlx::query(
-        "DELETE FROM notifications n WHERE bundle = ANY($1)
-            AND NOT EXISTS (SELECT 1 FROM notification_pages m WHERE m.bundle = n.bundle)",
+        "INSERT INTO notification_areas AS a (user_id, project_id, area, updated_at)
+         SELECT DISTINCT u.id, $2, $3, $4 FROM unnest($1::uuid[]) AS u(id) WHERE $5 ORDER BY u.id
+         ON CONFLICT (user_id, project_id, area)
+         DO UPDATE SET shown = true, unread = true, updated_at = GREATEST(a.updated_at, EXCLUDED.updated_at)",
     )
-    .bind(&left)
+    .bind(users)
+    .bind(project_id)
+    .bind(area)
+    .bind(at)
+    .bind(there.is_some())
     .execute(&mut *conn)
     .await?;
-    Ok(())
+    Ok(there.is_some())
 }
 
 /// Tell the owner of a personal space that an administrator opened it.
@@ -1014,28 +985,268 @@ impl Row {
 /// Keyset cursor: `(updated_at, id)` of the last entry.
 pub type Cursor = (DateTime<Utc>, Uuid);
 
-/// `work`, or `None` if it took too long. It only reads.
-async fn in_time<T>(
-    conn: &mut PgConnection,
-    work: impl AsyncFnOnce(&mut PgConnection) -> ApiResult<T>,
-) -> ApiResult<Option<T>> {
-    let mut attempt = conn.begin().await?;
-    sqlx::query("SELECT set_config('statement_timeout', $1, true)")
-        .bind(TIMEOUT)
-        .execute(&mut *attempt)
-        .await?;
-    let done = work(&mut attempt).await;
-    // Rolled back in any case: in a transaction, this is a savepoint, and what
-    // follows has all the time again.
-    attempt.rollback().await?;
-    match done {
-        Ok(done) => Ok(Some(done)),
-        Err(ApiError::Internal(e)) if e.downcast_ref().is_some_and(is_timeout) => {
-            tracing::warn!("reading notifications took too long");
-            Ok(None)
-        }
-        Err(e) => Err(e),
+/// The time that something may take, over all of its steps.
+struct Limit(Instant);
+
+impl Limit {
+    fn of(time: Duration) -> Self {
+        Self(Instant::now() + time)
     }
+
+    /// `work` in a transaction of its own (a savepoint in another one), so that
+    /// what it changes is kept if a later step takes too long. `None` if this one
+    /// does.
+    async fn step<T>(
+        &self,
+        conn: &mut PgConnection,
+        work: impl AsyncFnOnce(&mut PgConnection) -> ApiResult<T>,
+    ) -> ApiResult<Option<T>> {
+        let left = self.0.saturating_duration_since(Instant::now()).as_millis();
+        if left == 0 {
+            return Ok(None);
+        }
+        let mut step = conn.begin().await?;
+        let before: String = sqlx::query_scalar("SELECT current_setting('statement_timeout')")
+            .fetch_one(&mut *step)
+            .await?;
+        limit_statements(&mut step, &left.to_string()).await?;
+        match work(&mut step).await {
+            Ok(done) => {
+                // In a savepoint, what follows has all the time again.
+                limit_statements(&mut step, &before).await?;
+                step.commit().await?;
+                Ok(Some(done))
+            }
+            Err(ApiError::Internal(e)) if e.downcast_ref().is_some_and(is_timeout) => {
+                step.rollback().await?;
+                tracing::warn!("notifications took too long");
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+async fn limit_statements(conn: &mut PgConnection, limit: &str) -> sqlx::Result<()> {
+    sqlx::query("SELECT set_config('statement_timeout', $1, true)")
+        .bind(limit)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// The tickets, or the pages, of a project that someone has entries about.
+#[derive(Debug, Clone, sqlx::FromRow)]
+struct Area {
+    /// `tickets`, `pages` or `notices`.
+    #[sqlx(rename = "area")]
+    kind: String,
+    project_id: Uuid,
+    /// No entry in it is newer.
+    updated_at: DateTime<Utc>,
+}
+
+/// Goes through the areas of a person that may have something to show, those
+/// with the newest entries first.
+struct Areas {
+    user_id: Uuid,
+    unread_only: bool,
+    last: Option<Area>,
+    size: usize,
+    done: bool,
+}
+
+impl Areas {
+    fn of(user_id: Uuid, unread_only: bool) -> Self {
+        Self {
+            user_id,
+            unread_only,
+            last: None,
+            size: FEW_AREAS,
+            done: false,
+        }
+    }
+
+    /// The next ones, without those that have nothing since `floor`. None: that
+    /// was all.
+    async fn next(
+        &mut self,
+        conn: &mut PgConnection,
+        floor: Option<DateTime<Utc>>,
+    ) -> sqlx::Result<Vec<Area>> {
+        macro_rules! next {
+            ($which:literal) => {
+                concat!(
+                    "SELECT area, project_id, updated_at FROM notification_areas
+                      WHERE user_id = $1 AND ",
+                    $which,
+                    "   AND updated_at >= COALESCE($2, '-infinity')
+                        AND (updated_at, project_id, area) < (COALESCE($3, 'infinity'), $4, $5)
+                      ORDER BY user_id DESC, updated_at DESC, project_id DESC, area DESC LIMIT $6"
+                )
+            };
+        }
+        if self.done {
+            return Ok(Vec::new());
+        }
+        let areas: Vec<Area> = sqlx::query_as(if self.unread_only {
+            next!("unread")
+        } else {
+            next!("shown")
+        })
+        .bind(self.user_id)
+        .bind(floor)
+        .bind(self.last.as_ref().map(|a| a.updated_at))
+        .bind(self.last.as_ref().map_or(Uuid::max(), |a| a.project_id))
+        .bind(self.last.as_ref().map_or("", |a| a.kind.as_str()))
+        .bind(to_i64(self.size))
+        .fetch_all(conn)
+        .await?;
+        self.done = areas.len() < self.size;
+        self.size = (self.size * 2).min(MANY_AREAS);
+        self.last = areas.last().cloned();
+        Ok(areas)
+    }
+}
+
+fn to_i64(n: usize) -> i64 {
+    i64::try_from(n).unwrap_or(i64::MAX)
+}
+
+fn columns(areas: &[Area]) -> (Vec<&str>, Vec<Uuid>) {
+    (areas.iter().map(|a| (a.kind.as_str(), a.project_id))).unzip()
+}
+
+/// Which entries to look for.
+struct Wanted {
+    unread_only: bool,
+    before: Option<Cursor>,
+    since: Option<DateTime<Utc>>,
+    /// In each area, the newest first, and in all together, in any order.
+    each: usize,
+    total: usize,
+}
+
+/// An entry, and which of the `areas` it is in (from 1).
+type Found = (i64, DateTime<Utc>, Uuid);
+
+/// The entries in `areas` that `user_id` can see now.
+async fn look(
+    conn: &mut PgConnection,
+    user_id: Uuid,
+    areas: &[Area],
+    wanted: &Wanted,
+) -> sqlx::Result<Vec<Found>> {
+    macro_rules! look {
+        ($unread:literal) => {
+            concat!(
+                seen!(),
+                "SELECT s.n, e.updated_at, e.id FROM seen s CROSS JOIN LATERAL (
+                     SELECT n.updated_at, n.id FROM notifications n
+                      WHERE n.user_id = $1 AND n.area = s.area AND n.project_id = s.project_id ",
+                $unread,
+                "       AND (n.updated_at, n.id) < (COALESCE($4::timestamptz, 'infinity'),
+                                                    COALESCE($5::uuid, 'ffffffff-ffff-ffff-ffff-ffffffffffff'))
+                        AND n.updated_at >= COALESCE($6::timestamptz, '-infinity')
+                        AND ",
+                there!(),
+                "     ORDER BY n.updated_at DESC, n.id DESC LIMIT $7) e LIMIT $8"
+            )
+        };
+    }
+    let (names, projects) = columns(areas);
+    let (before_at, before_id) = wanted.before.unzip();
+    sqlx::query_as(if wanted.unread_only {
+        look!("AND n.read_at IS NULL")
+    } else {
+        look!("")
+    })
+    .bind(user_id)
+    .bind(names)
+    .bind(projects)
+    .bind(before_at)
+    .bind(before_id)
+    .bind(wanted.since)
+    .bind(to_i64(wanted.each))
+    .bind(to_i64(wanted.total))
+    .fetch_all(conn)
+    .await
+}
+
+/// Leave out those of `areas` that have nothing to show, and nothing unread,
+/// from now on. Always by all that the person can see, however little this
+/// request may read.
+///
+/// A token that reaches less than its person must not decide this, or it would
+/// hide entries from them.
+///
+/// First it holds them, and then it looks: see the migration 1005 for the locks
+/// that keep this right while access changes. What someone else has locked stays
+/// as it is.
+async fn settle(conn: &mut PgConnection, user_id: Uuid, areas: &[Area]) -> sqlx::Result<()> {
+    if areas.is_empty() {
+        return Ok(());
+    }
+    let (names, projects) = columns(areas);
+    let locked: Vec<Area> = sqlx::query_as(
+        "SELECT h.area, h.project_id, a.updated_at
+           FROM notification_areas_hold(array_fill($1::uuid, ARRAY[cardinality($2::text[])]), $2, $3::uuid[]) h
+           JOIN notification_areas a USING (user_id, project_id, area)",
+    )
+    .bind(user_id)
+    .bind(names)
+    .bind(projects)
+    .fetch_all(&mut *conn)
+    .await?;
+    let has = async |conn: &mut PgConnection, unread_only: bool| -> sqlx::Result<Vec<bool>> {
+        let wanted = Wanted {
+            unread_only,
+            before: None,
+            since: None,
+            each: 1,
+            total: locked.len(),
+        };
+        let mut has = vec![false; locked.len()];
+        for (n, ..) in look(conn, user_id, &locked, &wanted).await? {
+            has[place(n)] = true;
+        }
+        Ok(has)
+    };
+    let shown = has(conn, false).await?;
+    let unread = if shown.contains(&true) {
+        has(conn, true).await?
+    } else {
+        shown.clone()
+    };
+    let (names, projects) = columns(&locked);
+    sqlx::query(
+        "UPDATE notification_areas a SET shown = x.shown, unread = x.unread
+           FROM unnest($2::text[], $3::uuid[], $4::bool[], $5::bool[]) AS x(area, project_id, shown, unread)
+          WHERE a.user_id = $1 AND a.project_id = x.project_id AND a.area = x.area
+            AND (a.shown, a.unread) IS DISTINCT FROM (x.shown, x.unread)",
+    )
+    .bind(user_id)
+    .bind(names)
+    .bind(projects)
+    .bind(shown)
+    .bind(unread)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// The place in a list of what SQL counted from 1.
+fn place(n: i64) -> usize {
+    usize::try_from(n - 1).unwrap_or_default()
+}
+
+/// Those of `areas` that nothing was `found` in.
+fn without(areas: Vec<Area>, found: &[Found]) -> Vec<Area> {
+    let has: BTreeSet<usize> = found.iter().map(|f| place(f.0)).collect();
+    (areas.into_iter().enumerate())
+        .filter(|(n, _)| !has.contains(n))
+        .map(|(_, area)| area)
+        .collect()
 }
 
 /// `user_id`'s notifications, newest first, at most `limit + 1` rows.
@@ -1047,61 +1258,66 @@ pub async fn list(
     after: Option<Cursor>,
     limit: u32,
 ) -> ApiResult<Vec<Notification>> {
-    in_time(conn, async |conn| {
-        read_list(conn, key, user_id, unread_only, after, limit).await
-    })
-    .await?
-    .ok_or(ApiError::Overloaded)
+    let time = Limit::of(READING);
+    let want = usize::try_from(limit)
+        .unwrap_or(usize::MAX)
+        .saturating_add(1);
+    let mut areas = Areas::of(user_id, unread_only);
+    let mut newest: Vec<Cursor> = Vec::new();
+    loop {
+        // What is older than all that is found already is of no use.
+        let since = newest.get(want - 1).map(|n| n.0);
+        let step = time.step(conn, async |conn| {
+            let some = areas.next(conn, since).await?;
+            let wanted = Wanted {
+                unread_only,
+                before: after,
+                since,
+                each: want,
+                total: usize::MAX,
+            };
+            let found = look(conn, user_id, &some, &wanted).await?;
+            Ok((some, found))
+        });
+        let (some, found) = step.await?.ok_or(ApiError::Overloaded)?;
+        if some.is_empty() {
+            break;
+        }
+        newest.extend(found.iter().map(|f| (f.1, f.2)));
+        newest.sort_unstable_by(|a, b| b.cmp(a));
+        newest.truncate(want);
+        let empty = without(some, &found);
+        let step = time.step(conn, async |conn| Ok(settle(conn, user_id, &empty).await?));
+        step.await?.ok_or(ApiError::Overloaded)?;
+    }
+    let ids: Vec<Uuid> = newest.into_iter().map(|n| n.1).collect();
+    let step = time.step(conn, async |conn| details(conn, key, &ids).await);
+    step.await?.ok_or(ApiError::Overloaded)
 }
 
-/// The newest entries of each area that the reader can open, and of those the
-/// newest. `$unread`: as in `seen!`.
-macro_rules! inbox {
-    ($unread:literal) => {
-        concat!(
-            seen!($unread),
-            "SELECT n.id, n.project_id, n.page_id, n.bundle, i.id AS issue_id, i.number, i.summary,
-                    CASE WHEN i.id IS NOT NULL THEN p.key END AS project_key,
-                    sa.id AS access_id, sa.reason AS access_reason, sa.expires_at AS access_expires_at,
-                    a.id AS actor_id, a.username_ct AS actor_username_ct,
-                    a.display_name_ct AS actor_display_name_ct,
-                    a.avatar_url_ct AS actor_avatar_url_ct, n.reasons, n.fields, n.comment_id, n.events, n.comments,
-                    n.created_at, n.updated_at, n.read_at
-               FROM seen s CROSS JOIN LATERAL (
-                    SELECT n.* FROM notifications n
-                     WHERE n.user_id = $1 AND n.area = s.area AND n.project_id = s.project_id ", $unread,
-            "          AND (n.updated_at, n.id) < (COALESCE($2::timestamptz, 'infinity'),
-                                                   COALESCE($3::uuid, 'ffffffff-ffff-ffff-ffff-ffffffffffff'))
-                       AND ", there!(),
-            "        ORDER BY n.updated_at DESC, n.id DESC LIMIT $4) n
-               JOIN projects p ON p.id = n.project_id
-          LEFT JOIN issues i ON i.id = n.issue_id
-          LEFT JOIN space_access sa ON sa.id = n.space_access_id
-          LEFT JOIN users a ON a.id = n.actor_id
-              ORDER BY n.updated_at DESC, n.id DESC
-              LIMIT $4"
-        )
-    };
-}
-
-async fn read_list(
+/// These entries, newest first. Their reader can see them.
+async fn details(
     conn: &mut PgConnection,
     key: &SecretKey,
-    user_id: Uuid,
-    unread_only: bool,
-    after: Option<Cursor>,
-    limit: u32,
+    ids: &[Uuid],
 ) -> ApiResult<Vec<Notification>> {
-    let (after_at, after_id) = after.unzip();
-    let rows: Vec<Row> = sqlx::query_as(if unread_only {
-        inbox!("AND read_at IS NULL")
-    } else {
-        inbox!("")
-    })
-    .bind(user_id)
-    .bind(after_at)
-    .bind(after_id)
-    .bind(i64::from(limit) + 1)
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT n.id, n.project_id, n.page_id, n.bundle, i.id AS issue_id, i.number, i.summary,
+                CASE WHEN i.id IS NOT NULL THEN p.key END AS project_key,
+                sa.id AS access_id, sa.reason AS access_reason, sa.expires_at AS access_expires_at,
+                a.id AS actor_id, a.username_ct AS actor_username_ct,
+                a.display_name_ct AS actor_display_name_ct,
+                a.avatar_url_ct AS actor_avatar_url_ct, n.reasons, n.fields, n.comment_id, n.events, n.comments,
+                n.created_at, n.updated_at, n.read_at
+           FROM notifications n
+           JOIN projects p ON p.id = n.project_id
+      LEFT JOIN issues i ON i.id = n.issue_id
+      LEFT JOIN space_access sa ON sa.id = n.space_access_id
+      LEFT JOIN users a ON a.id = n.actor_id
+          WHERE n.id = ANY($1)
+          ORDER BY n.updated_at DESC, n.id DESC",
+    )
+    .bind(ids)
     .fetch_all(&mut *conn)
     .await?;
     let bundles: Vec<Uuid> = rows.iter().filter_map(|r| r.bundle).collect();
@@ -1155,25 +1371,33 @@ async fn pages_of_many(
 
 /// Unread notifications `user_id` can still see, at most [`MAX_COUNTED`].
 pub async fn unread_count(conn: &mut PgConnection, user_id: Uuid) -> ApiResult<i64> {
-    in_time(conn, async |conn| {
-        Ok(sqlx::query_scalar(concat!(
-            seen!("AND read_at IS NULL"),
-            "SELECT count(*) FROM (
-                 SELECT 1 FROM seen s CROSS JOIN LATERAL (
-                     SELECT 1 FROM notifications n
-                      WHERE n.user_id = $1 AND n.read_at IS NULL
-                        AND n.area = s.area AND n.project_id = s.project_id AND ",
-            there!(),
-            "         ORDER BY n.updated_at DESC, n.id DESC LIMIT $2) n
-                  LIMIT $2) n"
-        ))
-        .bind(user_id)
-        .bind(MAX_COUNTED)
-        .fetch_one(conn)
-        .await?)
-    })
-    .await?
-    .ok_or(ApiError::Overloaded)
+    let time = Limit::of(READING);
+    let most = usize::try_from(MAX_COUNTED).unwrap_or(usize::MAX);
+    let mut areas = Areas::of(user_id, true);
+    let mut count = 0;
+    loop {
+        let step = time.step(conn, async |conn| {
+            let some = areas.next(conn, None).await?;
+            let left = most - count;
+            let wanted = Wanted {
+                unread_only: true,
+                before: None,
+                since: None,
+                each: left,
+                total: left,
+            };
+            let found = look(conn, user_id, &some, &wanted).await?;
+            Ok((some, found))
+        });
+        let (some, found) = step.await?.ok_or(ApiError::Overloaded)?;
+        count += found.len();
+        if some.is_empty() || count >= most {
+            return Ok(to_i64(count));
+        }
+        let empty = without(some, &found);
+        let step = time.step(conn, async |conn| Ok(settle(conn, user_id, &empty).await?));
+        step.await?.ok_or(ApiError::Overloaded)?;
+    }
 }
 
 /// Mark these of `user_id`'s visible notifications read, and tell their other
@@ -1184,18 +1408,22 @@ pub async fn mark_read(
     user_id: Uuid,
     ids: &[Uuid],
 ) -> ApiResult<u64> {
-    let marked = sqlx::query(concat!(
-        "UPDATE notifications n SET read_at = now()
-          WHERE n.user_id = $1 AND n.read_at IS NULL AND n.id = ANY($2) AND ",
-        open_area!("n.user_id", "n.area", "n.project_id"),
-        " AND ",
-        there!()
-    ))
-    .bind(user_id)
-    .bind(ids)
-    .execute(&mut *conn)
-    .await?
-    .rows_affected();
+    let time = Limit::of(READING);
+    let step = time.step(conn, async |conn| {
+        let done = sqlx::query(concat!(
+            "UPDATE notifications n SET read_at = now()
+              WHERE n.user_id = $1 AND n.read_at IS NULL AND n.id = ANY($2) AND ",
+            "notification_area_open(n.user_id, n.area, n.project_id)",
+            " AND ",
+            there!()
+        ))
+        .bind(user_id)
+        .bind(ids)
+        .execute(conn)
+        .await?;
+        Ok(done.rows_affected())
+    });
+    let marked = step.await?.ok_or(ApiError::Overloaded)?;
     if marked > 0 {
         events
             .publish(&mut *conn, &were_read(user_id, Some(ids)))
@@ -1217,54 +1445,74 @@ fn were_read(user_id: Uuid, ids: Option<&[Uuid]>) -> Event {
 /// Those that arrive meanwhile stay unread, and so do hidden ones: nobody saw
 /// them, and they may come back. Returns how many changed.
 pub async fn mark_all_read(db: &PgPool, events: &Events, user_id: Uuid) -> ApiResult<u64> {
-    let started = Instant::now();
-    let now: DateTime<Utc> = sqlx::query_scalar("SELECT now()").fetch_one(db).await?;
-    let areas: Vec<(String, Uuid)> = sqlx::query_as(concat!(
-        seen!("AND read_at IS NULL"),
-        "SELECT area, project_id FROM seen"
-    ))
-    .bind(user_id)
-    .fetch_all(db)
-    .await?;
+    let mut conn = db.acquire().await?;
+    let now: DateTime<Utc> = sqlx::query_scalar("SELECT now()")
+        .fetch_one(&mut *conn)
+        .await?;
+    let time = Limit::of(CLEARING);
+    let mut areas = Areas::of(user_id, true);
     let mut marked = 0;
-    'all: for (area, project_id) in areas {
-        let mut after = (DateTime::<Utc>::UNIX_EPOCH, Uuid::nil());
+    'all: loop {
+        let step = time.step(&mut conn, async |conn| Ok(areas.next(conn, None).await?));
+        let Some(some) = step.await?.filter(|some| !some.is_empty()) else {
+            break;
+        };
         loop {
-            if started.elapsed() > CLEARING {
-                tracing::warn!("marking all notifications read took too long");
+            let step = time.step(&mut conn, async |conn| {
+                Ok(mark_portion(conn, user_id, &some, now).await?)
+            });
+            let Some(portion) = step.await? else {
                 break 'all;
-            }
-            // Not those that something is just being added to: that is news.
-            let portion: Vec<(DateTime<Utc>, Uuid)> = sqlx::query_as(concat!(
-                "WITH portion AS (
-                     SELECT id FROM notifications n
-                      WHERE user_id = $1 AND read_at IS NULL AND area = $2 AND project_id = $3
-                        AND (updated_at, id) > ($4, $5) AND arrived_at <= $6 AND ",
-                there!(),
-                "     ORDER BY updated_at, id LIMIT $7 FOR UPDATE SKIP LOCKED)
-                 UPDATE notifications n SET read_at = now() FROM portion WHERE n.id = portion.id
-                 RETURNING n.updated_at, n.id"
-            ))
-            .bind(user_id)
-            .bind(&area)
-            .bind(project_id)
-            .bind(after.0)
-            .bind(after.1)
-            .bind(now)
-            .bind(i64::try_from(PORTION).unwrap_or(i64::MAX))
-            .fetch_all(db)
-            .await?;
-            marked += portion.len() as u64;
-            after = match portion.iter().max().copied() {
-                Some(last) if portion.len() == PORTION => last,
-                _ => break,
             };
+            marked += portion;
+            if portion < PORTION {
+                break;
+            }
+        }
+        let step = time.step(&mut conn, async |conn| {
+            Ok(settle(conn, user_id, &some).await?)
+        });
+        if step.await?.is_none() {
+            break;
         }
     }
+    let marked = u64::try_from(marked).unwrap_or(u64::MAX);
     if marked > 0 {
-        events.publish(db, &were_read(user_id, None)).await?;
+        events
+            .publish(&mut *conn, &were_read(user_id, None))
+            .await?;
     }
     Ok(marked)
+}
+
+/// Mark at most [`PORTION`] entries in `areas` read that had arrived by `now`,
+/// but not those that something is just being added to: that is news.
+async fn mark_portion(
+    conn: &mut PgConnection,
+    user_id: Uuid,
+    areas: &[Area],
+    now: DateTime<Utc>,
+) -> sqlx::Result<usize> {
+    let (names, projects) = columns(areas);
+    let done = sqlx::query(concat!(
+        seen!(),
+        ", portion AS MATERIALIZED (
+             SELECT e.id FROM seen s CROSS JOIN LATERAL (
+                 SELECT n.id FROM notifications n
+                  WHERE n.user_id = $1 AND n.read_at IS NULL AND n.area = s.area AND n.project_id = s.project_id
+                    AND n.arrived_at <= $4 AND ",
+        there!(),
+        "         ORDER BY n.updated_at, n.id LIMIT $5 FOR UPDATE SKIP LOCKED) e LIMIT $5)
+         UPDATE notifications n SET read_at = now() FROM portion WHERE n.id = portion.id"
+    ))
+    .bind(user_id)
+    .bind(names)
+    .bind(projects)
+    .bind(now)
+    .bind(to_i64(PORTION))
+    .execute(conn)
+    .await?;
+    Ok(usize::try_from(done.rows_affected()).unwrap_or(usize::MAX))
 }
 
 // ----------------------------------------------------------------- settings

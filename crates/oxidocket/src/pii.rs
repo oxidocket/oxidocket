@@ -108,6 +108,7 @@ pub const COLUMNS: &[(&str, &str, Class)] = &[
     ("login_attempts", "key", Class::Hashed),
     ("notifications", "reasons", Class::NotPii),
     ("notifications", "fields", Class::NotPii),
+    ("notification_areas", "area", Class::NotPii),
     ("notifications", "area", Class::NotPii),
     ("oidc_used_states", "state_hash", Class::Hashed),
     ("portability_archives", "kind", Class::NotPii),
