@@ -286,7 +286,10 @@ describe('a comment without an answer', () => {
     expect(commented()).toHaveLength(1);
   });
   const inBox = () => (flushSync(), editor('Add a comment')?.textContent ?? '');
-  it('is posted as soon as the list has it, whatever becomes of the answer', async () => {
+  it.each([
+    ['fails', (answer) => answer.reject(new ApiError(0, {}))],
+    ['comes', (answer) => answer.resolve({ id: 'c9', created_at: new Date().toISOString(), author: ada, body: 'my comment' })],
+  ])('is posted as soon as the list has it, also when the answer %s later', async (_, late) => {
     const answer = slow(api.post);
     await send('my comment');
     arrived();
@@ -296,7 +299,7 @@ describe('a comment without an answer', () => {
     // The next one is sent meanwhile, and waits by itself.
     const next = slow(api.post);
     await send('another one');
-    answer.reject(new ApiError(0, {}));
+    late(answer);
     await settle();
     expect(said()).not.toMatch(/may or may not|wasn't posted/);
     next.reject(new ApiError(0, {}));

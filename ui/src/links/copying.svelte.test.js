@@ -91,6 +91,8 @@ describe('what is copied from a text and pasted into another is what was written
 
 it('other programs get the words, and addresses that work there', async () => {
   await show('Fix OXI-4 as in [the guide](/p/k7m2qx9a)\nsoon\n\n- a\n- b\n\n```\nx = 1\n  y\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |');
+  // What the screen adds to a text is not part of it.
+  box().querySelector('td').append(Object.assign(document.createElement('button'), { textContent: 'Sort' }));
   const data = copy();
   expect(data['text/plain']).toBe('Fix OXI-4 as in the guide\nsoon\n\na\nb\n\nx = 1\n  y\n\na\tb\n1\t2');
   expect(data['text/html']).toContain(`<a href="${at}"`);

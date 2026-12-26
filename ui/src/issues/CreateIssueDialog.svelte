@@ -116,7 +116,7 @@
     if (!open || !creatable.length || target || (away && !projectKey)) return;
     // Never quietly into another project than the one it was written for.
     if (untrack(() => dirty || away)) ended = projectKey;
-    projectKey = away ? '' : pick();
+    projectKey = pick();
   });
 
   // Defaults from the project: first standard type and first status.
@@ -306,7 +306,7 @@
       {#if count && another}<span class="muted">({count} created)</span>{/if}
     </label>
     <Button variant="ghost" onclick={requestClose}>Cancel</Button>
-    <Button variant="primary" type="submit" form="create-issue" loading={busy} disabled={(!meta && !away) || !creatable.length || writesPaused()}>Create issue{away && target ? ` in ${target.key}` : ''}</Button>
+    <Button variant="primary" type="submit" form="create-issue" loading={busy} disabled={(!meta && !away) || !creatable.length || writesPaused()}>{away && target ? `Create in ${target.key}` : 'Create issue'}</Button>
   {/snippet}
 </Dialog>
 

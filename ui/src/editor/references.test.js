@@ -86,6 +86,17 @@ it('shows the title of a page beside its bare address, in brackets or not, but n
   expect(root.querySelector('td').textContent).toBe(at);
   expect(rich.getMarkdown()).toContain(`See ${at}, <${at}>`);
 });
+it('waits with an address that is being written until you leave it', async () => {
+  const { rich, root } = await mount('');
+  rich.focus('end');
+  rich.insertText(`See ${location.origin}/p/k7m2qx9a`);
+  await settle();
+  expect(root.querySelector('.ref-icon')).not.toBeNull();
+  expect(now(root)).toEqual([]);
+  rich.insertText(' ');
+  await settle();
+  expect(now(root)).toEqual(['Install guide']);
+});
 it('sees no issue in an address, as readers', async () => {
   const { root } = await mount('https://x.example/OXI-4');
   await settle();

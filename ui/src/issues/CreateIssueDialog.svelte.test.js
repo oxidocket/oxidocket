@@ -15,7 +15,8 @@ vi.mock('../state/live.svelte.js', () => ({ live: { subscribe: () => () => {} },
 const { api, ApiError } = await import('../lib/api.js');
 const { clearAllDrafts, loadBasedDraft, setDraftOwner } = await import('../lib/drafts.js');
 const { answerConfirm, confirmState } = await import('../state/confirm.svelte.js');
-const { openCreateIssue } = await import('../state/issueUi.svelte.js');
+const { nav } = await import('../state/nav.svelte.js');
+const { issueUi, openCreateIssue } = await import('../state/issueUi.svelte.js');
 const { projects } = await import('../state/projects.svelte.js');
 const { session } = await import('../state/session.svelte.js');
 const { toasts } = await import('../state/toasts.svelte.js');
@@ -130,10 +131,19 @@ describe('a text from a page', () => {
     enter(field());
     await settle();
     expect(api.post).not.toHaveBeenCalled();
-    expect(document.activeElement).toBe(button('Create issue in LOAD'));
+    expect(document.activeElement).toBe(button('Create in LOAD'));
     api.post.mockResolvedValueOnce(issue);
     dialog().querySelector('form').requestSubmit();
     await vi.waitFor(() => expect(api.post).toHaveBeenCalledWith('/projects/LOAD/issues', expect.anything()));
+  });
+  it('is not refused because its own project has no tickets', async () => {
+    const own = { ...project, key: 'WIKI', tickets_enabled: false };
+    Object.assign(nav, { route: { name: 'page' } });
+    issueUi.contextProject = 'WIKI';
+    await from({ key: 'WIKI', name: 'Wiki' }, [own, load]);
+    expect(notice()).toContain('This text is from Wiki.');
+    nav.route = null;
+    issueUi.contextProject = '';
   });
   it('says so too when you choose another project than its own', async () => {
     await from({ key: 'OXI', name: 'Oxi' }, [project, { ...load, visibility: 'private' }]);

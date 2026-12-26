@@ -215,7 +215,7 @@
   color: var(--text-muted);
 }
 .markdown .ref-leads::before {
-  content: '→ ' / '';
+  content: ' → ' / '';
 }
 .markdown-empty {
   color: var(--text-faint);

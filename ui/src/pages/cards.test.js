@@ -18,6 +18,8 @@ afterEach(() => {
 it('tells projects of the same name apart by their keys', () => {
   projects.items = [{ key: 'OPS', name: 'Operations' }, { key: 'OPE', name: 'Operations' }];
   expect(placeOf(card({ ancestors: above('Data') }))).toBe('Operations (OPS) / Data');
+  projects.items = [{ key: 'OPS', name: 'Operations' }];
+  expect(placeOf(card())).toBe('Operations');
 });
 
 it('says where a page is, from the outside in', () => {

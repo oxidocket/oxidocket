@@ -102,7 +102,8 @@
     font-weight: var(--weight-medium);
   }
   .more {
-    flex: 0 1 auto;
+    /* The title gives way last. */
+    flex: 0 10 auto;
     min-width: 25%;
     color: var(--text-muted);
     font-size: var(--text-sm);
