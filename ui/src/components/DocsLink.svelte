@@ -5,7 +5,7 @@
 
   /** Where the documentation is, if this server says so (`docs_url`). */
   let asked;
-  const root = () => (asked ??= api.get('/meta').then((m) => m?.docs_url ?? null, () => (asked = null)));
+  const root = () => (asked ??= api.get('/meta', { anyone: true }).then((m) => m?.docs_url ?? null, () => (asked = null)));
 </script>
 
 <script>

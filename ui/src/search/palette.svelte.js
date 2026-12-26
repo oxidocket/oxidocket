@@ -5,7 +5,7 @@
 // The palette calls `opened()` when it opens, `request(query)` as you type
 // and renders `sections(query, jumpKey)`.
 import { api } from '../lib/api.js';
-import { onForget, samePerson } from '../lib/forget.js';
+import { onForget } from '../lib/forget.js';
 import { quickSections } from '../lib/oql/quick.js';
 import { searchHref } from '../lib/oql/url.js';
 import { navigate } from '../state/nav.svelte.js';
@@ -34,11 +34,8 @@ const actions = {
 export const paletteSearch = {
   opened() {
     state.results = null;
-    const still = samePerson();
     api.get('/filters?scope=starred&limit=20').then(
-      (page) => {
-        if (still()) state.starred = page.items ?? [];
-      },
+      (page) => (state.starred = page.items ?? []),
       () => {},
     );
   },

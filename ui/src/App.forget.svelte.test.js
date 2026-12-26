@@ -2,18 +2,16 @@
 
 // @vitest-environment jsdom
 // The whole app: one person signs out, another signs on in the same tab, and
-// nothing of the first one is left. The server never answers the second, so
-// whatever shows is what the tab remembers. (lib/forget.test.js finds shared
-// state that nobody thought of.)
+// nothing of the first one is left. The server is fake, the API client is not.
+// (lib/forget.test.js finds shared state that nobody thought of,
+// lib/api.person.test.js shows that no request answers the wrong person.)
 import { flushSync, mount, unmount } from 'svelte';
 import { afterEach, beforeAll, expect, it, vi } from 'vitest';
 import { modelModals } from './components/__fixtures__/modal.js';
 import { fakeLayout } from './editor/testing.js';
 
-vi.mock('./lib/api.js', async (original) => ({ ...(await original()), api: { get: vi.fn(), list: vi.fn(), post: vi.fn(async () => {}), patch: vi.fn(), delete: vi.fn(), put: vi.fn(async () => {}) } }));
 vi.mock('./state/live.svelte.js', () => ({ live: { subscribe: () => () => {}, resume() {} }, liveState: { status: 'live' } }));
 
-const { api } = await import('./lib/api.js');
 const { default: App } = await import('./App.svelte');
 const { answerConfirm, confirmAction } = await import('./state/confirm.svelte.js');
 const { issueUi } = await import('./state/issueUi.svelte.js');
@@ -23,7 +21,12 @@ const { loadInbox, notifications } = await import('./state/notifications.svelte.
 const { pageTree } = await import('./state/pageTrees.svelte.js');
 const { loadPeople, people } = await import('./state/people.svelte.js');
 const { pageUi } = await import('./pages/actions.svelte.js');
-const { login, session } = await import('./state/session.svelte.js');
+const { createProject, loadProjects, projects } = await import('./state/projects.svelte.js');
+const { loadInstance } = await import('./state/instance.svelte.js');
+const { login, savePrefs, session, verifyIdentity } = await import('./state/session.svelte.js');
+const { createToken, loadTokens, tokens } = await import('./state/tokens.svelte.js');
+const { sendNew, onItsWay } = await import('./state/outbox.svelte.js');
+const { api } = await import('./lib/api.js');
 const { signOut } = await import('./state/signOut.js');
 const { toast } = await import('./state/toasts.svelte.js');
 const { ui } = await import('./state/ui.svelte.js');
@@ -62,11 +65,12 @@ function answer(path) {
   return { items: [], next_cursor: null };
 }
 
-/** `api.list` always gives a list. */
-const listOf = (path) => { const a = answer(path); return a.items ?? a; };
+/** How the server answers now: `(path, method) => body`, or a promise of one. */
+let serve;
 
 let app;
 beforeAll(() => {
+  vi.stubGlobal('fetch', async (url, init) => new Response(JSON.stringify((await serve(url.replace('/api/v1', ''), init.method)) ?? null), { headers: { 'content-type': 'application/json' } }));
   modelModals();
   fakeLayout();
   Element.prototype.showPopover ??= () => {};
@@ -102,8 +106,7 @@ const SCREENS = {
 };
 
 it('leaves nothing of the last person to the next', async () => {
-  api.get.mockImplementation(async (path) => structuredClone(answer(path)));
-  api.list.mockImplementation(async (path) => structuredClone(listOf(path)));
+  serve = answer;
   history.replaceState(null, '', '/');
   app = mount(App, { target: document.body });
   await vi.waitFor(() => (flushSync(), expect(session.status).toBe('authed')));
@@ -122,14 +125,27 @@ it('leaves nothing of the last person to the next', async () => {
 
   // What is asked now is answered when Ada is gone.
   const late = [];
-  const hold = (from) => (path) => new Promise((r) => late.push(() => r(structuredClone(from(path)))));
-  api.get.mockImplementation(hold(answer));
-  api.list.mockImplementation(hold(listOf));
+  serve = (path, method) => path === '/auth/logout' ? null : new Promise((r) => late.push(() => r(method === 'GET' ? answer(path) : { ...pageOf('late'), ...project, token: 'odk_x', key: 'LATE' })));
   people.loaded = false;
   loadPeople();
   loadInbox();
+  loadProjects({ force: true });
+  loadTokens({ force: true });
   requestMentions('ONE', ['linus']);
+  // The same for everyone, so it is still answered.
+  const shared = vi.fn();
+  loadInstance({ force: true }).then(shared);
+  // Saves, too, and what they would do then.
+  const acted = vi.fn();
+  savePrefs({ density: 'compact' });
+  createToken({ name: 'Zebra' }).then(acted);
+  createProject({ key: 'LATE' }).then(acted);
+  sendNew('d', 'Zebra', () => api.post('/projects/ONE/pages', {}), acted).finally(acted);
   await settle();
+  // From now on, saves wait until it is known who is signed on.
+  verifyIdentity();
+  await settle();
+  expect(late.length).toBeGreaterThan(8);
   Object.assign(pageUi, { place: { text: 'Zebra' } });
   issueUi.contextProject = 'ONE';
   const asked = confirmAction({ title: 'Zebra?' });
@@ -140,11 +156,15 @@ it('leaves nothing of the last person to the next', async () => {
   expect(await asked).toBe(false);
   expect([pageUi.place, issueUi.contextProject]).toEqual([null, '']);
   expect(['ONE', 's1', 's2'].flatMap((ref) => pageTree(ref).nodes)).toEqual([]);
-  api.get.mockImplementation((path) => (path === '/me' ? Promise.resolve(bob) : new Promise(() => {})));
-  api.list.mockImplementation(() => new Promise(() => {}));
+  // The server is slow for Bob, so whatever shows is what the tab remembers.
+  const his = [];
+  serve = (path, method) => (path === '/me' ? bob : path === '/auth/login' ? null : new Promise((r) => his.push({ path, method, reply: r })));
   await login('bob', 'x');
   for (const reply of late) reply();
   await settle();
+  expect(acted).not.toHaveBeenCalled();
+  expect(shared).toHaveBeenCalled();
+  expect(onItsWay('d')).toBeNull();
   expect(session.user.id).toBe('u2');
   expect(document.querySelector('nav.sidebar')).not.toBeNull();
   for (const at of Object.keys(SCREENS)) {
@@ -158,4 +178,15 @@ it('leaves nothing of the last person to the next', async () => {
   expect(people.users).toEqual([]);
   expect(mentionResolver('ONE')('grace')).toBeNull();
   expect(notifications).toMatchObject({ unread: 0, items: [] });
+
+  // Nothing of his waits for an answer that Ada will never get.
+  loadPeople();
+  loadTokens();
+  savePrefs({ density: 'cozy' });
+  await settle();
+  const wanted = his.map((h) => `${h.method} ${h.path.split('?')[0]}`);
+  expect(wanted).toEqual(expect.arrayContaining(['GET /projects', 'GET /spaces', 'GET /users', 'GET /me/tokens', 'PUT /me/preferences', 'GET /notifications/unread-count']));
+  for (const h of his) h.reply(h.path.startsWith('/projects?') ? [{ ...project, id: 'p9', key: 'BOB', name: 'His project' }] : h.path.startsWith('/me/token-policy') ? { max_lifetime_days: null } : { items: [], next_cursor: null });
+  await vi.waitFor(() => expect(projects.items.map((p) => p.key)).toEqual(['BOB']));
+  await vi.waitFor(() => expect([tokens.status, people.loaded]).toEqual(['ready', true]));
 }, 30_000);
