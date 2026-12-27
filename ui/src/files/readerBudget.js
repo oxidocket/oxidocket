@@ -22,8 +22,8 @@ export const LIMITS = {
 /** No image gets smaller than this: 512 by 512, and 256 by 256 when there are many. */
 const SMALL = 2 ** 18;
 const SMALLEST = 2 ** 16;
-/** In PDF.js: messages that end a stream early, and that carry a part of it, and the kinds of image data. */
-const [CANCEL, ENQUEUE] = [1, 4];
+/** In PDF.js: what happens to a stream. `CANCEL` comes from the page, and the others go there. And the kinds of image data. */
+const [CANCEL, CANCEL_COMPLETE, CLOSE, ENQUEUE, ERROR] = [1, 2, 3, 4, 5];
 const [GRAY_1BPP, RGB, RGBA] = [1, 2, 3];
 
 /** How many pixels an image may have when the page already has `used`. */
@@ -134,7 +134,14 @@ export function limitPages(port, limits = LIMITS) {
   /** The index of the page in view, if it is the one that is read, or -1. */
   let current = -1;
   const streams = new Map();
-  const fresh = (index) => ({ index, orders: 0, pathBytes: 0, pixels: 0, reading: index !== null, gone: false, ended: false, lacks: false });
+  /** Streams that we ended ourselves. */
+  const cut = new Set();
+  const over = (streamId) => {
+    const page = streams.get(streamId);
+    if (page) page.reading = false;
+    streams.delete(streamId);
+  };
+  const fresh = (index) => ({ index, orders: 0, pathBytes: 0, pixels: 0, reading: index !== null, gone: false, lacks: false });
   // It pays for what has no page in its message: images of several pages, or of a font.
   let latest = fresh(null);
 
@@ -145,10 +152,7 @@ export function limitPages(port, limits = LIMITS) {
       if (held.has(data.here)) held.get(data.here).gone = false;
     }
     if (held.has(data?.gone)) held.get(data.gone).gone = true;
-    if (data?.stream === CANCEL && streams.has(data.streamId)) {
-      streams.get(data.streamId).reading = false;
-      streams.delete(data.streamId);
-    }
+    if (data?.stream === CANCEL) over(data.streamId);
     if (data?.action !== 'GetOperatorList') return;
     const page = fresh(data.data.pageIndex);
     latest = page;
@@ -187,24 +191,38 @@ export function limitPages(port, limits = LIMITS) {
     return false;
   };
 
+  /**
+   * End a stream for both sides. PDF.js would wait here until the page has taken
+   * what is not sent any more, and keep all that it has read until the document
+   * is closed. `message`: one of the stream.
+   */
+  function cutShort({ sourceName, targetName, streamId }) {
+    over(streamId);
+    cut.add(streamId);
+    send({ sourceName, targetName, stream: CLOSE, streamId });
+    // Once it waits for that, or is at the end of the page and needs no telling.
+    setTimeout(() => {
+      const reason = Object.assign(new Error('This is enough'), { name: 'AbortException' });
+      port.dispatchEvent(new MessageEvent('message', { data: { sourceName: targetName, targetName: sourceName, stream: CANCEL, streamId, reason } }));
+    });
+  }
+
   port.postMessage = (message, transfer) => {
     const { action, data, stream, streamId, chunk } = message ?? {};
+    // For the page it is over.
+    if (cut.has(streamId) && [CANCEL_COMPLETE, CLOSE, ENQUEUE, ERROR].includes(stream)) return;
+    if (stream === CLOSE || stream === ERROR) over(streamId);
     if (stream === ENQUEUE && chunk?.fnArray) {
       const page = streams.get(streamId);
       if (page) {
-        if (page.ended) return;
         const [orders, bytes] = [pays(page, 'orders', chunk.fnArray.length), pays(page, 'pathBytes', bytesOf(chunk.argsArray))];
         if (!orders || !bytes) {
           // For PDF.js the page ends here, so that it is drawn up to this place.
-          page.ended = true;
-          page.reading = false;
-          return send({ ...message, chunk: { ...chunk, fnArray: [], argsArray: [], length: 0, lastChunk: true } });
+          send({ ...message, chunk: { ...chunk, fnArray: [], argsArray: [], length: 0, lastChunk: true } });
+          return cutShort(message);
         }
         if (missing.size && chunk.argsArray.some((args) => missing.has(args?.[0]))) incomplete(page);
-        if (chunk.lastChunk) {
-          page.reading = false;
-          streams.delete(streamId);
-        }
+        if (chunk.lastChunk) over(streamId);
       }
     } else if ((action === 'obj' || action === 'commonobj') && data.at(-2) === 'Image') {
       turns.done(data[0]);

@@ -94,7 +94,7 @@ function problemOf(e) {
 export async function openPdf(url, { signal, onproblem }) {
   if (!canPaint()) throw new FileProblem('browser');
   const broken = createBroken();
-  const file = await openFile(url, { onproblem: broken.reject });
+  const file = await openFile(url, { signal, onproblem: broken.reject });
   signal.throwIfAborted();
 
   const patience = createPatience({ resting: () => file.waiting || document.hidden });
@@ -129,6 +129,25 @@ export async function openPdf(url, { signal, onproblem }) {
   let closed = false;
   let task;
   let worker;
+  /** What ends each piece of work that has begun. PDF.js keeps what it reads or draws until that is over, also when its workers are gone. @type {Set<() => void>} */
+  const running = new Set();
+  /**
+   * For a piece of work: a signal that ends it when it is no longer wanted
+   * (`wanted`), or when the document is closed. Call `over` when it has ended.
+   * @param {AbortSignal} [wanted]
+   */
+  function begin(wanted) {
+    const ending = new AbortController();
+    const end = () => ending.abort(wanted?.reason ?? new DOMException('The document is closed', 'AbortError'));
+    const over = () => {
+      running.delete(end);
+      wanted?.removeEventListener('abort', end);
+    };
+    running.add(end);
+    wanted?.addEventListener('abort', end);
+    if (closed || wanted?.aborted) end();
+    return { signal: ending.signal, over };
+  }
   function close() {
     if (closed) return;
     closed = true;
@@ -137,6 +156,7 @@ export async function openPdf(url, { signal, onproblem }) {
     // Ends workers that no longer listen, too.
     for (const each of workers) each.terminate();
     broken.reject(new FileProblem('gone'));
+    for (const end of running) end();
     task?.destroy().catch(() => {});
     worker?.destroy();
     TextLayer.cleanup();
@@ -270,7 +290,8 @@ export async function openPdf(url, { signal, onproblem }) {
               reader.postMessage({ here: index, current: distance() === 0 });
               giveWay.set(index, onyield);
               painter.postMessage({ drawing: number, permit, large, room: ROOM[device()][+large] });
-              const drawing = draw(page, canvasSize, signal);
+              const { signal: ending, over } = begin(signal);
+              const drawing = draw(page, canvasSize, ending);
               /** Others have their turn. */
               let resting = false;
               const mine = (current = { number, lacks: false, giveUp: drawing.giveUp, held() {} });
@@ -279,6 +300,7 @@ export async function openPdf(url, { signal, onproblem }) {
                 done: patiently(working, drawing.stop, PATIENCE_IN_ALL)
                   .then(({ canvas, complete }) => ({ canvas, complete: complete && !mine.lacks && !lacking.has(index), crowded: crowded.has(index) }))
                   .finally(() => {
+                    over();
                     current = null;
                     painter.postMessage({ ended: number });
                   }),
@@ -302,9 +324,12 @@ export async function openPdf(url, { signal, onproblem }) {
             pdf,
           ),
         /** Lay its text into `container`, a portion at a time. `whole`: all of it is there. */
-        text(container, signal) {
-          const content = contentOf(page);
-          return patiently(layText(page, content.done, container, signal), content.stop);
+        text(container, wanted) {
+          const { signal, over } = begin(wanted);
+          const content = contentOf(page, signal);
+          // PDF.js keeps canvases to measure text, and gives them back only when no text is being laid out.
+          const laid = layText(page, content.done, container, signal).finally(() => closed && TextLayer.cleanup());
+          return patiently(laid, content.stop).finally(over);
         },
         links: () => patiently(linksOf(page)),
         /** Give back what drawing took. What is drawn stays, and it can be drawn again. */
@@ -322,8 +347,9 @@ export async function openPdf(url, { signal, onproblem }) {
     textOf(index) {
       if (!texts.has(index)) {
         const text = pageOf(index).then(async (page) => {
-          const content = contentOf(page);
-          const { items, chars } = await patiently(content.done, content.stop);
+          const { signal, over } = begin();
+          const content = contentOf(page, signal);
+          const { items, chars } = await patiently(content.done, content.stop).finally(over);
           kept += chars;
           if (kept > MAX_KEPT) {
             texts.clear();
@@ -385,7 +411,8 @@ function draw(page, { width, height }, signal) {
   let givenUp = null;
   drawing.onFrame = () => (begun = true);
   const cancel = () => drawing.cancel();
-  signal.addEventListener('abort', cancel, { once: true });
+  if (signal.aborted) cancel();
+  else signal.addEventListener('abort', cancel, { once: true });
   const done = drawing.promise
     .then(
       () => ({ canvas, complete: true }),
@@ -416,8 +443,8 @@ export function empty(canvas) {
   if (canvas) canvas.width = canvas.height = 0;
 }
 
-/** The text of a page, up to a limit: `items` and their `styles`. `stop` ends it, with what is there by then. */
-function contentOf(page) {
+/** The text of a page, up to a limit: `items` and their `styles`. `stop` ends it, with what is there by then, and `signal` with nothing. */
+function contentOf(page, signal) {
   const reader = page.streamTextContent().getReader();
   const content = { items: [], styles: Object.create(null), lang: null, chars: 0, whole: true };
   const enough = promised();
@@ -426,6 +453,12 @@ function contentOf(page) {
     reader.cancel(new DOMException('Enough text', 'AbortError')).catch(() => {});
     enough.resolve(content);
   };
+  const leave = () => {
+    enough.reject(signal.reason);
+    stop();
+  };
+  if (signal.aborted) leave();
+  else signal.addEventListener('abort', leave, { once: true });
   async function read() {
     for (;;) {
       const { value, done } = await reader.read();

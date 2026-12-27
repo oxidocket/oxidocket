@@ -25,6 +25,19 @@ const wait = () => Promise.resolve();
 const lost = () => new ApiError(0, {});
 
 describe('openFile', () => {
+  it('ends when the document is closed before its start is there', async () => {
+    const leaving = new AbortController();
+    const removed = vi.spyOn(leaving.signal, 'removeEventListener');
+    const asked = [];
+    const request = (_, { signal }) => (asked.push(signal), new Promise((_resolve, reject) => signal.addEventListener('abort', () => reject(signal.reason))));
+    const file = openFile(URL, { request, wait, signal: leaving.signal });
+    leaving.abort();
+    await expect(file).rejects.toMatchObject({ name: 'AbortError' });
+    expect(asked.map((signal) => signal.aborted)).toEqual([true]);
+    await openFile(URL, { ...server(), signal: new AbortController().signal });
+    expect(removed).toHaveBeenCalledTimes(1);
+  });
+
   it('reads the start, and then the parts it is asked for', async () => {
     const s = server();
     const file = await openFile(URL, s);

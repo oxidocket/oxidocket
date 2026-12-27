@@ -1100,13 +1100,22 @@ place. On read, each reference is replaced by its address.
       200 pages of 497,000 orders gets Chromium over 6 GB (we stopped there,
       so we do not know the maximum) and WebKit to 5.5 to 6. With garbage
       collection forced, Chromium stays at 3.0 to 3.2 GB (4.2 for a moment),
-      and at 1.9 to 2.4 at rest; WebKit is at 0.8 GB once it has settled, and
-      at 0.5 with a file of eight large maps. A file with twelve such pages
-      takes 3 to 3.5 GB when it is opened, 4.7 to 4.9 for a moment after a jump
-      in Chromium, and over 6 in both when someone zooms to and fro in it.
+      and at 1.9 to 2.4 at rest; WebKit is at 0.7 GB once it has settled,
+      also after ten jumps, and at 0.5 with a file of eight large maps. A file
+      with twelve such pages takes 3 to 3.5 GB when it is opened, 4.7 to 4.9
+      for a moment after a jump in Chromium, and over 6 in both when someone
+      zooms to and fro in it.
       Nothing may wait for an answer of PDF.js with `Promise.race` against a
       promise that lives as long as the document: WebKit then keeps every page
       that was ever read. `broken.js` is for that.
+      What a document begins, it also ends: PDF.js keeps the text or the page
+      that it is reading, and with it the whole viewer, until the stream ends,
+      also when its workers are gone. `begin` in `pdfDocument.js` gives each
+      drawing and each text a signal that ends it when its page is left or the
+      document is closed. A page that is cut short ends its stream for both
+      sides (`cutShort` in `readerBudget.js`). A file of 200 pages that are cut
+      short stays at 0.6 GB in WebKit and 2.2 to 2.5 in Chromium (it was 4.6
+      after seven jumps, and over 6 after four), with collection forced.
       Each document has its own limits: three files with pages of 490,000
       orders, open at once, take more than 6 GB.
       Many images on a page are made smaller, and large ones are unpacked one

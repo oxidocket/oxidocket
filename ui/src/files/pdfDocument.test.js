@@ -14,7 +14,16 @@ vi.mock('pdfjs-dist/legacy/build/pdf.min.mjs', () => {
     getAnnotations: async () => pdfjs.annotations,
     streamTextContent: () => {
       let sent = 0;
-      return { getReader: () => ({ cancel: async () => {}, read: async () => (sent < pdfjs.text.length ? { value: { items: pdfjs.text[sent++], styles: {}, lang: null } } : pdfjs.endless ? new Promise(() => {}) : { done: true }) }) };
+      const stream = { ended: false, canceled: false };
+      pdfjs.streams.push(stream);
+      const end = () => ((stream.ended = true), { done: true });
+      const canceled = Promise.withResolvers();
+      return {
+        getReader: () => ({
+          cancel: async () => ((stream.canceled = true), canceled.resolve(end())),
+          read: async () => (stream.ended ? end() : sent < pdfjs.text.length ? { value: { items: pdfjs.text[sent++], styles: {}, lang: null } } : pdfjs.endless ? canceled.promise : end()),
+        }),
+      };
     },
     render(params) {
       const { promise, resolve, reject } = Promise.withResolvers();
@@ -40,16 +49,23 @@ vi.mock('pdfjs-dist/legacy/build/pdf.min.mjs', () => {
     PDFWorker: { create: () => ({ destroy: vi.fn() }) },
     RenderingCancelledException,
     TextLayer: class {
-      static cleanup() {}
+      static layers = new Set();
+      static cleanup() {
+        if (!this.layers.size) pdfjs.layers = 0;
+      }
       textDivs = [];
       constructor({ textContentSource }) {
         this.source = textContentSource;
+        pdfjs.layers++;
       }
       async render() {
+        const { layers } = Object.getPrototypeOf(this).constructor;
+        layers.add(this);
         for await (const { items } of this.source) {
           pdfjs.portions?.push(items.length);
           for (const _ of items) this.textDivs.push(document.createElement('span'));
         }
+        layers.delete(this);
       }
     },
     getDocument(options) {
@@ -84,7 +100,7 @@ vi.mock('./broken.js', async (original) => {
   return { createBroken: () => (broke.last = createBroken()) };
 });
 const file = vi.hoisted(() => ({ close: null, waiting: false }));
-vi.mock('./rangeFile.js', async (original) => ({ ...(await original()), openFile: async () => Object.assign(file, { size: 4, start: new Uint8Array(4), read: async () => null }) }));
+vi.mock('./rangeFile.js', async (original) => ({ ...(await original()), openFile: async (_url, { signal }) => ((file.asked = signal), await file.arrives, Object.assign(file, { size: 4, start: new Uint8Array(4), read: async () => null })) }));
 
 import { GlobalWorkerOptions } from 'pdfjs-dist/legacy/build/pdf.min.mjs';
 import { MAX_PIXELS } from './pageLayout.js';
@@ -108,8 +124,8 @@ const drawPage = async (signal = leaving.signal, index = 0) => {
 
 beforeEach(() => {
   vi.useFakeTimers();
-  Object.assign(pdfjs, { options: null, renders: [], workers: [], annotations: [], text: [], pageCount: 3, silent: [], inWorker: true, opening: null, endless: false });
-  Object.assign(file, { close: vi.fn(), waiting: false });
+  Object.assign(pdfjs, { options: null, renders: [], workers: [], annotations: [], text: [], streams: [], layers: 0, pageCount: 3, silent: [], inWorker: true, opening: null, endless: false });
+  Object.assign(file, { close: vi.fn(), waiting: false, arrives: null });
   leaving = new AbortController();
   onproblem = vi.fn();
   coarse = false;
@@ -631,5 +647,145 @@ describe('closing', () => {
     pdfjs.workers[1].dispatchEvent(new Event('error'));
     await expect(opening).rejects.toMatchObject({ reason: 'code' });
     expect(pdfjs.options).toBeNull();
+  });
+});
+
+describe('leaves nothing behind', () => {
+  /** Listeners for `abort` that are still there, of the document and its pages. */
+  let listeners;
+  beforeEach(() => {
+    listeners = new Set();
+    const { addEventListener, removeEventListener } = AbortSignal.prototype;
+    vi.spyOn(AbortSignal.prototype, 'addEventListener').mockImplementation(function (type, f, options) {
+      if (watched.some(({ signal }) => signal === this) && !(options?.once && this.aborted)) listeners.add(f);
+      if (options?.once) addEventListener.call(this, type, () => listeners.delete(f), options);
+      return addEventListener.call(this, type, f, options);
+    });
+    vi.spyOn(AbortSignal.prototype, 'removeEventListener').mockImplementation(function (type, f, options) {
+      listeners.delete(f);
+      return removeEventListener.call(this, type, f, options);
+    });
+    watched = [leaving];
+  });
+  /** The document, and then its pages. */
+  let watched;
+  const aPage = () => {
+    const page = new AbortController();
+    watched.push(page);
+    return page.signal;
+  };
+  /** Whatever was begun has ended. */
+  const nothingLeft = async () => {
+    await vi.advanceTimersByTimeAsync(50);
+    expect(pdfjs.streams.filter((stream) => !stream.ended)).toEqual([]);
+    expect(broke.last?.waiting ?? 0).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+  };
+  const closed = async () => {
+    await nothingLeft();
+    expect(pdfjs.layers).toBe(0);
+    expect(pdfjs.renders.every(({ params, task }) => !params.canvas.width && task.cancel.mock.calls.length)).toBe(true);
+    expect(file.asked.aborted || file.close.mock.calls.length).toBeTruthy();
+    expect(pdfjs.workers.every((worker) => worker.terminate.mock.calls.length)).toBe(true);
+    expect([...listeners]).toEqual([]);
+  };
+  const words = [[{ str: 'so far' }]];
+  const stages = {
+    'its file is on its way': () => (file.arrives = new Promise(() => {}), void open().catch(() => {})),
+    'its workers start': () => (pdfjs.silent = ['reader', 'painter'], void open().catch(() => {})),
+    'PDF.js reads it': () => (pdfjs.opening = new Promise(() => {}), void open().catch(() => {})),
+    'nobody does anything': () => open(),
+    'a page is drawn': async () => (await open(), drawPage(aPage())),
+    'a page is drawn, and the next one waits': async () => {
+      await open();
+      for (const index of [0, 1]) (await opened.page(index)).draw(SIZE, () => index, aPage()).catch(() => {});
+      await settle();
+    },
+    'the text of a page is read': async () => {
+      Object.assign(pdfjs, { text: words, endless: true });
+      await open();
+      (await opened.page(0)).text(document.createElement('div'), aPage()).catch(() => {});
+      await settle();
+      expect(pdfjs.streams).toHaveLength(1);
+    },
+    'the text of a page is laid out': async () => {
+      pdfjs.text = [Array.from({ length: 1000 }, () => ({ str: 'x'.repeat(50) }))];
+      await open();
+      (await opened.page(0)).text(document.createElement('div'), aPage()).catch(() => {});
+      await settle();
+      expect(pdfjs.layers).toBe(1);
+    },
+    'it is searched': async () => {
+      Object.assign(pdfjs, { text: words, endless: true });
+      await open();
+      opened.textOf(1).catch(() => {});
+      await settle();
+      expect(pdfjs.streams).toHaveLength(1);
+    },
+  };
+
+  it.each(Object.keys(stages))('when it is closed while %s', async (stage) => {
+    await stages[stage]();
+    await settle();
+    // As the viewer does: the document first, then its pages.
+    leaving.abort();
+    for (const each of watched) each.abort();
+    await closed();
+    // The next document draws at once.
+    leaving = new AbortController();
+    watched = [leaving];
+    Object.assign(pdfjs, { silent: [], opening: null, endless: false, text: [], renders: [] });
+    file.arrives = null;
+    await open();
+    await drawPage();
+    expect(pdfjs.renders).toHaveLength(1);
+  });
+
+  it.each(Object.keys(stages).slice(2))('when a worker breaks while %s', async (stage) => {
+    await stages[stage]();
+    await settle();
+    pdfjs.workers[0].dispatchEvent(new Event('error'));
+    await settle();
+    for (const page of watched.slice(1)) page.abort();
+    await closed();
+  });
+
+  it('of a text that it has read', async () => {
+    pdfjs.text = words;
+    await open();
+    await opened.textOf(1);
+    const text = (await opened.page(0)).text(document.createElement('div'), aPage());
+    await vi.advanceTimersByTimeAsync(50);
+    await text;
+    // What closing would end is what the document still holds.
+    leaving.abort();
+    await closed();
+    expect(pdfjs.streams).toEqual(Array(2).fill({ ended: true, canceled: false }));
+  });
+
+  it('when only the page is left whose text is read', async () => {
+    Object.assign(pdfjs, { text: words, endless: true });
+    await open();
+    const page = new AbortController();
+    const text = (await opened.page(0)).text(document.createElement('div'), page.signal);
+    text.catch(() => {});
+    await settle();
+    page.abort();
+    await expect(text).rejects.toMatchObject({ name: 'AbortError' });
+    await nothingLeft();
+    expect(pdfjs.workers.some((worker) => worker.terminate.mock.calls.length)).toBe(false);
+  });
+
+  it('of a question to its workers that it no longer waits for', async () => {
+    await open();
+    pdfjs.silent = ['painter'];
+    const { task } = await drawPage();
+    task.frame();
+    await vi.advanceTimersByTimeAsync(31_000);
+    // It took too long, and is over. Now both workers are asked whether they are there.
+    expect(pdfjs.workers[1].asked).toContain('ping');
+    expect(broke.last.waiting).toBe(1);
+    pdfjs.workers[1].say('pong');
+    await nothingLeft();
   });
 });

@@ -36,10 +36,11 @@ function reasonOf({ status, maintenance }) {
 /**
  * Open the file at `url`, an address of our own API.
  * @param {string} url
- * @param {{ request?: typeof api.get, wait?: (ms: number) => Promise<void>, onproblem?: (problem: FileProblem) => void }} [opts]
+ * @param {{ signal?: AbortSignal, request?: typeof api.get, wait?: (ms: number) => Promise<void>, onproblem?: (problem: FileProblem) => void }} [opts]
+ *   `signal`: do not open it any more; once it is open, `close` ends it.
  *   `onproblem`: told once, when a part could not be read; nothing can be read after that.
  */
-export async function openFile(url, { request = api.get, wait = (ms) => new Promise((done) => setTimeout(done, ms)), onproblem } = {}) {
+export async function openFile(url, { signal, request = api.get, wait = (ms) => new Promise((done) => setTimeout(done, ms)), onproblem } = {}) {
   if (!url.startsWith(`${BASE}/`)) throw new FileProblem('gone');
   const path = url.slice(BASE.length);
   const leaving = new AbortController();
@@ -63,7 +64,10 @@ export async function openFile(url, { request = api.get, wait = (ms) => new Prom
     }
   }
 
-  const first = await fetchPart(0, PART);
+  const close = () => leaving.abort();
+  signal?.throwIfAborted();
+  signal?.addEventListener('abort', close, { once: true });
+  const first = await fetchPart(0, PART).finally(() => signal?.removeEventListener('abort', close));
   etag = first.etag;
   const total = /\/(\d+)$/.exec(first.headers.get('content-range') ?? '')?.[1];
   const start = new Uint8Array(first.data);
@@ -91,6 +95,6 @@ export async function openFile(url, { request = api.get, wait = (ms) => new Prom
         pending--;
       }
     },
-    close: () => leaving.abort(),
+    close,
   };
 }

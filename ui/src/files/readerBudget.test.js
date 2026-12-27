@@ -29,10 +29,41 @@ describe('pages that exist at the same time', () => {
     const read = (index, orders, current = false) => {
       tell({ here: index, current });
       give(ask(index), orders);
-      return sent.at(-1).chunk.length === orders;
+      return sent.findLast((m) => m.chunk).chunk.length === orders;
     };
-    return { tell, ask, give, image, read, lacks: () => signs('lacks'), yields: () => signs('yields').map((m) => m.yields) };
+    return { port, sent, tell, ask, give, image, read, lacks: () => signs('lacks'), yields: () => signs('yields').map((m) => m.yields) };
   }
+
+  it('end for both sides when they are cut short: the reader would keep them otherwise', () => {
+    const { port, sent, ask, give, tell } = talk({ orders: 10 });
+    const heard = [];
+    port.addEventListener('message', ({ data }) => heard.push(data));
+    const id = ask(0);
+    give(id, 9, false);
+    expect(heard.filter((m) => m.stream)).toEqual([]);
+    give(id, 9, false);
+    expect(sent.slice(-2)).toMatchObject([{ stream: 4, streamId: id, chunk: { length: 0, lastChunk: true } }, { stream: 3, streamId: id }]);
+    return new Promise((resolve) => setTimeout(resolve)).then(() => {
+      expect(heard.filter((m) => m.stream)).toMatchObject([{ stream: 1, streamId: id, reason: { name: 'AbortException' } }]);
+      // PDF.js in the page has not asked for that, and has no place for the answer. Others get theirs.
+      const before = sent.length;
+      port.postMessage({ stream: 2, streamId: id, success: true });
+      expect(sent).toHaveLength(before);
+      tell({ stream: 1, streamId: ask(1) });
+      port.postMessage({ stream: 2, streamId: id + 1, success: true });
+      expect(sent.at(-1)).toMatchObject({ stream: 2, streamId: id + 1 });
+    });
+  });
+
+  it('count no more when they fail and are gone', () => {
+    const { port, ask, give, tell, read } = talk({ orders: 10 });
+    const id = ask(0);
+    give(id, 10, false);
+    port.postMessage({ stream: 5, streamId: id });
+    tell({ gone: 0 });
+    read(1, 10);
+    expect(read(2, 10)).toBe(true);
+  });
 
   it('say whether it is the others that left too little', () => {
     const { read, lacks } = talk({ orders: 10 });
