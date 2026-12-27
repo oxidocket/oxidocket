@@ -32,8 +32,9 @@
       loadSession();
       // The instance name brands the tab title; fetch it alongside the session.
       loadInstance();
-      // Fetch the current screen's code while the session loads, not after.
-      nav.route?.load?.().catch(() => {});
+      // Fetch the current screen's code while the session loads, not after, but
+      // behind it: over HTTP/1.1 the session would wait for all the files.
+      setTimeout(() => nav.route?.load?.().catch(() => {}));
       return stopTheme;
     }),
   );
