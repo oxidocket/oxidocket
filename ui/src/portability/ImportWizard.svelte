@@ -265,9 +265,11 @@
 
   const result = $derived(job?.status === 'succeeded' ? job.result : null);
   // A space that came by itself: who has it now, and what can still be done.
-  const owner = $derived(spaceOwner(plan, result, choices.accounts));
+  const owner = $derived(spaceOwner(plan, result));
   const isOwn = $derived(!!owner && owner.id === session.user?.id);
   const notes = $derived((result?.warnings ?? []).filter((w) => !(owner && w.code === 'space_owner_inactive')));
+  /** So many names stand in the result unfolded. */
+  const FEW = 10;
   const STEPS = [
     ['upload', 'Upload'],
     ['review', 'Review'],
@@ -275,6 +277,8 @@
   ];
   const stepIndex = $derived(step === 'done' ? 3 : STEPS.findIndex(([s]) => s === step));
 </script>
+
+{#snippet names(list)}<ul class="names">{#each list as d (d)}<li>{d}</li>{/each}</ul>{/snippet}
 
 <div class="wizard">
   <ol class="steps" aria-label="Import steps">
@@ -347,20 +351,12 @@
     <JobProgress {job} label="Import progress" />
   {:else if result}
     <h4 bind:this={heading} tabindex="-1"><Icon name="check-circle" size={18} /> Imported</h4>
-    <dl class="result">
-      {#each resultRows(result) as r (r.label)}
-        <div><dt>{r.label}</dt><dd>{r.value}{#if r.hint}<span class="muted"> · {r.hint}</span>{/if}{#if r.detail}<ul class="names">{#each r.detail as d (d)}<li>{d}</li>{/each}</ul>{/if}</dd></div>
-      {/each}
-    </dl>
     {#if owner}
       <p class="arrived">
         {#if isOwn}The space is yours.
         {:else if owner.isNew}The space belongs to the new account <strong>{owner.username}</strong>. Nobody can sign on to it until you activate it and set a password. To give the space to someone else, leave the account inactive: after 7 days you can do that under Administration › Spaces.
         {:else}The space belongs to {#if owner.username}<strong>{owner.username}</strong>{:else}the account you chose{/if}.{/if}
       </p>
-    {/if}
-    {#if notes.length}
-      <ul class="notes">{#each notes as w, i (i)}<li><Icon name="info" size={13} /><span>{plainMessage(w.message, { done: true })}</span></li>{/each}</ul>
     {/if}
     <div class="actions">
       {#each result.projects ?? [] as p (p.id ?? p.key)}<Button href="/projects/{encodeURIComponent(p.key)}" icon="arrow-right">Open {p.key}</Button>{/each}
@@ -372,6 +368,14 @@
       {/if}
       <Button variant="ghost" onclick={startOver}>Import something else</Button>
     </div>
+    {#if notes.length}
+      <ul class="notes">{#each notes as w, i (i)}<li><Icon name="info" size={13} /><span>{plainMessage(w.message, { done: true })}</span></li>{/each}</ul>
+    {/if}
+    <dl class="result">
+      {#each resultRows(result) as r (r.label)}
+        <div><dt>{r.label}</dt><dd>{r.value}{#if r.hint}<span class="muted"> · {r.hint}</span>{/if}{#if r.detail?.length > FEW}<details><summary>Show the names</summary>{@render names(r.detail)}</details>{:else if r.detail}{@render names(r.detail)}{/if}</dd></div>
+      {/each}
+    </dl>
   {/if}
 </div>
 
@@ -561,6 +565,10 @@
     .bar span {
       transition: none;
     }
+  }
+  .result summary {
+    color: var(--text-muted);
+    cursor: pointer;
   }
   .names {
     margin: 0.25rem 0 0;

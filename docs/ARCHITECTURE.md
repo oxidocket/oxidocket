@@ -84,7 +84,8 @@ crates/oxidocket/
   tests/common/mod.rs    TestApp harness (real router + fresh DB per test)
 ui/                      Svelte 5 + Vite SPA (JavaScript), built to ui/dist
 deploy/                  Containerfile, Kubernetes manifests / Helm chart
-scripts/                 check.rb (quality gate), age_gate.rb, spdx.rb, hash_api_key.rb
+scripts/                 check.rb (quality gate), age_gate.rb, spdx.rb, hash_api_key.rb,
+                         clean_builds.rb (build folders of deleted worktrees)
 docs/                    this file, API and admin guides
 ```
 
@@ -121,7 +122,7 @@ docs/                    this file, API and admin guides
 - `connections` counts every request with a caller, and sends every answer: a handler has nothing
   to do for that. A change has its slot before the handler runs, so `503` means that nothing
   was changed. A change that waits for the lock of a project for long, or that takes long (many issues,
-  their order), takes `search::guard::acquire_project` before its transaction, through
+  their order), takes `search::guard::Turns::acquire_project` before its transaction, through
   `connections::Slot::after`, so that it has no slot while it waits.
   See [What a request can keep in memory](#what-a-request-can-keep-in-memory).
 - Partial updates use `PATCH` with every field optional. Use
@@ -510,8 +511,23 @@ in pages by one author, one entry per project stands for the others
 - Everything has a time limit (reading 2 s, "mark all read" 3 s). What was found
   out until then is kept, so whoever tries again gets further.
 
-`@mentions` stay plain Markdown text. The server and UI parsers share
-the test vectors in `crates/oxidocket/tests/fixtures/mentions.json`.
+`@mentions` and issue keys stay plain Markdown text. What the reading view shows
+as a link is the measure. The UI finds them with `lib/mentions.js` and
+`lib/references.js`, and the server with `portability::references`: notifications,
+"mentioned in" and imports all use that one. An address counts like the thing it
+leads to: `/p/<id>` and the long address of a page by the short id at its end,
+`/issues/<KEY>-<n>` like the key. Its forms are in `pages::paths` and `ISSUE_PATH`, in the UI
+in `lib/pages/paths.js` and `routes.js`. A full address (`https://host/…`) is
+ours if it has the scheme, host and port of `OXIDOCKET_PUBLIC_URL`, and no user or
+password; it is stored with its server and compared when "mentioned in" is read.
+What is code is decided line by line in `portability::text`, and where a list or quote ends
+in `portability::lists`, which is the rule of `marked` written in Rust. After an
+update of `marked`, compare the two and run the tests over all short texts
+(`markdown_lists.json`): nothing that is code may be taken for a reference. Both sides share the examples
+`mentions.json` and `markdown_references.json` in `crates/oxidocket/tests/fixtures`,
+and `markdown_references_generated.json` compares them over generated texts. What
+still differs is listed in `portability/examples.rs`. Titles and summaries are no
+Markdown: an import rewrites only the issue keys in them.
 
 **Pages** (`crate::pages`; the module docs have the details, and [pages.md](pages.md)
 what people see)
@@ -541,7 +557,8 @@ what people see)
 - Every save of a page, a description or a comment calls `text_links::sync` (an
   import, `add`) with the text as stored, never as typed: a key inside an email
   address must not be kept. A new way to write one of these texts must too.
-- A link is stored by what the text says (a short id, or a key and a number), so
+- A link is stored by what the text says (a short id, a key and a number, or a
+  full address of either as `https://host/p/<id>` or `https://host/issues/<key>`), so
   it survives renames and moves and may point at something that does not exist
   yet. At most 500 are kept per text.
 - Lists of links leave out what the reader cannot open and never say so: no
@@ -614,11 +631,20 @@ idempotent because they are retried with backoff.
 `tests/common::TestApp` through the full router with `#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]`,
 so every test gets its own throwaway database. Cover permissions
 (outsider, viewer, member, admin), validation errors and the success case.
+All tests of a file run in one process, beside each other: a limit of a pod belongs
+in `AppState`, not in a `static`, or one test uses up the turns of another. (Only the
+memory for hashes and for Jira files is of the process.) Wait for what happens, not
+for a number of seconds: on a busy computer everything takes longer.
 
 **Test database**: sqlx names per-test databases after the test path, so
 parallel checkouts sharing one Postgres collide. Use a private, per-checkout
 container: `ruby scripts/test_db.rb up && eval "$(ruby scripts/test_db.rb env)"`
 (`down` removes it).
+
+**Build folders**: with `build.build-dir = "…/{workspace-path-hash}"` in
+`~/.cargo/config.toml`, each worktree gets a build folder that stays when the
+worktree is deleted. `ruby scripts/clean_builds.rb` lists those left over;
+`--delete` deletes them.
 
 **License headers**: every source file starts with a comment carrying
 `SPDX-License-Identifier: MPL-2.0` (after a shebang or doctype; Helm templates
@@ -662,8 +688,8 @@ Over a limit the answer is `503`, or `429` where it says so, and nothing was cha
 | Answer in the system | 64 KiB (Linux: 128 KiB) for each connection | by the number of connections | `connections::listen` |
 | Client that takes nothing | disconnected after 60 seconds | the same | `Limits::stalled` |
 | Client that reads slowly | disconnected after 60 seconds if others need its place | the same | `connections` |
-| Wait for the lock of a project (many issues, their order, moved cards) | 2, without a database connection or a slot for changes, then `429` | one for each project, and a quarter of the database connections | `search::guard::acquire_project`, `connections::Slot` |
-| Search | 2, then `429` | half of the database connections | `search::guard::acquire` |
+| Wait for the lock of a project (many issues, their order, moved cards) | 2, without a database connection or a slot for changes, then `429` | one for each project, and a quarter of the database connections | `search::guard::Turns::acquire_project`, `connections::Slot` |
+| Search | 2, then `429` | half of the database connections | `search::guard::Turns::acquire` |
 | Stream of events: up to 256 events that wait | 32 | 4,096 | `Limits::events`, `coord::events` |
 | Audit export, download of an archive: one batch or part at a time | in a room (3 MiB each) | the same | `Rooms::stream` |
 | Archive that is sent to the server: one chunk of 1 MiB, with a database connection | 1 | a fifth of the database connections, at most 2 | `Limits::uploads` |
@@ -903,7 +929,9 @@ place. On read, each reference is replaced by its address.
 - Judge what expires with `serverNow()` (`lib/clock.js`), never with `Date.now()`.
 - The router returns to the reading position on Back, on every screen
   (`lib/scrollMemory.js`). A screen that loads its text calls `contentReady()`
-  once it is there, and does not scroll while `returningToPlace()`.
+  once it is there. A screen with places of its own (`#part-3`, `#comment-…`) goes
+  there with `onArrival` or `showParts` (`state/arrival.svelte.js`), never by reading
+  `location.hash`: a link leads there each time, but Back and new content do not.
 - Nobody loses text, on pages and on issues alike. Drafts are kept per tab
   (`lib/drafts.js`). `guardUnsaved` asks before leaving, `signOut` before
   signing out; a session that ends by itself does not ask. When an editor has
@@ -1052,8 +1080,9 @@ place. On read, each reference is replaced by its address.
   for links and images; do not match addresses with patterns.
 - **Layout blocks** (figures, columns, files, sorted tables) are Markdown
   blocks with one strict grammar in `lib/layoutBlocks.js`; anything not valid
-  stays text. The server finds the attachments, pages and issues a text
-  refers to with `work::markdown_refs`. Both share the test vectors in
+  stays text. The server reads them with `portability::layout`, and finds the
+  attachments, pages and issues a text refers to with `work::markdown_refs`
+  (over `portability::references`). Both share the test vectors in
   `crates/oxidocket/tests/fixtures/markdown_blocks.json`, and
   `markdown_generated.json` compares them over generated documents.
 - **Files in a text** live in `ui/src/files/`. `lib/markdown.js` writes a

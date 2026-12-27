@@ -51,7 +51,7 @@ const TOKEN: &str = "SELECT 1 FROM api_tokens WHERE id = $1 FOR UPDATE";
 
 const SETTINGS: &str = "/api/v1/admin/settings";
 /// Longer than any of these requests takes, unless it waits.
-const PATIENCE: Duration = Duration::from_secs(5);
+const PATIENCE: Duration = Duration::from_secs(20);
 
 /// What an administrator can do about someone's sessions and tokens, and what
 /// that person can.

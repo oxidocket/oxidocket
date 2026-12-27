@@ -8,7 +8,8 @@ mod common;
 mod identity_support;
 mod work_support;
 
-use common::TestApp;
+use common::{TestApp, until_answered};
+use futures_util::future::join_all;
 use identity_support::{PASSWORD, app_with, audit_count, login, login_from, session_cookie};
 use oxidocket::bootstrap;
 use serde_json::json;
@@ -779,33 +780,13 @@ async fn a_login_that_loses_the_race_with_a_reset_gets_no_session(pool: PgPool) 
 /// deadlocking (each also updates `last_login_at`).
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn parallel_sign_ins_to_one_account_all_succeed(pool: PgPool) {
-    use axum::{body::Body, http::Request};
-    use tower::ServiceExt;
-
     let app = TestApp::new(pool);
     app.user("alice").await;
-    let mut set = tokio::task::JoinSet::new();
-    for _ in 0..10 {
-        let router = app.router.clone();
-        set.spawn(async move {
-            loop {
-                let req = Request::post("/api/v1/auth/login")
-                    .header(oxidocket::auth::CSRF_HEADER, oxidocket::auth::CSRF_VALUE)
-                    .header("content-type", "application/json")
-                    .body(Body::from(
-                        json!({ "username": "alice", "password": PASSWORD }).to_string(),
-                    ))
-                    .expect("request");
-                let res = router.clone().oneshot(req).await.expect("response");
-                // They hash one after another, and give up after 10 seconds.
-                if res.status() != 503 {
-                    return res.status().as_u16();
-                }
-            }
-        });
+    // (They hash one after another, and give up after 10 seconds.)
+    let sign_in = || until_answered(async || login(&app, "alice", PASSWORD).await);
+    for res in join_all((0..10).map(|_| sign_in())).await {
+        res.assert_status(200);
     }
-    let statuses = set.join_all().await;
-    assert!(statuses.iter().all(|s| *s == 200), "{statuses:?}");
 }
 
 /// Skipping the current password needs the one-shot marker that only a

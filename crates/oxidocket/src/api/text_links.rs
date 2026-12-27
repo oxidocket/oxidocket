@@ -20,6 +20,7 @@ use crate::{
         pagination::{Page, PageParams},
     },
     auth::{AuthUser, authz::ProjectRole},
+    config::origin,
     error::{ApiError, ApiResult, Problem},
     pages::{access as page_access, cards::PageCard, paths},
     state::AppState,
@@ -49,6 +50,7 @@ async fn page_backlinks(
     let rows = text_links::backlinks(
         &mut conn,
         &state.config.secret_key,
+        origin(&state.config.public_url).as_ref(),
         user.viewer(),
         &Target::Page(short_id),
         text_links::From::PagesAndTickets,
@@ -63,7 +65,7 @@ async fn page_backlinks(
     )))
 }
 
-/// The pages that mention an issue by its key, last changed first; only those
+/// The pages that mention an issue by its key or address, last changed first; only those
 /// you can see.
 #[utoipa::path(
     get, path = "/issues/{issue_key}/pages", tag = "issues", operation_id = "listIssuePages",
@@ -81,6 +83,7 @@ async fn issue_pages(
     let rows = text_links::backlinks(
         &mut *state.db.acquire().await?,
         &state.config.secret_key,
+        origin(&state.config.public_url).as_ref(),
         user.viewer(),
         &Target::Issue(key, number),
         text_links::From::Pages,

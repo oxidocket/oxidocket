@@ -34,6 +34,7 @@
   import { changedText, overText } from './lib/tokenPolicy.js';
   import { LIFETIMES, lifetimeText } from '../../lib/tokenExpiry.js';
   import { tick, untrack } from 'svelte';
+  import { showParts } from '../../state/arrival.svelte.js';
   import { watchUnsaved } from '../../state/leaveGuard.js';
   import { setLeaveGuard } from '../../state/nav.svelte.js';
 
@@ -117,11 +118,8 @@
     }),
   );
 
-  // Jump to a section from the palette or a notice (#banner, #maintenance).
-  $effect(() => {
-    if (status !== 'ready' || !location.hash) return;
-    queueMicrotask(() => document.getElementById(location.hash.slice(1))?.scrollIntoView({ block: 'start' }));
-  });
+  // From the palette or a notice (#banner, #maintenance).
+  showParts(() => status === 'ready');
 
   // Leaving with unsaved edits asks first: the browser for reloads and
   // closing the tab, our own dialog for links, the palette and back/forward.

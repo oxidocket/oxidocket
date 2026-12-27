@@ -10,13 +10,13 @@
   import Menu from '../components/Menu.svelte';
   import PausedNote from '../components/PausedNote.svelte';
   import { formatDateTime, relativeTime } from '../lib/format.js';
-  import { buildPath, pagesHref } from '../lib/pages/paths.js';
+  import { buildPath, pagesHref, shortIdIn } from '../lib/pages/paths.js';
   import { placeIn } from '../lib/pages/place.js';
   import { childrenOf } from '../lib/pages/tree.js';
-  import { shouldIntercept } from '../lib/router.js';
   import { tooltip } from '../lib/tooltip.js';
+  import { onArrival } from '../state/arrival.svelte.js';
   import { writesPaused } from '../state/instance.svelte.js';
-  import { contentReady, navigate, returningToPlace } from '../state/nav.svelte.js';
+  import { contentReady, nav, navigate } from '../state/nav.svelte.js';
   import MentionedIn from '../links/MentionedIn.svelte';
   import { recordView } from '../search/recent.js';
   import { registerCommands } from '../state/registry.svelte.js';
@@ -62,25 +62,22 @@
   $effect(() => {
     if (!trashed) recordView({ page: id });
   });
-  $effect(() => {
-    void id;
-    const { hash } = location;
-    // Back leads to where one was, also when the address names a section.
-    if (returningToPlace()) return void tick().then(contentReady);
+  /** The page one was on when one last went somewhere. */
+  let on = null;
+  onArrival((hash, returning) => {
+    // The page the address names may still be on its way.
+    if (shortIdIn(nav.path) !== page.short_id) return false;
+    const stays = on === id;
+    on = id;
+    if (returning) return void tick().then(contentReady);
     if (!hash) return;
-    // After the shell has moved focus to the title of the new screen.
-    const timers = [60, 400].map((ms, i) => setTimeout(() => (i === 0 || Math.abs(scrollY - was) < 2) && (untrack(() => text?.goTo(hash)), (was = scrollY)), ms));
-    let was = -1;
+    let was = null;
+    const go = () => (was === null || Math.abs(scrollY - was) < 2) && (text?.goTo(hash), (was = scrollY));
+    // On a new screen after the shell has moved the focus to its title, and
+    // again when pictures and fonts may have pushed the place down.
+    const timers = (stays ? [0] : [60, 400]).map((ms) => setTimeout(go, ms));
     return () => timers.forEach(clearTimeout);
   });
-  function onClick(e) {
-    const a = e.target.closest?.('a[href^="#"]');
-    if (!a || !shouldIntercept(e, a, location.origin)) return;
-    // The address first: the place we leave belongs to the one before.
-    e.preventDefault();
-    navigate(a.href);
-    text?.goTo(a.hash);
-  }
   let contentsOpen = $state(false);
   /** @type {HTMLElement} */ let contents = $state();
   /** Attention went elsewhere, also to the section one chose. */
@@ -94,9 +91,6 @@
     contentsOpen = false;
     contents.querySelector('summary').focus();
   }
-
-  // An address typed by hand; Back and Forward have a place to return to.
-  const onPop = () => location.hash && !returningToPlace() && text?.goTo(location.hash);
 
   // Text that changes above what you read must not move it: hold on to the
   // element at the top of the window while a new version comes in.
@@ -136,10 +130,10 @@
   });
 </script>
 
-<svelte:window onpopstate={onPop} onpointerdown={closeContents} onfocusin={onFocusIn} />
+<svelte:window onpointerdown={closeContents} onfocusin={onFocusIn} />
 
 <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions (links inside handle keys) -->
-<article class="reading" onclick={onClick} aria-labelledby="page-title">
+<article class="reading" aria-labelledby="page-title">
   <div class="column">
     {#if page.deleted_at}<TrashedNote {home} {open} by={who(open.by)} />{/if}
     <header>

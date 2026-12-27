@@ -85,6 +85,17 @@ pub fn split_id(segment: &str) -> Option<(&str, &str)> {
         .filter(|(slug, id)| !slug.is_empty() && is_short_id(id))
 }
 
+/// The short id that `path`, the path of a page, ends with, as a part of it.
+pub fn short_id_in(path: &str) -> Option<&str> {
+    let id = match parse(path)? {
+        Link::Permanent(id) => id,
+        Link::In { slugs, .. } => split_id(slugs.last()?)?.1.to_owned(),
+    };
+    let path = path.trim_end_matches('/');
+    let at = path.strip_suffix(&*id)?.len();
+    Some(&path[at..])
+}
+
 pub fn is_short_id(s: &str) -> bool {
     s.len() == SHORT_ID_LEN
         && s.bytes().all(|b| SHORT_ID.contains(&b))

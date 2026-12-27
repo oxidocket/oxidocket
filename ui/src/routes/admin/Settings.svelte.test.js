@@ -9,6 +9,7 @@ vi.mock('../../lib/api.js', async (original) => ({ ...(await original()), api: {
 vi.mock('../../state/live.svelte.js', () => ({ live: { subscribe: () => () => {} }, liveState: { status: 'live' } }));
 
 const { api } = await import('../../lib/api.js');
+const { navigate, startRouter } = await import('../../state/nav.svelte.js');
 const { default: Settings } = await import('./Settings.svelte');
 
 const stored = {
@@ -53,4 +54,27 @@ it('says that unsafe previews have no effect while office previews are off', asy
   unsafe.click();
   main.click();
   expect(described()).toContain('Has no effect while documents and presentations are off.');
+});
+
+it('a link to a part of the settings leads there each time, and Back does not', async () => {
+  const went = [];
+  window.scrollTo = () => {};
+  Element.prototype.scrollIntoView = function () { went.push(this.id); };
+  const places = async () => (flushSync(), await new Promise((r) => setTimeout(r, 100)), went.splice(0));
+  api.get.mockResolvedValue({ data: stored, etag: '"3"' });
+  startRouter();
+  navigate('/admin/settings#maintenance');
+  component = mount(Settings, { target: document.body, props: { query: {} } });
+  await vi.waitFor(() => (flushSync(), expect(document.getElementById('maintenance')).not.toBeNull()));
+  expect(await places()).toEqual(['maintenance']);
+  navigate('/admin/settings#maintenance');
+  expect(await places()).toEqual(['maintenance']);
+  navigate('/admin/settings#banner');
+  expect(await places()).toEqual(['banner']);
+  // Nor does Back: it returns to where one was.
+  const popped = new Promise((r) => addEventListener('popstate', r, { once: true }));
+  history.back();
+  await popped;
+  expect(location.hash).toBe('#maintenance');
+  expect(await places()).toEqual([]);
 });

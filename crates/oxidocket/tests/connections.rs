@@ -16,7 +16,6 @@ use oxidocket::{
     auth::password,
     connections::{self, Limits},
     pieces::{Pace, Sent},
-    search::guard,
 };
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -345,7 +344,11 @@ async fn changes_that_wait_for_a_project_have_no_slot(pool: PgPool) {
     let board = board.send().await.json;
     let path = format!("POST /api/v1/boards/{}", board["id"].as_str().unwrap());
     let project = busy.id().parse().unwrap();
-    let turn = guard::acquire_project(server.app.db(), busy.outsider.id, project);
+    let turn = server
+        .app
+        .state
+        .turns
+        .acquire_project(busy.outsider.id, project);
     let turn = turn.await.unwrap();
     let mut waiting = Vec::new();
     for (by, what, body) in [

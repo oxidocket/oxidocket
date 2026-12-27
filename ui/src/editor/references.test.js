@@ -117,6 +117,32 @@ it('says how to open every link, and opens it', async () => {
   expect(opened.mock.calls.map(([to]) => to)).toEqual(['https://b.example/', 'https://www.c.example/', 'mailto:ada@d.example', 'https://a.example/']);
   opened.mockRestore();
 });
+it('shows what the address of an issue leads to, as readers see it', async () => {
+  const { root } = await mount('http://localhost:3000/issues/OXI-4\n\nSee http://localhost:3000/issues/OXI-5 and [the keys](/issues/OXI-6)');
+  await settle();
+  expect(now(root)).toEqual(['OXI-4 Rotate the keys Done']);
+  expect([...root.querySelectorAll('.ref-issue[title]')].map((a) => a.title.split('\n')[0])).toEqual(['OXI-4', 'OXI-5', 'OXI-6'].map((key) => `${key} Rotate the keys (Done)`));
+});
+it('gives links with words of their own one look, whatever they lead to, as readers see them', async () => {
+  const { root } = await mount('[the keys](/issues/OXI-4), [the guide](/p/k7m2qx9a), [**bold** `x`](/issues/OXI-4#comment-7)');
+  await settle();
+  const looks = [...root.querySelectorAll('a > [title], a [title]')].map((n) => [n.textContent, n.matches('.ref.ref-title')]);
+  expect(looks.length).toBeGreaterThanOrEqual(3);
+  expect(looks.filter(([, same]) => !same)).toEqual([]);
+  // Only a page has an icon.
+  expect(root.querySelectorAll('.ref-icon svg')).toHaveLength(1);
+});
+it('takes an address to a part of an issue or a page for a link, and asks for nothing', async () => {
+  const { root } = await mount(`${location.origin}/issues/OXI-4#comment-7 ${location.origin}/p/k7m2qx9a#setup`);
+  await settle();
+  expect(api.get).not.toHaveBeenCalled();
+  expect(root.querySelector('.ref')).toBeNull();
+  const opened = vi.spyOn(window, 'open').mockReturnValue(null);
+  const { view } = open.at(-1);
+  for (const target of root.querySelectorAll('.bare-link')) view.someProp('handleClick', (f) => f(view, 1, { target, metaKey: true }));
+  expect(opened.mock.calls.map(([to]) => to)).toEqual([`${location.origin}/issues/OXI-4#comment-7`, `${location.origin}/p/k7m2qx9a#setup`]);
+  opened.mockRestore();
+});
 it('sees no issue in an address, as readers', async () => {
   const { root } = await mount('https://x.example/OXI-4');
   await settle();

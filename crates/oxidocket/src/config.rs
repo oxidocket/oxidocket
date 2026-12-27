@@ -177,6 +177,14 @@ pub fn listen_from_env() -> Result<SocketAddr, ConfigError> {
     parse("OXIDOCKET_LISTEN", SocketAddr::from(([0, 0, 0, 0], 8080)))
 }
 
+/// Scheme, host and port of an address.
+pub(crate) fn origin(address: &str) -> Option<url::Origin> {
+    url::Url::parse(address)
+        .ok()
+        .map(|u| u.origin())
+        .filter(url::Origin::is_tuple)
+}
+
 /// Whether a base URL can only be opened on the machine the server runs on
 /// (`localhost`, a loopback address, or the unspecified address).
 pub fn is_local_url(url: &str) -> bool {

@@ -5,11 +5,10 @@
 // are there (lib/referenceChips.js).
 import { untrack } from 'svelte';
 import './copying.js';
-import { openIssue } from '../issues/jump.js';
+import { followIssueLink } from '../issues/jump.js';
 import { keepPlace } from '../lib/keepPlace.js';
 import { chipsIn } from '../lib/referenceChips.js';
 import { fileInHref } from '../lib/references.js';
-import { shouldIntercept } from '../lib/router.js';
 import { placeOf } from '../pages/cards.js';
 import { isGone, issueRef, pageRef, refsKnown, showRefs } from '../state/references.svelte.js';
 import { openFile } from './openFile.js';
@@ -44,10 +43,8 @@ export const showReferences = (html) => (/** @type {HTMLElement} */ root) => {
 
   /** An issue opens beside the page you read. @param {MouseEvent} e */
   const open = (e) => {
-    const a = /** @type {Element} */ (e.target).closest?.('a[data-issue]');
-    if (!a || !shouldIntercept(e, a, location.origin)) return;
-    e.preventDefault();
-    openIssue(/** @type {HTMLElement} */ (a).dataset.issue);
+    const a = /** @type {Element} */ (e.target).closest?.('a.ref-issue');
+    if (a) followIssueLink(e, /** @type {HTMLAnchorElement} */ (a));
   };
   /** With any key and button, but for the one that opens a menu. @param {MouseEvent} e */
   const openFiles = (e) => {

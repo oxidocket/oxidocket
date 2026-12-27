@@ -4,6 +4,8 @@
 import { nav, navigate } from '../state/nav.svelte.js';
 import { issueUi } from '../state/issueUi.svelte.js';
 import { parseIssueKey, toSearch } from '../lib/issueFilters.js';
+import { issueInHref } from '../lib/references.js';
+import { shouldIntercept } from '../lib/router.js';
 
 /**
  * Open an issue: in the side panel when you're on its project's list or read a
@@ -18,6 +20,18 @@ export function openIssue(key) {
   } else {
     navigate(`/issues/${encodeURIComponent(key)}`);
   }
+}
+
+/**
+ * A click on a link to an issue, wherever it stands: `openIssue`. An address
+ * that says more than which issue (`#comment-…`, `?tab=…`) is followed as it
+ * is written, like any other: there is no place for that beside a page.
+ * @param {MouseEvent} e @param {HTMLAnchorElement} a
+ */
+export function followIssueLink(e, a) {
+  if (a.search || a.hash || !shouldIntercept(e, a, location.origin)) return;
+  e.preventDefault();
+  openIssue(issueInHref(a.href));
 }
 
 /** A palette command for a typed issue key (`oxi-42`), or a bare number inside a project. */

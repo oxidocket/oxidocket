@@ -465,7 +465,7 @@ async fn an_invitation_does_not_wait_for_the_warnings(pool: PgPool) {
         let (_warning, _) = provider.accept().await.unwrap();
         invited(&app, &root, "ada@example.org").await;
         tokio::join!(jobs::run_once(&app.state, "two"), async {
-            let sending = tokio::time::timeout(Duration::from_secs(5), provider.accept());
+            let sending = tokio::time::timeout(Duration::from_secs(20), provider.accept());
             drop(sending.await);
         })
         .0

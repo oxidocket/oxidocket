@@ -175,6 +175,96 @@ async fn every_text_keeps_its_links(pool: PgPool) {
     assert_eq!(backlinks(&app, v, &target).await, ["LNK-1", "Source"]);
 }
 
+/// "Copy permanent link" gives a full address. It is that of a page here only
+/// with the address that this server has.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn full_addresses_of_this_server_are_links(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "LNK").await;
+    let target = page(&app, &t.member, "LNK", "Target", "").await;
+    let id = s(&target, "short_id");
+    let own = &app.state.config.public_url;
+    for (title, address) in [
+        ("Bare", format!("{own}/p/{id}")),
+        ("Link", format!("[it]({}/p/{id}#x)", own.to_uppercase())),
+        ("Long", format!("{own}/projects/LNK/pages/old/name-{id}")),
+        ("Path", format!("[it](/u/somebody/name-{id}?view=x)")),
+        ("Port", format!("{}/p/{id}", own.replace("8080", "8081"))),
+        (
+            "Host",
+            format!("[it](https://localhost.evil.example/p/{id})"),
+        ),
+        (
+            "User",
+            format!("[it]({}/p/{id})", own.replace("//", "//a:b@")),
+        ),
+    ] {
+        page(&app, &t.member, "LNK", title, &address).await;
+    }
+    let ours = ["Bare", "Link", "Long", "Path"];
+    assert_eq!(backlinks(&app, &t.viewer, &target).await, ours, "{own}");
+
+    // A copy beside it has links to its own pages, and the same ones to others.
+    let archive = export(&app, &t.admin, "/api/v1/projects/LNK/export").await;
+    let root = app.admin("root").await;
+    let import = upload(&app, &root, "/api/v1/projects/import", archive).await;
+    let options = json!({ "project_key": "LNK2" });
+    apply_import(&app, &root, s(&import.json, "id"), options).await;
+    let (copy,): (String,) = sqlx::query_as(
+        "SELECT short_id FROM pages g JOIN projects p ON p.id = g.project_id
+          WHERE p.key = 'LNK2' AND g.title = 'Target'",
+    )
+    .fetch_one(app.db())
+    .await
+    .unwrap();
+    let copied = json!({ "short_id": copy, "id": copy });
+    assert_eq!(backlinks(&app, &root, &copied).await, ours);
+    assert_eq!(backlinks(&app, &t.viewer, &target).await, ours);
+    // The address in the copy of "Long" still names the old project: the id leads.
+    let path = format!("/pages/resolve?path=/projects/LNK/pages/old/name-{copy}");
+    assert_eq!(s(&get(&app, &root, &path).await, "short_id"), copy);
+    let foreign: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM text_links WHERE to_page LIKE '%://%/p/' || $1")
+            .bind(id)
+            .fetch_one(app.db())
+            .await
+            .unwrap();
+    assert_eq!(foreign, 3 + 2 * 2, "ours here, others in both projects");
+}
+
+/// The address of an issue says the same as its key, also after an import that
+/// gives the project another one.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn addresses_of_issues_are_links(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "LNK").await;
+    create_issue(&app, &t.member, "LNK", json!({ "summary": "One" })).await;
+    let own = &app.state.config.public_url;
+    let address = format!("{own}/issues/LNK-1");
+    for (title, text) in [
+        ("Full", &*address),
+        ("Key", "LNK-1"),
+        ("Other", "https://other.example/issues/LNK-1"),
+        ("Path", "[it](/issues/LNK-1#x)"),
+        (
+            "User",
+            &format!("[it]({})", address.replace("//", "//a:b@")),
+        ),
+    ] {
+        page(&app, &t.member, "LNK", title, text).await;
+    }
+    let ours = ["Full", "Key", "Path"];
+    assert_eq!(issue_pages(&app, &t.viewer, "LNK-1").await, ours);
+
+    let archive = export(&app, &t.admin, "/api/v1/projects/LNK/export").await;
+    let root = app.admin("root").await;
+    let import = upload(&app, &root, "/api/v1/projects/import", archive).await;
+    let options = json!({ "project_key": "NEW" });
+    apply_import(&app, &root, s(&import.json, "id"), options).await;
+    assert_eq!(issue_pages(&app, &root, "NEW-1").await, ours);
+    assert_eq!(issue_pages(&app, &t.viewer, "LNK-1").await, ours);
+}
+
 /// A key or a link in an address is part of the address: it would be personal
 /// data, kept in the open.
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]

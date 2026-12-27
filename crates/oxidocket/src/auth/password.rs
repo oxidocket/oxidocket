@@ -52,6 +52,10 @@ impl By<'_> {
     pub const SERVER: Self = Self::Person(Uuid::nil());
 }
 
+/// What a request logs (`TRACE`) when it begins to wait for its turn, and when it has it.
+pub const WAITS: &str = "waits for a turn to hash a password";
+pub const HAS_TURN: &str = "has a turn to hash a password";
+
 /// How many hashes of one address stand in the queue or are made. (Everyone in an office
 /// can have the same one.)
 const OF_ADDRESS: usize = 2;
@@ -99,11 +103,13 @@ impl Turns {
             ],
             By::Person(id) => vec![self.places(&id.to_string(), 1)],
         };
+        tracing::trace!("{WAITS}");
         let mut turn = Vec::new();
         for places in own.into_iter().chain([self.all.clone()]) {
             // (An error would mean that it was closed, which nobody does.)
             turn.extend(places.acquire_owned().await);
         }
+        tracing::trace!("{HAS_TURN}");
         turn
     }
 

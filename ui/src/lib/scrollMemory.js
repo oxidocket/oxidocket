@@ -29,6 +29,8 @@ export function createScrollMemory(win) {
   let complete = false;
   /** It was reached, as of the last look. */
   let there = false;
+  /** How high the document was then. */
+  let height = 0;
   let frame = 0;
 
   const note = () => {
@@ -45,12 +47,16 @@ export function createScrollMemory(win) {
     note();
   }
   function hold() {
-    const end = win.document.documentElement.scrollHeight - win.innerHeight;
+    const was = height;
+    height = win.document.documentElement.scrollHeight;
+    const end = height - win.innerHeight;
     const to = Math.min(goal, Math.max(0, end));
     const off = Math.abs(win.scrollY - goal) > 1;
-    // Moved, and not because the screen got short: a scroll bar sends no input.
-    if (there && off && to === goal) return settle();
-    there = to === goal;
+    // Moved, and not because the screen changed, perhaps to a short one and back
+    // since the last look: a scroll bar sends no input.
+    if (there && off && height === was) return settle();
+    // (`scrollY` can have a fraction, which the heights above do not.)
+    there = goal - to < 1;
     if ((complete || there) && Math.abs(win.scrollY - to) > 1) win.scrollTo({ top: to, behavior: 'instant' });
     if (Date.now() > until) settle();
     else frame = win.requestAnimationFrame(hold);

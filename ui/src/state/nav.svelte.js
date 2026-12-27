@@ -11,6 +11,7 @@ export const nav = $state({
   /** @type {Record<string, string>} */ query: {},
   /** @type {any} */ route: null,
   /** Only the address changed, not the screen (`correctAddress`). */ corrected: false,
+  /** The last time someone went somewhere (`onArrival` in arrival.svelte.js). @type {{ hash: string, returning: boolean } | null} */ arrival: null,
 });
 
 /** Per-page details a screen learns after loading (e.g. a project name for the tab title). */
@@ -31,8 +32,6 @@ export const correctAddress = (to) => router.correct(to);
 export const startRouter = () => router.start();
 /** The text of a screen is in place: Back can settle where one was reading. */
 export const contentReady = () => router.memory?.ready();
-/** Whether Back is returning to a place on this screen, so nothing else should scroll. */
-export const returningToPlace = () => !!router.memory?.holding();
 
 const leaveGuards = new Set();
 /**

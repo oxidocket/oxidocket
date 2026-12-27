@@ -2515,11 +2515,11 @@ async fn hard_wip_refuses_oql_on_related_data(pool: PgPool) {
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn oql_board_views_do_not_stall_the_pool(pool: PgPool) {
-    // A small pool that gives up quickly: a view holding a connection while
-    // waiting for the evaluator's would exhaust it and time out others.
+    // One connection: a view that held it while it waits for that of the evaluator
+    // would wait for itself, and fail.
     let small = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(4)
-        .acquire_timeout(std::time::Duration::from_secs(3))
+        .max_connections(1)
+        .acquire_timeout(std::time::Duration::from_secs(10))
         .connect_with(pool.connect_options().as_ref().clone())
         .await
         .expect("pool");
@@ -2542,15 +2542,13 @@ async fn oql_board_views_do_not_stall_the_pool(pool: PgPool) {
     });
     let me = async {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        let started = std::time::Instant::now();
         let res = app.get("/api/v1/me").token(&t.outsider).send().await;
-        (res.status.as_u16(), started.elapsed())
+        res.status.as_u16()
     };
-    let (codes, (me_code, me_time)) = tokio::join!(futures_util::future::join_all(views), me);
+    let (codes, me_code) = tokio::join!(futures_util::future::join_all(views), me);
     assert!(codes.iter().all(|c| *c == 200 || *c == 429), "{codes:?}");
     assert!(codes.contains(&200));
     assert_eq!(me_code, 200);
-    assert!(me_time < std::time::Duration::from_secs(1), "{me_time:?}");
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]

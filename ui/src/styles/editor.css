@@ -71,6 +71,14 @@
   text-decoration: underline 1px color-mix(in srgb, currentColor 45%, transparent);
   text-underline-offset: 3px;
 }
+/* A link to a page or an issue looks as readers see it (markdown.css): underlined once. */
+.ProseMirror :is(a, .bare-link):has(.ref-title) {
+  text-decoration-line: none;
+}
+.ProseMirror .bare-link.ref-title {
+  color: var(--text);
+  text-decoration-color: var(--border-strong);
+}
 /* A caret between two blocks, where there is no text. */
 .ProseMirror-gapcursor {
   display: none;

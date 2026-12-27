@@ -26,7 +26,6 @@ use crate::{
     auth::{AuthUser, authz::ProjectRole},
     connections::Slot,
     error::{ApiError, ApiResult, Problem, problem_response},
-    search::guard,
     state::AppState,
     work::{
         access::{self, ProjectAccess},
@@ -312,7 +311,7 @@ async fn bulk_update_issues(
         }
     }
     // Before the transaction, so that waiting takes no connection from others.
-    let turn = guard::acquire_project(&state.db, user.id, p.id);
+    let turn = state.turns.acquire_project(user.id, p.id);
     let _turn = slot.after(turn).await?;
     let mut tx = state.db.begin().await?;
     let updated = issues::bulk_update(
@@ -498,7 +497,7 @@ async fn rank_issue(
     let anchor = access::find_issue_id(&state.db, &ident)
         .await?
         .ok_or_else(|| ApiError::invalid(field, "no such issue in this project"))?;
-    let turn = guard::acquire_project(&state.db, user.id, i.project.id);
+    let turn = state.turns.acquire_project(user.id, i.project.id);
     let _turn = slot.after(turn).await?;
     let mut tx = state.db.begin().await?;
     let issue = issues::rank(

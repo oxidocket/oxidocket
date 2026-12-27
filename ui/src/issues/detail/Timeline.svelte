@@ -13,7 +13,7 @@
   import Markdown from '../Markdown.svelte';
   import RichEditor from '../../editor/RichEditor.svelte';
   import { tick, untrack } from 'svelte';
-  import { nav } from '../../state/nav.svelte.js';
+  import { onArrival } from '../../state/arrival.svelte.js';
   import { ApiError, api } from '../../lib/api.js';
   import { serverNow } from '../../lib/clock.js';
   import KeptDraft from '../../components/KeptDraft.svelte';
@@ -96,29 +96,40 @@
   const commentCount = $derived((items ?? []).filter((a) => a.kind === 'comment').length);
   const canModerate = (a) => !writesPaused() && (a.actor?.id === session.user?.id || meta.isAdmin);
 
-// A link to `#comment-<id>` (e.g. from a notification) scrolls to that
-// comment and highlights it, showing earlier entries if it is among them.
-let flashed = $state(null);
-let jumpedTo = null;
-$effect(() => {
-  const id = /#comment-([0-9a-f-]{36})$/i.exec(nav.href ?? '')?.[1];
-  if (!id || !items || id === jumpedTo) return;
-  untrack(() => {
-    const idx = matching.findIndex((a) => a.kind === 'comment' && a.id === id);
-    if (idx < 0) return;
-    jumpedTo = id;
-    if (idx < matching.length - limit) limit = matching.length - idx;
+  // A link to `#comment-<id>` (e.g. from a notification) scrolls to that
+  // comment and highlights it, showing earlier entries if it is among them.
+  let flashed = $state(null);
+  let flashing;
+  onArrival((hash, returning) => {
+    const id = /^#comment-([0-9a-f-]{36})$/i.exec(hash)?.[1];
+    if (!id) return;
+    const isIt = (a) => a.kind === 'comment' && a.id === id;
+    if (!items?.some(isIt)) return false;
+    const idx = matching.findIndex(isIt);
+    if (idx < 0) {
+      if (returning) return;
+      show = 'all';
+      return false;
+    }
+    // With some before it: new ones at the end must not push it out.
+    if (idx < matching.length - limit) limit = matching.length - idx + PAGE;
+    if (returning) return;
+    let stop = () => {};
+    let gone = false;
+    clearTimeout(flashing);
+    flashed = null;
     tick().then(() => {
       const el = document.getElementById(`comment-${id}`);
+      if (gone || !el) return;
       // Content still loading above it would push it down: keep it in view
       // until the page settles (or the reader scrolls).
-      if (el) keepInView(el, { smooth: !matchMedia('(prefers-reduced-motion: reduce)').matches });
-      el?.focus({ preventScroll: true });
+      stop = keepInView(el, { smooth: !matchMedia('(prefers-reduced-motion: reduce)').matches });
+      el.focus({ preventScroll: true });
       flashed = id;
-      setTimeout(() => (flashed = null), 2500);
+      flashing = setTimeout(() => (flashed = null), 2500);
     });
+    return () => ((gone = true), stop());
   });
-});
   /** All of it. `get` asks for the first page, which may be prefetched with the issue. */
   async function activityOf(issueKey, get = fetchSection) {
     const first = issuePaths(issueKey).activity;

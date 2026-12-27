@@ -11,7 +11,7 @@
   import { fetchSection, issueStore } from '../../state/issues.svelte.js';
   import { issuePaths } from '../../lib/prefetch.js';
   import { openCreateIssue } from '../../state/issueUi.svelte.js';
-  import { openIssue } from '../jump.js';
+  import { followIssueLink } from '../jump.js';
 
   /** @type {{ issue: any, meta: any, level?: number, rev?: number }} `level`: of the heading */
   let { issue, meta, level: heading = 3, rev = 0 } = $props();
@@ -68,7 +68,7 @@
       <ul>
         {#each children as c (c.id)}
           <li>
-            <a href="/issues/{encodeURIComponent(c.key)}" onclick={(e) => (e.preventDefault(), openIssue(c.key))} class:done={c.status.category === 'done'}>
+            <a href="/issues/{encodeURIComponent(c.key)}" onclick={(e) => followIssueLink(e, e.currentTarget)} class:done={c.status.category === 'done'}>
               <TypeIcon type={c.type} size={15} />
               <span class="key mono">{c.key}</span>
               <span class="summary">{c.summary}</span>

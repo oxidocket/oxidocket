@@ -396,7 +396,8 @@ function stopKeeping() {
 function onDescClick(e) {
   stopKeeping();
   typedAhead = '';
-  if (e.detail > 1 || !canEdit || e.target.closest('a, button, input, textarea, summary, label')) return;
+  // A link first: it may have left the issue by now.
+  if (e.detail > 1 || e.target.closest('a, button, input, textarea, summary, label') || !canEdit) return;
   startKeeping();
   descClickTimer = setTimeout(() => {
     if (window.getSelection()?.toString() || editingDesc) return stopKeeping();

@@ -8,7 +8,7 @@
 // never read as HTML. What is not resolved stays, or becomes again, exactly
 // what was written, and `asWritten` gives that for a copy.
 import { icons } from '../components/icons.js';
-import { fileInHref, findIssueKeys, isAddressOf, pageInHref } from './references.js';
+import { fileInHref, findIssueKeys, isAddressOf, issueInHref, pageInHref, refInHref } from './references.js';
 import { cleanTitle } from './text.js';
 
 /** Longer titles are cut; the whole one is in the tooltip. */
@@ -36,7 +36,7 @@ export const el = (tag, className, ...inside) => {
 export function pageIcon() {
   const box = document.createElement('template');
   // Our own markup, not a text's.
-  box.innerHTML = `<svg class="ref-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">${icons.page}</svg>`;
+  box.innerHTML = `<span class="ref-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">${icons.page}</svg></span>`;
   return box.content.firstChild;
 }
 
@@ -53,6 +53,9 @@ export const issueInWords = (issue) => `${issue.key} ${cleanTitle(issue.summary)
 /** What a chip says after the key. */
 export const issueNow = (issue) => [el('span', 'ref-title', refTitle(cleanTitle(issue.summary))), ' ', el('span', 'ref-status', issue.status.name)];
 
+/** An issue with its title and status. */
+export const issueInside = (issue) => [el('span', 'ref-key', issue.key), ' ', ...issueNow(issue)];
+
 /** An issue key as a link; with its title unless the words around it must stay. */
 function issueChip(written, issue, bare) {
   const a = el('a', `ref ref-issue ${statusClass(issue)}`);
@@ -63,7 +66,7 @@ function issueChip(written, issue, bare) {
   if (bare) {
     a.classList.add('ref-bare');
     a.append(written);
-  } else a.append(el('span', 'ref-key', issue.key), ' ', ...issueNow(issue));
+  } else a.append(...issueInside(issue));
   return a;
 }
 
@@ -105,42 +108,61 @@ class Prose {
 /** What a tooltip says about a page. */
 export const pageInWords = (card, place) => `${cleanTitle(card.title)} (${place(card)})`;
 
-/** A link to a page. */
-class PageLink {
+/** How a link shows what it leads to: `is`, what it depends on; `inside`, instead of a bare address. */
+const KINDS = {
+  page: {
+    is: (card, place) => [card.title, place(card)],
+    className: () => 'ref-page',
+    inWords: pageInWords,
+    inside: (card) => [el('span', 'ref-title', refTitle(cleanTitle(card.title)))],
+  },
+  issue: {
+    is: (issue) => [issue.summary, issue.status],
+    className: (issue) => `ref-issue ${statusClass(issue)}`,
+    inWords: issueInWords,
+    inside: issueInside,
+  },
+};
+
+/** A link to a page or an issue. */
+class Link {
   #a;
   #before;
   #was = '';
-  constructor(a, id) {
+  /** @param {HTMLElement} a @param {'page' | 'issue'} kind @param {string} id */
+  constructor(a, kind, id) {
     this.#a = a;
+    this.kind = kind;
     this.id = id;
     const words = a.textContent;
     /** The address, if that is all there is to read. In a sentence it stays: a title could change what that says. */
     this.address = isAddressOf(words, id) && standsAlone(a) && !a.closest(KEEPS_WORDS) && !a.querySelector('img, code') ? words : null;
-    this.icon = !a.querySelector('img, code') && !a.closest('h1, h2, h3, h4, h5, h6');
+    this.icon = kind === 'page' && !a.querySelector('img, code') && !a.closest('h1, h2, h3, h4, h5, h6');
     this.#before = { inside: [...a.childNodes], attrs: ['title', 'target', 'rel'].map((name) => [name, a.getAttribute(name)]) };
   }
-  show({ page, place }) {
-    const card = page(this.id);
-    const is = card ? JSON.stringify([card.title, place(card)]) : '';
+  show({ place, ...find }) {
+    const card = find[this.kind](this.id);
+    const kind = KINDS[this.kind];
+    const is = card ? JSON.stringify(kind.is(card, place)) : '';
     if (is === this.#was) return null;
     this.#was = is;
     return () => {
       const a = this.#a;
-      a.classList.toggle('ref', !!card);
-      a.classList.toggle('ref-page', !!card);
+      const others = [...a.classList].filter((name) => !/^(ref|is)(-|$)/.test(name));
+      a.className = [...others, ...(card ? ['ref', kind.className(card)] : [])].join(' ');
       if (!card) {
         if (!a.classList.length) a.removeAttribute('class');
-        for (const name of ['page', 'written', 'title']) delete a.dataset[name];
+        for (const name of ['leads', 'written', 'title']) delete a.dataset[name];
         for (const [name, value] of this.#before.attrs) value === null ? a.removeAttribute(name) : a.setAttribute(name, value);
         return a.replaceChildren(...this.#before.inside);
       }
-      a.dataset.page = this.id;
+      a.dataset.leads = this.id;
       if (this.address) a.dataset.written = this.address;
-      const inside = this.address ? [refTitle(cleanTitle(card.title))] : this.#before.inside;
-      a.replaceChildren(...(this.icon ? [pageIcon()] : []), el('span', 'ref-title', ...inside));
+      const inside = this.address ? kind.inside(card) : [el('span', 'ref-title', ...this.#before.inside)];
+      a.replaceChildren(...(this.icon ? [pageIcon()] : []), ...inside);
       const [[, title]] = this.#before.attrs;
       if (title) a.dataset.title = title;
-      a.title = [title, pageInWords(card, place)].filter(Boolean).join('\n');
+      a.title = [title, kind.inWords(card, place)].filter(Boolean).join('\n');
       // It is a place in this app.
       a.removeAttribute('target');
       a.removeAttribute('rel');
@@ -211,15 +233,15 @@ export function asWritten(copy) {
     const [key] = findIssueKeys(written);
     if (key?.end === written.length && !key.start) a.replaceWith(written);
   }
-  for (const a of /** @type {NodeListOf<HTMLElement>} */ (copy.querySelectorAll('a[data-page]'))) {
-    const { page, written, title } = a.dataset;
-    if (written && isAddressOf(written, page) && pageInHref(a.getAttribute('href')) === page) a.textContent = written;
+  for (const a of /** @type {NodeListOf<HTMLElement>} */ (copy.querySelectorAll('a[data-leads]'))) {
+    const { leads, written, title } = a.dataset;
+    if (written && isAddressOf(written, leads) && refInHref(a.getAttribute('href')) === leads) a.textContent = written;
     else {
       a.querySelector('.ref-icon')?.remove();
       const words = a.querySelector('.ref-title');
       words?.replaceWith(...words.childNodes);
     }
-    for (const name of ['class', 'title', 'data-page', 'data-written', 'data-title']) a.removeAttribute(name);
+    for (const name of ['class', 'title', 'data-leads', 'data-written', 'data-title']) a.removeAttribute(name);
     if (title) a.title = title;
   }
   for (const box of /** @type {NodeListOf<HTMLElement>} */ (copy.querySelectorAll('.gone'))) {
@@ -253,10 +275,12 @@ export function chipsIn(root) {
     spots.push(new FileSpot(node, id));
   }
   for (const a of all('a[href]')) {
-    const id = pageInHref(a.getAttribute('href'));
+    const href = a.getAttribute('href');
+    const page = pageInHref(href);
+    const id = page ?? issueInHref(href);
     if (!id) continue;
-    pages.add(id);
-    spots.push(new PageLink(a, id));
+    (page ? pages : issues).add(id);
+    spots.push(new Link(a, page ? 'page' : 'issue', id));
   }
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {

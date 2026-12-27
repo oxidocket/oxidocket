@@ -15,6 +15,7 @@
   import { confirmAction } from '../state/confirm.svelte.js';
   import { writesPaused } from '../state/instance.svelte.js';
   import { failToast } from '../state/issues.svelte.js';
+  import { showParts } from '../state/arrival.svelte.js';
   import { correctAddress } from '../state/nav.svelte.js';
   import { adoptSpace } from '../state/spaces.svelte.js';
   import { saved } from '../state/toasts.svelte.js';
@@ -33,10 +34,8 @@
   let busy = $state(false);
   let visibility = $derived(space.visibility);
 
-  $effect(() => {
-    // From "Shared with 3 people" above the pages.
-    if (location.hash === '#people') setTimeout(() => document.getElementById('people')?.scrollIntoView({ block: 'start' }), 60);
-  });
+  // From "Shared with 3 people" above the pages (#people).
+  showParts();
 
   async function rename(e) {
     e.preventDefault();

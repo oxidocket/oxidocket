@@ -30,10 +30,7 @@ use crate::{
     auth::{AuthUser, authz::ProjectRole},
     connections::Slot,
     error::{ApiError, ApiResult, Problem},
-    search::{
-        error::{OqlProblem, SearchError},
-        guard,
-    },
+    search::error::{OqlProblem, SearchError},
     state::AppState,
     work::access,
 };
@@ -315,7 +312,7 @@ async fn get_board_view(
     let limit = view::column_limit(q.limit)?;
     // One pooled connection for the whole view.
     // Evaluate the scope (OQL) before taking a connection: see `view::prepare`.
-    let scope = filter::Scope::of_board(&state.db, state.people(), user.id, &b.board).await?;
+    let scope = filter::Scope::of_board(&state, user.id, &b.board).await?;
     let mut conn = state.db.acquire().await?;
     let prepared = view::prepare(
         &mut conn,
@@ -377,7 +374,7 @@ async fn list_column_cards(
     )
     .await?;
     // Evaluate the scope (OQL) before taking a connection: see `view::prepare`.
-    let scope = filter::Scope::of_board(&state.db, state.people(), user.id, &b.board).await?;
+    let scope = filter::Scope::of_board(&state, user.id, &b.board).await?;
     let mut conn = state.db.acquire().await?;
     let prepared = view::prepare(
         &mut conn,
@@ -469,8 +466,8 @@ async fn move_card(
         )
         .await?;
         // OQL is evaluated before the transaction takes the project lock.
-        let (oql, _) = filter::oql_ids(&state.db, state.people(), user.id, &b.board).await?;
-        let turn = guard::acquire_project(&state.db, user.id, b.project.id);
+        let (oql, _) = filter::oql_ids(&state, user.id, &b.board).await?;
+        let turn = state.turns.acquire_project(user.id, b.project.id);
         let _turn = slot.after(turn).await?;
         let mut tx = state.db.begin().await?;
         let moved = moves::move_card(
@@ -519,7 +516,7 @@ async fn rank_cards(
         ProjectRole::Member,
     )
     .await?;
-    let turn = guard::acquire_project(&state.db, user.id, b.project.id);
+    let turn = state.turns.acquire_project(user.id, b.project.id);
     let _turn = slot.after(turn).await?;
     let mut tx = state.db.begin().await?;
     let board = boards::get(&mut tx, &state.config.secret_key, b.board.id).await?;
@@ -552,15 +549,7 @@ async fn get_board_backlog(
     )
     .await?;
     Ok(Json(
-        sprints::backlog(
-            &state.db,
-            state.people(),
-            user.id,
-            &b.board,
-            &b.project.key,
-            &page,
-        )
-        .await?,
+        sprints::backlog(&state, user.id, &b.board, &b.project.key, &page).await?,
     ))
 }
 

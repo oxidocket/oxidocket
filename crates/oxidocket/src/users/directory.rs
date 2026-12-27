@@ -1011,7 +1011,7 @@ mod tests {
     #[test]
     fn events_drop_the_cache_and_the_age_bounds_it() {
         let events = Events::default();
-        let dir = UserDirectory::with_max_age(&events, Duration::from_millis(50));
+        let dir = UserDirectory::new(&events);
         dir.keep(dir.epoch.load(Ordering::SeqCst), &snapshot(2));
         assert!(dir.fresh().is_some());
         events.deliver_local(Event::new("other", CHANGED, serde_json::json!({})));
@@ -1030,7 +1030,8 @@ mod tests {
         assert!(dir.fresh().is_none());
         dir.keep(dir.epoch.load(Ordering::SeqCst), &snapshot(2));
         assert!(dir.fresh().is_some());
-        std::thread::sleep(Duration::from_millis(80));
+        dir.cached.write().unwrap().as_mut().unwrap().at =
+            Instant::now().checked_sub(MAX_AGE).unwrap();
         assert!(dir.fresh().is_none(), "the age bound");
     }
 

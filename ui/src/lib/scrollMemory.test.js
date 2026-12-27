@@ -66,6 +66,17 @@ it('holds the place while the screen before still stands there, and then the rig
   vi.advanceTimersByTime(100);
   expect(win.scrollY).toBe(2500);
 });
+it('holds it also when the screen in between came and went before anyone could look', () => {
+  memory.arrive('a');
+  win.scrollTo(0, 2500);
+  memory.arrive('b');
+  memory.arrive('a', { back: true });
+  vi.advanceTimersByTime(100);
+  height(900);
+  height(4900);
+  vi.advanceTimersByTime(100);
+  expect(win.scrollY).toBe(2500);
+});
 it('holds it while pictures move the text, but not for ever', () => {
   memory.arrive('a');
   win.scrollTo(0, 2500);
@@ -105,6 +116,16 @@ it('is not misled by the scrolling that a short, loading screen causes', () => {
   memory.arrive('a', { back: true });
   vi.advanceTimersByTime(1000);
   expect(win.scrollY).toBe(2500);
+});
+it('returns to the very end, where Firefox says a part of a pixel more than there is', () => {
+  memory.arrive('a');
+  win.scrollY = 4200.3;
+  win.fire('scroll');
+  memory.arrive('b');
+  win.scrollTo(0, 0);
+  memory.arrive('a', { back: true });
+  vi.advanceTimersByTime(100);
+  expect(win.scrollY).toBe(4200);
 });
 it('starts a new screen without a place', () => {
   memory.arrive('a');

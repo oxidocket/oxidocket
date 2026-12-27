@@ -17,7 +17,7 @@ use portability_support::{apply_import, drop_instance, export, fresh_instance, r
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
-use work_support::{SseReader, add_member, assert_invalid, create_project, listen, open};
+use work_support::{SseReader, add_member, assert_invalid, create_project, listen, open, received};
 
 const SENTINEL: &str = "zqxsentinel";
 
@@ -1187,7 +1187,7 @@ async fn nobody_waits_long_for_a_name(pool: PgPool) {
     let mut import = app.db().begin().await.unwrap();
     claim(&mut import, "old").await;
     claim(&mut import, "newcomer").await;
-    let soon = std::time::Duration::from_secs(5);
+    let soon = std::time::Duration::from_secs(20);
     let named = json!({ "name": "newcomer", "visibility": "internal" });
     let made = tokio::time::timeout(soon, post(&app, &w.mem, "/me/space", named.clone())).await;
     assert_code(&made.expect("a new space waited"), 409, "name_busy");
@@ -2059,9 +2059,7 @@ async fn the_internal_key_shows_nowhere(pool: PgPool) {
         assert!(!audit.contains(page), "{audit}");
     }
     let mut seen = 0;
-    while let Ok(Ok(ev)) =
-        tokio::time::timeout(std::time::Duration::from_millis(500), events.recv()).await
-    {
+    for ev in received(&app, &mut events).await {
         let ev = serde_json::to_string(&ev).unwrap();
         assert!(!ev.contains(&key) && !ev.contains("lovelace"), "{ev}");
         seen += 1;

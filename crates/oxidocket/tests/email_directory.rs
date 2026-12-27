@@ -6,17 +6,16 @@
 #![allow(clippy::unwrap_used, clippy::assert_is_empty)]
 
 mod common;
+mod work_support;
 
 use std::time::Duration;
 
 use common::TestApp;
-use oxidocket::{
-    coord::events::Events,
-    users::directory::{self, EmailDirectory},
-};
+use oxidocket::users::directory::{self, EmailDirectory};
 use serde_json::json;
 use sqlx::PgPool;
 use uuid::Uuid;
+use work_support::{caught_up, listen};
 
 async fn raw_set_email(app: &TestApp, id: Uuid, address: &str) {
     // Straight into the table: no event, so only invalidation or age can
@@ -36,10 +35,8 @@ async fn repeated_searches_use_the_cache_until_an_event_or_the_age_bound(pool: P
     let app = TestApp::new(pool.clone());
     let key = &app.state.config.secret_key;
     let a = app.user("alice").await;
-    let events = Events::default();
-    events.spawn_listener(pool.clone());
-    tokio::time::sleep(Duration::from_millis(300)).await; // LISTEN is up
-    let cache = EmailDirectory::with_max_age(&events, Duration::from_millis(600));
+    listen(&app).await;
+    let cache = EmailDirectory::new(&app.state.events);
 
     assert_eq!(
         cache.ids_matching(&pool, key, "alice@").await.unwrap(),
@@ -63,7 +60,7 @@ async fn repeated_searches_use_the_cache_until_an_event_or_the_age_bound(pool: P
     // An announcement (as every write path makes in its transaction) is
     // delivered through Postgres and drops the cache.
     directory::announce_email_change(&pool).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    caught_up(&app).await;
     assert!(
         cache
             .ids_matching(&pool, key, "alice@")
@@ -77,19 +74,17 @@ async fn repeated_searches_use_the_cache_until_an_event_or_the_age_bound(pool: P
     );
 
     // Without any event, the age bound still limits staleness.
+    let bound = Duration::from_millis(600);
+    let short = EmailDirectory::with_max_age(&app.state.events, bound);
+    short.ids_matching(&pool, key, "third@").await.unwrap();
     raw_set_email(&app, a.id, "third@example.com").await;
-    assert!(
-        cache
-            .ids_matching(&pool, key, "third@")
-            .await
-            .unwrap()
-            .is_empty()
-    );
-    tokio::time::sleep(Duration::from_millis(700)).await;
+    tokio::time::sleep(bound).await;
     assert_eq!(
-        cache.ids_matching(&pool, key, "third@").await.unwrap(),
+        short.ids_matching(&pool, key, "third@").await.unwrap(),
         [a.id]
     );
+    let old = cache.ids_matching(&pool, key, "third@").await.unwrap();
+    assert!(old.is_empty(), "there was an event");
 }
 
 /// The write paths announce their changes: signup, admin create and update,
@@ -97,7 +92,7 @@ async fn repeated_searches_use_the_cache_until_an_event_or_the_age_bound(pool: P
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn every_write_path_invalidates_the_search_cache(pool: PgPool) {
     let app = TestApp::new(pool.clone());
-    app.listen_for_events().await;
+    listen(&app).await;
     let root = app.admin("root").await;
     let search = |q: &'static str| {
         let (app, root) = (&app, &root);
@@ -120,7 +115,7 @@ async fn every_write_path_invalidates_the_search_cache(pool: PgPool) {
         .send()
         .await
         .assert_status(201);
-    settle().await;
+    caught_up(&app).await;
     assert_eq!(search("cachecheck").await, 1);
 
     // Admin update, and the old address stops matching.
@@ -134,7 +129,7 @@ async fn every_write_path_invalidates_the_search_cache(pool: PgPool) {
         .send()
         .await
         .assert_status(200);
-    settle().await;
+    caught_up(&app).await;
     assert_eq!(search("cachecheck").await, 0);
     assert_eq!(search("elsewhere").await, 1);
 
@@ -146,7 +141,7 @@ async fn every_write_path_invalidates_the_search_cache(pool: PgPool) {
         .send()
         .await
         .assert_status(200);
-    settle().await;
+    caught_up(&app).await;
     assert_eq!(search("selfcheck").await, 1);
 
     // Clearing.
@@ -156,14 +151,14 @@ async fn every_write_path_invalidates_the_search_cache(pool: PgPool) {
         .send()
         .await
         .assert_status(200);
-    settle().await;
+    caught_up(&app).await;
     assert_eq!(search("elsewhere").await, 0);
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn sso_provisioning_and_sync_invalidate_the_search_cache(pool: PgPool) {
     let app = TestApp::new(pool.clone());
-    app.listen_for_events().await;
+    listen(&app).await;
     let root = app.admin("root").await;
     let provider = app
         .post("/api/v1/admin/auth-providers")
@@ -220,12 +215,8 @@ async fn sso_provisioning_and_sync_invalidate_the_search_cache(pool: PgPool) {
         .unwrap()
         .unwrap();
         tx.commit().await.unwrap();
-        settle().await;
+        caught_up(&app).await;
         assert_eq!(search(here).await, 1, "{address}");
         assert_eq!(search(gone).await, 0, "{address}");
     }
-}
-
-async fn settle() {
-    tokio::time::sleep(Duration::from_millis(250)).await;
 }

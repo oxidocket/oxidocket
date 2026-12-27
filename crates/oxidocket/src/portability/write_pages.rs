@@ -14,19 +14,18 @@ use super::{
     apply::ApplyError,
     codec::At,
     format::{AttachmentDataRecord, AttachmentRecord, PageRecord, PageVersionRecord},
+    references::rewrite_plain,
     write::{Writer, at_error, user_opt},
 };
 use crate::{
-    attachments::{
-        self,
-        import::{ImportedFile, drop_unused, forget_missing, insert_files, put_chunk, share_kind},
+    attachments::import::{
+        ImportedFile, drop_unused, forget_missing, insert_files, put_chunk, share_kind,
     },
     chunks::Chunker,
     pages::{
         import::{ImportedPage, ImportedVersion, check_space, insert_pages, insert_versions},
         paths::new_short_id,
     },
-    portability::text::{rekey_references, relink_pages},
 };
 
 /// Files or pages looked up or written at a time.
@@ -37,8 +36,6 @@ const BATCH: usize = 500;
 pub(super) struct Contents {
     files: Vec<(At, AttachmentRecord)>,
     pages: Vec<(At, PageRecord)>,
-    /// Old short id -> new one.
-    pub short_ids: HashMap<String, String>,
     /// The projects and spaces here that got pages.
     with_pages: Vec<Uuid>,
     /// Page id here -> its project here and its current version.
@@ -57,12 +54,6 @@ pub(super) struct Contents {
 }
 
 impl Writer<'_> {
-    /// `text` with the ids that files and pages have here.
-    pub(super) fn rewrite_ids(&self, text: &str) -> String {
-        let text = relink_pages(text, &self.contents.short_ids);
-        attachments::replace_ids(&text, |id| self.ids.changed(id))
-    }
-
     pub(super) async fn queue_file(
         &mut self,
         at: At,
@@ -167,7 +158,7 @@ impl Writer<'_> {
             if copy || short_taken.contains(&p.short_id) {
                 // 8 random characters of 31: the unique index refuses the rest.
                 let new = new_short_id();
-                self.contents.short_ids.insert(p.short_id.clone(), new);
+                self.renames.pages.insert(p.short_id.clone(), new);
             }
         }
         let project = self.ids.get(project);
@@ -176,7 +167,7 @@ impl Writer<'_> {
             .into_iter()
             .map(|(_, p)| ImportedPage {
                 id: self.ids.get(p.id),
-                short_id: (self.contents.short_ids.get(&p.short_id).cloned()).unwrap_or(p.short_id),
+                short_id: (self.renames.pages.get(&p.short_id).cloned()).unwrap_or(p.short_id),
                 parent_id: p.parent_id.map(|id| self.ids.get(id)),
                 slug: p.slug,
                 slug_is_custom: p.slug_is_custom,
@@ -209,7 +200,7 @@ impl Writer<'_> {
             page_id,
             project_id,
             version: v.version,
-            title: rekey_references(&v.title, &self.renamed),
+            title: rewrite_plain(&v.title, &self.renames),
             body: self.rewrite(&v.body),
             author_id: user_opt(self.res, v.author_id),
             created_at: v.created_at,

@@ -15,7 +15,7 @@ use std::time::Duration;
 use attachment_support::count;
 use axum::{body::Bytes, http::Method};
 use common::{RequestBuilder, TestApp, TestResponse, TestUser, own_pool};
-use futures_util::{StreamExt, future::join_all};
+use futures_util::{FutureExt, StreamExt, future::join_all};
 use oxidocket::{
     attachments,
     auth::Viewer,
@@ -621,6 +621,7 @@ async fn nobody_gets_more_than_four_uploads_by_starting_them_at_once(pool: PgPoo
     let t = team(&app, "FOU").await;
     widen_the_race(&app).await;
     let (mut senders, mut uploads) = (Vec::new(), Vec::new());
+    let refused = std::cell::Cell::new(0);
     for _ in 0..8 {
         let (tx, body) = slow_body();
         senders.push(tx);
@@ -629,12 +630,15 @@ async fn nobody_gets_more_than_four_uploads_by_starting_them_at_once(pool: PgPoo
                 .header("content-disposition", "a; filename=a")
                 .header("content-length", "1")
                 .body("", body)
-                .send(),
+                .send()
+                .inspect(|_| refused.set(refused.get() + 1)),
         );
     }
     // Nobody finishes before all have been let in or refused.
     let feeding = async {
-        tokio::time::sleep(Duration::from_millis(1500)).await;
+        while count(app.db(), "attachments").await + refused.get() < 8 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         for tx in senders {
             let _ = tx.send(Ok(Bytes::from_static(b"x"))).await;
         }

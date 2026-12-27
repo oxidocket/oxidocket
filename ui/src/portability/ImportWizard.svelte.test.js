@@ -90,6 +90,21 @@ describe('a personal space', () => {
     expect(text().match(/sign on/g)).toHaveLength(1);
     expect(links()).toEqual([['Open the account', '/admin/users?user=n1'], ['See all spaces', '/admin/spaces']]);
   });
+  it('says first who has the space and leads there, then names the accounts, folded if they are many', async () => {
+    const made = (n) => Array.from({ length: n }, (_, i) => ({ id: `n${i + 1}`, archive_id: `a${i + 1}`, archive_username: `p${i + 1}`, username: `p${i + 1}` }));
+    await imported({ user_map: { a1: 'n1' }, users_created: made(11) });
+    const order = [...document.querySelectorAll('.arrived, .actions, .result')].map((el) => el.classList[0]);
+    expect(order).toEqual(['arrived', 'actions', 'result']);
+    const folded = document.querySelector('.result details');
+    expect(folded.open).toBe(false);
+    expect(folded.querySelector('summary').textContent).toBe('Show the names');
+    expect(folded.querySelectorAll('li')).toHaveLength(11);
+    unmount(component);
+    document.body.innerHTML = '';
+    await imported({ user_map: { a1: 'n1' }, users_created: made(10) });
+    expect(document.querySelector('.result details')).toBeNull();
+    expect(document.querySelectorAll('.result li')).toHaveLength(10);
+  });
   it('leads to the account that got it', async () => {
     await imported({ user_map: { a1: 'g' }, warnings: [] });
     expect(links()).toEqual([['Open the account', '/admin/users?user=g'], ['See all spaces', '/admin/spaces']]);
@@ -100,5 +115,26 @@ describe('a personal space', () => {
     await imported({ user_map: { a1: 'me' }, warnings: [] });
     await vi.waitFor(() => expect(links()).toEqual([['Open your space', '/u/root']]));
     session.user = null;
+  });
+  it('leads nowhere else while your own space is not there yet', async () => {
+    session.user = { id: 'me', username: 'root' };
+    api.list.mockResolvedValue([]);
+    await imported({ user_map: { a1: 'me' }, warnings: [] });
+    await vi.waitFor(() => expect(api.list).toHaveBeenCalled());
+    expect(text()).toContain('The space is yours.');
+    expect(links()).toEqual([]);
+    session.user = null;
+  });
+  it('promises no choice where there is none', async () => {
+    const hint = 'Whoever you choose gets the space';
+    api.get.mockResolvedValue(spacePlan({ users: [ada({ action: 'match', matched_by: 'id' })], warnings: [] }));
+    open();
+    await vi.waitFor(() => expect(text()).toContain('The space goes back to ada'));
+    expect(text()).not.toContain(hint);
+    unmount(component);
+    document.body.innerHTML = '';
+    api.get.mockResolvedValue(spacePlan());
+    open();
+    await vi.waitFor(() => expect(text()).toContain(hint));
   });
 });

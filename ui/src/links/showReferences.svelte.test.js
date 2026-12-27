@@ -11,6 +11,7 @@ const { toasts } = await import('../state/toasts.svelte.js');
 const { forgetPerson } = await import('../lib/forget.js');
 const { noteFiles, refsHeard } = await import('../state/references.svelte.js');
 const { nav, navigate } = await import('../state/nav.svelte.js');
+const { asWritten } = await import('../lib/referenceChips.js');
 const { default: Markdown } = await import('../issues/Markdown.svelte');
 const { default: PageText } = await import('../pages/PageText.svelte');
 
@@ -64,6 +65,31 @@ describe('a text shows what it refers to', () => {
     expect(a.getAttribute('href')).toBe(href);
     expect(a.title).toBe('Install guide (Operations / Runbooks)');
     expect(a.hasAttribute('target')).toBe(false);
+  });
+  it('the address from the address bar: the title of the page', async () => {
+    await show(`${location.origin}/projects/OPS/pages/runbooks/install-k7m2qx9a`);
+    expect(box().textContent.trim()).toBe('Install guide');
+    expect(box().querySelector('a.ref-page').href).toBe(`${location.origin}/projects/OPS/pages/runbooks/install-k7m2qx9a`);
+  });
+  it('the address of an issue: key, title and status, or the words of its author', async () => {
+    const address = `${location.origin}/issues/OXI-4`;
+    await show(`${address}\n\nSee [the keys](/issues/OXI-4 "Soon") and ${address} today.\n\n[OXI-4](/issues/OXI-4)`);
+    const [alone, words, inside, key] = box().querySelectorAll('a.ref-issue');
+    expect(alone.textContent).toBe('OXI-4 Rotate the keys In progress');
+    expect(alone.className).toContain('is-doing');
+    expect(words.textContent).toBe('the keys');
+    expect(words.title).toBe('Soon\nOXI-4 Rotate the keys (In progress)');
+    expect([inside.textContent, key.textContent]).toEqual([address, 'OXI-4']);
+    expect(words.hasAttribute('target')).toBe(false);
+    // A copy has what was written.
+    const copy = asWritten(/** @type {HTMLElement} */ (box().cloneNode(true)));
+    expect(copy.textContent.split(/\n+/).filter(Boolean)).toEqual([address, `See the keys and ${address} today.`, 'OXI-4']);
+    expect([...copy.querySelectorAll('a')].map((a) => [a.getAttribute('href'), a.title])).toEqual([[address, ''], ['/issues/OXI-4', 'Soon'], [address, ''], ['/issues/OXI-4', '']]);
+    issues = {};
+    refsHeard({ kind: 'resync' });
+    await settle(480);
+    expect(box().querySelector('.ref-issue')).toBeNull();
+    expect(box().querySelector('a').textContent).toBe(address);
   });
   it('nobody changes a sentence by renaming a page', async () => {
     await show('Payments over 10,000 need [approval by the board](/p/k7m2qx9a "Ask early").');
@@ -217,6 +243,35 @@ it('opens an issue beside the page you read, and leaves other clicks to the brow
   expect(click()).toBe(true);
   expect(location.pathname + location.search).toBe('/p/r2345678?issue=OXI-4');
   navigate('/', { force: true });
+});
+describe('a link to an issue', () => {
+  beforeEach(() => {
+    history.replaceState(null, '', '/p/r2345678');
+    Object.assign(nav, { route: { name: 'page' }, path: '/p/r2345678', params: { id: 'r2345678' }, query: {} });
+  });
+  afterEach(() => navigate('/', { force: true }));
+  const at = `${location.origin}/issues/OXI-4`;
+  /** Where a click leads; `null` if it is left to the router, which follows the address. */
+  const press = () => {
+    const link = box().querySelector('a.ref-issue');
+    let left = false;
+    addEventListener('click', (e) => ((left = !e.defaultPrevented), e.preventDefault()), { once: true });
+    link.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
+    return left ? null : location.pathname + location.search;
+  };
+  it.each(['OXI-4', at, `See ${at} now`, '[the keys](/issues/OXI-4)', '## Fix OXI-4'])('opens it beside the page: %s', async (source) => {
+    await show(source);
+    expect(press()).toBe('/p/r2345678?issue=OXI-4');
+  });
+  it.each([`${at}#comment-7`, `${at}?tab=history`, '[his answer](/issues/OXI-4#comment-7)', '[then](/issues/OXI-4?tab=history)'])('that says more is followed as written: %s', async (source) => {
+    await show(source);
+    expect(press()).toBeNull();
+    expect(box().querySelector('a').getAttribute('href')).toMatch(/OXI-4(#comment-7|\?tab=history)$/);
+  });
+  it('has no icon, unlike one to a page', async () => {
+    await show('[the keys](/issues/OXI-4) and [the guide](/p/k7m2qx9a)');
+    expect([...box().querySelectorAll('a')].map((a) => a.querySelectorAll('.ref-icon svg').length)).toEqual([0, 1]);
+  });
 });
 
 describe('a file that is not there for the reader', () => {

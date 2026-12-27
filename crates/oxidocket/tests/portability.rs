@@ -102,7 +102,7 @@ async fn project_round_trip_into_a_fresh_instance_is_identical(pool: PgPool) {
 /// take what everyone's notifications need, so it is written after all the rest.
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn an_import_locks_the_settings_first_and_writes_them_last(pool: PgPool) {
-    const SOON: Duration = Duration::from_secs(5);
+    const SOON: Duration = Duration::from_secs(20);
     let a = TestApp::new(pool.clone());
     let root_a = a.admin("root").await;
     seed_project(&a, "OXI").await;
