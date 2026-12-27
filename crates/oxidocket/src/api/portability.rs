@@ -595,7 +595,7 @@ async fn plan_for(
     let (plan, _) = plan::build(
         &mut conn,
         &state.config.secret_key,
-        Upload::of(stored),
+        Upload::of(stored, &state.config.secret_key),
         analysis,
         options,
     )
@@ -854,7 +854,7 @@ async fn apply_import(
     let (plan, _) = plan::build(
         &mut tx,
         &state.config.secret_key,
-        Upload::of(&stored),
+        Upload::of(&stored, &state.config.secret_key),
         &analysis,
         &options,
     )

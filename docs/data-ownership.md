@@ -260,7 +260,10 @@ keep the original authors and timestamps.
    - `last_failure`: why the last apply failed, if one did. While the plan
      is unchanged it stays `ready: false`, and applying the same plan again
      is refused (409) unless you change something or pass `"retry": true`.
-   - `fingerprint`: identifies the plan's decisions. Send it with the apply.
+     This does not apply to an import that stopped because something had
+     changed since the review.
+   - `fingerprint`: identifies what the plan decides and says, including the
+     names that accounts get and the warnings. Send it with the apply.
 
 2. **Adjust (optional).** Try options without writing anything:
 
@@ -289,10 +292,11 @@ keep the original authors and timestamps.
    the last dry run did not have. Look at the plan again, then apply.
 
    Failures that a retry cannot fix are not retried: invalid data, or a
-   conflict such as a record that already exists. The job fails at once with
-   a message naming the file, line and record. `GET /imports/{id}` shows the
-   same message as `last_failure` (and `ready: false`) until you apply again.
-   Fix the cause, then apply again.
+   conflict such as a record that already exists. The job fails at once. Its
+   `last_error` has the file, the line and the kind of problem. The record and
+   what is wrong with it can name people, so only `last_failure` in
+   `GET /imports/{id}` has them, until you apply again. Fix the cause, then
+   apply again.
 
    Uploads you will not apply can be discarded with `DELETE /imports/{id}`;
    they also expire like exports.

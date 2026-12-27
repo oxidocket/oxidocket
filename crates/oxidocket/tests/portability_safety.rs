@@ -10,10 +10,12 @@
 #![allow(clippy::unwrap_used, clippy::too_many_lines)]
 
 mod common;
+mod log_support;
 mod portability_support;
 mod work_support;
 
 use common::{TestApp, TestUser};
+use log_support::Logs;
 use oxidocket::portability::codec::sha256_hex;
 use portability_support::{
     apply_import, drop_instance, export, fresh_instance, rehash, repack, run_jobs, seed_project,
@@ -854,4 +856,195 @@ async fn what_was_reviewed_is_kept_under_the_key_of_the_instance(pool: PgPool) {
     // Nor does it tell that two uploads are alike.
     assert_ne!(kept[0].0, kept[1].0);
     assert_ne!(kept[0].1, kept[1].1);
+}
+
+/// Ask to apply an import, which may be refused.
+async fn ask(app: &TestApp, by: &TestUser, id: &str, options: &Value) -> common::TestResponse {
+    let path = format!("/api/v1/imports/{id}/apply");
+    app.post(&path).token(by).json(options.clone()).send().await
+}
+
+/// The plan of an import with these options.
+async fn review(app: &TestApp, by: &TestUser, id: &str, options: &Value) -> Value {
+    let path = format!("/api/v1/imports/{id}/plan");
+    let plan = app.post(&path).token(by).json(options.clone()).send().await;
+    plan.assert_status(200);
+    plan.json
+}
+
+const CHANGED: &str = "Something changed since you looked. Review the import again.";
+
+/// The names that the accounts get are part of what was reviewed.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn an_import_is_refused_when_a_name_was_taken_since_the_review(pool: PgPool) {
+    let a = TestApp::new(pool.clone());
+    let root = a.admin("root").await;
+    let files = project_archive(&a, &root).await;
+    let (b, db_b) = fresh_instance(&pool).await;
+    let importer = b.admin("importer").await;
+    let plan = upload(&b, &importer, "/api/v1/projects/import", repack(&files)).await;
+    let id = plan.json["id"].as_str().unwrap();
+    let member = a.id_of("oxi_member").await;
+    let mut options = json!({ "user_mapping": { member.to_string(): "create" } });
+    let name_of = |plan: &Value| {
+        let users = plan["users"].as_array().unwrap();
+        let user = users.iter().find(|u| u["archive_id"] == json!(member));
+        user.unwrap()["local_username"].clone()
+    };
+    let first = review(&b, &importer, id, &options).await;
+    assert_eq!(name_of(&first), "oxi_member");
+    let again = review(&b, &importer, id, &options).await;
+    assert_eq!(first["fingerprint"], again["fingerprint"]);
+
+    b.user("oxi_member").await;
+    options["fingerprint"] = first["fingerprint"].clone();
+    let refused = ask(&b, &importer, id, &options).await;
+    refused.assert_status(409);
+    assert_eq!(refused.json["detail"], CHANGED);
+    let second = review(&b, &importer, id, &options).await;
+    assert_eq!(name_of(&second), "oxi_member-imported");
+
+    // Also while the job waits for its turn.
+    options["fingerprint"] = second["fingerprint"].clone();
+    ask(&b, &importer, id, &options).await.assert_status(202);
+    b.user("oxi_member-imported").await;
+    run_jobs(&b).await;
+    let third = review(&b, &importer, id, &options).await;
+    assert_eq!(third["last_failure"]["message"], CHANGED, "{third}");
+    assert_eq!(third["applied_at"], Value::Null);
+    assert_eq!(name_of(&third), "oxi_member-imported-2");
+    options["fingerprint"] = third["fingerprint"].clone();
+    apply_import(&b, &importer, id, options).await;
+    drop_instance(&pool, b, &db_b).await;
+}
+
+/// Nothing was tried with the plan that was reviewed.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_plan_can_be_applied_when_everything_is_as_reviewed_again(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    let before = json!({ "instance_name": "Before" });
+    set_settings(&app, before.clone()).await;
+    let bytes = export(&app, &root, "/api/v1/admin/export").await;
+    let first = upload(&app, &root, "/api/v1/admin/import", bytes)
+        .await
+        .json;
+    let id = first["id"].as_str().unwrap();
+    let seen = json!({ "fingerprint": first["fingerprint"] });
+    ask(&app, &root, id, &seen).await.assert_status(202);
+    set_settings(&app, json!({ "instance_name": "New" })).await;
+    run_jobs(&app).await;
+    set_settings(&app, before).await;
+    let again = review(&app, &root, id, &json!({})).await;
+    assert_eq!(again["fingerprint"], first["fingerprint"]);
+    assert!(again["last_failure"].is_object());
+    assert_eq!(again["ready"], true, "{again}");
+    apply_import(&app, &root, id, seen).await;
+}
+
+/// Whom a failure is about is for the administrator who imports: it is stored
+/// sealed, and not in the log.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_failed_import_names_people_only_to_the_administrator(pool: PgPool) {
+    let a = TestApp::new(pool.clone());
+    let root = a.admin("root").await;
+    let files = project_archive(&a, &root).await;
+    let (b, db_b) = fresh_instance(&pool).await;
+    let importer = b.admin("importer").await;
+    let plan = upload(&b, &importer, "/api/v1/projects/import", repack(&files)).await;
+    let id = plan.json["id"].as_str().unwrap();
+    // What is wrong with the archive itself names people, too.
+    let mut twice = files.clone();
+    let users = member(&mut twice, "users.ndjson");
+    users.extend_from_within(..);
+    rehash(&mut twice);
+    let wrong = upload(&b, &importer, "/api/v1/projects/import", repack(&twice)).await;
+    let errors = wrong.json["errors"].to_string();
+    assert!(errors.contains("oxi_member"), "{}", wrong.text());
+    let logs = Logs::default();
+    let fail = async || {
+        let plan = review(&b, &importer, id, &json!({})).await;
+        let options = json!({ "fingerprint": plan["fingerprint"], "retry": true });
+        let started = ask(&b, &importer, id, &options).await;
+        started.assert_status(202);
+        started.json["job_id"].as_str().unwrap().to_owned()
+    };
+    let shown = async || {
+        let plan = b.get(&format!("/api/v1/imports/{id}")).token(&importer);
+        plan.send().await.json
+    };
+    // The database refuses an account, and quotes it.
+    sqlx::raw_sql(
+        "CREATE FUNCTION refuse_users() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'not oxi_quoted' USING ERRCODE = '23514'; END $$;
+         CREATE TRIGGER refuse_users BEFORE INSERT ON users FOR EACH ROW EXECUTE FUNCTION refuse_users();",
+    )
+    .execute(b.db())
+    .await
+    .unwrap();
+    let job = fail().await;
+    {
+        let _guard = logs.capture();
+        run_jobs(&b).await;
+    }
+    let failure = shown().await["last_failure"].clone();
+    assert_eq!(failure["file"], "users.ndjson", "{failure}");
+    assert!(
+        failure["record"].as_str().unwrap().starts_with("oxi_"),
+        "{failure}"
+    );
+    let message = failure["message"].as_str().unwrap();
+    assert!(message.contains("oxi_quoted"), "{failure}");
+    let status = b.get(&format!("/api/v1/jobs/{job}")).token(&importer);
+    let error = status.send().await.json["last_error"].clone();
+    let error = error.as_str().unwrap();
+    assert!(
+        error.contains("users.ndjson line") && error.contains("breaks a data rule"),
+        "{error}"
+    );
+    // The error goes into the audit log when someone retries the job.
+    b.post(&format!("/api/v1/admin/jobs/{job}/retry"))
+        .token(&importer)
+        .send()
+        .await
+        .assert_status(200);
+    {
+        let _guard = logs.capture();
+        run_jobs(&b).await;
+    }
+    sqlx::raw_sql("DROP TRIGGER refuse_users ON users")
+        .execute(b.db())
+        .await
+        .unwrap();
+
+    // Someone else takes a name while the job waits.
+    fail().await;
+    let other = b.user("oxi_member").await;
+    b.set_email(other.id, Some("someone.else@example.com"))
+        .await;
+    {
+        let _guard = logs.capture();
+        run_jobs(&b).await;
+    }
+    let now = shown().await;
+    assert_eq!(now["last_failure"]["message"], CHANGED);
+    assert!(now["errors"].to_string().contains("oxi_member"), "{now}");
+
+    let logged = logs.text();
+    assert!(logged.contains("job failed"));
+    let stored: Vec<String> = sqlx::query_scalar(
+        "SELECT to_jsonb(j)::text FROM jobs j
+         UNION ALL SELECT failure::text FROM portability_archives WHERE failure IS NOT NULL
+         UNION ALL SELECT analysis::text FROM portability_archives
+         UNION ALL SELECT data::text FROM audit_log",
+    )
+    .fetch_all(b.db())
+    .await
+    .unwrap();
+    for text in stored.iter().chain([&logged]) {
+        for name in ["oxi_member", "oxi_admin", "oxi_viewer", "oxi_quoted"] {
+            assert!(!text.contains(name), "{name}: {text}");
+        }
+    }
+    drop_instance(&pool, b, &db_b).await;
 }

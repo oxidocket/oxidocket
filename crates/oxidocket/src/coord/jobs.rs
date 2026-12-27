@@ -656,7 +656,8 @@ pub async fn run_once(state: &AppState, worker: &str) -> sqlx::Result<bool> {
             // Run in its own task so a panicking handler fails the job, not the worker.
             match tokio::spawn(handler(state.clone(), job.clone())).await {
                 Ok(res) => res,
-                Err(e) => Err(anyhow::anyhow!("job handler panicked: {e}")),
+                // Its message can quote what it stopped at.
+                Err(_) => Err(anyhow::anyhow!("job handler panicked")),
             }
         }
         None => Err(anyhow::anyhow!(

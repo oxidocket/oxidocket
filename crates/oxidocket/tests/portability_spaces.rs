@@ -1015,9 +1015,17 @@ async fn a_space_with_a_taken_name_is_named_after_its_owner(pool: PgPool) {
     let archive = export(&a, &w.root, INSTANCE).await;
     let (b, db_b) = fresh_instance(&pool).await;
     let importer = b.admin("importer").await;
+    let first = plan(&b, &importer, RESTORE, archive).await;
+    assert!(codes(&first["warnings"]).is_empty(), "{first}");
     let taken = [b.user("privatename").await, b.user("space-2").await];
     b.user("leftover").await;
-    let p = plan(&b, &importer, RESTORE, archive).await;
+    // Whoever saw the plan before is asked to look again.
+    let path = format!("/imports/{}", first["id"].as_str().unwrap());
+    let seen = json!({ "fingerprint": first["fingerprint"] });
+    let apply = format!("{path}/apply");
+    let refused = send(&b, &importer, Method::POST, &apply, seen).await;
+    refused.assert_status(409);
+    let p = get(&b, &importer, &path).await;
     assert_eq!(codes(&p["warnings"]), ["space_renamed"; 2]);
     assert_silent(&p.to_string());
     // Others are busy with both names: the one in the archive, and the next one.

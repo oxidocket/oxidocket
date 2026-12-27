@@ -147,8 +147,8 @@ fn issue_key(keys: &HashMap<Uuid, String>, project: Uuid, number: i64) -> String
 
 pub(super) fn at_error(at: At, record: &str) -> impl Fn(ApiError) -> ApplyError + '_ {
     move |error| ApplyError {
-        error,
         at: Some((at, record.to_owned())),
+        ..error.into()
     }
 }
 
@@ -672,8 +672,8 @@ impl<'a> Writer<'a> {
                     .execute(&mut *self.conn)
                     .await?;
                 Err(ApplyError {
-                    error: e.into(),
                     at: first,
+                    ..ApplyError::from(e.into())
                 })
             }
         }
@@ -834,7 +834,7 @@ impl<'a> Writer<'a> {
             .bind(l.id).bind(l.source).bind(l.target).bind(l.kind).bind(l.created_by).bind(l.created_at)
             .execute(&mut *self.conn)
             .await
-            .map_err(|e| ApplyError { error: e.into(), at: Some((at, what)) })?;
+            .map_err(|e| at_error(at, &what)(e.into()))?;
             }
         }
         result
@@ -1031,16 +1031,13 @@ impl<'a> Writer<'a> {
         }
         agile_import::insert(self.conn, self.key, &mapped)
             .await
-            .map_err(|error| ApplyError {
-                error,
-                at: Some((
-                    At {
-                        entity: Entity::Boards,
-                        line: 0,
-                    },
-                    "boards and sprints".into(),
-                )),
-            })?;
+            .map_err(at_error(
+                At {
+                    entity: Entity::Boards,
+                    line: 0,
+                },
+                "boards and sprints",
+            ))?;
         if !self.copied_issues.is_empty() {
             let copied_issues = std::mem::take(&mut self.copied_issues);
             agile_import::remap_history(self.conn, &copied_issues, &f).await?;
@@ -1097,10 +1094,7 @@ impl<'a> Writer<'a> {
             .collect();
             pi::tokenise_new_batch(self.conn, self.key, &mut slots)
                 .await
-                .map_err(|e| ApplyError {
-                    error: e,
-                    at: Some((at, what.clone())),
-                })?;
+                .map_err(at_error(at, &what))?;
             sqlx::query(
                 "INSERT INTO saved_filters (id, owner_id, name, description, oql, visibility, project_id,
                                            created_at, updated_at, name_bidx, name_sort)
@@ -1119,7 +1113,7 @@ impl<'a> Writer<'a> {
             .bind(crate::pi::redact(&name).to_lowercase())
             .execute(&mut *self.conn)
             .await
-            .map_err(|e| ApplyError { error: e.into(), at: Some((at, what)) })?;
+            .map_err(|e| at_error(at, &what)(e.into()))?;
         }
         for s in std::mem::take(&mut self.stars) {
             sqlx::query(

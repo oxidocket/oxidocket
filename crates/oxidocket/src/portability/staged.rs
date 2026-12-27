@@ -113,12 +113,16 @@ pub use seal_personal as seal_emails;
 const TEXT_DOMAIN: &str = "portability_archives.analysis.text";
 
 /// Seal every string of the analysis that holds an address (a project's
-/// description, a filter's name, a finding that quotes a record): the
-/// analysis is a copy of the archive's texts, kept for hours, and may not
-/// hold an address in plaintext (see `crate::pi`).
+/// description, a filter's name): the analysis is a copy of the archive's texts,
+/// kept for hours, and may not hold an address in plaintext (see `crate::pi`). And
+/// all of what it found, which can name the person whose record it is about.
 fn seal_texts(value: &mut Value, key: &SecretKey, archive_id: Uuid, at: &str) {
     match value {
-        Value::String(text) if !crate::pi::detect::find_all(text).is_empty() => {
+        Value::String(text)
+            if at.starts_with("errors.")
+                || at.starts_with("warnings.")
+                || !crate::pi::detect::find_all(text).is_empty() =>
+        {
             *value = crate::sealed_json::seal(key, TEXT_DOMAIN, archive_id, at, text);
         }
         Value::Object(members) => {
