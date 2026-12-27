@@ -5,7 +5,7 @@
   // Type a summary and press Enter; pick type, status, assignee, priority and
   // labels without leaving the keyboard. "Create another" keeps the dialog
   // open with the same choices for a quick run of issues.
-  import { untrack } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import Dialog from '../components/Dialog.svelte';
   import Button from '../components/Button.svelte';
   import Input from '../components/Input.svelte';
@@ -14,7 +14,8 @@
   import Lozenge from '../components/Lozenge.svelte';
   import PickButton from './PickButton.svelte';
   import KeptDraft from '../components/KeptDraft.svelte';
-  import RichEditor from '../editor/RichEditor.svelte';
+  import Textarea from '../components/Textarea.svelte';
+  import { loadEditor } from '../editor/late.js';
   import HeldSave from '../uploads/HeldSave.svelte';
   import TypeIcon from './TypeIcon.svelte';
   import PriorityIcon from './PriorityIcon.svelte';
@@ -86,6 +87,27 @@
     if (projectKey) /** @type {HTMLElement} */ (document.querySelector('[type=submit][form=create-issue]')).focus();
     else askWhere();
   }
+
+  // The dialog is there at once. The editor comes after the first screen, or
+  // when the dialog opens; until then the description is a plain field.
+  const SOON = 2000;
+  let RichEditor = $state.raw(null);
+  let isPlain = $state(false);
+  /** @type {HTMLElement} */ let plain = $state();
+  $effect(() => {
+    if (RichEditor || !(open || creatable.length)) return;
+    const timer = setTimeout(() => loadEditor().then(change, () => (isPlain = open)), open ? 0 : SOON);
+    return () => clearTimeout(timer);
+  });
+  /** Put the editor in place of the plain field, unless someone writes in the middle of it. */
+  function change(Editor) {
+    const field = plain?.querySelector('textarea');
+    const has = !!field && field === document.activeElement;
+    if (has && (composing || field.selectionEnd < field.value.length)) return field.addEventListener('blur', () => change(Editor), { once: true });
+    RichEditor = Editor;
+    if (has) tick().then(() => editor?.focus());
+  }
+  let composing = false;
 
   // Open from the shared request (shortcut, palette, "add sub-issue").
   $effect(() => {
@@ -192,7 +214,8 @@
         summary = '';
         // First, or the new description would keep the focus.
         summaryInput?.focus();
-        editor?.startFrom('');
+        if (editor) editor.startFrom('');
+        else description = '';
       } else open = false;
     } catch (err) {
       if (mine === turn && err instanceof ApiError && err.status === 422) {
@@ -305,7 +328,13 @@
         <p class="error" role="alert">{[errors.labels, errors.assignee_id, errors.type_id, errors.status_id, errors.parent].flat().filter(Boolean).join(' ')}</p>
       {/if}
 
-      <RichEditor bind:this={editor} project={projectKey} bind:value={description} label="Description" saveLabel="Create" hideActions minRows={5} error={errors.description?.join(' ')} />
+      {#if RichEditor}
+        <RichEditor bind:this={editor} project={projectKey} bind:value={description} label="Description" saveLabel="Create" hideActions minRows={5} error={errors.description?.join(' ')} />
+      {:else}
+        <div bind:this={plain} oncompositionstart={() => (composing = true)} oncompositionend={() => (composing = false)}>
+          <Textarea bind:value={description} label="Description" hideLabel placeholder="Add details…" rows={6} error={errors.description} hint={isPlain ? 'The rich editor could not be loaded. This is the Markdown text.' : undefined} />
+        </div>
+      {/if}
     {/if}
   </form>
   {#snippet footer()}
