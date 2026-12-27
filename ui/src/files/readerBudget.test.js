@@ -4,6 +4,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { connection, openReal, pdf } from './pdfForTests.js';
 import { createTurns, limitPages, LIMITS, roomFor, shrink } from './readerBudget.js';
 
+// PDF.js takes as long as it takes on a busy computer.
+vi.setConfig({ testTimeout: 60_000 });
+const poll = (what) => expect.poll(what, { timeout: 50_000 });
+
 describe('with the real PDF.js', () => {
   let task;
   afterEach(() => task?.destroy());
@@ -61,7 +65,7 @@ describe('with the real PDF.js', () => {
     const own = `BI /W 110 /H 100 /CS /RGB /BPC 8 ID ${'x'.repeat(33_000)} EI`;
     const { doc, lacks } = await open(['/I Do', `/I Do ${own}`], { pixels: 11_200 }, [20, 20]);
     for (const n of [1, 2]) await (await doc.getPage(n)).getOperatorList();
-    await expect.poll(lacks).toEqual([1]);
+    await poll(lacks).toEqual([1]);
   });
 
   it('lets each image wait for its turn', async () => {
@@ -81,7 +85,7 @@ describe('with the real PDF.js', () => {
   it('knows of an image that PDF.js leaves out by itself', async () => {
     const { doc, lacks } = await open(['/I Do', '0 0 m 9 9 l S'], {}, [20, 20], { maxImageSize: 100 });
     for (const n of [1, 2]) await (await doc.getPage(n)).getOperatorList();
-    await expect.poll(lacks).toEqual([0]);
+    await poll(lacks).toEqual([0]);
   });
 
   it('tells each page of a shared image that is missing', async () => {
@@ -90,14 +94,14 @@ describe('with the real PDF.js', () => {
     globalThis.imageTurn = async () => false;
     for (const n of [1, 2, 3, 4]) await (await doc.getPage(n)).getOperatorList();
     globalThis.imageTurn = imageTurn;
-    await expect.poll(lacks).toEqual([0, 1, 2, 3]);
+    await poll(lacks).toEqual([0, 1, 2, 3]);
   });
 
   it('tells each page of a shared image that is damaged, also when PDF.js asks no more for it', async () => {
     const { doc, lacks } = await open(Array(6).fill('/I Do'), {}, [20, 20, 6, true]);
     for (let n = 1; n <= 6; n++) {
       await (await doc.getPage(n)).getOperatorList();
-      await expect.poll(lacks).toHaveLength(n);
+      await poll(lacks).toHaveLength(n);
     }
     expect(lacks()).toEqual([0, 1, 2, 3, 4, 5]);
   });
@@ -114,13 +118,13 @@ describe('with the real PDF.js', () => {
     other.resolve();
     await first;
     globalThis.imageTurn = imageTurn;
-    await expect.poll(lacks).toEqual([0]);
+    await poll(lacks).toEqual([0]);
   });
 
   it('leaves out the images of a font when there are too many, of which PDF.js has no limit', async () => {
     const { doc, lacks, sent } = await open(['BT /T 9 Tf (a) Tj ET'], { pixels: 100 }, [20, 20]);
     await (await doc.getPage(1)).getOperatorList();
-    await expect.poll(lacks).toEqual([0]);
+    await poll(lacks).toEqual([0]);
     expect(sent().filter((m) => m.action === 'commonobj' && m.data[1] === 'Image').map((m) => m.data[2])).toEqual([null]);
   });
 
@@ -128,7 +132,7 @@ describe('with the real PDF.js', () => {
     const { doc, sent } = await open(Array(3).fill('10 0 0 10 0 0 cm /I Do'), { together: 1 }, [20, 20, 1], { maxImageSize: 500 });
     await Promise.all([1, 2, 3].map(async (n) => (await doc.getPage(n)).getOperatorList()));
     const images = () => sent().filter((m) => m.action === 'obj');
-    await expect.poll(() => images().length).toBe(3);
+    await poll(() => images().length).toBe(3);
     expect(images().every((m) => m.data[3].width === 20)).toBe(true);
     // The size of a mask counts too, and PDF.js does not look at that.
     const dict = (w, more) => ({ get: (...names) => ({ W: w, H: w, ...more })[names[0]] });

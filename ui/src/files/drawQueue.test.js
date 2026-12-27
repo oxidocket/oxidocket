@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BRIEF, COSTLY, createDrawQueue, LARGE, TURN } from './drawQueue.js';
+
+// However busy the computer is, no turn is over before a test says so.
+beforeEach(() => void vi.useFakeTimers());
+afterEach(() => void vi.useRealTimers());
 
 /** Jobs that end when told to, and the order in which they began. */
 function setup(atOnce) {
@@ -12,7 +16,7 @@ function setup(atOnce) {
     enqueue(distance, () => (began.push(name), { done: new Promise((resolve, reject) => (ends[name] = { resolve, reject })) }), signal);
   return { began, ends, add };
 }
-const settle = () => new Promise((done) => setTimeout(done));
+const settle = () => vi.advanceTimersByTimeAsync(0);
 
 it('draws one at a time, the nearest first, as it is when the turn comes', async () => {
   const { began, ends, add } = setup();
@@ -83,11 +87,8 @@ it('drops a page that left before its turn', async () => {
 });
 
 describe('costly pages', () => {
-  afterEach(() => void vi.useRealTimers());
-
   /** Pages that say what happens to them. They are held at once when asked, unless `slow`. */
   function pages(atOnce = () => 2) {
-    vi.useFakeTimers();
     const enqueue = createDrawQueue(atOnce);
     const log = [];
     const ends = {};
@@ -335,11 +336,8 @@ describe('costly pages', () => {
 });
 
 describe('documents', () => {
-  afterEach(() => void vi.useRealTimers());
-
   /** Pages that work for `cost` milliseconds, and say when they are done. */
   function documents() {
-    vi.useFakeTimers();
     const enqueue = createDrawQueue(() => 2);
     const start = performance.now();
     /** When each page was done. */

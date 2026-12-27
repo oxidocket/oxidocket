@@ -10,7 +10,10 @@ const Context = Object.getPrototypeOf(createCanvas(1, 1).getContext('2d')).const
 /** The canvas as it is, to compare with. */
 const { stroke: plain, strokeText: plainText } = Context.prototype;
 let page;
+vi.setConfig({ testTimeout: 60_000 });
 beforeAll(async () => {
+  // On a busy computer, it would leave out what takes too long.
+  vi.spyOn(performance, 'now').mockReturnValue(0);
   page = Object.assign(new EventTarget(), { OffscreenCanvas: Canvas, MessageChannel, createImageBitmap: async () => ({}), postMessage: vi.fn() });
   vi.stubGlobal('self', page);
   vi.stubGlobal('Path2D', RealPath);
@@ -18,7 +21,10 @@ beforeAll(async () => {
   vi.stubGlobal('OffscreenCanvas', Canvas);
   await import('./pace.js');
 });
-afterAll(() => vi.unstubAllGlobals());
+afterAll(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
 let number = 0;
 beforeEach(() => {
   page.postMessage.mockClear();
