@@ -117,6 +117,16 @@ it('is not misled by the scrolling that a short, loading screen causes', () => {
   vi.advanceTimersByTime(1000);
   expect(win.scrollY).toBe(2500);
 });
+it('returns to the very end, where Firefox says a part of a pixel more than there is', () => {
+  memory.arrive('a');
+  win.scrollY = 4200.3;
+  win.fire('scroll');
+  memory.arrive('b');
+  win.scrollTo(0, 0);
+  memory.arrive('a', { back: true });
+  vi.advanceTimersByTime(100);
+  expect(win.scrollY).toBe(4200);
+});
 it('starts a new screen without a place', () => {
   memory.arrive('a');
   win.scrollTo(0, 2500);
