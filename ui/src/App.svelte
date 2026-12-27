@@ -51,7 +51,8 @@
     }
   });
 
-  $effect(() => {
+  // Before the screens ask for theirs: the list says which areas a project has.
+  $effect.pre(() => {
     // Not while a forced password change is pending: the server refuses it.
     if (session.status === 'authed' && !session.user?.must_change_password) loadProjects();
     else if (session.status === 'anon') untrack(forgetPerson);
