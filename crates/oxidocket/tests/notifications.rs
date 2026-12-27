@@ -805,6 +805,29 @@ async fn a_page_cannot_be_used_to_flood_someone(pool: PgPool) {
     assert_eq!(unread(&app, &t.viewer).await, 2);
 }
 
+/// Whoever saves a page mentions only the people whose names they added, however
+/// long ago the others were told.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_mention_that_stays_is_no_news(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "MEN").await;
+    let p = write_page(&app, &t.member, "MEN", "@men_viewer").await;
+    drain(&app).await;
+    // Or the quiet period would hide it.
+    sqlx::query("UPDATE notifications SET updated_at = updated_at - interval '25 hours'")
+        .execute(app.db())
+        .await
+        .expect("a day");
+    let first = inbox(&app, &t.viewer).await;
+    assert_eq!(first.len(), 1);
+    for by in [&t.admin, &t.member] {
+        let text = format!("@men_viewer, says {}", by.username);
+        edit_page(&app, by, &p, &text).await;
+        drain(&app).await;
+        assert_eq!(inbox(&app, &t.viewer).await, first, "{text}");
+    }
+}
+
 /// `n` pages by `by`, each mentioning the viewer; their ids.
 async fn mention_in_pages(app: &TestApp, by: &TestUser, project: &str, n: i64) -> Vec<Value> {
     let mut pages = Vec::new();
