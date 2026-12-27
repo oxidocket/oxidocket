@@ -4,6 +4,7 @@
 // from a text of ours is what its author wrote again: no title, status or
 // tooltip of a chip is frozen in the text, and links inside the app work on
 // any address the app may have.
+import { ADDED_TO_FILES } from '../lib/attachments.js';
 import { asWritten } from '../lib/referenceChips.js';
 
 /** The address without our site, or null if it is not ours or would be another without it. */
@@ -30,7 +31,6 @@ export function cleanPasted(html) {
     const path = pathOf(href);
     if (path && a.textContent.trim() !== href) a.setAttribute('href', path);
   }
-  // The badge of a file card is no part of its name.
-  for (const kind of box.content.querySelectorAll('.md-file-type')) kind.remove();
+  for (const added of box.content.querySelectorAll(ADDED_TO_FILES)) added.remove();
   return box.innerHTML;
 }

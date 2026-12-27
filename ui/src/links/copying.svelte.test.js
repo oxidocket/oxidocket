@@ -84,7 +84,18 @@ describe('what is copied from a text and pasted into another is what was written
     rich.destroy();
     expect(await paste(box().innerHTML)).toBe(all(plain));
   });
-  it('part of a list or of a table stays one', async () => {
+  it('without the size and the preview of a file', async () => {
+    api.get.mockResolvedValue({ size_bytes: 51_200, state: 'failed', reason: 'timeout' });
+    await show(`Before\n\n::file[report.pdf]{ref=0197f0a2-0000-4abc-8def-000000000001 view=preview}\n\nafter`);
+    await vi.waitFor(() => expect(box().querySelector('.md-file-size')).toBeTruthy());
+    expect(box().querySelector('.md-file-view').textContent).toContain('No preview');
+    const written = `Before\n\n[report.pdf](${CONTENT})\n\nafter`;
+    const data = copy();
+    expect(data['text/plain']).toBe('Before\n\nreport.pdf\n\nafter');
+    expect(await paste(data['text/html'])).toBe(written);
+    rich.destroy();
+    expect(await paste(box().innerHTML)).toBe(written);
+  });  it('part of a list or of a table stays one', async () => {
     await show('- one OXI-4\n- two\n- three');
     const range = document.createRange();
     const [first, second] = box().querySelectorAll('li');

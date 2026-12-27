@@ -183,6 +183,8 @@ class FileSpot {
       } else if (is) {
         const card = !!node.closest('.md-file');
         next = el('span', 'gone', ...node.childNodes, ...(card ? [] : [' ']), goneNote(card ? undefined : '(not available)'));
+        // For its preview, when it comes back.
+        next.dataset.file = this.id;
       } else {
         this.#now.querySelector(':scope > .gone-note').remove();
         node.replaceChildren(...this.#now.childNodes);
@@ -241,14 +243,16 @@ export function chipsIn(root) {
   const pages = new Set();
   const files = new Set();
   const spots = [];
+  // What a preview shows is not the text's.
+  const all = (what) => [...root.querySelectorAll(what)].filter((node) => !node.closest('.md-file-view'));
   // Images before the links that they are in.
-  for (const node of [...root.querySelectorAll('img[src]'), ...root.querySelectorAll('a[href]')]) {
+  for (const node of [...all('img[src]'), ...all('a[href]')]) {
     const id = fileInHref(node.getAttribute(node.nodeName === 'IMG' ? 'src' : 'href'));
     if (!id) continue;
     files.add(id);
     spots.push(new FileSpot(node, id));
   }
-  for (const a of root.querySelectorAll('a[href]')) {
+  for (const a of all('a[href]')) {
     const id = pageInHref(a.getAttribute('href'));
     if (!id) continue;
     pages.add(id);
@@ -256,7 +260,7 @@ export function chipsIn(root) {
   }
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-    if (!node.nodeValue.includes('-') || node.parentElement?.closest('a, code, pre, .mention')) continue;
+    if (!node.nodeValue.includes('-') || node.parentElement?.closest('a, code, pre, .mention, .md-file-view')) continue;
     const keys = [...findIssueKeys(node.nodeValue)];
     if (!keys.length) continue;
     keys.forEach((k) => issues.add(k.key));

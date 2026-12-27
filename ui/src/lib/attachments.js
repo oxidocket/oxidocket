@@ -12,6 +12,9 @@ export const contentUrl = (id) => `${BASE}/attachments/${id}/content`;
 /** The file an address of ours names, or null. */
 export const fileIdIn = (address) => new RegExp(`^/api/v1/attachments/(${UUID})(?:/|$)`, 'i').exec(address ?? '')?.[1].toLowerCase() ?? null;
 
+/** What the screen adds to the card of a file: none of it is the author's text. */
+export const ADDED_TO_FILES = '.md-file-type, .md-file-size, .md-file-view';
+
 /** An id for a file that has none yet. (`crypto.randomUUID` is missing on plain HTTP.) */
 export function newFileId() {
   const b = crypto.getRandomValues(new Uint8Array(16));

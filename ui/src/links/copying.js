@@ -2,7 +2,7 @@
 
 // What someone copies from a rendered text with chips is what its author
 // wrote, not the titles and status that show there (lib/referenceChips.js).
-// A text without chips is left to the browser.
+// Nor is it the size and preview of a file. Any other text is left to the browser.
 import { asWritten } from '../lib/referenceChips.js';
 import { linesOf, plainOf, withoutExtras } from '../pages/selection.js';
 
@@ -35,7 +35,7 @@ function onCopy(e) {
     e.clipboardData.setData('text/plain', holder.textContent);
   } else {
     const copy = copyOf(range);
-    if (!copy.querySelector('.ref, .gone')) return;
+    if (!copy.querySelector('.ref, .md-file, .gone')) return;
     holder.append(withoutExtras(asWritten(copy)));
     e.clipboardData.setData('text/plain', plainOf(linesOf(holder)));
     // Other programs do not know where `/p/…` is.

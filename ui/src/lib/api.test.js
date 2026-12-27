@@ -302,6 +302,13 @@ describe('retryPhrase', () => {
 });
 
 describe('response headers and ETags', () => {
+  it('returns the bytes with { bytes: true }, and still understands an error', async () => {
+    fetchMock.mockResolvedValueOnce(new Response(new Uint8Array([0, 255, 128])));
+    expect([...new Uint8Array(await api.get('/attachments/a/content', { bytes: true }))]).toEqual([0, 255, 128]);
+    fetchMock.mockResolvedValue(new Response('{"title":"Gone"}', { status: 404, headers: { 'content-type': 'application/problem+json' } }));
+    await expect(api.get('/attachments/a/content', { bytes: true })).rejects.toMatchObject({ status: 404, message: 'Gone' });
+  });
+
   it('returns data plus the ETag with { full: true }', async () => {
     fetchMock.mockResolvedValue(new Response('{"version":3}', { status: 200, headers: { 'content-type': 'application/json', etag: '"3"' } }));
     const r = await api.get('/admin/settings', { full: true });
