@@ -52,7 +52,15 @@ impl Logs {
     /// How many SQL statements were run: a request that does more for what is
     /// hidden than for what is missing tells them apart by its time.
     pub fn statements(&self) -> usize {
-        self.text().matches("sqlx::query:").count()
+        self.sql().len()
+    }
+    /// The SQL statements that were run.
+    pub fn sql(&self) -> Vec<String> {
+        let text = self.text();
+        let logged = text.split("sqlx::query:").skip(1);
+        logged
+            .map(|l| l.split(" rows_affected=").next().unwrap().trim().to_owned())
+            .collect()
     }
     pub fn text(&self) -> String {
         String::from_utf8(self.0.lock().unwrap().clone()).unwrap()

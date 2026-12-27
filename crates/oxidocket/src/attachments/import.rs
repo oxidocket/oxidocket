@@ -3,16 +3,17 @@
 //! Files from an archive: rows first, so that texts can refer to them, and
 //! their bytes later, for the files that a text does refer to.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
-use sqlx::PgConnection;
+use sqlx::{PgConnection, types::Json};
 use uuid::Uuid;
 
 use super::{
-    media,
+    Owner, media,
     name::{self, NAME},
-    store::CHUNKS,
+    referenced,
+    store::{self, CHUNKS},
 };
 use crate::crypto::SecretKey;
 
@@ -66,6 +67,75 @@ pub async fn insert_files(
     Ok(())
 }
 
+/// Record which files new `texts` refer to, each with its project and its owner.
+/// Whoever wrote them could read the files then, so a file of the same project
+/// counts. The others that a page names are noted, those that are not there too:
+/// they can come later, with another project ([`forget_missing`]).
+///
+/// Nothing here is one query per text: PostgreSQL plans for what the tables held
+/// before the import, and could look through all files for each of them (see
+/// docs/ARCHITECTURE.md, Database).
+pub async fn refer(conn: &mut PgConnection, texts: &[(Uuid, Owner, &str)]) -> sqlx::Result<()> {
+    let named: Vec<(Uuid, Owner, Uuid)> = (texts.iter())
+        .flat_map(|(project, owner, text)| {
+            let files = referenced(&[text]).into_iter();
+            files.map(move |file| (*project, *owner, file))
+        })
+        .collect();
+    if named.is_empty() {
+        return Ok(());
+    }
+    let ids: BTreeSet<Uuid> = named.iter().map(|n| n.2).collect();
+    let files: HashMap<Uuid, (Uuid, bool)> = sqlx::query_as(
+        "SELECT id, project_id, was_used AND unused_since IS NULL FROM attachments
+          WHERE id = ANY($1) AND state = 'ready'",
+    )
+    .persistent(false)
+    .bind(ids.into_iter().collect::<Vec<_>>())
+    .fetch_all(&mut *conn)
+    .await?
+    .into_iter()
+    .map(|(id, project, in_use)| (id, (project, in_use)))
+    .collect();
+    let mut used = BTreeSet::new();
+    let (refs, mentions): (Vec<_>, Vec<_>) = named.into_iter().partition(|(project, _, file)| {
+        let same = files.get(file).filter(|(of, _)| of == project);
+        if same.is_some_and(|(_, in_use)| !in_use) {
+            used.insert(*file);
+        }
+        same.is_some()
+    });
+    if !used.is_empty() {
+        sqlx::query(
+            "UPDATE attachments SET unused_since = NULL, was_used = true WHERE id = ANY($1)",
+        )
+        .persistent(false)
+        .bind(used.into_iter().collect::<Vec<_>>())
+        .execute(&mut *conn)
+        .await?;
+    }
+    let mentions = (mentions.into_iter()).filter(|(_, owner, _)| owner.moves());
+    for (table, rows) in [
+        ("attachment_refs", refs),
+        ("attachment_mentions", mentions.collect()),
+    ] {
+        if rows.is_empty() {
+            continue;
+        }
+        let (tables, owners): (Vec<&str>, Vec<Uuid>) = rows.iter().map(|r| r.1.parts()).unzip();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO {table} (owner_table, owner_id, attachment_id)
+             SELECT * FROM unnest($1::text[], $2::uuid[], $3::uuid[]) ON CONFLICT DO NOTHING"
+        )))
+        .bind(tables)
+        .bind(owners)
+        .bind(rows.iter().map(|r| r.2).collect::<Vec<_>>())
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
 /// Forget those of the imported `files` that no text refers to. Returns which
 /// of `contents` still need their bytes.
 pub async fn drop_unused(
@@ -73,15 +143,16 @@ pub async fn drop_unused(
     files: &[Uuid],
     contents: &[Uuid],
 ) -> sqlx::Result<HashSet<Uuid>> {
-    sqlx::query(
-        "DELETE FROM attachments a WHERE id = ANY($1)
-            AND NOT EXISTS (SELECT 1 FROM attachment_refs r WHERE r.attachment_id = a.id)",
-    )
-    .bind(files)
-    .execute(&mut *conn)
-    .await?;
+    let used = store::referred_to(&mut *conn, files).await?;
+    let unused = files.iter().filter(|f| !used.contains(f));
+    sqlx::query("DELETE FROM attachments WHERE id = ANY($1)")
+        .persistent(false)
+        .bind(unused.copied().collect::<Vec<_>>())
+        .execute(&mut *conn)
+        .await?;
     let left: Vec<Uuid> =
         sqlx::query_scalar("SELECT id FROM attachment_contents WHERE id = ANY($1)")
+            .persistent(false)
             .bind(contents)
             .fetch_all(conn)
             .await?;
@@ -91,29 +162,61 @@ pub async fn drop_unused(
 /// Everything is written: forget which files the pages of the imported
 /// `projects` name that are not there.
 pub async fn forget_missing(conn: &mut PgConnection, projects: &[Uuid]) -> sqlx::Result<()> {
-    sqlx::query(
-        "DELETE FROM attachment_mentions m USING (
-             SELECT 'pages' AS owner_table, id FROM pages WHERE project_id = ANY($1)
-             UNION ALL
-             SELECT 'page_versions', v.id FROM page_versions v JOIN pages g ON g.id = v.page_id
-              WHERE g.project_id = ANY($1)) o
-          WHERE m.owner_table = o.owner_table AND m.owner_id = o.id
-            AND NOT EXISTS (SELECT 1 FROM attachments a WHERE a.id = m.attachment_id)",
-    )
-    .bind(projects)
-    .execute(conn)
-    .await?;
-    Ok(())
+    let pages: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM pages WHERE project_id = ANY($1)")
+        .persistent(false)
+        .bind(projects)
+        .fetch_all(&mut *conn)
+        .await?;
+    let texts = super::moves::texts_of(conn, &pages).await?;
+    let named = super::moves::mentioned_by(conn, &texts).await?;
+    if named.is_empty() {
+        return Ok(());
+    }
+    let there: HashSet<Uuid> = sqlx::query_scalar("SELECT id FROM attachments WHERE id = ANY($1)")
+        .persistent(false)
+        .bind(&named)
+        .fetch_all(&mut *conn)
+        .await?
+        .into_iter()
+        .collect();
+    let missing: Vec<Uuid> = (named.into_iter()).filter(|f| !there.contains(f)).collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    super::moves::forget_mentions(conn, &texts, &missing).await
 }
 
 /// Imported `files` whose bytes are here already, for other files of the same
 /// import: they are of the same kind.
 pub async fn share_kind(conn: &mut PgConnection, files: &[Uuid]) -> sqlx::Result<()> {
-    sqlx::query(
-        "UPDATE attachments a SET media_type = b.media_type FROM attachments b
-          WHERE a.id = ANY($1) AND b.content_id = a.content_id AND b.id <> ALL($1)",
+    let contents: Vec<Uuid> =
+        sqlx::query_scalar("SELECT content_id FROM attachments WHERE id = ANY($1)")
+            .persistent(false)
+            .bind(files)
+            .fetch_all(&mut *conn)
+            .await?;
+    let kinds: HashMap<Uuid, String> = sqlx::query_as(
+        "SELECT content_id, media_type FROM attachments
+          WHERE content_id = ANY($1) AND id <> ALL($2)",
     )
+    .persistent(false)
+    .bind(&contents)
     .bind(files)
+    .fetch_all(&mut *conn)
+    .await?
+    .into_iter()
+    .collect();
+    if kinds.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "UPDATE attachments SET media_type = $2 ->> content_id::text
+          WHERE id = ANY($1) AND content_id = ANY($3)",
+    )
+    .persistent(false)
+    .bind(files)
+    .bind(Json(&kinds))
+    .bind(kinds.keys().copied().collect::<Vec<_>>())
     .execute(conn)
     .await?;
     Ok(())

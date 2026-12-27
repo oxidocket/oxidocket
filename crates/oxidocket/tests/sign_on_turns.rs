@@ -2,6 +2,7 @@
 
 //! Whoever has many passwords hashed at once does not keep others from signing on.
 //! Alone in this file: all tests of a process share the turns.
+//! Each test has its own connections: a flood takes all that there are.
 #![allow(clippy::unwrap_used)]
 
 mod common;
@@ -14,7 +15,7 @@ use std::{
     time::Duration,
 };
 
-use common::{TestApp, TestResponse, TestUser};
+use common::{TestApp, TestResponse, TestUser, own_pool};
 use futures_util::future::join_all;
 use identity_support::{PASSWORD, app_with, login_from};
 use invitation_support::{ADA, accept_from, delivered, setup};
@@ -93,7 +94,7 @@ fn app(pool: PgPool) -> TestApp {
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn right_passwords_of_one_account(pool: PgPool) {
-    let app = app(pool);
+    let app = app(own_pool(pool).await);
     app.user("ada").await;
     let from = address();
     others_sign_on_during(&app, async |_| {
@@ -106,21 +107,23 @@ async fn right_passwords_of_one_account(pool: PgPool) {
         res
     })
     .await;
+    app.db().close().await;
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn any_names_from_one_address(pool: PgPool) {
-    let app = app(pool);
+    let app = app(own_pool(pool).await);
     let from = address();
     others_sign_on_during(&app, async |n| {
         login_from(&app, &from, &format!("nobody{n}"), PASSWORD).await
     })
     .await;
+    app.db().close().await;
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn sign_ups_from_one_address(pool: PgPool) {
-    let mut app = app(pool);
+    let mut app = app(own_pool(pool).await);
     app.state.config = {
         let mut config = (*app.state.config).clone();
         config.login_limits.per_user = 1_000_000;
@@ -140,11 +143,12 @@ async fn sign_ups_from_one_address(pool: PgPool) {
             .await
     })
     .await;
+    app.db().close().await;
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn invitations_accepted_from_one_address(pool: PgPool) {
-    let (mut app, root, stub) = setup(pool).await;
+    let (mut app, root, stub) = setup(own_pool(pool).await).await;
     let mut config = (*app.state.config).clone();
     config.login_limits.per_ip = 1_000_000;
     config.login_limits.per_user = 1_000_000;
@@ -157,13 +161,14 @@ async fn invitations_accepted_from_one_address(pool: PgPool) {
         accept_from(&app, &from, &token, "root").await
     })
     .await;
+    app.db().close().await;
 }
 
 /// People who are signed on have turns of their own: one who resets passwords
 /// without end holds up neither those who sign on nor the others who are signed on.
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn passwords_reset_by_one_person(pool: PgPool) {
-    let app = app(pool);
+    let app = app(own_pool(pool).await);
     let (busy, other) = (app.admin("busy").await, app.admin("free").await);
     let ada = app.user("ada").await;
     let path = format!("/api/v1/users/{}/reset-password", ada.id);
@@ -174,4 +179,5 @@ async fn passwords_reset_by_one_person(pool: PgPool) {
     others_sign_on_during(&app, async |_| reset(&busy).await).await;
     let others = async |made: &AtomicUsize| soon(made, reset(&other)).await;
     during_flood(async |_| reset(&busy).await, others).await;
+    app.db().close().await;
 }

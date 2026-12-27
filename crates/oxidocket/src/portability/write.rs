@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, NaiveDate, Utc};
 use serde_json::{Value, json};
-use sqlx::PgConnection;
+use sqlx::{PgConnection, types::Json};
 use uuid::Uuid;
 
 use super::{
@@ -38,7 +38,7 @@ use super::{
 use crate::{
     admin::settings::{self, Lock, Settings},
     agile::import::{self as agile_import, AgileData},
-    attachments::{By, Owner, sync_refs},
+    attachments::{Owner, import::refer},
     auth::authz::ProjectRole,
     coord::events::Events,
     crypto::SecretKey,
@@ -639,6 +639,7 @@ impl<'a> Writer<'a> {
         let found: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT id FROM {table} WHERE id = ANY($1)"
         )))
+        .persistent(false)
         .bind(ids)
         .fetch_all(&mut *self.conn)
         .await?;
@@ -711,11 +712,12 @@ impl<'a> Writer<'a> {
             IssueColumns::of(&checked)
                 .insert(self.conn, self.key)
                 .await?;
-            for (_, _, project, issue, _, _) in &checked {
-                let (owner, by) = (Owner::Issue(issue.id), By::Import);
-                sync_refs(self.conn, *project, owner, by, &[], &issue.description).await?;
-            }
-            Ok(())
+            let texts: Vec<_> = (checked.iter())
+                .map(|(_, _, project, issue, _, _)| {
+                    (*project, Owner::Issue(issue.id), issue.description.as_str())
+                })
+                .collect();
+            refer(self.conn, &texts).await
         }
         .await;
         let result = self.settle(inserted, first).await;
@@ -773,10 +775,8 @@ impl<'a> Writer<'a> {
         };
         let inserted: sqlx::Result<()> = async {
             inserted?;
-            for (_, _, c) in &rows {
-                import::comment_refs(self.conn, c.id, c.issue_id, &c.body).await?;
-            }
-            Ok(())
+            let comments: Vec<&ImportedComment> = rows.iter().map(|r| &r.2).collect();
+            import::comment_refs(self.conn, &comments).await
         }
         .await;
         let result = self.settle(inserted, first).await;
@@ -945,18 +945,16 @@ impl<'a> Writer<'a> {
         }
         self.flush().await?;
         self.issues_done = true;
-        let (child, parent): (Vec<Uuid>, Vec<Uuid>) = std::mem::take(&mut self.parents)
+        let parents: HashMap<Uuid, Uuid> = std::mem::take(&mut self.parents)
             .into_iter()
             .map(|(c, p)| (c, self.ids.get(p)))
-            .unzip();
-        sqlx::query(
-            "UPDATE issues i SET parent_id = u.parent FROM unnest($1::uuid[], $2::uuid[]) AS u(child, parent)
-              WHERE i.id = u.child",
-        )
-        .bind(child)
-        .bind(parent)
-        .execute(&mut *self.conn)
-        .await?;
+            .collect();
+        sqlx::query("UPDATE issues SET parent_id = ($2 ->> id::text)::uuid WHERE id = ANY($1)")
+            .persistent(false)
+            .bind(parents.keys().copied().collect::<Vec<_>>())
+            .bind(Json(parents))
+            .execute(&mut *self.conn)
+            .await?;
         for (project, seq) in &self.issue_seq {
             sqlx::query(
                 "UPDATE projects SET issue_seq = GREATEST(issue_seq, $2,

@@ -475,26 +475,30 @@ pub async fn insert_comment(
     .await
     .map_err(exists(format!("comment {}", c.id)))?;
     text_links::add(conn, [(Source::Comment(c.id), body.as_str())]).await?;
-    comment_refs(conn, c.id, c.issue_id, &c.body).await?;
+    comment_refs(conn, &[&c]).await?;
     Ok(())
 }
 
-/// Record the attachments an imported comment refers to.
+/// Record the attachments that imported comments refer to.
 pub async fn comment_refs(
     conn: &mut PgConnection,
-    id: Uuid,
-    issue_id: Uuid,
-    body: &str,
+    comments: &[&ImportedComment],
 ) -> sqlx::Result<()> {
-    if !attachments::mentioned(body) {
+    let with: Vec<_> = (comments.iter())
+        .filter(|c| attachments::mentioned(&c.body))
+        .collect();
+    if with.is_empty() {
         return Ok(());
     }
-    let project_id = sqlx::query_scalar("SELECT project_id FROM issues WHERE id = $1")
-        .bind(issue_id)
-        .fetch_one(&mut *conn)
-        .await?;
-    let owner = attachments::Owner::Comment(id);
-    attachments::sync_refs(conn, project_id, owner, attachments::By::Import, &[], body).await
+    let issues: Vec<Uuid> = with.iter().map(|c| c.issue_id).collect();
+    let projects = issues::projects_of(conn, &issues).await?;
+    let texts: Vec<_> = (with.iter())
+        .filter_map(|c| {
+            let project = *projects.get(&c.issue_id)?;
+            Some((project, attachments::Owner::Comment(c.id), c.body.as_str()))
+        })
+        .collect();
+    attachments::import::refer(conn, &texts).await
 }
 
 /// One field change, as recorded by `history::record_changes`.

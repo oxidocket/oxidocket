@@ -107,6 +107,7 @@ pub async fn unavailable<'e>(
     sqlx::query_scalar(
         "SELECT name_bidx FROM space_names n WHERE name_bidx = ANY($1) AND NOT name_open_to(n, NULL)",
     )
+    .persistent(false)
     .bind(indexes)
     .fetch_all(db)
     .await

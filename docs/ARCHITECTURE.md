@@ -217,7 +217,9 @@ docs/                    this file, API and admin guides
   `attachments::lock_files` (a page save that prunes, a bulk edit) and
   `notifications::before_delete` (a deletion of pages with their versions, or of a
   ticket with its comments). `sync_refs` does it for one text, and so does the
-  `attachment_refs_owned_delete` trigger. A deletion of a file locks it
+  `attachment_refs_owned_delete` trigger. Only an import does not need it
+  (`attachments::import::refer`): it refers to files that it made itself, in the
+  same transaction. A deletion of a file locks it
   `FOR UPDATE`, so once it has the file nobody else holds a reference to it, and it
   never waits for one. It takes one file at a time; a project's deletion takes all
   of its files by id (`attachments_lock` trigger), and a move those of the moved
@@ -268,11 +270,26 @@ docs/                    this file, API and admin guides
   PostgreSQL thinks for a minute or longer that the tables are almost empty. For a
   join it then compares every row with every other, which took 22 million block
   reads instead of 300,000 to delete 3,000 pages. So a statement that deletes, moves,
-  restores or prunes a list of things reads one table, by ids in an array:
-  `= ANY($1)`, or `= ANY(ARRAY(SELECT ...))` for ids from another table, not
+  restores or prunes a list of things reads one table, by ids in an array, not
   `IN (SELECT ...)`. A trigger copies the ids of its transition table to an array
   first (`attachment_refs_delete_owned`), because PostgreSQL does not know its size
-  either. `tests/page_attachments.rs` measures this with old statistics.
+  either. An import is one transaction, which can keep a plan that it made for the
+  first few rows, so it does not run a statement for each text either
+  (`attachments::import::refer`).
+- **PostgreSQL knows a long list when it plans.** With an index, any array is quick.
+  Where PostgreSQL uses `= ANY(array)` or `<> ALL(array)` as a filter instead, it
+  hashes the array only if that is a constant in the plan. If not, it looks through
+  the list for each row: 32 seconds to delete 6,000 pages with 31 versions each,
+  which shows neither in blocks nor in rows. A subquery
+  (`= ANY(ARRAY(SELECT ...))`) is never a constant. A parameter is one only in a plan
+  that is made for its value, and from the sixth time on PostgreSQL can keep one for
+  any values. So read the ids first, bind them, and call `.persistent(false)` on the
+  query; in PL/pgSQL, use `EXECUTE '... = ANY($1)' USING ids`. Take the lock that
+  keeps the list true before you read it: between two statements it can change. If
+  there is no such lock, as in the cleanup of files, the second statement has to
+  check the condition again. To find a value for
+  each id, use an object, not `array_position`: `$1 ->> id::text` with JSON.
+  `tests/page_attachments.rs` and `tests/portability_plans.rs` measure both.
 - Each team owns a migration number range and creates files named
   `NNNN_description.sql` inside it. Never edit a migration after it is merged.
 

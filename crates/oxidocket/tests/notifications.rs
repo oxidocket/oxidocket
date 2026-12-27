@@ -2357,9 +2357,18 @@ async fn the_number_of_projects_does_not_matter(pool: PgPool) {
     let mut all = Vec::new();
     loop {
         let mut conn = app.db().acquire().await.expect("conn");
-        let list =
-            notifications::list(&mut conn, key, Viewer::in_person(me), false, after, 399).await;
-        let list = list.expect("inbox");
+        let mut tries = 1;
+        // Reading may take 2 s, of which this needs less than 1, but not on a busy
+        // computer. Each try begins anew: this is about what comes, not how soon.
+        let list = loop {
+            match notifications::list(&mut conn, key, Viewer::in_person(me), false, after, 399)
+                .await
+            {
+                Ok(list) => break list,
+                Err(oxidocket::error::ApiError::Overloaded) if tries < 20 => tries += 1,
+                Err(e) => panic!("{e:?} after {tries} tries"),
+            }
+        };
         all.extend(list.iter().map(|n| (n.updated_at, n.id)));
         after = all.last().copied();
         if list.len() < 400 {

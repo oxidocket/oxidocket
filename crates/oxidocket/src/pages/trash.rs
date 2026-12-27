@@ -128,6 +128,7 @@ pub async fn trash(w: &mut Writer<'_>, page: &PageAccess) -> ApiResult<()> {
         "UPDATE pages SET deleted_at = now(), deleted_by = $2, trash_root_id = $3
           WHERE id = ANY($1)",
     )
+    .persistent(false)
     .bind(&ids)
     .bind(w.actor)
     .bind(page.id)
@@ -156,6 +157,7 @@ pub async fn restore(w: &mut Writer<'_>, page: &PageAccess) -> ApiResult<()> {
     let above = tree::line(w.conn, page.id).await?;
     let live: Vec<Uuid> =
         sqlx::query_scalar("SELECT id FROM pages WHERE id = ANY($1) AND deleted_at IS NULL")
+            .persistent(false)
             .bind(&above)
             .fetch_all(&mut *w.conn)
             .await?;
@@ -173,6 +175,7 @@ pub async fn restore(w: &mut Writer<'_>, page: &PageAccess) -> ApiResult<()> {
                 slug = CASE WHEN id = $2 THEN $4 ELSE slug END
           WHERE id = ANY($1)",
     )
+    .persistent(false)
     .bind(&ids)
     .bind(page.id)
     .bind(parent)
@@ -225,9 +228,14 @@ async fn remove(
         "DELETE FROM text_links WHERE page_id = ANY($1)",
         "DELETE FROM page_words WHERE page_id = ANY($1)",
     ] {
-        sqlx::query(sql).bind(&ids).execute(&mut *w.conn).await?;
+        sqlx::query(sql)
+            .persistent(false)
+            .bind(&ids)
+            .execute(&mut *w.conn)
+            .await?;
     }
     sqlx::query("DELETE FROM pages WHERE id = ANY($1)")
+        .persistent(false)
         .bind(&ids)
         .execute(&mut *w.conn)
         .await?;

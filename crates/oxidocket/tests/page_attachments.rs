@@ -7,19 +7,28 @@
 mod attachment_support;
 mod common;
 mod log_support;
+mod plan_support;
 mod portability_support;
 mod work_support;
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use attachment_support::{comment, count, done, edit, id, link, page, send, upload, upload_bytes};
 use axum::http::Method;
-use common::{TestApp, TestResponse, TestUser, blocks_touched, own_pool_with};
+use common::{TestApp, TestResponse, TestUser, own_pool};
 use log_support::Logs;
 use oxidocket::attachments::{
     self,
     import::{ImportedFile, insert_files},
     moves::MAX_REWRITE,
 };
-use portability_support::run_jobs;
+use plan_support::{
+    SIZES,
+    Statistics::{Emptied, New, Old},
+    UNTIL_PLANS_ARE_KEPT, assert_in_line, assert_linear, assert_no_list_is_searched,
+    explained_pool, for_each, measure, rows_handled, unindexed_pool,
+};
+use portability_support::{apply_import, drop_instance, fresh_instance, run_jobs};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -348,126 +357,6 @@ async fn a_restored_version_has_its_files(pool: PgPool) {
 
 // ----------------------------------------------------------- many at a time
 
-/// How many pages, or versions, there are at a time.
-const SIZES: [i32; 3] = [2, 1000, 3000];
-
-/// What PostgreSQL knows about the tables when many rows were just added.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Statistics {
-    /// Nothing about them: they are from before, when the tables were almost
-    /// empty. So it is right after an import, until the autovacuum comes by.
-    Old,
-    /// The same, but the tables were large before: they hardly had a row in many
-    /// blocks. So it is after something else that is as large was deleted.
-    Emptied,
-    New,
-}
-use Statistics::{Emptied, New, Old};
-
-impl Statistics {
-    /// Call it before the rows are added, and again after.
-    async fn gather(self, pool: &PgPool, are_added: bool) {
-        // Only here, not whenever the autovacuum gets to it.
-        let alone = "DO $$ DECLARE t regclass; BEGIN
-            FOR t IN SELECT c.oid FROM pg_class c WHERE relkind = 'r' AND relnamespace = 'public'::regnamespace
-            LOOP EXECUTE format('ALTER TABLE %s SET (autovacuum_enabled = off)', t); END LOOP; END $$";
-        if !are_added {
-            sqlx::raw_sql(alone).execute(pool).await.unwrap();
-        }
-        if !are_added || self == New {
-            let sql = match self {
-                Emptied => "VACUUM (ANALYZE, TRUNCATE off)",
-                Old | New => "VACUUM (ANALYZE)",
-            };
-            sqlx::raw_sql(sql).execute(pool).await.unwrap();
-        }
-    }
-}
-
-/// What the database does for a request, in the triggers too. None of this
-/// depends on what else the computer does.
-#[derive(Debug)]
-struct Work {
-    statements: usize,
-    blocks: i64,
-    /// The most rows that a plan handled.
-    rows: f64,
-}
-
-async fn measure<T>(pool: &PgPool, work: impl Future<Output = T>) -> (Work, T) {
-    let logs = Logs::default();
-    let (blocks, out) = blocks_touched(pool, async {
-        let _guard = logs.capture();
-        work.await
-    })
-    .await;
-    let work = Work {
-        statements: logs.statements(),
-        blocks,
-        rows: rows_handled(&logs.text()),
-    };
-    (work, out)
-}
-
-/// What was done for each of the [`SIZES`] took the same number of statements, fewer
-/// blocks than the limit, and no comparison of every row with every other. Such a
-/// comparison in memory touches no block, so both are looked at. Which plan is
-/// used differs from run to run, and one that is fine can touch three times what
-/// another does: so the limits are for each row, some times more than any of
-/// these takes, and far less than the square of the rows does.
-fn assert_in_line(what: &str, statistics: Statistics, work: &[Work], blocks: impl Fn(i64) -> i64) {
-    assert_eq!(work.len(), SIZES.len());
-    for (one, n) in work.iter().zip(SIZES) {
-        let said = format!("{what} of {n}, {statistics:?} statistics: {work:?}");
-        assert_eq!(one.statements, work[0].statements, "{said}");
-        assert!(one.blocks < blocks(n.into()), "{said}");
-        assert!(one.rows < f64::from(n + 1000) * 100.0, "{said}");
-    }
-}
-
-/// The limit of blocks for something that is done with `n` pages or versions.
-fn for_each(n: i64) -> i64 {
-    (n + 100) * 1000
-}
-
-/// [`own_pool`], with the plans of all but the quickest statements in the log,
-/// those of triggers and foreign keys too. One that compares thousands of rows
-/// with each other takes far longer than this limit on any computer.
-async fn explained_pool(pool: PgPool) -> PgPool {
-    let options = pool.connect_options().as_ref().clone().options([
-        ("session_preload_libraries", "auto_explain"),
-        ("auto_explain.log_min_duration", "5"),
-        ("auto_explain.log_nested_statements", "on"),
-        ("auto_explain.log_analyze", "on"),
-        ("auto_explain.log_timing", "off"),
-        ("auto_explain.log_level", "notice"),
-    ]);
-    own_pool_with(options).await
-}
-
-/// The most rows that the steps of one of the logged plans handled together,
-/// those they threw away included.
-fn rows_handled(plans: &str) -> f64 {
-    let after = |line: &str, what: &str| -> Option<f64> {
-        let rest = line.split_once(what)?.1;
-        let end = rest.find(|c: char| c != '.' && !c.is_ascii_digit());
-        rest[..end.unwrap_or(rest.len())].parse().ok()
-    };
-    let (mut most, mut sum, mut loops) = (0.0_f64, 0.0, 0.0);
-    for line in plans.lines() {
-        if line.starts_with("Query Text: ") {
-            sum = 0.0;
-        } else if let Some(rows) = after(line, "(actual rows=") {
-            loops = after(line, " loops=").unwrap();
-            sum += rows * loops;
-        } else if line.trim_start().starts_with("Rows Removed by") {
-            sum += after(line, ": ").unwrap() * loops;
-        }
-        most = most.max(sum);
-    }
-    most
-}
-
 /// `n` old versions of a page, each with a reference to every one of `files`.
 async fn old_versions(app: &TestApp, page: Uuid, n: i32, files: &[Uuid]) {
     sqlx::query(
@@ -488,9 +377,9 @@ async fn old_versions(app: &TestApp, page: Uuid, n: i32, files: &[Uuid]) {
     .unwrap();
 }
 
-/// `n` pages below `parent`, each with a version and a reference of both to
-/// every one of `files`, and with all else that goes along with a page.
-async fn children(app: &TestApp, parent: Uuid, n: i32, files: &[Uuid]) {
+/// `n` pages below `parent`, each with some `versions`, a reference of all these to
+/// every one of `files`, and all else that goes along with a page.
+async fn children(app: &TestApp, parent: Uuid, n: i32, versions: i32, files: &[Uuid]) {
     sqlx::query(
         "WITH pages AS (
              INSERT INTO pages (id, short_id, project_id, parent_id, title, slug, body, rank)
@@ -500,7 +389,7 @@ async fn children(app: &TestApp, parent: Uuid, n: i32, files: &[Uuid]) {
              RETURNING id),
          versions AS (
              INSERT INTO page_versions (id, page_id, version, title, body)
-             SELECT gen_random_uuid(), id, 1, 'n', '' FROM pages RETURNING id),
+             SELECT gen_random_uuid(), id, v, 'n', '' FROM pages, generate_series(1, $4) v RETURNING id),
          owners AS (
              SELECT 'pages' AS of, id FROM pages UNION ALL SELECT 'page_versions', id FROM versions),
          mentions AS (
@@ -521,6 +410,7 @@ async fn children(app: &TestApp, parent: Uuid, n: i32, files: &[Uuid]) {
     .bind(parent)
     .bind(n)
     .bind(files)
+    .bind(versions)
     .execute(app.db())
     .await
     .unwrap();
@@ -586,27 +476,27 @@ async fn thousands_of_references_go_in_a_few_statements(pool: PgPool) {
             statistics.gather(&pool, true).await;
             assert_eq!(count(app.db(), refs).await, i64::from(n) * 5);
             p["version"] = json!(p["version"].as_i64().unwrap() + i64::from(n) + 999);
-            let (prune, _) = measure(&pool, edit(&app, &t.member, &p, "x")).await;
+            let (prune, _) = measure(&app, edit(&app, &t.member, &p, "x")).await;
             assert_eq!(count(app.db(), refs).await, i64::from(n - n.min(99)) * 5);
             // The same trigger, for all the others at once.
             let delete = sqlx::query("DELETE FROM page_versions WHERE page_id = $1").bind(id(&p));
-            let (versions, res) = measure(&pool, delete.execute(&pool)).await;
+            let (versions, res) = measure(&app, delete.execute(&pool)).await;
             res.unwrap();
             assert_eq!(count(app.db(), refs).await, 0);
 
             let top = page(&app, &t.member, "BLK", &Value::Null, "").await;
             statistics.gather(&pool, false).await;
-            children(&app, id(&top), n, &files).await;
+            children(&app, id(&top), n, 1, &files).await;
             statistics.gather(&pool, true).await;
             assert_eq!(count(app.db(), refs).await, i64::from(n) * 10);
-            let (trashed, ()) = measure(&pool, trash(&app, &t.member, &top)).await;
+            let (trashed, ()) = measure(&app, trash(&app, &t.member, &top)).await;
             let path = format!("/pages/{}/restore", id(&top));
             let restore = done(&app, &t.member, Method::POST, &path, Value::Null);
-            let (restored, _) = measure(&pool, restore).await;
+            let (restored, _) = measure(&app, restore).await;
             trash(&app, &t.member, &top).await;
             let path = format!("/pages/{}?permanent=true", id(&top));
             let delete = done(&app, &t.admin, Method::DELETE, &path, Value::Null);
-            let (purge, _) = measure(&pool, delete).await;
+            let (purge, _) = measure(&app, delete).await;
             assert_eq!(count(app.db(), refs).await, 0);
             let done = [prune, versions, trashed, restored, purge];
             for (work, one) in work.iter_mut().zip(done) {
@@ -651,10 +541,75 @@ async fn a_trigger_does_not_compare_every_reference_with_every_version(pool: PgP
         drop(guard);
         let plans = logs.text();
         assert!(plans.contains("DELETE FROM attachment_refs"), "{plans}");
-        let rows = rows_handled(&plans);
+        let (rows, _) = rows_handled(&plans);
         assert!(rows < f64::from(n) * 100.0, "{rows} rows for {n} versions");
     }
     drop(conn);
+    pool.close().await;
+}
+
+/// Each time there are more than PostgreSQL knows about, from the time before. The
+/// foreign key of each page must not read the versions of all others.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn thousands_of_pages_with_many_versions_are_deleted(pool: PgPool) {
+    let pool = explained_pool(pool).await;
+    let app = TestApp::new(pool.clone());
+    let t = team(&app, "BLK").await;
+    let file = upload(&app, &t.member, "BLK").await;
+    for n in [1000, 2500] {
+        let top = page(&app, &t.member, "BLK", &Value::Null, "").await;
+        Old.gather(&pool, false).await;
+        children(&app, id(&top), n, 31, &[file]).await;
+        trash(&app, &t.member, &top).await;
+        let path = format!("/pages/{}?permanent=true", id(&top));
+        let delete = done(&app, &t.admin, Method::DELETE, &path, Value::Null);
+        let (purge, _) = measure(&app, delete).await;
+        assert_eq!(count(app.db(), "attachment_refs").await, 0);
+        assert_linear("purge", Old, n * 32, &purge, i64::from(n) * 600);
+    }
+    pool.close().await;
+}
+
+/// Whatever PostgreSQL knows about the tables, and however often this was done
+/// before on the same connection.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_list_of_pages_is_not_searched_for_each_row(pool: PgPool) {
+    let pool = unindexed_pool(pool).await;
+    let app = TestApp::new(pool.clone());
+    let t = two_projects(&app).await;
+    let stays = page(&app, &t.member, "OLD", &Value::Null, "").await;
+    let logs = Logs::default();
+    for round in 0..UNTIL_PLANS_ARE_KEPT {
+        let (own, shared) = (
+            upload(&app, &t.member, "OLD").await,
+            upload(&app, &t.member, "OLD").await,
+        );
+        let body = format!("{} {}", link(own), link(shared));
+        let task = issue(&app, &t.member, "OLD", "x").await;
+        comment(&app, &t.member, &task, &link(shared)).await;
+        let mut top = page(&app, &t.member, "OLD", &Value::Null, &body).await;
+        if round == 0 {
+            Emptied.gather(&pool, false).await;
+        }
+        old_versions(&app, id(&top), 1010, &[own]).await;
+        children(&app, id(&top), 10, 1, &[own, shared]).await;
+        files_of(&app, id(&top), id(&stays), 10).await;
+        top["version"] = json!(top["version"].as_i64().unwrap() + 1010);
+        let _guard = logs.capture();
+        edit(&app, &t.member, &top, &body).await;
+        trash(&app, &t.member, &top).await;
+        let path = format!("/pages/{}/restore", id(&top));
+        done(&app, &t.member, Method::POST, &path, Value::Null).await;
+        move_to(&app, &t.admin, &top, "NEW")
+            .await
+            .assert_status(200);
+        trash(&app, &t.admin, &top).await;
+        let path = format!("/pages/{}?permanent=true", id(&top));
+        done(&app, &t.admin, Method::DELETE, &path, Value::Null).await;
+        let path = format!("/issues/{}", task["key"].as_str().unwrap());
+        done(&app, &t.admin, Method::DELETE, &path, Value::Null).await;
+    }
+    assert_no_list_is_searched(&logs.text());
     pool.close().await;
 }
 
@@ -924,6 +879,325 @@ async fn a_moved_page_refers_to_files_it_named_before(pool: PgPool) {
     assert_eq!(count(app.db(), notes).await, 0);
 }
 
+/// The page `child` only names a file that is copied for its parent, and shows
+/// another that is copied for it.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_text_that_only_names_a_copied_file_stays_as_it_is(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = two_projects(&app).await;
+    let private = upload(&app, &t.admin, "OLD").await;
+    let top = page(&app, &t.member, "OLD", &Value::Null, "").await;
+    // The member could not read it then.
+    let own = upload(&app, &t.member, "OLD").await;
+    let both = |own| format!("{} {}", link(own), link(private));
+    let child = page(&app, &t.member, "OLD", &top, &both(own)).await;
+    edit(&app, &t.admin, &top, &link(private)).await;
+    let task = issue(&app, &t.member, "OLD", "x").await;
+    comment(&app, &t.admin, &task, &both(own)).await;
+    let moved = move_to(&app, &t.admin, &top, "NEW").await;
+    moved.assert_status(200);
+    let (copy, own) = (copy_of(&app, private).await, copy_of(&app, own).await);
+    assert_eq!(moved.json["body"], json!(link(copy)));
+    let path = format!("/pages/{}", id(&child));
+    let child = done(&app, &t.admin, Method::GET, &path, Value::Null).await;
+    assert_eq!(
+        (&child.json["body"], &child.json["version"]),
+        (&json!(both(own)), &json!(2))
+    );
+    assert_eq!(files_fit(&app).await, "");
+    // The text comes back to the file.
+    move_to(&app, &t.admin, &child.json, "OLD")
+        .await
+        .assert_status(200);
+    assert_eq!(shown(&app).await[&id(&child.json)].len(), 2);
+}
+
+/// The first page shows a file of another project, whose page comes, brings the
+/// file, and goes for good.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_page_shows_a_file_again_that_it_only_named_meanwhile(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = two_projects(&app).await;
+    work_support::create_project(&app, &t.admin, "OPS").await;
+    work_support::add_member(&app, "NEW", &t.admin, &t.member, "member").await;
+    let b = upload(&app, &t.member, "NEW").await;
+    let q = page(&app, &t.member, "NEW", &Value::Null, &link(b)).await;
+    let a = upload(&app, &t.admin, "OLD").await;
+    let both = format!("{} {}", link(a), link(b));
+    let p = page(&app, &t.admin, "OLD", &Value::Null, &both).await;
+    let path = format!("/pages/{}/move", id(&q));
+    let below = json!({ "project": "OLD", "parent_id": id(&p) });
+    done(&app, &t.admin, Method::POST, &path, below).await;
+    let task = issue(&app, &t.admin, "OLD", "x").await;
+    comment(&app, &t.admin, &task, &both).await;
+    move_to(&app, &t.admin, &p, "OPS").await.assert_status(200);
+    assert_eq!(files_fit(&app).await, "");
+    trash(&app, &t.admin, &q).await;
+    let path = format!("/pages/{}?permanent=true", id(&q));
+    done(&app, &t.admin, Method::DELETE, &path, Value::Null).await;
+    let back = move_to(&app, &t.admin, &p, "OLD").await;
+    back.assert_status(200);
+    assert!(back.json["body"].as_str().unwrap().contains(&link(b)));
+    assert_eq!(shown(&app).await[&id(&p)].len(), 2);
+    assert_eq!(files_fit(&app).await, "");
+}
+
+/// The log says what moved, not what was there when the move began.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_file_that_goes_while_the_move_waits_is_not_counted(pool: PgPool) {
+    let app = TestApp::new(own_pool(pool).await);
+    let t = two_projects(&app).await;
+    let (stays, goes) = (
+        upload(&app, &t.member, "OLD").await,
+        upload(&app, &t.member, "OLD").await,
+    );
+    let text = format!("{} {}", link(stays), link(goes));
+    let p = page(&app, &t.member, "OLD", &Value::Null, &text).await;
+    let mut other = app.db().begin().await.unwrap();
+    sqlx::query("DELETE FROM attachments WHERE id = $1")
+        .bind(goes)
+        .execute(&mut *other)
+        .await
+        .unwrap();
+    let (moved, ()) = tokio::join!(move_to(&app, &t.admin, &p, "NEW"), async {
+        app.someone_waits_for_a_lock().await;
+        other.commit().await.unwrap();
+    });
+    moved.assert_status(200);
+    let counted: Vec<i64> = sqlx::query_scalar(
+        "SELECT (data ->> 'files')::bigint FROM audit_log WHERE action LIKE 'page.move%'",
+    )
+    .fetch_all(app.db())
+    .await
+    .unwrap();
+    assert_eq!(counted, [1, 1]);
+    app.db().close().await;
+}
+
+/// The contents that each text shows.
+async fn shown(app: &TestApp) -> BTreeMap<Uuid, BTreeSet<Uuid>> {
+    let mut of = BTreeMap::<_, BTreeSet<_>>::new();
+    let refs = "SELECT owner_id, content_id FROM attachment_refs r JOIN attachments a ON a.id = r.attachment_id";
+    for (owner, content) in sqlx::query_as(refs).fetch_all(app.db()).await.unwrap() {
+        of.entry(owner).or_default().insert(content);
+    }
+    of
+}
+
+/// What is wrong between the texts, the files they name, and what is recorded.
+async fn files_fit(app: &TestApp) -> String {
+    sqlx::query_scalar(
+        "WITH texts AS (
+             SELECT 'pages' AS of, id, project_id, body FROM pages
+             UNION ALL SELECT 'page_versions', v.id, project_id, v.body FROM page_versions v JOIN pages g ON g.id = page_id
+             UNION ALL SELECT 'comments', c.id, project_id, body FROM comments c JOIN issues i ON i.id = issue_id),
+         named AS (
+             SELECT DISTINCT of, texts.id, texts.project_id, m[1]::uuid AS file
+               FROM texts, regexp_matches(body, '/api/v1/attachments/([0-9a-f-]{36})', 'g') m),
+         recorded AS (
+             SELECT 'refers to' AS how, owner_table AS of, owner_id AS id, attachment_id AS file FROM attachment_refs
+             UNION ALL SELECT 'notes', owner_table, owner_id, attachment_id FROM attachment_mentions)
+         SELECT COALESCE(string_agg(what, '; '), '') FROM (
+             SELECT concat_ws(' ', of, id, how, file, 'and does not name it') AS what FROM recorded r
+              WHERE NOT EXISTS (SELECT 1 FROM named n WHERE (n.of, n.id, n.file) = (r.of, r.id, r.file))
+             UNION ALL
+             SELECT concat_ws(' ', of, n.id, 'names', file, 'and nothing says so') FROM named n JOIN attachments a ON a.id = file
+              WHERE of <> 'comments' AND (SELECT count(*) FROM recorded r WHERE (r.of, r.id, r.file) = (n.of, n.id, n.file)) <> 1
+             UNION ALL
+             SELECT concat_ws(' ', n.of, n.id, 'refers to', n.file, 'of another project')
+               FROM named n JOIN recorded r ON (n.of, n.id, n.file) = (r.of, r.id, r.file) AND how = 'refers to'
+               JOIN attachments a ON a.id = n.file AND a.project_id <> n.project_id) x",
+    )
+    .fetch_one(app.db())
+    .await
+    .unwrap()
+}
+
+/// Pages with files go here and there in an order that nobody thought of. A move
+/// never takes a file from a text, and gives it only those that it named and that
+/// something else shows where it goes. Nor does an import.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn random_moves_lose_no_file(pool: PgPool) {
+    const KEYS: [&str; 3] = ["OLD", "NEW", "OPS"];
+    let app = TestApp::new(pool.clone());
+    let t = team(&app, "OLD").await;
+    let mut files = Vec::new();
+    let mut tasks = Vec::new();
+    for key in KEYS {
+        if key != "OLD" {
+            work_support::create_project(&app, &t.admin, key).await;
+            work_support::add_member(&app, key, &t.admin, &t.member, "member").await;
+        }
+        for by in [&t.admin, &t.member] {
+            files.push(upload(&app, by, key).await);
+        }
+        tasks.push(issue(&app, &t.member, key, "x").await);
+    }
+    let mut state = 14_u64;
+    let mut any = move |n: usize| {
+        // Knuth's MMIX generator: the same steps each time.
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        usize::try_from(state >> 33).unwrap() % n
+    };
+    let mut moves = 0;
+    for step in 0..150 {
+        let pages: Vec<(Uuid, i32, bool, Uuid)> = sqlx::query_as(
+            "SELECT id, version, deleted_at IS NOT NULL, project_id FROM pages ORDER BY id",
+        )
+        .fetch_all(app.db())
+        .await
+        .unwrap();
+        // The files that were copied are as good as those before.
+        let known: Vec<Uuid> =
+            sqlx::query_scalar("SELECT id FROM attachments ORDER BY content_id, id")
+                .fetch_all(app.db())
+                .await
+                .unwrap();
+        let text = |any: &mut dyn FnMut(usize) -> usize| {
+            let links = [(); 2].map(|()| link(known[any(known.len())]));
+            links.join(" ")
+        };
+        let by = [&t.admin, &t.member][any(2)];
+        let key = KEYS[any(3)];
+        let does = any(10);
+        let there: Vec<_> = pages.iter().filter(|p| !p.2).collect();
+        let said = format!("step {step}: {does}");
+        if there.len() < 4 || does == 0 {
+            let body = text(&mut any);
+            page(&app, by, key, &Value::Null, &body).await;
+        } else if does == 1 {
+            let body = text(&mut any);
+            comment(&app, by, &tasks[any(3)], &body).await;
+        } else {
+            let p = there[any(there.len())];
+            let path = format!("/pages/{}", p.0);
+            match does {
+                2 | 3 => {
+                    let new = json!({ "version": p.1, "body": text(&mut any) });
+                    done(&app, by, Method::PATCH, &path, new).await;
+                }
+                4 => {
+                    done(&app, &t.admin, Method::DELETE, &path, Value::Null).await;
+                }
+                5 => {
+                    let gone: Vec<_> = pages.iter().filter(|p| p.2).collect();
+                    let Some(p) = gone.get(any(gone.len().max(1))) else {
+                        continue;
+                    };
+                    let path = format!("/pages/{}", p.0);
+                    if any(2) == 0 {
+                        let path = format!("{path}?permanent=true");
+                        send(&app, &t.admin, Method::DELETE, &path, Value::Null).await;
+                    } else {
+                        let path = format!("{path}/restore");
+                        send(&app, &t.admin, Method::POST, &path, Value::Null).await;
+                    }
+                }
+                _ => {
+                    let below = there[any(there.len())];
+                    let to = if any(2) == 0 {
+                        json!({ "project": key, "parent_id": null })
+                    } else {
+                        json!({ "project": project_key(&app, below.3).await, "parent_id": below.0 })
+                    };
+                    let gains = may_gain(&app).await;
+                    let mut before = shown(&app).await;
+                    let path = format!("{path}/move");
+                    let moved = send(&app, &t.admin, Method::POST, &path, to).await;
+                    if moved.status == 200 {
+                        moves += 1;
+                        let texts = texts(&app).await;
+                        for (text, project, content) in gains {
+                            if texts[&text] == project {
+                                before.entry(text).or_default().insert(content);
+                            }
+                        }
+                    }
+                    assert_eq!(shown(&app).await, before, "{said}: {}", moved.text());
+                }
+            }
+        }
+        assert_eq!(files_fit(&app).await, "", "{said}");
+    }
+    assert!(moves > 30, "{moves}");
+
+    // An archive says nothing of this: an import finds it in the texts.
+    let before = shown(&app).await;
+    let root = app.admin("root").await;
+    let archive = export_of(&app, &root, &KEYS).await;
+    let (other, name) = fresh_instance(&pool).await;
+    let importer = other.admin("importer").await;
+    import(&other, &importer, archive, json!({})).await;
+    assert_eq!(files_fit(&other).await, "", "imported");
+    let after = shown(&other).await;
+    for (text, files) in &before {
+        assert!(
+            files.is_subset(&after[text]),
+            "{text}: {files:?}, {after:?}"
+        );
+    }
+    drop_instance(&pool, other, &name).await;
+
+    let archive = export_of(&app, &root, &KEYS[..1]).await;
+    import(&app, &root, archive, json!({ "project_key": "COPY" })).await;
+    assert_eq!(files_fit(&app).await, "", "copied");
+    let refs = async |key: &str| {
+        let of = "attachment_refs r JOIN attachments a ON a.id = r.attachment_id JOIN projects p ON p.id = a.project_id";
+        count(app.db(), &format!("{of} WHERE key = '{key}'")).await
+    };
+    assert!(refs("OLD").await > 10);
+    assert!(refs("COPY").await >= refs("OLD").await);
+}
+
+async fn export_of(app: &TestApp, by: &TestUser, keys: &[&str]) -> Vec<u8> {
+    let path = "/projects/export";
+    let res = send(app, by, Method::POST, path, json!({ "projects": keys })).await;
+    res.assert_status(202);
+    run_jobs(app).await;
+    let url = res.json["download_url"].as_str().unwrap();
+    app.get(url).token(by).send().await.bytes.clone()
+}
+
+async fn import(app: &TestApp, by: &TestUser, archive: Vec<u8>, options: Value) {
+    let plan = portability_support::upload(app, by, "/api/v1/projects/import", archive).await;
+    plan.assert_status(201);
+    let id = plan.json["id"].as_str().unwrap();
+    Box::pin(apply_import(app, by, id, options)).await;
+}
+
+async fn project_key(app: &TestApp, id: Uuid) -> String {
+    sqlx::query_scalar("SELECT key FROM projects WHERE id = $1")
+        .bind(id)
+        .fetch_one(app.db())
+        .await
+        .unwrap()
+}
+
+/// The project of each page and version.
+async fn texts(app: &TestApp) -> BTreeMap<Uuid, Uuid> {
+    let sql = "SELECT id, project_id FROM pages
+                UNION ALL SELECT v.id, project_id FROM page_versions v JOIN pages g ON g.id = page_id";
+    let texts: Vec<(Uuid, Uuid)> = sqlx::query_as(sql).fetch_all(app.db()).await.unwrap();
+    texts.into_iter().collect()
+}
+
+/// Texts that name a file of another project, with that project and the content,
+/// if something there shows it.
+async fn may_gain(app: &TestApp) -> Vec<(Uuid, Uuid, Uuid)> {
+    let named: Vec<(Uuid, Uuid, Uuid)> = sqlx::query_as(
+        "SELECT m.owner_id, a.project_id, a.content_id FROM attachment_mentions m JOIN attachments a ON a.id = m.attachment_id
+          WHERE EXISTS (SELECT 1 FROM attachment_refs r WHERE r.attachment_id = a.id)",
+    )
+    .fetch_all(app.db())
+    .await
+    .unwrap();
+    let texts = texts(app).await;
+    let elsewhere = |n: &(Uuid, Uuid, Uuid)| texts[&n.0] != n.1;
+    named.into_iter().filter(elsewhere).collect()
+}
+
 /// An id that is part of an address is sealed with it: it is no reference, so
 /// a move has nothing to replace there.
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
@@ -1034,10 +1308,10 @@ async fn a_move_with_many_files_and_versions_is_quick_or_refused(pool: PgPool) {
         for n in SIZES {
             let top = page(&app, &t.member, "OLD", &Value::Null, &body).await;
             statistics.gather(&pool, false).await;
-            children(&app, id(&top), n, &[own, shared]).await;
+            children(&app, id(&top), n, 1, &[own, shared]).await;
             files_of(&app, id(&top), id(&stays), n).await;
             statistics.gather(&pool, true).await;
-            let (took, res) = measure(&pool, move_to(&app, &t.admin, &top, "NEW")).await;
+            let (took, res) = measure(&app, move_to(&app, &t.admin, &top, "NEW")).await;
             res.assert_status(200);
             work.push(took);
             trash(&app, &t.admin, &top).await;

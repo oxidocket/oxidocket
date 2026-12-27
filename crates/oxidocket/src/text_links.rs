@@ -13,7 +13,7 @@
 //! and look only at texts in projects the reader can see, so not even the time
 //! they take tells of others.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -28,6 +28,7 @@ use crate::{
     pages::cards::{self, PageCard},
     search::guard,
     work::{
+        issues::projects_of,
         links::{LinkedIssue, linked_issues},
         markdown_refs::refs,
     },
@@ -97,20 +98,55 @@ impl Rows {
         }
     }
 
+    /// The project of each row. An import writes many: see "No joins for
+    /// thousands of rows" in docs/ARCHITECTURE.md, Database.
+    async fn projects(&self, conn: &mut PgConnection) -> sqlx::Result<Vec<Option<Uuid>>> {
+        let mut project: HashMap<Uuid, Uuid> = HashMap::new();
+        let pages: Vec<Uuid> = distinct(&self.page);
+        if !pages.is_empty() {
+            let found: Vec<(Uuid, Uuid)> =
+                sqlx::query_as("SELECT id, project_id FROM pages WHERE id = ANY($1)")
+                    .persistent(false)
+                    .bind(pages)
+                    .fetch_all(&mut *conn)
+                    .await?;
+            project.extend(found);
+        }
+        let comments = distinct(&self.comment);
+        let mut issue_of: HashMap<Uuid, Uuid> = HashMap::new();
+        if !comments.is_empty() {
+            let found: Vec<(Uuid, Uuid)> =
+                sqlx::query_as("SELECT id, issue_id FROM comments WHERE id = ANY($1)")
+                    .persistent(false)
+                    .bind(comments)
+                    .fetch_all(&mut *conn)
+                    .await?;
+            issue_of.extend(found);
+        }
+        let mut issues = distinct(&self.issue);
+        issues.extend(issue_of.values());
+        if !issues.is_empty() {
+            project.extend(projects_of(conn, &issues).await?);
+        }
+        let texts = self.page.iter().zip(&self.issue).zip(&self.comment);
+        Ok(texts
+            .map(|((page, issue), comment)| {
+                let of_comment = comment.and_then(|c| issue_of.get(&c).copied());
+                project.get(&page.or(*issue).or(of_comment)?).copied()
+            })
+            .collect())
+    }
+
     async fn insert(self, conn: &mut PgConnection) -> sqlx::Result<()> {
+        let project = self.projects(conn).await?;
         for from in (0..self.page.len()).step_by(BATCH) {
             let part = from..(from + BATCH).min(self.page.len());
             sqlx::query(
                 "INSERT INTO text_links (project_id, page_id, issue_id, comment_id, to_page, to_key, to_number)
-                 SELECT COALESCE(g.project_id, i.project_id), x.page_id, x.issue_id, x.comment_id,
-                        x.to_page, x.to_key, x.to_number
-                   FROM unnest($1::uuid[], $2::uuid[], $3::uuid[], $4::text[], $5::text[], $6::bigint[])
-                        AS x(page_id, issue_id, comment_id, to_page, to_key, to_number)
-              LEFT JOIN pages g ON g.id = x.page_id
-              LEFT JOIN comments c ON c.id = x.comment_id
-              LEFT JOIN issues i ON i.id = COALESCE(x.issue_id, c.issue_id)
-             ON CONFLICT DO NOTHING",
+                 SELECT * FROM unnest($1::uuid[], $2::uuid[], $3::uuid[], $4::uuid[], $5::text[], $6::text[], $7::bigint[])
+                 ON CONFLICT DO NOTHING",
             )
+            .bind(&project[part.clone()])
             .bind(&self.page[part.clone()])
             .bind(&self.issue[part.clone()])
             .bind(&self.comment[part.clone()])
@@ -122,6 +158,11 @@ impl Rows {
         }
         Ok(())
     }
+}
+
+fn distinct(ids: &[Option<Uuid>]) -> Vec<Uuid> {
+    let ids: BTreeSet<Uuid> = ids.iter().flatten().copied().collect();
+    ids.into_iter().collect()
 }
 
 /// Keep the links of a text that was just saved.

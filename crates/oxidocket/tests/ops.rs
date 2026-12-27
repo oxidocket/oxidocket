@@ -304,6 +304,14 @@ async fn one_person_does_not_get_all_workers(pool: PgPool) {
         .await
         .expect("they run");
     };
+    // Both places are taken before anyone else has a job.
+    tokio::time::timeout(DEADLINE, async {
+        while stuck.load(SeqCst) < 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("two run");
     for _ in 0..5 {
         let other = uuid::Uuid::now_v7();
         jobs::enqueue_unnamed(&pool, "held", json!({}), other)

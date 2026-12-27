@@ -650,6 +650,20 @@ pub(super) async fn insert_record(
     Ok(())
 }
 
+/// The projects of these issues.
+pub async fn projects_of(
+    conn: &mut PgConnection,
+    issues: &[Uuid],
+) -> sqlx::Result<HashMap<Uuid, Uuid>> {
+    let found: Vec<(Uuid, Uuid)> =
+        sqlx::query_as("SELECT id, project_id FROM issues WHERE id = ANY($1)")
+            .persistent(false)
+            .bind(issues)
+            .fetch_all(conn)
+            .await?;
+    Ok(found.into_iter().collect())
+}
+
 /// Resolve a parent reference, reporting unknown ones as a field error.
 async fn parent_ref(
     conn: &mut PgConnection,
@@ -1282,6 +1296,7 @@ pub async fn bulk_update(
             "SELECT 1 FROM issues WHERE id = ANY($1) AND project_id = $2
               ORDER BY id FOR NO KEY UPDATE",
         )
+        .persistent(false)
         .bind(issue_ids)
         .bind(project_id)
         .execute(&mut *conn)

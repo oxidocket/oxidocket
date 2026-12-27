@@ -9,7 +9,7 @@ mod work_support;
 
 use std::{fmt::Write, net::SocketAddr, time::Duration};
 
-use common::{TestApp, TestUser};
+use common::{TestApp, TestUser, own_pool};
 use oxidocket::{
     answers::{self, Rooms},
     attachments::store::MAX_PARALLEL,
@@ -40,8 +40,12 @@ struct Server {
 struct Asked(TcpStream);
 
 impl Server {
-    fn new(pool: PgPool, limits: Limits, rooms: answers::Limits) -> Self {
-        let mut app = TestApp::new(pool);
+    /// With connections to the database of its own: many of these tests hold some
+    /// for seconds. The pool that is handed out is closed, so that all of them
+    /// together stay below the 100 connections of a PostgreSQL.
+    async fn new(pool: PgPool, limits: Limits, rooms: answers::Limits) -> Self {
+        let mut app = TestApp::new(own_pool(pool.clone()).await);
+        pool.close().await;
         app.state.answers = Rooms::new(rooms);
         app.router = oxidocket::app::build(&app.state);
         let listener = connections::listen("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -54,6 +58,12 @@ impl Server {
             std::future::pending(),
         ));
         Self { app, addr }
+    }
+
+    /// At the end of a test, so that its database can be deleted.
+    async fn end(self) {
+        let closed = tokio::time::timeout(LONG_ENOUGH, self.app.db().close()).await;
+        closed.expect("a connection is still in use");
     }
 
     /// Ask, with little room for the answer on this side.
@@ -147,7 +157,7 @@ async fn a_change_without_a_place_changes_nothing(pool: PgPool) {
         changes: (2, 2),
         ..Limits::default()
     };
-    let server = Server::new(pool, limits, rooms());
+    let server = Server::new(pool, limits, rooms()).await;
     let ada = server.app.user("ada").await;
     let bob = server.app.admin("bob").await;
     let page = server.page(&ada).await;
@@ -184,6 +194,7 @@ async fn a_change_without_a_place_changes_nothing(pool: PgPool) {
         rename(&ada, 3, "four").await.status().await == 200
     })
     .await;
+    server.end().await;
 }
 
 /// Whoever is still sending takes no place from others, and nothing is changed
@@ -196,7 +207,7 @@ async fn a_request_that_is_not_here_yet_takes_no_place(pool: PgPool) {
         changes: (1, 1),
         ..Limits::default()
     };
-    let server = Server::new(pool, limits, rooms());
+    let server = Server::new(pool, limits, rooms()).await;
     let ada = server.app.user("ada").await;
     let bob = server.app.admin("bob").await;
     let project = json!({ "key": "OXI", "name": "Oxi" });
@@ -230,6 +241,7 @@ async fn a_request_that_is_not_here_yet_takes_no_place(pool: PgPool) {
     let mut first = sending.swap_remove(0);
     first.0.write_all(&rename.as_bytes()[1..]).await.unwrap();
     assert_eq!(first.status().await, 200);
+    server.end().await;
 }
 
 /// What has arrived of a request takes memory, so one person has only so many
@@ -241,7 +253,7 @@ async fn a_person_sends_only_so_many_requests_at_a_time(pool: PgPool) {
         arriving: (1, 1),
         ..Limits::default()
     };
-    let server = Server::new(pool, limits, rooms());
+    let server = Server::new(pool, limits, rooms()).await;
     let (ada, bob) = (server.app.admin("ada").await, server.app.admin("bob").await);
     let create = "POST /api/v1/projects";
     let project = |key: &str| json!({ "key": key, "name": key });
@@ -266,6 +278,7 @@ async fn a_person_sends_only_so_many_requests_at_a_time(pool: PgPool) {
     assert_eq!(first.status().await, 201);
     let next = project("ADA");
     assert_eq!(server.status(Some(&ada), create, Some(&next)).await, 201);
+    server.end().await;
 }
 
 /// Whoever waits for the hash of a password does not keep others from changing
@@ -276,7 +289,7 @@ async fn changes_that_wait_for_a_hash_have_no_slot(pool: PgPool) {
         changes: (1, 1),
         ..Limits::default()
     };
-    let server = Server::new(pool, limits, rooms());
+    let server = Server::new(pool, limits, rooms()).await;
     let root = server.app.admin("root").await;
     let ada = server.app.user("ada").await;
     let eve = server.app.user("eve").await;
@@ -286,7 +299,9 @@ async fn changes_that_wait_for_a_hash_have_no_slot(pool: PgPool) {
         let by = password::By::Person(uuid::Uuid::new_v4());
         password::hash(by, "correct horse battery".into()).await
     };
-    let busy = tokio::spawn(async move { futures_util::join!(hash(), hash(), hash(), hash()) });
+    // (So many that they take longer than the requests below, on any computer.)
+    let hashes = (0..100).map(move |_| hash());
+    let busy = tokio::spawn(futures_util::future::join_all(hashes));
     tokio::time::sleep(Duration::from_millis(50)).await;
     let reset = format!("POST /api/v1/users/{}/reset-password", ada.id);
     let change = json!({ "current_password": "password123!", "new_password": "correct horse" });
@@ -303,10 +318,11 @@ async fn changes_that_wait_for_a_hash_have_no_slot(pool: PgPool) {
     let created = server.status(Some(&ada), "POST /api/v1/projects", Some(&project));
     assert_eq!(created.await, 201);
     assert!(!busy.is_finished(), "nothing had to wait");
+    busy.abort();
     for (mut asked, status) in waiting.into_iter().zip([200, 201, 204]) {
         assert_eq!(asked.status().await, status);
     }
-    drop(busy.await);
+    server.end().await;
 }
 
 /// Changes that wait for their turn in a project do not keep others from
@@ -317,7 +333,7 @@ async fn changes_that_wait_for_a_project_have_no_slot(pool: PgPool) {
         changes: (1, 1),
         ..Limits::default()
     };
-    let server = Server::new(pool, limits, rooms());
+    let server = Server::new(pool, limits, rooms()).await;
     let busy = team(&server.app, "BSY").await;
     for summary in ["One", "Two"] {
         issue(&server.app, &busy.member, "BSY", summary).await;
@@ -366,6 +382,7 @@ async fn changes_that_wait_for_a_project_have_no_slot(pool: PgPool) {
     for (what, mut asked) in waiting {
         assert_eq!(asked.status().await, 200, "{what}");
     }
+    server.end().await;
 }
 
 /// If there is no room left for the unread answers of changes, they do not keep others
@@ -377,7 +394,7 @@ async fn an_unread_change_without_room_gives_way(pool: PgPool) {
         changed: (0, 0),
         ..Limits::default()
     };
-    let server = Server::new(pool, limits, rooms());
+    let server = Server::new(pool, limits, rooms()).await;
     let ada = server.app.user("ada").await;
     let bob = server.app.admin("bob").await;
     let rename = json!({ "title": "one", "version": 1 });
@@ -389,6 +406,7 @@ async fn an_unread_change_without_room_gives_way(pool: PgPool) {
     assert_eq!(server.status(Some(&bob), create, Some(&own)).await, 201);
     let (all, _) = unread.rest().await;
     assert!(all.len() < LONG, "{}", all.len());
+    server.end().await;
 }
 
 /// However many requests others have, a few of each person pass.
@@ -399,7 +417,7 @@ async fn a_few_requests_of_each_person_always_pass(pool: PgPool) {
         unfinished: (1, 1),
         ..Limits::default()
     };
-    let server = Server::new(pool, limits, rooms());
+    let server = Server::new(pool, limits, rooms()).await;
     let ada = server.app.user("ada").await;
     let bob = server.app.user("bob").await;
     let page = format!("GET {}", server.page(&ada).await);
@@ -412,6 +430,7 @@ async fn a_few_requests_of_each_person_always_pass(pool: PgPool) {
     let me = "GET /api/v1/me";
     assert_eq!(server.status(Some(&ada), me, None).await, 503);
     assert_eq!(server.status(Some(&bob), me, None).await, 200);
+    server.end().await;
 }
 
 /// Nobody can take the long answers that need no sign-on, such as the files of
@@ -424,13 +443,14 @@ async fn long_answers_to_strangers_always_come(pool: PgPool) {
             encoders,
             ..Limits::default()
         };
-        let server = Server::new(pool.clone(), limits, rooms());
+        let server = Server::new(pool.clone(), limits, rooms()).await;
         let (answer, ended) = server.ask(None, api, None).await.rest().await;
         let end = answer.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
         let head = std::str::from_utf8(&answer[..end]).unwrap().to_lowercase();
         assert!(ended && head.starts_with("http/1.1 200"), "{head}");
         let expected = format!("content-encoding: {encoding}");
         assert!(head.contains(&expected), "{head}");
+        server.end().await;
     }
 }
 
@@ -442,7 +462,7 @@ async fn an_answer_keeps_its_room_until_it_is_read(pool: PgPool) {
         each: 4 * 1024 * 1024,
         ..rooms()
     };
-    let server = Server::new(pool, Limits::default(), limits);
+    let server = Server::new(pool, Limits::default(), limits).await;
     let ada = server.app.user("ada").await;
     let bob = server.app.admin("bob").await;
     let page = format!("GET {}", server.page(&ada).await);
@@ -465,6 +485,7 @@ async fn an_answer_keeps_its_room_until_it_is_read(pool: PgPool) {
         assert!(ended && all.len() > LONG, "{}", all.len());
     }
     assert_eq!(server.status(Some(&ada), &page, None).await, 200);
+    server.end().await;
 }
 
 /// One person has only so many requests at a time, whatever they are. Health
@@ -476,7 +497,7 @@ async fn a_person_has_only_so_many_unfinished_requests(pool: PgPool) {
         unfinished: (6, 3),
         ..Limits::default()
     };
-    let server = Server::new(pool, limits, rooms());
+    let server = Server::new(pool, limits, rooms()).await;
     let ada = server.app.user("ada").await;
     let bob = server.app.user("bob").await;
     let page = server.page(&ada).await;
@@ -501,6 +522,7 @@ async fn a_person_has_only_so_many_unfinished_requests(pool: PgPool) {
         server.status(Some(&ada), me, None).await == 200
     })
     .await;
+    server.end().await;
 }
 
 /// Who takes nothing is disconnected.
@@ -512,7 +534,7 @@ async fn a_client_that_takes_nothing_is_disconnected(pool: PgPool) {
         stalled: Duration::from_millis(500),
         ..Limits::default()
     };
-    let server = Server::new(pool, limits, rooms());
+    let server = Server::new(pool, limits, rooms()).await;
     let ada = server.app.user("ada").await;
     let page = format!("GET {}", server.page(&ada).await);
     let mut unread = server.ask(Some(&ada), &page, None).await;
@@ -525,6 +547,7 @@ async fn a_client_that_takes_nothing_is_disconnected(pool: PgPool) {
     .await;
     let (all, _) = unread.rest().await;
     assert!(all.len() < LONG, "{}", all.len());
+    server.end().await;
 }
 
 /// Each archive that arrives has a connection to the database: only so many at a
@@ -532,7 +555,7 @@ async fn a_client_that_takes_nothing_is_disconnected(pool: PgPool) {
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn a_person_sends_only_so_many_archives_at_a_time(pool: PgPool) {
     const FILE: usize = 5_000_000;
-    let server = Server::new(pool, Limits::default(), rooms());
+    let server = Server::new(pool, Limits::default(), rooms()).await;
     let ada = server.app.admin("ada").await;
     let import = async |sent: usize| {
         let mut asked = Asked(TcpStream::connect(server.addr).await.unwrap());
@@ -563,6 +586,7 @@ async fn a_person_sends_only_so_many_archives_at_a_time(pool: PgPool) {
         whole().await.starts_with("HTTP/1.1 422")
     })
     .await;
+    server.end().await;
 }
 
 /// Bytes that no two places of a file share.
@@ -596,7 +620,7 @@ async fn unread_files_give_way_to_others(pool: PgPool) {
         downloads: (0, 0),
         ..Limits::default()
     };
-    let server = Server::new(pool, limits, rooms());
+    let server = Server::new(pool, limits, rooms()).await;
     let ada = server.app.user("ada").await;
     server.page(&ada).await;
     let file = picture(3 << 20);
@@ -639,6 +663,7 @@ async fn unread_files_give_way_to_others(pool: PgPool) {
     assert_eq!(rest.status().await, 206);
     let (all, _) = rest.rest().await;
     assert!(all.ends_with(&file[start..]));
+    server.end().await;
 }
 
 /// Files that arrive slowly keep nobody from saving, and other people none from
@@ -650,7 +675,7 @@ async fn saving_goes_on_beside_uploads(pool: PgPool) {
         files: (MAX_PARALLEL + 1, MAX_PARALLEL),
         ..Limits::default()
     };
-    let server = Server::new(pool, limits, rooms());
+    let server = Server::new(pool, limits, rooms()).await;
     let ada = server.app.user("ada").await;
     let bob = server.app.admin("bob").await;
     let path = server.page(&ada).await;
@@ -693,13 +718,14 @@ async fn saving_goes_on_beside_uploads(pool: PgPool) {
         upload.0.write_all(&file[2 << 20..]).await.unwrap();
         assert_eq!(upload.status().await, 201);
     }
+    server.end().await;
 }
 
 /// Three tabs with a page of 30 large pictures, all asked for at once by someone who
 /// takes them slowly: they take turns, and all come whole.
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn a_page_of_pictures_comes_whole(pool: PgPool) {
-    let server = Server::new(pool, Limits::default(), rooms());
+    let server = Server::new(pool, Limits::default(), rooms()).await;
     let ada = server.app.user("ada").await;
     server.page(&ada).await;
     // (Larger ones would only take the time of this test.)
@@ -732,6 +758,7 @@ async fn a_page_of_pictures_comes_whole(pool: PgPool) {
         assert!(answer.starts_with(b"HTTP/1.1 200") && ended);
         assert!(answer.ends_with(&file), "whole");
     }
+    server.end().await;
 }
 
 /// Streams of events stay for hours: they have places of their own.
@@ -743,7 +770,7 @@ async fn streams_of_events_do_not_use_up_requests(pool: PgPool) {
         events: (6, 2),
         ..Limits::default()
     };
-    let server = Server::new(pool, limits, rooms());
+    let server = Server::new(pool, limits, rooms()).await;
     let ada = server.app.user("ada").await;
     let events = format!("GET /api/v1/events/stream?topics=user:{}", ada.id);
     let mut open = Vec::new();
@@ -754,12 +781,13 @@ async fn streams_of_events_do_not_use_up_requests(pool: PgPool) {
     }
     assert_eq!(server.status(Some(&ada), &events, None).await, 503);
     assert_eq!(server.status(Some(&ada), "GET /api/v1/me", None).await, 200);
+    server.end().await;
 }
 
 /// A compressed answer tells no length, and is complete.
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn answers_arrive_whole(pool: PgPool) {
-    let server = Server::new(pool, Limits::default(), rooms());
+    let server = Server::new(pool, Limits::default(), rooms()).await;
     let ada = server.app.user("ada").await;
     let page = server.page(&ada).await;
     let expected = server.app.get(&page).token(&ada);
@@ -779,4 +807,5 @@ async fn answers_arrive_whole(pool: PgPool) {
     let (head, body) = split(&zipped);
     assert!(ended && head.contains("content-encoding: gzip"), "{head}");
     assert!(!head.contains("content-length") && body.len() < expected.len());
+    server.end().await;
 }
