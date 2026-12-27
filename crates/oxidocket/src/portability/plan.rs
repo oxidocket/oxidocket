@@ -1216,9 +1216,8 @@ fn decisions(
     serde_json::json!({
         "project_key": options.project_key,
         "project_keys": options.project_keys,
-        "projects_here": projects.iter().map(|p| (&p.key, &p.new_name, &p.new_color)).collect::<Vec<_>>(),
         "user_mapping": options.user_mapping,
-        "projects": projects.iter().map(|p| (&p.key, p.ids_preserved)).collect::<Vec<_>>(),
+        "projects": projects.iter().map(|p| (&p.key, &p.new_name, &p.new_color, p.ids_preserved)).collect::<Vec<_>>(),
         "spaces": spaces.iter().map(|s| (&s.owner, s.imported)).collect::<Vec<_>>(),
         "users": users.iter().map(|u| (u.archive_id, u.action, known(u), &u.matched_by, &u.local_username)).collect::<Vec<_>>(),
         "providers": res.providers.iter().collect::<BTreeSet<_>>(),
@@ -1492,5 +1491,145 @@ mod tests {
         for code in HIGH_RISKS {
             assert!(high.contains(&format!("'{code}'")), "{code}");
         }
+    }
+
+    /// Everything that [`decisions`] is made of.
+    struct Seen {
+        options: ImportOptions,
+        project: ProjectPlan,
+        space: SpacePlan,
+        user: UserPlan,
+        res: Resolution,
+        error: Finding,
+        warning: Finding,
+    }
+
+    const ARCHIVED: Uuid = Uuid::from_u128(1);
+    const LOCAL: Uuid = Uuid::from_u128(2);
+    const OTHER: Uuid = Uuid::from_u128(3);
+
+    /// The hashed text after `change`. The person is matched to an account here.
+    fn hashed(change: impl FnOnce(&mut Seen)) -> String {
+        let mut seen = Seen {
+            options: ImportOptions::default(),
+            project: ProjectPlan {
+                archive_key: "OXI".into(),
+                key: "OXI".into(),
+                name: "Oxi".into(),
+                new_name: None,
+                new_color: None,
+                issues: 0,
+                pages: 0,
+                attachment_bytes: 0,
+                ids_preserved: true,
+            },
+            space: SpacePlan {
+                owner: Some("ada".into()),
+                imported: true,
+            },
+            user: UserPlan {
+                archive_id: ARCHIVED,
+                username: "ada".into(),
+                display_name: "Ada".into(),
+                email: None,
+                action: UserAction::Match,
+                matched_by: Some("username".into()),
+                local_id: LOCAL,
+                local_username: "ada".into(),
+                local_display_name: "Ada".into(),
+                local_email: None,
+                is_admin: false,
+                is_active: true,
+                has_password: false,
+                auth_source: "local".into(),
+            },
+            res: Resolution::default(),
+            error: Finding::new("an_error", "an error"),
+            warning: Finding::new("a_warning", "a warning"),
+        };
+        change(&mut seen);
+        decisions(
+            &seen.options,
+            &[seen.project],
+            &[seen.space],
+            &[seen.user],
+            &seen.res,
+            [&[seen.error], &[seen.warning]],
+        )
+        .to_string()
+    }
+
+    #[test]
+    fn the_fingerprint_covers_each_thing_that_the_review_shows() {
+        type Change = fn(&mut Seen);
+        let changes: [(&str, Change); 21] = [
+            ("option project_key", |s| {
+                s.options.project_key = Some("NEW".into());
+            }),
+            ("option project_keys", |s| {
+                s.options.project_keys.insert("OXI".into(), "NEW".into());
+            }),
+            ("option user_mapping", |s| {
+                s.options.user_mapping.insert(ARCHIVED, UserChoice::Create);
+            }),
+            ("key of a project", |s| s.project.key = "NEW".into()),
+            ("name of a project", |s| {
+                s.project.new_name = Some("New".into());
+            }),
+            ("color of a project", |s| {
+                s.project.new_color = Some("#22c55e".into());
+            }),
+            ("ids of a project", |s| s.project.ids_preserved = false),
+            ("owner of a space", |s| s.space.owner = None),
+            ("a space left out", |s| s.space.imported = false),
+            ("who it is", |s| s.user.archive_id = OTHER),
+            ("what happens to them", |s| {
+                s.user.action = UserAction::NeedsReview;
+            }),
+            ("their account here", |s| s.user.local_id = OTHER),
+            ("how it was found", |s| {
+                s.user.matched_by = Some("email".into());
+            }),
+            ("its name", |s| {
+                s.user.local_username = "ada-imported".into();
+            }),
+            ("a provider", |s| {
+                s.res.providers.insert(OTHER);
+            }),
+            ("whose shares are dropped", |s| {
+                s.res.strangers.insert(OTHER);
+            }),
+            ("code of an error", |s| s.error.code = "other".into()),
+            ("text of an error", |s| s.error.message = "other".into()),
+            ("code of a warning", |s| s.warning.code = "other".into()),
+            ("text of a warning", |s| s.warning.message = "other".into()),
+            ("an error is a warning", |s| {
+                std::mem::swap(&mut s.error, &mut s.warning);
+            }),
+        ];
+        let before = hashed(|_| ());
+        for (what, change) in changes {
+            assert_ne!(hashed(change), before, "{what}");
+        }
+    }
+
+    #[test]
+    fn the_fingerprint_leaves_out_what_changes_by_itself() {
+        let with = |action: UserAction, id: Uuid| {
+            hashed(|s| {
+                s.user.action = action;
+                s.user.local_id = id;
+            })
+        };
+        // The id of a new account, if it cannot keep its own.
+        let new = UserAction::CreateAccount;
+        assert_eq!(with(new, LOCAL), with(new, OTHER));
+        assert_ne!(with(new, ARCHIVED), with(new, OTHER));
+        // An account that somebody still has to confirm is not a new one.
+        let review = UserAction::NeedsReview;
+        assert_ne!(with(review, LOCAL), with(review, OTHER));
+        // Tokens expire.
+        let tokens = |text: &str| hashed(|s| s.warning = Finding::new("tokens_over_maximum", text));
+        assert_eq!(tokens("2 tokens"), tokens("1 token"));
     }
 }
