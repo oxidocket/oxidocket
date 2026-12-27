@@ -13,6 +13,7 @@ steps = [
   ["spdx tests", "ruby scripts/spdx_test.rb"],
   ["age gate tests", "ruby scripts/age_gate_test.rb"],
   ["key hash tests", "ruby scripts/hash_api_key_test.rb"],
+  ["build cleaning tests", "ruby scripts/clean_builds_test.rb"],
   ["spdx headers", "ruby scripts/spdx.rb"],
   ["yaml", "ruby scripts/yaml_check.rb"],
   ["rustfmt","cargo fmt --all --check"],

@@ -25,6 +25,15 @@ needless_for_each = "allow"
 unwrap_used = "warn"
 option_option = "allow"  # PATCH semantics: absent vs null (api::serde_util::double_option)
 
+# Full debug information makes build folders several times as large. Backtraces keep
+# their file names and line numbers; for a debugger that shows variables, build with
+# CARGO_PROFILE_DEV_DEBUG=full.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
