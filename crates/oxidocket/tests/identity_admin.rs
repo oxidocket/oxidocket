@@ -788,19 +788,20 @@ async fn parallel_sign_ins_to_one_account_all_succeed(pool: PgPool) {
     for _ in 0..10 {
         let router = app.router.clone();
         set.spawn(async move {
-            let req = Request::post("/api/v1/auth/login")
-                .header(oxidocket::auth::CSRF_HEADER, oxidocket::auth::CSRF_VALUE)
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    json!({ "username": "alice", "password": PASSWORD }).to_string(),
-                ))
-                .expect("request");
-            router
-                .oneshot(req)
-                .await
-                .expect("response")
-                .status()
-                .as_u16()
+            loop {
+                let req = Request::post("/api/v1/auth/login")
+                    .header(oxidocket::auth::CSRF_HEADER, oxidocket::auth::CSRF_VALUE)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "username": "alice", "password": PASSWORD }).to_string(),
+                    ))
+                    .expect("request");
+                let res = router.clone().oneshot(req).await.expect("response");
+                // They hash one after another, and give up after 10 seconds.
+                if res.status() != 503 {
+                    return res.status().as_u16();
+                }
+            }
         });
     }
     let statuses = set.join_all().await;

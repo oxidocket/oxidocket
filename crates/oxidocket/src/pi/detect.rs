@@ -767,22 +767,30 @@ mod tests {
     }
 
     #[test]
-    fn a_megabyte_of_hostile_text_is_scanned_in_linear_time() {
-        let started = std::time::Instant::now();
-        for text in [
-            "a@".repeat(500_000),
-            "a".repeat(1_000_000),
-            format!("{}@{}", "a".repeat(500_000), "b".repeat(500_000)),
-            "a.".repeat(500_000) + "@x",
-            "@a.b.c.d.".repeat(110_000),
-            "ada@example.com ".repeat(65_000),
-        ] {
-            let _ = find_all(&text);
-        }
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(5),
-            "{:?}",
-            started.elapsed()
-        );
+    fn hostile_text_is_scanned_in_linear_time() {
+        // Of `n` characters or a little less. Seconds would say more about the
+        // computer and what else it does.
+        let scan = |n: usize| {
+            let texts = [
+                "a@".repeat(n / 2),
+                "a".repeat(n),
+                format!("{}@{}", "a".repeat(n / 2), "b".repeat(n / 2)),
+                "a.".repeat(n / 2) + "@x",
+                "@a.b.c.d.".repeat(n / 9),
+                "ada@example.com ".repeat(n / 16),
+            ];
+            texts.map(|text| {
+                let started = std::time::Instant::now();
+                let _ = find_all(&text);
+                started.elapsed()
+            })
+        };
+        // Ten times the text takes about ten times as long, not a hundred times.
+        // The computer can be busy with something else for one of them.
+        let linear = || {
+            let [few, many] = [scan(100_000), scan(1_000_000)];
+            many.iter().zip(few).all(|(many, few)| *many < few * 40)
+        };
+        assert!(linear() || linear() || linear());
     }
 }
