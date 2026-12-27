@@ -127,6 +127,7 @@ describe('Create issue', () => {
     await more('all about it');
   }
   async function more(words) {
+    await vi.waitFor(() => (flushSync(), expect(description()).not.toBeNull()), { timeout: 4000 });
     if (!description().querySelector('.ProseMirror')) description().querySelector('textarea, .text[tabindex]').focus();
     const surface = await vi.waitFor(() => description().querySelector('.rich:not([hidden]) .ProseMirror') ?? Promise.reject(new Error('not ready')), { timeout: 4000 });
     paste(surface, words);
