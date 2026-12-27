@@ -74,7 +74,9 @@
     if (theirs && !updating && !changed(baseFrom(theirs), draft)) base = baseFrom(theirs);
   });
   // Moved to another project: its files have other ids there, and nothing else is new in the text.
-  $effect(() => {
+  // Before the editor hears of the project (its effects run before ours): a file that it
+  // does not know there is uploaded again.
+  $effect.pre(() => {
     const ids = theirs && movedFiles(base.body, theirs.body);
     if (!ids) return;
     untrack(() => {
