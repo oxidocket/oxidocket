@@ -8,12 +8,13 @@
 
 use std::collections::BTreeSet;
 
+use url::Origin;
 use uuid::Uuid;
 
 use crate::portability::{
     look::Look,
     references::{Reference, Spot, references},
-    text::Markdown,
+    text::{Markdown, PAGE_PATH},
 };
 
 /// The references in one text (or several, see [`Refs::add`]).
@@ -22,7 +23,9 @@ pub struct Refs {
     /// From `/api/v1/attachments/<uuid>/content` in links and images, and
     /// from `::file[…]{ref=<uuid>}`.
     pub attachments: BTreeSet<Uuid>,
-    /// Short ids, from links to `/p/<short_id>`.
+    /// From links to `/p/<short_id>`: the short id, and from full addresses
+    /// what [`page_on`] makes of it. Which of those are ours is for whoever
+    /// reads them: that changes with the address of the server, not the text.
     pub pages: BTreeSet<String>,
     /// Issue keys written in prose or link text (`OXI-42`). Whether the
     /// project and the issue exist is for the caller to find out.
@@ -48,8 +51,9 @@ impl Refs {
             Reference::Issue(project, number) if spot != Spot::Label => {
                 self.issues.insert(format!("{project}-{number}"));
             }
-            Reference::Page(id) if is_short_id(id) => {
-                self.pages.insert(id.to_owned());
+            Reference::Page(id, server) if is_short_id(id) => {
+                let page = server.map_or_else(|| Some(id.to_owned()), |s| page_on(s, id));
+                self.pages.extend(page);
             }
             Reference::File(id) => {
                 self.attachments.insert(id);
@@ -57,6 +61,13 @@ impl Refs {
             _ => {}
         });
     }
+}
+
+/// The page `id` of a server, as one word: `https://host/p/<id>`. `None` if the
+/// name of the host is longer than any that exists.
+pub fn page_on(server: &Origin, id: &str) -> Option<String> {
+    let page = format!("{}{PAGE_PATH}{id}", server.ascii_serialization());
+    (page.len() <= 300).then_some(page)
 }
 
 /// A page's short id: 8 characters without look-alikes, at least one digit.
@@ -87,11 +98,8 @@ mod tests {
             let attachments: Vec<String> =
                 found.attachments.iter().map(ToString::to_string).collect();
             assert_eq!(attachments, list("attachments"), "attachments of {name}");
-            assert_eq!(
-                Vec::from_iter(found.pages),
-                list("pages"),
-                "pages of {name}"
-            );
+            let here = found.pages.into_iter().filter(|page| is_short_id(page));
+            assert_eq!(Vec::from_iter(here), list("pages"), "pages of {name}");
             assert_eq!(
                 Vec::from_iter(found.issues),
                 list("issues"),
@@ -134,7 +142,13 @@ mod tests {
     fn finds_the_pages_that_the_reading_view_links() {
         examples::compare(
             |example| example.pages.clone(),
-            |example| refs(&example.markdown).pages,
+            |example| {
+                let ours = format!("{}/p/", examples::SERVER);
+                let mut pages = refs(&example.markdown).pages;
+                pages.retain(|page| !page.contains("://") || page.starts_with(&ours));
+                let ids = pages.iter().map(|page| page.replace(&ours, ""));
+                ids.collect()
+            },
         );
     }
 
@@ -182,6 +196,29 @@ mod tests {
         }
         // Without a table, only `1.` starts a list in a paragraph.
         assert_eq!(refs(&format!("a\n2. x\n\n    {link}")), Refs::default());
+    }
+
+    #[test]
+    fn the_name_of_a_definition_mentions_nothing() {
+        assert_eq!(refs("[OXI-1]: /x"), Refs::default());
+    }
+
+    #[test]
+    fn a_full_address_is_kept_with_its_server() {
+        let pages = |text: &str| Vec::from_iter(refs(text).pages);
+        assert_eq!(
+            pages("HTTPS://Host.Example:443/p/k7m2qx9a http://host.example/p/k7m2qx9a"),
+            [
+                "http://host.example/p/k7m2qx9a",
+                "https://host.example/p/k7m2qx9a"
+            ]
+        );
+        // Longer than an index takes.
+        let long = "a".repeat(4_000);
+        assert_eq!(
+            pages(&format!("https://{long}.example/p/k7m2qx9a")).len(),
+            0
+        );
     }
 
     #[test]

@@ -513,7 +513,9 @@ in pages by one author, one entry per project stands for the others
 `@mentions` and issue keys stay plain Markdown text. What the reading view shows
 as a link is the measure. The UI finds them with `lib/mentions.js` and
 `lib/references.js`, and the server with `portability::references`: notifications,
-"mentioned in" and imports all use that one. Both sides share the examples
+"mentioned in" and imports all use that one. A full address (`https://host/p/<id>`) is a
+page of ours if it has the scheme, host and port of `OXIDOCKET_PUBLIC_URL`; it is stored
+with its server and compared when "mentioned in" is read. Both sides share the examples
 `mentions.json` and `markdown_references.json` in `crates/oxidocket/tests/fixtures`,
 and `markdown_references_generated.json` compares them over generated texts. What
 still differs is listed in `portability/examples.rs`. Titles and summaries are no

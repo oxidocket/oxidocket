@@ -38,6 +38,7 @@ use super::{
 use crate::{
     admin::settings::{self, Lock},
     audit,
+    config::origin,
     coord::jobs::{Job, Permanent},
     error::ApiError,
     state::AppState,
@@ -277,6 +278,7 @@ pub async fn apply(
         },
         Renames {
             people,
+            server: origin(&state.config.public_url),
             ..Renames::default()
         },
     );

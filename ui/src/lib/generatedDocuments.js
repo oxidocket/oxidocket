@@ -65,7 +65,7 @@ export function visibleText(markdown) {
 export function liveReferences(markdown) {
   const t = document.createElement('template');
   t.innerHTML = renderMarkdown(markdown);
-  const found = [...t.content.querySelectorAll('[href], [src]')].map((el) => /^\/p\/([a-z0-9]{8})(?:[?#]|$)/.exec(el.getAttribute('href') ?? el.getAttribute('src'))?.[1]);
+  const found = [...t.content.querySelectorAll('[href], [src]')].map((el) => pageInHref(el.getAttribute('href') ?? el.getAttribute('src')));
   return [...new Set(found.filter(Boolean))].sort();
 }
 
@@ -92,6 +92,15 @@ export function besideMarks() {
   return texts;
 }
 
+/** Addresses of pages here and on servers that look like this one, in each way to write a link. */
+export function addresses() {
+  const { host, origin } = location;
+  const servers = ['', origin, origin.toUpperCase(), `https://${host}`, `${origin}1`, `http://${host.split(':')[0]}.evil.example:3000`, `http://ada:pw@${host}`, `${origin}@evil.example`, `http://evil.example/${origin}`];
+  const next = candidates();
+  const ways = [(a) => `[a](${a})`, (a) => `[a](<${a}#x> "T")`, (a) => `<${a}>`, (a) => `see ${a}, or`, (a) => `(${a}?view=x).`, (a) => `**${a}**`, (a) => `![a](${a})`, (a) => `- a\n\n  [r]: ${a}\n\n  [r]`, (a) => `    ${a}`, (a) => `\`${a}\``];
+  return servers.flatMap((server) => ways.map((way) => way(`${server}/p/${next.page()}`)));
+}
+
 /** The document of a seed, about keys, names and links to pages. */
 export function generateReferences(seed) {
   const pick = random(seed);
@@ -113,6 +122,31 @@ export function generateReferences(seed) {
     text += pick(12) ? '\n' : one(['\r', '\r\n']);
   }
   return `${text}\n${next.key()} ${next.name()}`;
+}
+
+/** The document of a seed: lists as people write them, with ordinary words, and text and code after them. */
+export function generateLists(seed) {
+  const pick = random(seed);
+  const one = (list) => list[pick(list.length)];
+  const next = candidates();
+  const words = () => Array.from({ length: 1 + pick(4) }, () => (pick(4) ? one(['get', 'the branch', 'then', 'run:', '(not the old one)', 'Done.', 'see', 'a, b']) : pick(2) ? next.key() : next.name())).join(' ');
+  const step = one(['  ', '  ', '    ', '    ', '   ', '\t']);
+  const bullet = one(['- ', '- ', '* ', '1. ', '- [ ] ']);
+  const quote = pick(8) ? '' : '> ';
+  let level = 0;
+  const lines = Array.from({ length: 3 + pick(9) }, () => {
+    const what = pick(10);
+    if (what < 4) {
+      level = pick(3) ? Math.min(level + pick(2), 4) : pick(level + 1);
+      return step.repeat(level) + bullet + words();
+    }
+    if (what < 6) return '';
+    if (what === 6) return words();
+    if (what === 7) return `\n${one(['    ', '\t', '      ', '        '])}git checkout ${next.key()} # ${next.name()}`;
+    if (what === 8) return one(['', ' ', '  ']) + step.repeat(level + pick(2)) + words();
+    return `${step.repeat(level)}${' '.repeat(bullet.length)}${words()}`;
+  });
+  return `${lines.join('\n').replace(/^/gm, quote)}\n\n${next.key()} ${next.name()}`;
 }
 
 const written = (text) => [...text.matchAll(/OXI-\d+|@ada\d+/g)].map(([word]) => word);

@@ -14,6 +14,7 @@
 
 use std::{collections::HashMap, ops::Range};
 
+use url::{Origin, Url};
 use uuid::Uuid;
 
 use super::{
@@ -29,8 +30,9 @@ pub(crate) enum Reference<'a> {
     Mention(&'a str),
     /// The key of a project and the number of a ticket: `OXI-42`.
     Issue(&'a str, i64),
-    /// The short id of a page that a link leads to: `/p/<id>`.
-    Page(&'a str),
+    /// The short id of a page that an address leads to: `/p/<id>`, or a full
+    /// address (`https://host/p/<id>`) with the server that it names.
+    Page(&'a str, Option<&'a Origin>),
     /// A file, by a link or an image, or as `::file[…]{ref=…}`.
     File(Uuid),
 }
@@ -71,12 +73,17 @@ pub(crate) fn references(
                 Piece::Prose(text) => (text, Spot::Text),
                 Piece::Label(text) => (text, Spot::Image),
                 Piece::Name(text) => (text, Spot::Label),
-                Piece::Code(_) | Piece::Link(_) => return,
-                Piece::Target(target) => {
-                    let path = target_path(target).until(['?', '#']);
-                    if let Some(id) = path.strip_prefix(PAGE_PATH) {
-                        each(Reference::Page(id), Spot::Text, place_of(id));
-                    } else if let Some(id) = (path.strip_prefix("/api/v1/attachments/"))
+                Piece::Code(_) => return,
+                Piece::Link(link) | Piece::Target(link) => {
+                    let address = target_path(link);
+                    if let Some((server, id)) = page_at(address) {
+                        each(
+                            Reference::Page(id, server.as_ref()),
+                            Spot::Text,
+                            place_of(id),
+                        );
+                    } else if let Some(id) = (address.until(['?', '#']))
+                        .strip_prefix("/api/v1/attachments/")
                         .and_then(|rest| rest.strip_suffix("/content"))
                         && let Some(file) = uuid(id)
                     {
@@ -90,6 +97,28 @@ pub(crate) fn references(
             });
         }),
     });
+}
+
+/// The page that `address` leads to by its permanent link, and which server a
+/// full address names. As the interface reads it (`ownPath` in
+/// `ui/src/lib/references.js`): one with a user or a password is none.
+fn page_at(address: &str) -> Option<(Option<Origin>, &str)> {
+    let full = !address.starts_with('/');
+    let path = if full {
+        let host = address[address.to(':')?..].strip_prefix("://")?;
+        &host[host.to(['/', '\\', '?', '#'])?..]
+    } else {
+        address
+    };
+    let id = path.until(['?', '#']).strip_prefix(PAGE_PATH)?;
+    let id = id.strip_suffix('/').unwrap_or(id);
+    if !full {
+        return Some((None, id));
+    }
+    let url = Url::parse(address).ok()?;
+    let plain = url.username().is_empty() && url.password().is_none();
+    let web = matches!(url.scheme(), "http" | "https");
+    (plain && web).then(|| (Some(url.origin()), id))
 }
 
 /// What a reader sees of a piece of prose.
@@ -260,6 +289,8 @@ pub struct Renames {
     pub projects: HashMap<String, String>,
     /// By short id.
     pub pages: HashMap<String, String>,
+    /// This server: its full addresses lead to its own pages.
+    pub server: Option<Origin>,
 }
 
 impl Renames {
@@ -271,7 +302,9 @@ impl Renames {
         let new = match what {
             Reference::Mention(name) => self.people.get(&name.to_ascii_lowercase()),
             Reference::Issue(project, _) => self.projects.get(project),
-            Reference::Page(id) => self.pages.get(id),
+            Reference::Page(id, server) => (server.is_none() || server == self.server.as_ref())
+                .then(|| self.pages.get(id))
+                .flatten(),
             Reference::File(_) => None,
         };
         new.map(String::as_str)
@@ -279,10 +312,11 @@ impl Renames {
 }
 
 /// `text` with the new names of people (`@ada`), projects (`OXI-12`) and pages
-/// (`/p/<short id>`). Each reference is looked up once, as a whole, and what is
-/// written is never read again: so renames that chain (`ada` -> `ada-imported`
-/// while `ada-imported` -> `ada-imported-2`) cannot pass a mention on to
-/// someone else. All else stays letter by letter.
+/// (`/p/<short id>`, also in a full address of this server). Each reference is
+/// looked up once, as a whole, and what is written is never read again: so
+/// renames that chain (`ada` -> `ada-imported` while `ada-imported` ->
+/// `ada-imported-2`) cannot pass a mention on to someone else. All else stays
+/// letter by letter.
 pub fn rewrite(text: &str, renames: &Renames) -> String {
     if renames.is_empty() {
         return text.to_owned();
@@ -367,7 +401,10 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::*;
-    use crate::portability::examples::{self, Example};
+    use crate::{
+        config::origin,
+        portability::examples::{self, Example},
+    };
 
     fn map(list: &[(String, String)]) -> HashMap<String, String> {
         list.iter().cloned().collect()
@@ -531,6 +568,15 @@ mod tests {
     }
 
     #[test]
+    fn a_key_has_capitals_and_a_number_that_fits() {
+        let new = pairs(&[("OXI", "NEW"), ("OxI", "BAD")]);
+        assert_eq!(
+            rekey_references("OXI-123456789012345678 OXI-1234567890123456789 OxI-4", &new),
+            "NEW-123456789012345678 OXI-1234567890123456789 OxI-4"
+        );
+    }
+
+    #[test]
     fn issue_keys_follow_a_new_project_key() {
         let oxi = pairs(&[("OXI", "NEW")]);
         assert_eq!(
@@ -607,13 +653,16 @@ mod tests {
         let people = (names.iter().enumerate())
             .map(|(n, name)| (name[1..].to_owned(), new(n)))
             .collect();
-        let pages: HashMap<String, String> = (example.pages.iter().enumerate())
-            .map(|(n, id)| (id.clone(), format!("zzzz{:04}", n + 2000)))
+        // Those on other servers too.
+        let ids = (markdown.split("/p/").skip(1)).filter_map(|rest| rest.get(..8));
+        let pages: HashMap<String, String> = (ids.enumerate())
+            .map(|(n, id)| (id.to_owned(), format!("zzzz{:04}", n + 2000)))
             .collect();
         let renames = Renames {
             people,
             projects: map(&pairs(&[("OXI", "NEW")])),
             pages: pages.clone(),
+            server: origin(examples::SERVER),
         };
         let text = rewrite(markdown, &renames)
             .replace("&#45;", "-")

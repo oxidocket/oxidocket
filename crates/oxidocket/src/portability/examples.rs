@@ -14,7 +14,7 @@
 //! - A title of a link definition that goes on over a list or a heading.
 //!
 //! It finds less, so these keep their old name:
-//! - `http://host/p/…` with the host of this server: an address like any other.
+//! - An address of this server that no button makes: with `..` or `%…` in it.
 //! - A name right before a written `\_` and a mark (`@ada\__OXI-1_`), one with a
 //!   mark that belongs to another further on (`@ada-_see this_`), and what comes
 //!   right after an address in an emphasis that starts before it
@@ -22,11 +22,19 @@
 //! - Text that goes on without the marks of several lists and quotes in each
 //!   other, if one of them is empty or a control character ends the line.
 //!
-//! And one can stand in code for the UI: after a link whose words have two
-//! backticks, and later a single one. `marked` takes that for code when it looks
-//! for the end of the link, but not when it reads the words.
+//! And one can stand in code for the UI:
+//! - After a link whose words have two backticks, and later a single one.
+//!   `marked` takes that for code when it looks for the end of the link, but not
+//!   when it reads the words.
+//! - In an indented table or fence right after a list in a quote, without the
+//!   `>`, or in one fence in another. (8 of 50,000 texts that mix lists with
+//!   tables, fences, headings and quotes at random; none of 110,000 with lists,
+//!   text and indented code.)
 
 use std::collections::BTreeSet;
+
+/// Where the UI's tests run: a full address there is one of ours.
+pub const SERVER: &str = "http://localhost:3000";
 
 type Set = BTreeSet<String>;
 

@@ -322,10 +322,20 @@ descriptions, summaries, comments and pages. Each mention and key is replaced
 once. So when two renames overlap (`ada` to `ada-imported` while the
 archive's own `ada-imported` becomes `ada-imported-imported`), every mention
 still points to the right person. Code (spans and blocks, as the UI renders
-them, including inside list items), link destinations, autolinks and bare
-URLs are left as written; link text is updated. Saved filters and board
+them, including inside list items) and all other addresses are left as written;
+link text is updated. Saved filters and board
 queries are updated to match a new key in their `project`, `key` and
 `parent` conditions.
+
+An archive does not say which server it comes from. So a link with a full
+address (`https://pm.example.com/p/k7m2qx9a`, as **Copy permanent link** gives it) is
+rewritten only if that is the address of the server you import to
+(`OXIDOCKET_PUBLIC_URL`: the same scheme, host and port). All others stay as they are
+and lead to the server they name, also if the archive comes from there. If
+you move to another address, those links keep leading to the old one. Links without a
+server (`/p/k7m2qx9a`), which the editor makes when you choose a page, always lead to
+the imported page. The exception is the address of a file: a file that gets a new id gets
+it wherever a text names the old one, also in a full address.
 
 ### Restoring personal spaces
 

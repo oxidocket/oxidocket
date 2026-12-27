@@ -174,6 +174,8 @@ struct Cursor<'a> {
     rest: &'a str,
     col: usize,
     pending: usize,
+    /// In a list: the UI counts the columns of tabs anew after `> `.
+    listed: bool,
 }
 
 impl<'a> Cursor<'a> {
@@ -182,6 +184,7 @@ impl<'a> Cursor<'a> {
             rest: line,
             col: 0,
             pending: 0,
+            listed: false,
         }
     }
 
@@ -232,6 +235,18 @@ impl<'a> Cursor<'a> {
         self.rest = &self.rest[n..];
     }
 
+    /// Consume the `>` of a quote and one column of space after it.
+    fn skip_quote_mark(&mut self) {
+        self.skip_bytes(1);
+        let anew = self.listed && self.rest.starts_with(' ');
+        if self.indent() > 0 {
+            self.skip_cols(1);
+        }
+        if anew {
+            self.col = 0;
+        }
+    }
+
     /// The text after the whitespace ahead.
     fn body(&self) -> &'a str {
         self.rest.skip([' ', '\t'])
@@ -258,20 +273,17 @@ enum Container {
 fn continues(c: &mut Cursor<'_>, container: Container) -> bool {
     match container {
         Container::Quote => {
-            let ind = c.indent();
             let mut after = *c;
-            after.skip_cols(ind);
-            if ind > 3 || !after.rest.starts_with('>') {
-                return false;
+            after.skip_cols(c.indent());
+            let quoted = c.indent() <= 3 && after.rest.starts_with('>');
+            if quoted {
+                after.skip_quote_mark();
+                *c = after;
             }
-            after.skip_bytes(1);
-            if after.indent() > 0 {
-                after.skip_cols(1);
-            }
-            *c = after;
-            true
+            quoted
         }
         Container::Item(w) => {
+            c.listed = true;
             if c.blank() {
                 return true;
             }
@@ -284,6 +296,15 @@ fn continues(c: &mut Cursor<'_>, container: Container) -> bool {
     }
 }
 
+/// Whether the line at `c` is an item of a list right in a quote.
+fn starts_list_in_quote(mut c: Cursor<'_>) -> bool {
+    let mut quoted = false;
+    while continues(&mut c, Container::Quote) {
+        quoted = true;
+    }
+    quoted && matches!(opens(&mut c, false), Some(Container::Item(_)))
+}
+
 /// Open a container at `c` if the line starts one there. In a paragraph, only
 /// a quote, or an item with text that is numbered 1 or not at all, does.
 fn opens(c: &mut Cursor<'_>, in_paragraph: bool) -> Option<Container> {
@@ -294,10 +315,7 @@ fn opens(c: &mut Cursor<'_>, in_paragraph: bool) -> Option<Container> {
     let mut after = *c;
     after.skip_cols(ind);
     if after.rest.starts_with('>') {
-        after.skip_bytes(1);
-        if after.indent() > 0 {
-            after.skip_cols(1);
-        }
+        after.skip_quote_mark();
         *c = after;
         return Some(Container::Quote);
     }
@@ -326,6 +344,7 @@ fn opens(c: &mut Cursor<'_>, in_paragraph: bool) -> Option<Container> {
     };
     after.skip_cols(used.min(space));
     *c = after;
+    c.listed = true;
     Some(Container::Item(ind + marker + used))
 }
 
@@ -386,6 +405,8 @@ struct Line {
     start: usize,
     body: usize,
     end: usize,
+    /// Four or more columns of space before the text: no `|---|` of a table.
+    deep: bool,
 }
 
 type Each<'a, 'e> = &'e mut dyn FnMut(Block<'a>);
@@ -430,7 +451,8 @@ struct Html {
 struct Going {
     /// Without the marks of all its containers.
     lazy: bool,
-    /// The indentation that lists without their marks take off a table row.
+    /// The indentation that lists in a quote without its mark take off a table
+    /// row.
     hang: usize,
     /// It makes the paragraph a heading.
     underline: bool,
@@ -439,6 +461,7 @@ struct Going {
 /// What is open while the lines of a text are read. Each line is matched
 /// against the open blockquotes and list items first, as GFM does; what it is,
 /// is then decided inside them.
+#[allow(clippy::struct_excessive_bools)] // each says something of its own
 struct Reader<'a, 'l> {
     all: Lines<'a, 'l>,
     stack: Vec<Container>,
@@ -447,6 +470,8 @@ struct Reader<'a, 'l> {
     paragraph: Vec<Line>,
     /// The paragraph has become a table: any list item ends it.
     table: bool,
+    /// A list has started in the quote that is open around all.
+    quoted_list: bool,
     /// The line above has opened a list item, and nothing more.
     empty_item: bool,
     /// There is more in the paragraph than link definitions.
@@ -462,6 +487,7 @@ impl<'a, 'l> Reader<'a, 'l> {
             html: None,
             paragraph: Vec::new(),
             table: false,
+            quoted_list: false,
             empty_item: false,
             prose: false,
         }
@@ -559,6 +585,9 @@ impl<'a, 'l> Reader<'a, 'l> {
     fn line(&mut self, n: usize, each: Each<'a, '_>) {
         let line = self.all.each[n];
         let mut c = Cursor::new(line.drop_end(['\n', '\r']));
+        self.quoted_list = matches!(self.stack.first(), Some(Container::Quote)) && self.quoted_list
+            || self.fence.is_none() && starts_list_in_quote(c);
+        c.listed = self.quoted_list;
         let mut matched = 0;
         while (self.stack.get(matched)).is_some_and(|k| continues(&mut c, *k)) {
             matched += looked(1);
@@ -581,7 +610,8 @@ impl<'a, 'l> Reader<'a, 'l> {
             && !self.table
             && is_underline(&c)
             && !self.is_a_rule();
-        let hang = if lazy {
+        let quoted = matches!(self.stack.get(matched), Some(Container::Quote));
+        let hang = if lazy && quoted {
             let width = |k: &Container| match k {
                 Container::Item(width) => *width,
                 Container::Quote => 0,
@@ -590,7 +620,11 @@ impl<'a, 'l> Reader<'a, 'l> {
         } else {
             0
         };
-        if lazy && self.ends_early(matched) {
+        if lazy && let Some(depth) = self.ends_a_list(matched) {
+            self.finish(n, each);
+            self.stack.truncate(depth);
+            lazy = false;
+        } else if lazy && self.ends_early(matched) {
             self.finish(n, each);
             if c.indent() < hang {
                 self.stack.clear();
@@ -646,15 +680,17 @@ impl<'a, 'l> Reader<'a, 'l> {
             start,
             body: start + line.drop_end(['\n', '\r']).len() - c.body().len(),
             end: start + line.len(),
+            deep: c.indent() >= 4,
         }
     }
 
     /// The paragraph goes on with this line.
     fn add(&mut self, row: Line) {
         let text = self.all.text;
-        self.table = self.paragraph.last().is_some_and(|above| {
-            self.table || starts_table(&text[above.body..above.end], &text[row.body..row.end])
-        });
+        self.table = self
+            .paragraph
+            .last()
+            .is_some_and(|above| self.table || starts_table(text, above, &row));
         self.paragraph.push(row);
     }
 
@@ -667,7 +703,7 @@ impl<'a, 'l> Reader<'a, 'l> {
             return false;
         };
         let head = &text[above.body..above.end];
-        if c.indent() <= 3 && c.body().starts_with('-') && starts_table(head, c.body()) {
+        if c.body().starts_with('-') && starts_table(text, above, &self.row(n, c)) {
             return c.body().has('|');
         }
         let end = self.all.starts[n] + self.all.each[n].len();
@@ -676,6 +712,39 @@ impl<'a, 'l> Reader<'a, 'l> {
             && head.core().ends_with("]:")
             && reference_definition(&text[above.body..end])
                 .is_some_and(|(_, to)| text[above.body + to..end].blank())
+    }
+
+    /// Where a line without the marks after the first `matched` ends a list, if
+    /// it does not go on with the paragraph: how many containers stay. That is
+    /// so if all of the paragraph is four or more columns inside an item, also
+    /// if a list in that is what it belongs to: the UI takes it for code there.
+    fn ends_a_list(&self, matched: usize) -> Option<usize> {
+        let mut stays = self.stack.len();
+        for depth in (matched..self.stack.len()).rev() {
+            let ends = match self.stack[depth] {
+                Container::Item(_) => (self.paragraph.iter().rev()).all(|l| self.is_deep(l, depth)),
+                // What ends in a quote ends the quote.
+                Container::Quote => stays < self.stack.len(),
+            };
+            if ends {
+                stays = depth;
+            }
+        }
+        (stays < self.stack.len()).then_some(stays)
+    }
+
+    /// Whether `line` has the marks of the containers up to that at `depth`, and
+    /// four or more columns of space after them.
+    fn is_deep(&self, line: &Line, depth: usize) -> bool {
+        let mut c = Cursor::new(&self.all.text[line.start..line.end]);
+        c.listed = self.quoted_list;
+        for k in &self.stack[..=depth] {
+            looked(1);
+            if !continues(&mut c, *k) {
+                return false;
+            }
+        }
+        c.indent() >= 4
     }
 
     /// Whether the paragraph does not go on without the marks after the first
@@ -855,7 +924,7 @@ fn paragraph_blocks<'a>(text: &'a str, lines: &[Line], dense: bool, each: Each<'
     while let Some(line) = lines.get(above)
         && !lines
             .get(above + 1)
-            .is_some_and(|next| starts_table(row(line), row(next)))
+            .is_some_and(|next| starts_table(text, line, next))
     {
         above += 1;
     }
@@ -867,6 +936,7 @@ fn paragraph_blocks<'a>(text: &'a str, lines: &[Line], dense: bool, each: Each<'
             paragraph: true,
         }));
     }
+    let heads = lines.get(above).map_or(0, |head| cells(row(head)).count());
     for (n, line) in lines[above..].iter().enumerate() {
         if n == 1 {
             // `|---|---|`
@@ -878,12 +948,17 @@ fn paragraph_blocks<'a>(text: &'a str, lines: &[Line], dense: bool, each: Each<'
         let lead = usize::from(row.starts_with('|'));
         each(Block::Marks(&row[..lead]));
         let mut at = lead;
-        for text in cells(row) {
-            each(Block::Prose(Prose {
-                text,
-                dense,
-                paragraph: false,
-            }));
+        for (n, text) in cells(row).enumerate() {
+            // A cell without a head is not shown.
+            each(if n < heads {
+                Block::Prose(Prose {
+                    text,
+                    dense,
+                    paragraph: false,
+                })
+            } else {
+                Block::Marks(text)
+            });
             at += text.len();
             let bar = usize::from(row[at..].starts_with('|'));
             each(Block::Marks(&row[at..at + bar]));
@@ -915,9 +990,14 @@ pub(super) fn unescaped(these: impl Chars) -> impl Fn(char) -> bool {
     }
 }
 
-/// Whether `rule`, under `head`, makes a table of the two.
-fn starts_table(head: &str, rule: &str) -> bool {
-    is_delimiter_row(rule) && rule.has(['|', ':']) && cells(head).count() == cells(rule).count()
+/// Whether the line `rule`, under `head`, makes a table of the two.
+fn starts_table(text: &str, head: &Line, rule: &Line) -> bool {
+    let deep = rule.deep;
+    let [head, rule] = [head, rule].map(|l| &text[l.body..l.end]);
+    !deep
+        && is_delimiter_row(rule)
+        && rule.has(['|', ':'])
+        && cells(head).count() == cells(rule).count()
 }
 
 /// `|---|:-:|`

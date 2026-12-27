@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
-//! What the texts of pages and tickets mention: pages (`/p/<short id>`) and
-//! tickets (`OXI-42`), and the way back.
+//! What the texts of pages and tickets mention: pages (`/p/<short id>`, or a
+//! full address) and tickets (`OXI-42`), and the way back.
 //!
 //! **Writing.** Every save of a page's body, a ticket's description or a
 //! comment calls [`sync`] (an import, [`add`]) with the text as stored, in its
@@ -18,6 +18,7 @@ use std::collections::{BTreeSet, HashMap};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use sqlx::PgConnection;
+use url::Origin;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -30,7 +31,7 @@ use crate::{
     work::{
         issues::projects_of,
         links::{LinkedIssue, linked_issues},
-        markdown_refs::refs,
+        markdown_refs::{page_on, refs},
     },
 };
 
@@ -52,7 +53,8 @@ pub enum Source {
 /// Something a text mentions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
-    /// A page, by its short id.
+    /// A page, by its short id. In a row, one of a full address is what
+    /// [`page_on`] makes of it.
     Page(String),
     /// A ticket, by the key of its project and its number.
     Issue(String, i64),
@@ -250,10 +252,13 @@ pub enum From {
 }
 
 /// What mentions `target`, last changed first, at most `limit + 1`: only what
-/// `viewer` can see, and not the page `target` itself.
+/// `viewer` can see, and not the page `target` itself. A full address counts
+/// if it is one of `server`, this one.
+#[allow(clippy::too_many_arguments)]
 pub async fn backlinks(
     conn: &mut PgConnection,
     secret: &SecretKey,
+    server: Option<&Origin>,
     viewer: Viewer,
     target: &Target,
     from: From,
@@ -265,16 +270,20 @@ pub async fn backlinks(
         From::Pages => Vec::new(),
         From::PagesAndTickets => visible.tickets,
     };
-    let (short_id, key, number) = match target {
-        Target::Page(id) => (Some(id), None, None),
-        Target::Issue(key, number) => (None, Some(key), Some(number)),
+    let (pages, key, number) = match target {
+        Target::Page(id) => {
+            let mut ways = vec![id.clone()];
+            ways.extend(server.and_then(|server| page_on(server, id)));
+            (ways, None, None)
+        }
+        Target::Issue(key, number) => (Vec::new(), Some(key), Some(number)),
     };
     let (after_at, after_id) = after.unzip();
     // One arm per index on the target: an OR of both would read more.
     let found: Vec<(bool, Uuid, DateTime<Utc>)> = sqlx::query_as(
         "WITH l AS (
              SELECT project_id, page_id, issue_id, comment_id FROM text_links
-              WHERE to_page = $1 AND project_id = ANY($4)
+              WHERE to_page = ANY($1) AND project_id = ANY($4)
               UNION ALL
              SELECT project_id, page_id, issue_id, comment_id FROM text_links
               WHERE to_key = $2 AND to_number = $3 AND project_id = ANY($4))
@@ -282,7 +291,7 @@ pub async fn backlinks(
              SELECT true AS is_page, g.id, g.updated_at
                FROM l JOIN pages g ON g.id = l.page_id
               WHERE g.project_id = ANY($5) AND g.deleted_at IS NULL
-                AND g.short_id IS DISTINCT FROM $1
+                AND g.short_id <> ALL($1)
               UNION
              SELECT false, i.id, i.updated_at
                FROM l LEFT JOIN comments c ON c.id = l.comment_id
@@ -292,7 +301,7 @@ pub async fn backlinks(
           ORDER BY x.updated_at DESC, x.id DESC
           LIMIT $9",
     )
-    .bind(short_id)
+    .bind(pages)
     .bind(key)
     .bind(number)
     .bind([visible.pages.as_slice(), &tickets].concat())

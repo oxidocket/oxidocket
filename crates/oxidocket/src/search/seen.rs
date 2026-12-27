@@ -721,6 +721,7 @@ mod tests {
                         people: new("oxi"),
                         projects: new("OXI"),
                         pages: new("ab2cd3ef"),
+                        ..Renames::default()
                     };
                     let steps = steps(|| {
                         drop(seen(&text));

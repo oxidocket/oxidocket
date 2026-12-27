@@ -175,6 +175,61 @@ async fn every_text_keeps_its_links(pool: PgPool) {
     assert_eq!(backlinks(&app, v, &target).await, ["LNK-1", "Source"]);
 }
 
+/// "Copy permanent link" gives a full address. It is that of a page here only
+/// with the address that this server has.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn full_addresses_of_this_server_are_links(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "LNK").await;
+    let target = page(&app, &t.member, "LNK", "Target", "").await;
+    let id = s(&target, "short_id");
+    let own = &app.state.config.public_url;
+    for (title, address) in [
+        ("Bare", format!("{own}/p/{id}")),
+        ("Link", format!("[it]({}/p/{id}#x)", own.to_uppercase())),
+        ("Port", format!("{}/p/{id}", own.replace("8080", "8081"))),
+        (
+            "Host",
+            format!("[it](https://localhost.evil.example/p/{id})"),
+        ),
+        (
+            "User",
+            format!("[it]({}/p/{id})", own.replace("//", "//a:b@")),
+        ),
+    ] {
+        page(&app, &t.member, "LNK", title, &address).await;
+    }
+    assert_eq!(
+        backlinks(&app, &t.viewer, &target).await,
+        ["Bare", "Link"],
+        "{own}"
+    );
+
+    // A copy beside it has links to its own pages, and the same ones to others.
+    let archive = export(&app, &t.admin, "/api/v1/projects/LNK/export").await;
+    let root = app.admin("root").await;
+    let import = upload(&app, &root, "/api/v1/projects/import", archive).await;
+    let options = json!({ "project_key": "LNK2" });
+    apply_import(&app, &root, s(&import.json, "id"), options).await;
+    let (copy,): (String,) = sqlx::query_as(
+        "SELECT short_id FROM pages g JOIN projects p ON p.id = g.project_id
+          WHERE p.key = 'LNK2' AND g.title = 'Target'",
+    )
+    .fetch_one(app.db())
+    .await
+    .unwrap();
+    let copied = json!({ "short_id": copy, "id": copy });
+    assert_eq!(backlinks(&app, &root, &copied).await, ["Bare", "Link"]);
+    assert_eq!(backlinks(&app, &t.viewer, &target).await, ["Bare", "Link"]);
+    let foreign: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM text_links WHERE to_page LIKE '%://%/p/' || $1")
+            .bind(id)
+            .fetch_one(app.db())
+            .await
+            .unwrap();
+    assert_eq!(foreign, 2 + 2 * 2, "ours here, others in both projects");
+}
+
 /// A key or a link in an address is part of the address: it would be personal
 /// data, kept in the open.
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]

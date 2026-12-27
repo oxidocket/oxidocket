@@ -8,7 +8,7 @@
 //   UPDATE_GENERATED=1 npx vitest run src/lib/generatedDocuments.test.js
 import { readFileSync, writeFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { besideMarks, generate, generateReferences, generateWords, liveReferences, referencesIn, visibleText } from './generatedDocuments.js';
+import { addresses, besideMarks, generate, generateLists, generateReferences, generateWords, liveReferences, referencesIn, visibleText } from './generatedDocuments.js';
 import { mentionNames } from './mentions.js';
 
 const FIXTURES = '../crates/oxidocket/tests/fixtures';
@@ -33,7 +33,7 @@ describe('what is a reference in a text, and what is not', () => {
     expect(found(markdown)).toEqual(expected);
   });
 
-  const documents = [...besideMarks(), ...Array.from({ length: 2000 }, (_, seed) => generateReferences(seed))];
+  const documents = [...besideMarks(), ...Array.from({ length: 2000 }, (_, seed) => generateReferences(seed)), ...addresses(), ...Array.from({ length: 1000 }, (_, seed) => generateLists(seed))];
   it('is the same as the server is tested with', () => {
     const all = documents.map(found);
     if (process.env.UPDATE_GENERATED) write(REFERENCES, all);
