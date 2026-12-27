@@ -13,7 +13,7 @@ describe('with the real PDF.js', () => {
     task = openReal(pdf(contents, image), [page, reader], options);
     const doc = await task.promise;
     const signs = (sign) => () => reader.sent.filter((m) => sign in m).map((m) => m[sign]);
-    return { doc, lacks: signs('lacks'), sent: () => reader.sent };
+    return { doc, lacks: signs('lacks'), many: signs('many'), sent: () => reader.sent };
   }
   const LINE = (n) => Array.from({ length: n }, (_, i) => `${i} 0 m 9 9 l S`).join('\n');
 
@@ -29,6 +29,15 @@ describe('with the real PDF.js', () => {
     expect(lacks()).toEqual([2]);
     // Once: PDF.js would take what follows for another page.
     expect(sent().filter((m) => m.chunk?.lastChunk)).toHaveLength(3);
+  });
+
+  it('says once when a page has many orders, and goes on', async () => {
+    const { doc, many, lacks } = await open([LINE(500), LINE(9000)], { many: 1000 });
+    await (await doc.getPage(1)).getOperatorList();
+    expect(many()).toEqual([]);
+    expect((await (await doc.getPage(2)).getOperatorList()).fnArray.length).toBeGreaterThan(8000);
+    expect(many()).toEqual([1]);
+    expect(lacks()).toEqual([]);
   });
 
   it('counts the points of a path, of which one order can have any number', async () => {

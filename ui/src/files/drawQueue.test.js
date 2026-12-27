@@ -91,10 +91,12 @@ describe('costly pages', () => {
     const enqueue = createDrawQueue(atOnce);
     const log = [];
     const ends = {};
+    const claims = {};
     const add = (name, { distance = 0, signal = new AbortController().signal, owner = name, slow = false } = {}) =>
       enqueue(
         () => distance,
-        (permit, large) => {
+        (permit, large, claim) => {
+          claims[name] = claim;
           log.push(`${name} ${permit ? 'permit' : 'cheap'}${large ? ' large' : ''}`);
           return {
             done: new Promise((resolve, reject) => {
@@ -112,7 +114,7 @@ describe('costly pages', () => {
       await vi.advanceTimersByTimeAsync(ms);
       return log.splice(0);
     };
-    return { add, ends, after };
+    return { add, ends, claims, after };
   }
 
   it('are drawn one at a time, and others meanwhile', async () => {
@@ -310,6 +312,36 @@ describe('costly pages', () => {
     expect(await after(0)).toEqual([]);
     ends.small.resolve();
     expect(await after(0)).toEqual(['b permit large']);
+  });
+  it('that turn out to be large can go on when no other one is', async () => {
+    const { add, ends, claims, after } = pages();
+    add('a');
+    add('b', { distance: 1 });
+    await after(0);
+    expect([claims.a(), claims.a(), claims.b()]).toEqual([true, true, false]);
+    ends.b.reject(LARGE);
+    expect(await after(0)).toEqual([]);
+    ends.a.resolve();
+    expect(await after(0)).toEqual(['b permit large']);
+    expect(claims.b()).toBe(true);
+  });
+  it.each(['is left', 'fails', 'was cancelled'])('that are large make room when one %s', async (how) => {
+    const { add, ends, claims, after } = pages(() => 3);
+    const leaving = new AbortController();
+    const first = add('a', { signal: leaving.signal });
+    first.catch(() => {});
+    add('b', { distance: 1 });
+    add('c', { distance: 2 });
+    await after(0);
+    expect([claims.a(), claims.b(), claims.c()]).toEqual([true, false, false]);
+    ends.b.reject(LARGE);
+    ends.c.reject(LARGE);
+    add('small', { distance: 3 });
+    // It does not wait for any of them.
+    expect(await after(0)).toEqual(['small cheap']);
+    how === 'is left' ? leaving.abort() : ends.a.reject(new Error(how));
+    expect(await after(0)).toEqual(['b permit large']);
+    await expect(first).rejects.toThrow();
   });
   it('that are large go on after they were held', async () => {
     const { add, ends, after } = pages();

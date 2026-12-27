@@ -9,6 +9,8 @@ export const LIMITS = {
   /** Orders to draw something, and the bytes of the paths in them. Some millions would end the tab. */
   orders: 1_000_000,
   pathBytes: 2 ** 25,
+  /** So many are reported, as `{ many: pageIndex }`: browsers take 1 to 4 KB for each until the page is drawn. */
+  many: 250_000,
   /** Pixels of all images together. */
   pixels: 2 ** 26,
   /** Its images share this. One alone has all it needs; of many, each is small on the page. */
@@ -156,7 +158,9 @@ export function limitPages(port, limits = LIMITS) {
       const page = streams.get(streamId);
       if (page) {
         if (page.ended) return;
+        const before = page.orders;
         const [orders, bytes] = [pays(page, 'orders', chunk.fnArray.length), pays(page, 'pathBytes', bytesOf(chunk.argsArray))];
+        if (before <= limits.many && page.orders > limits.many) send({ many: page.index });
         if (!orders || !bytes) {
           // For PDF.js the page ends here, so that it is drawn up to this place.
           page.ended = true;

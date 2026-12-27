@@ -1088,8 +1088,13 @@ place. On read, each reference is replaced by its address.
     that goes over ends there, with a note and the download link.
     - Reading (`readerBudget.js`): 1,000,000 orders to draw, 32 MB of points
       in paths, 64 megapixels of images. A browser takes 1 to 4 KB for an
-      order, and gives that back late, so a page with that many takes 1 to 2 GB
-      in Chromium, and three of them 3 to 5. Many images on a page are made
+      order. So a page with more than 250,000 takes the place of the large one
+      (see Canvases), or waits for it without its orders. Drawing one takes 30
+      seconds of work at most, and two minutes with the turns of others. So
+      behind three others the wait is 90 seconds, or six minutes at worst, and
+      the page says that it is being drawn. Browsers collect the garbage of such
+      pages late: three with 490,000 paths each take 5.5 GB in a tab for some
+      seconds, 2.6 of them in use. Many images on a page are made
       smaller, and large ones are unpacked one after the other. PDF.js cannot
       do that, and leaves out one that is too large without a word:
       `ui/vite-pdfjs.js` changes two places for that, and the build fails when
