@@ -28,7 +28,7 @@
     await tick();
     const main = document.getElementById('main');
     const has = document.activeElement;
-    const isTaken = has !== had && has !== main && !!main?.contains(has);
+    const isTaken = has !== had && main?.contains(has);
     if (!isPublic && !isTaken && !document.querySelector('dialog[open]')) arriveAtHeading(main);
     // Let App update document.title first, then announce it.
     setTimeout(() => (announcement = document.title), 50);

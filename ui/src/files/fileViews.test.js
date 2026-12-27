@@ -66,6 +66,17 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+it('says to the author why there is no preview, and nothing to readers', async () => {
+  followPreview.mockImplementation((_, onchange) => (onchange({ kind: 'none' }), () => {}));
+  await write(block('table.xlsx'));
+  expect(note()).toBe('');
+  box.className = 'ProseMirror';
+  await write('');
+  await write(block('table.xlsx'));
+  expect(note()).toBe('No preview: this server has none for files of this kind.');
+  box.className = '';
+});
+
 describe('files in a text', () => {
   it('adds the size to a card and asks for no preview', async () => {
     await write(block('a.zip', 'card'));

@@ -82,7 +82,7 @@
   {/if}
   <label class="opt"><input type="radio" {name} checked={mode === 'match'} onchange={useMatch} />{matched ? 'Keep the match:' : 'Use the existing account'} <strong>{person.localUsername}</strong></label>
   <label class="opt"><input type="radio" {name} checked={mode === 'create'} onchange={() => onchange('create')} />Create an inactive placeholder for them</label>
-  <label class="opt"><input bind:this={otherRadio} type="radio" {name} checked={mode === 'other'} onchange={(e) => (picked ? onchange(picked.id, picked) : ((e.currentTarget.checked = false), searchInput?.focus()))} />Another account{#if picked && mode === 'other'}: <strong>{picked.display_name || picked.username}</strong>{/if}</label>
+  <label class="opt"><input bind:this={otherRadio} type="radio" {name} checked={mode === 'other'} onclick={(e) => picked || (e.preventDefault(), searchInput?.focus())} onchange={() => onchange(picked.id, picked)} />Another account{#if picked && mode === 'other'}: <strong>{picked.display_name || picked.username}</strong>{/if}</label>
   <div class="search">
     <input bind:this={searchInput} type="search" placeholder="Find an account…" aria-label="Find another account for {person.name}" bind:value={query} oninput={search} />
     {#if results.length}
