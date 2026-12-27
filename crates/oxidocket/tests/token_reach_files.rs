@@ -480,6 +480,10 @@ async fn the_plan_of_an_import_says_that_it_leaves_out_spaces(pool: PgPool) {
     taken.assert_status(201);
     let path = format!("/imports/{}", id(&taken.json));
     assert_eq!(by.get(&app, &path).await, [403, 200, 200]);
+    // Nor can it throw away what it cannot read.
+    let refused = send(&app, &by.plain, Method::DELETE, &path, Value::Null).await;
+    refused.assert_status(403);
+    assert_eq!(by.get(&app, &path).await, [403, 200, 200]);
     for (by, uploads) in [(&by.plain, 1), (&by.full, 2)] {
         let log = json_of(&app, by, "/admin/audit?action=import.upload").await;
         assert_eq!(log["items"].as_array().unwrap().len(), uploads);
