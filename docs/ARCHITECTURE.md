@@ -1058,8 +1058,9 @@ place. On read, each reference is replaced by its address.
   for links and images; do not match addresses with patterns.
 - **Layout blocks** (figures, columns, files, sorted tables) are Markdown
   blocks with one strict grammar in `lib/layoutBlocks.js`; anything not valid
-  stays text. The server finds the attachments, pages and issues a text
-  refers to with `work::markdown_refs`. Both share the test vectors in
+  stays text. The server reads them with `portability::layout`, and finds the
+  attachments, pages and issues a text refers to with `work::markdown_refs`
+  (over `portability::references`). Both share the test vectors in
   `crates/oxidocket/tests/fixtures/markdown_blocks.json`, and
   `markdown_generated.json` compares them over generated documents.
 - **Files in a text** live in `ui/src/files/`. `lib/markdown.js` writes a

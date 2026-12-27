@@ -606,8 +606,10 @@ impl<'a, 'l> Reader<'a, 'l> {
                 self.html.take_if(|h| h.depth > matched);
             }
             if self.fence.is_none() && self.html.is_none() && !underline && !is_rule(&c) {
+                let interrupts =
+                    !self.paragraph.is_empty() && !self.table && !self.is_above_a_rule(n);
                 while self.stack.len() < MAX_DEPTH
-                    && let Some(k) = opens(&mut c, !self.paragraph.is_empty() && !self.table)
+                    && let Some(k) = opens(&mut c, interrupts)
                 {
                     self.finish(n, each);
                     self.stack.push(k);
@@ -691,6 +693,15 @@ impl<'a, 'l> Reader<'a, 'l> {
                 let end = line.len() - line.drop_end([' ', '\t']).len();
                 end == 1 && text[l.start..l.body].has('>')
             })
+    }
+
+    /// Whether the `|---|` of a table comes after this line: a paragraph ends
+    /// before the two, even if they make no table.
+    fn is_above_a_rule(&self, n: usize) -> bool {
+        (self.all.each.get(n + 1)).is_some_and(|next| {
+            let next = next.skip([' ', '\t', '>']);
+            next.has(['|', ':']) && is_delimiter_row(next)
+        })
     }
 
     /// Whether the paragraph is one line like the `|---|` of a table: that is
@@ -1378,7 +1389,29 @@ fn bare_url(text: &str, i: usize, local: &Local, within: bool) -> Option<usize> 
             break;
         }
     }
-    Some(i + backpedal(&s[..end], group))
+    // `*https://x.example/*` is an address in an emphasis.
+    let emphasized = text[..i].ends_with('*').then(|| closing(s, end)).flatten();
+    Some(
+        i + backpedal(
+            &s[..emphasized.unwrap_or(end)],
+            group.min(emphasized.unwrap_or(end)),
+        ),
+    )
+}
+
+/// Where the first `*` in `s`, before `end`, is that ends an emphasis: not
+/// between punctuation and a word.
+fn closing(s: &str, end: usize) -> Option<usize> {
+    let word = |c: char| !c.is_whitespace() && !c.is_ascii_punctuation();
+    let mut at = 0;
+    while let Some(n) = s[at..end].to('*') {
+        let star = at + n;
+        at = star + s[star..end].run('*');
+        if s[..star].ends_with(word) || !s[at..].starts_with(word) {
+            return Some(star);
+        }
+    }
+    None
 }
 
 /// The length of a URL without the punctuation, the `)` and the `&…;` that it

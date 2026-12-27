@@ -4,23 +4,27 @@
 //! the UI is tested with too (`ui/src/lib/generatedDocuments.test.js`). Each
 //! name, key and short id is once in its text, so it is also a place.
 //!
-//! What the server reads differently, all of it on purpose or too rare for its
-//! own rule. In 70,000 generated texts, made of nothing but such things, about
-//! one in 2,000 has a reference that the server misses, and one in 10,000 one
-//! that is in code for the UI:
+//! What the server still reads differently. In 70,000 other generated texts,
+//! made of nothing but such things, it misses a reference in about one of 2,500.
 //!
-//! - Keys in the words of a link or an image count and follow, though the UI makes
-//!   no second link of them. So do pages that a link definition names, also if
-//!   nothing uses it. Its label follows on import, so that both stay the same.
-//! - `http://host/p/…` with the host of this server is an address like any other.
-//! - A `_` after `.` or `-` in a name (`@ada-_OXI-1_`) or beside a written `\_`
-//!   belongs to the name: whether it starts an emphasis depends on all that
-//!   follows. The same goes for an address and what comes right after it, as in
-//!   `**https://x.example**OXI-1`.
-//! - A line before `|---|` with another number of columns starts a paragraph in
-//!   the UI. That only matters to code that goes across it.
+//! It finds more, so an import rewrites more:
+//! - Keys in the words of a link or an image, though the UI makes no second link
+//!   of them; pages that a link definition names, also if nothing uses it. The
+//!   label of a definition follows on import, so that both stay the same.
+//! - A title of a link definition that goes on over a list or a heading.
+//!
+//! It finds less, so these keep their old name:
+//! - `http://host/p/…` with the host of this server: an address like any other.
+//! - A name right before a written `\_` and a mark (`@ada\__OXI-1_`), one with a
+//!   mark that belongs to another further on (`@ada-_see this_`), and what comes
+//!   right after an address in an emphasis that starts before it
+//!   (`**see https://x.example**OXI-1`): that depends on all of the paragraph.
 //! - Text that goes on without the marks of several lists and quotes in each
-//!   other, if one of them is empty.
+//!   other, if one of them is empty or a control character ends the line.
+//!
+//! And one can stand in code for the UI: after a link whose words have two
+//! backticks, and later a single one. `marked` takes that for code when it looks
+//! for the end of the link, but not when it reads the words.
 
 use std::collections::BTreeSet;
 
@@ -87,7 +91,12 @@ pub fn compare(shown: impl Fn(&Example) -> Set, find: impl Fn(&Example) -> Set) 
     for example in &all {
         let (shown, found) = (shown(example), find(example));
         let text = &example.markdown;
-        let code: Set = found.intersection(&example.code).cloned().collect();
+        // `@ada1` and a 1 after it can make a name that is there twice.
+        let code: Set = (found
+            .intersection(&example.code)
+            .filter(|word| !shown.contains(*word)))
+        .cloned()
+        .collect();
         if !shown.is_subset(&found) {
             missed.push(format!("{text:?}: {shown:?}, not {found:?}"));
         }

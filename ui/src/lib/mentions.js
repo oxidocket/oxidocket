@@ -41,8 +41,9 @@ export function mentionNames(source) {
   // `@adahttps://x.io` is a name and an address, however odd.
   const parts = [text, read, ...read.split(/(?=https?:\/\/|www\.)/i)];
   const names = parts.flatMap((part) => [...findMentions(part)].map(({ name }) => name.toLowerCase()));
-  // The first `_` ends an emphasis before punctuation: `_@ada_.` and more.
-  return [...new Set(names.flatMap((name) => [name, trimTail(name.split(/_+[.-]/, 1)[0])]))].filter((name) => name.length >= 2).sort();
+  // A `_` beside punctuation can be a mark, and end the name: `_@ada_.`, `@ada-_x_`.
+  const shorter = (name) => [...name.matchAll(/_[.-]|[.-]_/g)].slice(0, 8).map((m) => trimTail(name.slice(0, m.index)));
+  return [...new Set(names.flatMap((name) => [name, ...shorter(name)]))].filter((name) => name.length >= 2).sort();
 }
 
 /**

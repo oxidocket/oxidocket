@@ -168,14 +168,11 @@ fn find(
         if c == '@' {
             let before = at.checked_sub(1).map(|n| char::from(bytes[n]));
             let after = &text[at + 1..];
-            let mut run = after.run(username_char);
-            let emphasis = before == Some('_') && !inside && width(at - 1) == 1;
-            if emphasis {
-                // The `_` before it ends before punctuation: `_@ada_.`
-                run = emphasized(&after[..run], |n| {
-                    (marks(at + 1 + n), width(at + 1 + n) == 1)
-                });
-            }
+            let all = after.run(username_char);
+            let opened = before == Some('_') && !inside && width(at - 1) == 1;
+            let run = without_emphasis(&after[..all], opened, |n| {
+                (marks(at + 1 + n), width(at + 1 + n) == 1)
+            });
             // What it ends with is punctuation: `ask @bob.`
             let name = after[..run].drop_end(['.', '_', '-']);
             if name.len() >= 2
@@ -188,7 +185,7 @@ fn find(
                 // A key in a name is part of that: `@team-OXI-1`.
                 at += run;
                 // `@ada_@bob`: that `_` starts no emphasis.
-                inside = !emphasis;
+                inside = run == all;
             } else {
                 inside = false;
             }
@@ -225,16 +222,22 @@ fn find(
     }
 }
 
-/// How much of `name` comes before the `_` that ends an emphasis: marks with
-/// no letter or digit after them. `marks` says how many `_` there are at a
-/// place, and whether they can be marks.
-fn emphasized(name: &str, marks: impl Fn(usize) -> (usize, bool)) -> usize {
+/// How much of `name` comes before a `_` that is a mark: one that ends the
+/// emphasis that is `opened` before the name (`_@ada_.`), or one that starts
+/// an emphasis which ends in the same word (`@ada-_OXI-1_`). `marks` says how
+/// many `_` there are at a place, and whether they can be marks.
+fn without_emphasis(name: &str, opened: bool, marks: impl Fn(usize) -> (usize, bool)) -> usize {
     let mut at = 0;
+    let mut start = None;
     while let Some(n) = name[at..].to('_') {
         let (run, can) = marks(at + n);
         let after = &name[at + n + run..];
         if can && !after.starts_with(|c: char| c.is_ascii_alphanumeric()) {
-            return at + n;
+            if let Some(end) = start.or(opened.then_some(at + n)) {
+                return end;
+            }
+        } else if can && name[..at + n].ends_with(['.', '-']) {
+            start = Some(at + n);
         }
         at += n + run;
     }
