@@ -6,7 +6,8 @@
 //
 // Drafts belong to one person. They are cleared on sign-out and whenever a
 // different user signs in to the tab, so nobody ever sees someone else's
-// unsent text (session.svelte.js calls setDraftOwner / clearAllDrafts).
+// unsent text. When a session ends by itself they wait for their owner
+// (session.svelte.js calls setDraftOwner / parkDrafts).
 
 /** Said when a save is done and writing went on meanwhile. */
 export const STILL_UNSAVED = 'What you wrote since then is not saved yet.';
@@ -82,6 +83,15 @@ export function setDraftOwner(userId) {
     /* storage unavailable */
   }
   owner = userId ?? null;
+}
+
+/**
+ * A session ended by itself: nobody is signed on, so nobody has drafts now.
+ * They stay in the tab for the one who wrote them, until `setDraftOwner` hears
+ * who signs on, perhaps after the page was loaded anew.
+ */
+export function parkDrafts() {
+  owner = null;
 }
 
 const watchers = new Set();

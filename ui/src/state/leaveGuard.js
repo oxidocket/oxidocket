@@ -36,8 +36,10 @@ const lost = (names) => (names.length ? `${inWords(names)} ${names.length === 1 
 /** What to say about the files that are not uploaded, or ''. */
 export const lostFiles = () => lost([...files].flatMap((names) => names()));
 
+/** Bring every draft up to date with the screen. @returns {boolean} whether the screen has anything unsaved */
+export const settleDrafts = () => [...watched].filter((dirty) => dirty()).length > 0;
 /** Is anything in this tab not saved, on this screen or kept from another? */
-export const anythingUnsaved = () => [...watched].filter((dirty) => dirty()).length > 0 || hasDrafts();
+export const anythingUnsaved = () => settleDrafts() || hasDrafts();
 
 /**
  * Cancel, where something was written. `sent`: it is being saved, and that goes on.

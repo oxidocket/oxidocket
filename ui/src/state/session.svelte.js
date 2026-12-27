@@ -2,7 +2,7 @@
 
 // The signed-in user and their preferences.
 import { api, ApiError, onBeforeWrite, onIdentityChanged, onUnauthorized, setDisplayedUser } from '../lib/api.js';
-import { setDraftOwner } from '../lib/drafts.js';
+import { parkDrafts, setDraftOwner } from '../lib/drafts.js';
 import { forgetTitles } from '../lib/tabTitle.js';
 import { forgetExports, localStore } from '../lib/portability/jobs.js';
 import { createSessionSync, noteSignedInUser } from '../lib/sessionSync.js';
@@ -134,6 +134,8 @@ export async function logout() {
     await endOnServer();
   } finally {
     forgetExports(localStore(), session.user?.id);
+    // Someone else may sign on next in this tab: drafts go.
+    setDraftOwner(null);
     leave();
     sync?.announce('signout');
   }
@@ -144,8 +146,6 @@ function leave() {
   session.status = 'anon';
   session.user = null;
   session.prefs = {};
-  // Someone else may sign in next in this tab: drafts go.
-  setDraftOwner(null);
   setDisplayedUser(null);
   forgetTitles();
   // What was on its way for them gets no answer (`sender` in lib/api.js).
@@ -201,8 +201,12 @@ onUnauthorized(() => {
   session.expired = true;
 });
 
-/** Leave the expired session for the sign-on page (another account or SSO). */
+/**
+ * Leave the expired session for the sign-on page (another account or SSO).
+ * Whoever signs on there as the same person finds their drafts again.
+ */
 export function endSession() {
+  parkDrafts();
   leave();
   session.expired = true;
 }
