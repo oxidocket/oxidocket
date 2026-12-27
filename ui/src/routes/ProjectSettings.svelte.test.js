@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 // @vitest-environment jsdom
-// The Tickets and Pages switches in the project settings, and what a ticket
+// The Issues and Pages switches in the project settings, and what a ticket
 // screen shows while tickets are off.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
@@ -29,7 +29,7 @@ beforeEach(() => {
     if (/^\/projects\/\w+$/.test(path)) return { ...project };
     if (path.endsWith('/members')) return [];
     if (path.startsWith('/exports') || path.startsWith('/jobs')) return null;
-    if (!project.tickets_enabled) throw new ApiError(404, { type: 'tickets_disabled', status: 404, detail: 'tickets are turned off in this project' });
+    if (!project.tickets_enabled) throw new ApiError(404, { type: 'tickets_disabled', status: 404, detail: 'issues are turned off in this project' });
     if (path.endsWith('/workflow')) return { statuses: [], transitions: [], restricted: false };
     return [];
   });
@@ -49,32 +49,32 @@ const open = (screen, params = {}) => (component = mount(screen, { target: docum
 describe('the area switches', () => {
   it('save at once, and take the ticket settings with them', async () => {
     open(ProjectSettings);
-    await shows('Tickets and pages');
+    await shows('Issues and pages');
     expect(tabs()).toEqual(['Details', 'Members', 'Files', 'Statuses', 'Workflow', 'Issue types']);
-    area('Tickets').focus();
-    area('Tickets').click();
+    area('Issues').focus();
+    area('Issues').click();
     await vi.waitFor(() => expect(tabs()).toEqual(['Details', 'Members', 'Files']));
     expect(api.patch).toHaveBeenCalledExactlyOnceWith(`/projects/${project.key}`, { tickets_enabled: false });
     // The last one cannot be switched off, and says how to.
-    expect(document.activeElement).toBe(area('Tickets'));
+    expect(document.activeElement).toBe(area('Issues'));
     expect(area('Pages').disabled).toBe(true);
-    expect(document.getElementById(area('Pages').getAttribute('aria-describedby')).textContent).toContain('Turn on tickets first');
+    expect(document.getElementById(area('Pages').getAttribute('aria-describedby')).textContent).toContain('Turn on issues first');
   });
 
   it('can be undone from the confirmation', async () => {
     open(ProjectSettings);
-    await shows('Tickets and pages');
-    area('Tickets').click();
-    await vi.waitFor(() => expect(toasts.items.at(-1)?.message).toBe('Tickets turned off. Nothing was deleted.'));
+    await shows('Issues and pages');
+    area('Issues').click();
+    await vi.waitFor(() => expect(toasts.items.at(-1)?.message).toBe('Issues turned off. Nothing was deleted.'));
     await toasts.items.at(-1).action.run();
     expect(api.patch).toHaveBeenLastCalledWith(`/projects/${project.key}`, { tickets_enabled: true });
     await vi.waitFor(() => expect(tabs()).toContain('Workflow'));
-    expect(area('Tickets').checked).toBe(true);
+    expect(area('Issues').checked).toBe(true);
   });
 
   it('keep what is typed in the details, and take what others change', async () => {
     open(ProjectSettings);
-    await shows('Tickets and pages');
+    await shows('Issues and pages');
     const type = (el, value) => {
       el.value = value;
       el.dispatchEvent(new Event('input', { bubbles: true }));
@@ -85,7 +85,7 @@ describe('the area switches', () => {
     type(name, 'Half a na');
     // Meanwhile someone else wrote a description.
     project.description = 'By someone else';
-    area('Tickets').click();
+    area('Issues').click();
     await vi.waitFor(() => expect(tabs()).toEqual(['Details', 'Members', 'Files']));
     flushSync();
     expect(name.value).toBe('Half a na');
@@ -98,7 +98,7 @@ describe('the area switches', () => {
 
   it('leaving asks about changed details, but not on the way to another tab', async () => {
     open(ProjectSettings);
-    await shows('Tickets and pages');
+    await shows('Issues and pages');
     navigate('/projects');
     expect(confirmState.request).toBeNull();
     const description = document.querySelector('form textarea');
@@ -117,11 +117,11 @@ describe('the area switches', () => {
   });
 
   it('go back and say why when the server refuses', async () => {
-    api.patch.mockRejectedValue(new ApiError(422, { errors: { pages_enabled: ['a project needs tickets or pages'] } }));
+    api.patch.mockRejectedValue(new ApiError(422, { errors: { pages_enabled: ['a project needs issues or pages'] } }));
     open(ProjectSettings);
-    await shows('Tickets and pages');
+    await shows('Issues and pages');
     area('Pages').click();
-    await shows('a project needs tickets or pages');
+    await shows('a project needs issues or pages');
     flushSync();
     expect(area('Pages').checked).toBe(true);
   });
@@ -136,7 +136,7 @@ describe('a direct link while tickets are off', () => {
     ['a ticket settings tab', ProjectSettings, { tab: 'workflow' }],
   ])('%s says so, and an admin can turn them on', async (_, screen, params) => {
     open(screen, params);
-    await shows('Tickets are off in Handbook');
+    await shows('Issues are off in Handbook');
     expect(document.querySelector(`a[href="/projects/${project.key}/settings#areas"]`)).toBeTruthy();
     expect(document.body.textContent).not.toContain('Create issue');
     expect(document.querySelectorAll('h1')).toHaveLength(1);
@@ -145,7 +145,7 @@ describe('a direct link while tickets are off', () => {
   it('an issue says so, and others learn whom to ask', async () => {
     project.my_role = 'member';
     component = mount(Issue, { target: document.body, props: { params: { key: `${project.key}-1` } } });
-    await shows('Tickets are off in Handbook');
+    await shows('Issues are off in Handbook');
     await shows('A project admin can turn them back on.');
     expect(document.querySelector('a[href*="/settings"]')).toBeNull();
   });

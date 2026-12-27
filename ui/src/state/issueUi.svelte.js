@@ -51,7 +51,7 @@ onForget(() => {
 export function createIssueRefusal(key) {
   // In a project you can only view, say so rather than offering another project.
   const here = key && projects.items.find((p) => p.key === key);
-  if (here && !hasTickets(here)) return `Tickets are off in ${here.name}, so it takes no issues.`;
+  if (here && !hasTickets(here)) return `Issues are off in ${here.name}.`;
   if (here && !canCreateIssues(here)) {
     return here.is_archived ? `${here.name} is archived, so it takes no new issues.` : `You can't create issues in ${here.name}: you can only view it.`;
   }

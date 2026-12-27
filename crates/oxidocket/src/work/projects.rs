@@ -48,8 +48,8 @@ pub struct Project {
     pub is_archived: bool,
     /// When restricted, issues may only move along the workflow's transitions.
     pub transitions_restricted: bool,
-    /// Whether the project has tickets (issues, boards, sprints). While off
-    /// they are hidden and kept. At least one of the two areas is on.
+    /// Whether the project has issues, and with them boards and sprints. While
+    /// off they are hidden and kept. At least one of the two areas is on.
     pub tickets_enabled: bool,
     /// Whether the project has pages. While off they are hidden and kept.
     pub pages_enabled: bool,
@@ -265,7 +265,7 @@ fn check_areas(errors: &mut FieldErrors, areas: [(&str, Option<bool>, bool); 2])
         if asked == Some(false) {
             errors.add(
                 field,
-                "a project needs tickets or pages: leave one of them on",
+                "a project needs issues or pages: leave one of them on",
             );
         }
     }
@@ -411,7 +411,7 @@ pub struct ProjectPatch {
     /// `false` unarchives the project.
     #[serde(default, deserialize_with = "crate::api::body::non_null")]
     pub is_archived: Option<bool>,
-    /// `false` hides the project's tickets everywhere and keeps them. At
+    /// `false` hides the project's issues everywhere and keeps them. At
     /// least one of the two areas must stay on.
     #[serde(default, deserialize_with = "crate::api::body::non_null")]
     pub tickets_enabled: Option<bool>,

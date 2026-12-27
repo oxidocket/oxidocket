@@ -68,7 +68,7 @@
   {:else if projects.status === 'ready' && !projects.items.length}
     <div class="panel">
       <EmptyState icon="ticket" title="Start your first project">
-        A project collects the tickets and pages of one team or product. Give it a name and a short key; you can change both later.
+        A project collects the issues and pages of one team or product. Give it a name and a short key; you can change both later.
         {#snippet actions()}
           <Button variant="primary" icon="plus" onclick={() => (creating = true)}>Create project</Button>
           <Button href="/explorer/createProject" icon="api">Use the API</Button>

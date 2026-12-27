@@ -79,7 +79,7 @@ impl ProjectAccess {
         } else {
             Err(ApiError::NotFoundOf(
                 "tickets_disabled",
-                "tickets are turned off in this project".into(),
+                "issues are turned off in this project".into(),
             ))
         }
     }

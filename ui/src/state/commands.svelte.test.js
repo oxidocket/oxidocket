@@ -113,7 +113,7 @@ describe('current project targets', () => {
     const offered = ids(paletteCommands());
     for (const id of ['project-workflow', 'project-statuses', 'project-types', 'go-board', 'new-issue']) expect(offered).not.toContain(id);
     expect(offered).toContain('project-members');
-    expect(createIssueRefusal('WIKI')).toBe('Tickets are off in Handbook, so it takes no issues.');
+    expect(createIssueRefusal('WIKI')).toBe('Issues are off in Handbook.');
     expect(createIssueRefusal('OXI')).toBeNull();
     issueUi.contextProject = 'OXI';
     expect(ids(paletteCommands())).toContain('go-board');

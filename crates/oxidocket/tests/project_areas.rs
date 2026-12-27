@@ -297,6 +297,10 @@ async fn every_ticket_operation_answers_that_tickets_are_off(pool: PgPool) {
             let res = send(&app, who, &method, &path, b.clone()).await;
             assert_eq!(res.status.as_u16(), 404, "{id}: {}", res.text());
             assert_eq!(res.json["type"], "tickets_disabled", "{id}");
+            assert_eq!(
+                res.json["detail"], "issues are turned off in this project",
+                "{id}"
+            );
         }
         // Someone outside learns nothing: exactly the answer they had before.
         let off = send(&app, &w.t.outsider, &method, &path, b.clone()).await;
@@ -523,6 +527,10 @@ async fn a_project_keeps_at_least_one_area(pool: PgPool) {
     let res = set_areas(&app, &t.admin, "ARE", both.clone()).await;
     assert_invalid(&res, "tickets_enabled");
     assert_invalid(&res, "pages_enabled");
+    assert_eq!(
+        res.json["errors"]["pages_enabled"],
+        json!(["a project needs issues or pages: leave one of them on"])
+    );
     assert_eq!(get().await, (json!(true), json!(true)));
 
     switch_tickets(&app, &t.admin, "ARE", false).await;

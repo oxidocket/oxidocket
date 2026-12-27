@@ -836,11 +836,11 @@ about N minutes." Reads keep working. These writes stay open for everyone:
 - `PUT /api/v1/me/preferences` (personal UI preferences such as the theme).
 
 **What administrators see in the audit log.** The log covers every project,
-also those an administrator is not a member of and those whose tickets or pages
+also those an administrator is not a member of and those whose issues or pages
 are turned off. An entry names what it is about: a project by its name and key,
 an issue by its key, and a board, sprint, status, issue type or saved filter by
 its name. Entries about deleted issues keep the summary (with email addresses
-removed). Turning tickets off hides them in the project, but not here. A page is
+removed). Turning issues off hides them in the project, but not here. A page is
 only named by its short id: its title, address and text are never in the log.
 Entries about a [personal space](personal-spaces.md#for-administrators) say whose it was
 and nothing about its pages is recorded. An API token sees them only [if it includes personal
@@ -910,7 +910,7 @@ deletes nothing.
   that has it, and when they save an old copy of an issue or comment after the
   link was removed there. Both make the file readable, so look at links in text
   that you take over.
-- **Hidden files.** Turning tickets or pages off hides the files that only they
+- **Hidden files.** Turning issues or pages off hides the files that only they
   use, and keeps them. They count in the space of the project. To delete one,
   turn the area on first. Files that only pages in the trash use can be read by
   the members of the project.

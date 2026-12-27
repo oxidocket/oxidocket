@@ -12,7 +12,7 @@ this works in the same way.
 |---|---|
 | Viewer | read pages and their history |
 | Member | also write, move, put in the trash and restore |
-| Admin | also delete for good, move to another project, and [turn pages off](#tickets-pages-or-both) |
+| Admin | also delete for good, move to another project, and [turn pages off](#issues-pages-or-both) |
 
 Someone who cannot see a project cannot see its pages either: a link to one looks like a
 link to nothing. An archived project can only be read.
@@ -78,10 +78,10 @@ seconds. The preview says if something of the document is missing in it.
 A page goes to the trash together with the pages below it. Members can restore it for 30
 days; then it is deleted for good, with its history. Viewers do not see the trash.
 
-## Tickets, pages or both
+## Issues, pages or both
 
-A project has tickets, pages or both, and at least one of them. A project admin turns them
-on and off under **Tickets and pages** in the project settings (`tickets_enabled` and
+A project has issues, pages or both, and at least one of them. A project admin turns them
+on and off under **Issues and pages** in the project settings (`tickets_enabled` and
 `pages_enabled` in the API). What is off is hidden from everyone, in lists, searches and
 notifications too, and kept as it is: turn it on again and everything is back.
 

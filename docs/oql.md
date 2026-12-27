@@ -362,7 +362,7 @@ runner.
 
 A `project` filter stays shared only while its owner can see the project.
 If the owner loses access (removed from the project, deactivated, project
-deleted) or the project's tickets are switched off, the filter behaves as `private`: only the owner sees it, its stars
+deleted) or the project's issues are switched off, the filter behaves as `private`: only the owner sees it, its stars
 from others no longer count, and the owner must make it private or share it
 with another project before changing it.
 

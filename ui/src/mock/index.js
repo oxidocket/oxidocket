@@ -479,7 +479,7 @@ const stripOwner = ({ user_id: _u, ...rest }) => rest;
 function areaErrors(body, now) {
   const fields = ['tickets_enabled', 'pages_enabled'];
   if (fields.some((f) => body[f] ?? now[f] ?? true)) return {};
-  return Object.fromEntries(fields.filter((f) => body[f] === false).map((f) => [f, ['a project needs tickets or pages: leave one of them on']]));
+  return Object.fromEntries(fields.filter((f) => body[f] === false).map((f) => [f, ['a project needs issues or pages: leave one of them on']]));
 }
 function findProject(db, key) {
   const p = db.projects.find((x) => x.key === key || x.id === key) ?? spaceAsProject(db, key);
@@ -488,7 +488,7 @@ function findProject(db, key) {
 }
 
 function ticketsOf(db, key) {
-  if (!findProject(db, key).tickets_enabled) throw new Problem(404, 'Not Found', 'tickets are turned off in this project', undefined, { type: 'tickets_disabled' });
+  if (!findProject(db, key).tickets_enabled) throw new Problem(404, 'Not Found', 'issues are turned off in this project', undefined, { type: 'tickets_disabled' });
 }
 
 /** The bytes of the attachments. Only here: they would not fit in localStorage. */

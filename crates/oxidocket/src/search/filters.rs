@@ -452,7 +452,7 @@ async fn check(
             None => errors.add("project", "choose the project to share the filter with"),
             Some(id) if access::ticket_role_of(db, user.id, id).await?.is_none() => errors.add(
                 "project",
-                "you no longer have access to this project's tickets: share the filter with another project or make it private",
+                "you no longer have access to this project's issues: share the filter with another project or make it private",
             ),
             Some(_) => {}
         },

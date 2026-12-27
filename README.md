@@ -28,7 +28,7 @@
   default, and a light theme is one click away. The
   command palette (`Ctrl/⌘-K`) reaches every action, project, issue and page,
   and every API endpoint you may call; `?` lists every shortcut.
-- **Tickets and documents together.** A project has issues, [pages](docs/pages.md)
+- **Issues and documents together.** A project has issues, [pages](docs/pages.md)
   or both, and they link to each other. Everyone can have a
   [personal space](docs/personal-spaces.md) for pages of their own.
 - **You own your data.** Export a project or the whole instance to a
@@ -103,7 +103,7 @@ manifests: [Kubernetes without Helm](docs/deploy.md#4-kubernetes-without-helm).
 |-------|---------------|
 | [Deploy](docs/deploy.md) | Compose, the container image, the Helm chart, plain manifests and production checklist |
 | [Operate](docs/operations.md) | Every `OXIDOCKET_*` setting, metrics and alerts, scaling, backup and restore, upgrades, troubleshooting |
-| [Pages](docs/pages.md) | Documents in a project: roles, links, versions, trash, limits, turning tickets or pages off |
+| [Pages](docs/pages.md) | Documents in a project: roles, links, versions, trash, limits, turning issues or pages off |
 | [Personal spaces](docs/personal-spaces.md) | Who can read a private space, names, what administrators can do |
 | [Architecture](docs/ARCHITECTURE.md) | Design principles, layout, conventions and how to contribute code |
 | [Export and import](docs/data-ownership.md) | Export projects or the whole instance, backups, moving to another instance, importing from Jira, sizing |

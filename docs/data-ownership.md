@@ -46,7 +46,7 @@ The archive holds:
   with it (and their stars);
 - the people all of these refer to, by name.
 
-Tickets or pages that are turned off for the project are in the archive, too.
+Issues or pages that are turned off for the project are in the archive, too.
 
 **Links to issues in other projects** are left out when you export one
 project. The job's
