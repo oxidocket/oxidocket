@@ -14,7 +14,8 @@ export function connection() {
       end.sent.push(data);
       setTimeout(() => ends[1 - i].dispatchEvent(Object.assign(new Event('message'), { data })));
     };
-    end.terminate = () => {};
+    // In WebKit, a worker that has ended hears nothing at all, not even events of the page.
+    end.terminate = () => ends.forEach((each) => (each.dispatchEvent = () => true));
   });
   return ends;
 }

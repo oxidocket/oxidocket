@@ -1113,7 +1113,14 @@ place. On read, each reference is replaced by its address.
       also when its workers are gone. `begin` in `pdfDocument.js` gives each
       drawing and each text a signal that ends it when its page is left or the
       document is closed. A page that is cut short ends its stream for both
-      sides (`cutShort` in `readerBudget.js`). A file of 200 pages that are cut
+      sides (`cutShort` in `readerBudget.js`). PDF.js waits for the answers of
+      its worker, also when that worker has ended, and WebKit then keeps the
+      viewer. So PDF.js talks to the reader through a port of ours
+      (`answers.js`), which answers all that is still open when the document is
+      closed. The worker cannot be that port: in WebKit it hears nothing after
+      its end. Of 20 viewers that were left while "Full screen" was drawn, 1
+      stays in WebKit (it was all 20), and of 30 closed early none does.
+      A file of 200 pages that are cut
       short stays at 0.6 GB in WebKit and 2.2 to 2.5 in Chromium (it was 4.6
       after seven jumps, and over 6 after four), with collection forced.
       Each document has its own limits: three files with pages of 490,000

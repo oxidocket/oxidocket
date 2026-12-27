@@ -14,6 +14,7 @@
 // This module is large. Import it only dynamically, when a preview is in view.
 import { AnnotationMode, getDocument, GlobalWorkerOptions, PDFDataRangeTransport, PDFWorker, RenderingCancelledException, TextLayer, VerbosityLevel } from 'pdfjs-dist/legacy/build/pdf.min.mjs';
 import { safeHref } from '../lib/markdown.js';
+import { answerFor } from './answers.js';
 import { createBroken } from './broken.js';
 import { COSTLY, createDrawQueue, LARGE } from './drawQueue.js';
 import { joinText } from './findText.js';
@@ -100,6 +101,8 @@ export async function openPdf(url, { signal, onproblem }) {
   const patience = createPatience({ resting: () => file.waiting || document.hidden });
   const [reader, painter] = [new Reader(), new Painter()];
   const workers = [reader, painter];
+  // What PDF.js asks the painter, it ends itself, and it takes only a real worker there.
+  const answers = answerFor(reader);
   for (const each of workers) {
     each.addEventListener('message', patience.check);
     each.addEventListener('error', () => broken.reject(new FileProblem(started ? 'damaged' : 'code')));
@@ -154,11 +157,14 @@ export async function openPdf(url, { signal, onproblem }) {
     signal.removeEventListener('abort', close);
     file.close();
     // Ends workers that no longer listen, too.
-    for (const each of workers) each.terminate();
+    painter.terminate();
+    answers.end();
     broken.reject(new FileProblem('gone'));
     for (const end of running) end();
-    task?.destroy().catch(() => {});
-    worker?.destroy();
+    // PDF.js hears the answers until it is done.
+    Promise.resolve(task?.destroy())
+      .catch(() => {})
+      .finally(() => worker?.destroy());
     TextLayer.cleanup();
   }
   signal.addEventListener('abort', close, { once: true });
@@ -199,7 +205,7 @@ export async function openPdf(url, { signal, onproblem }) {
 
   /** Give PDF.js the file and the workers. */
   function load() {
-    worker = PDFWorker.create({ port: reader, verbosity: VerbosityLevel.ERRORS });
+    worker = PDFWorker.create({ port: answers.port, verbosity: VerbosityLevel.ERRORS });
     const transport = new PDFDataRangeTransport(file.size, file.start, file.start.length === file.size);
     transport.requestDataRange = async (begin, end) => {
       const part = await file.read(begin, end);

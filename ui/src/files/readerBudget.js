@@ -5,6 +5,8 @@
 // go out costs the page people work in nothing. PDF.js has no such limits, and
 // its messages are no public interface: readerBudget.test.js runs the real one.
 
+import { CANCEL, CANCEL_COMPLETE, CLOSE, ENQUEUE, enough, ERROR, reply } from './answers.js';
+
 /** All pages of a document that exist at the same time have this many times what one may cost. */
 const ALL = 2;
 
@@ -22,8 +24,7 @@ export const LIMITS = {
 /** No image gets smaller than this: 512 by 512, and 256 by 256 when there are many. */
 const SMALL = 2 ** 18;
 const SMALLEST = 2 ** 16;
-/** In PDF.js: what happens to a stream. `CANCEL` comes from the page, and the others go there. And the kinds of image data. */
-const [CANCEL, CANCEL_COMPLETE, CLOSE, ENQUEUE, ERROR] = [1, 2, 3, 4, 5];
+/** In PDF.js: the kinds of image data. */
 const [GRAY_1BPP, RGB, RGBA] = [1, 2, 3];
 
 /** How many pixels an image may have when the page already has `used`. */
@@ -196,14 +197,14 @@ export function limitPages(port, limits = LIMITS) {
    * what is not sent any more, and keep all that it has read until the document
    * is closed. `message`: one of the stream.
    */
-  function cutShort({ sourceName, targetName, streamId }) {
+  function cutShort(message) {
+    const { sourceName, targetName, streamId } = message;
     over(streamId);
     cut.add(streamId);
     send({ sourceName, targetName, stream: CLOSE, streamId });
     // Once it waits for that, or is at the end of the page and needs no telling.
     setTimeout(() => {
-      const reason = Object.assign(new Error('This is enough'), { name: 'AbortException' });
-      port.dispatchEvent(new MessageEvent('message', { data: { sourceName: targetName, targetName: sourceName, stream: CANCEL, streamId, reason } }));
+      port.dispatchEvent(reply(message, { stream: CANCEL, streamId, reason: enough() }));
     });
   }
 
