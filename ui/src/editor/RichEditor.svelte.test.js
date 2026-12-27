@@ -936,6 +936,49 @@ describe('RichEditor', () => {
       expect(surface().textContent).toBe('xxxxxxxx');
     });
 
+    it('does not come while someone goes through the text with the arrows', async () => {
+      show('');
+      const field = document.querySelector('textarea');
+      field.focus();
+      write(field, 'some words');
+      for (let n = 9; n > 1; n--) {
+        await pause(150);
+        expect(surface()).toBeNull();
+        field.setSelectionRange(n, n);
+      }
+      await arrived();
+    });
+
+    it.each([
+      ['by scrolling itself and then the page', 100, 768, 700, 400],
+      ['and in view if it is lower than the plain field', 500, 400, 620, -120],
+    ])('leaves the caret where it was on the screen, %s', async (_, plainTop, end, scrolled, page) => {
+      show('');
+      const field = document.querySelector('textarea');
+      field.focus();
+      write(field, 'One\n\nTwo');
+      const holder = document.querySelector('.rich');
+      let top = 0;
+      Object.defineProperty(holder, 'scrollTop', { get: () => top, set: (to) => (top = Math.min(Math.max(to, 0), 700)) });
+      Object.assign(holder.style, { overflowY: 'auto' });
+      Object.defineProperty(holder, 'scrollHeight', { value: 2000 });
+      Object.defineProperty(holder, 'clientHeight', { value: end - 100 });
+      holder.getBoundingClientRect = () => new DOMRect(0, 100, 500, end - 100);
+      holder.scrollBy = ({ top: by }) => (holder.scrollTop += by);
+      const scrollBy = vi.fn();
+      document.documentElement.scrollBy = scrollBy;
+      const longest = page > 0 ? 1200 : 1000;
+      const box = vi.spyOn(HTMLTextAreaElement.prototype, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, plainTop, 500, 400));
+      const caret = vi.spyOn(EditorView.prototype, 'coordsAtPos').mockImplementation(() => new DOMRect(0, longest - top, 0, 20));
+      await arrived();
+      await pause(0);
+      expect(top).toBe(scrolled);
+      expect(scrollBy).toHaveBeenLastCalledWith({ top: page, behavior: 'instant' });
+      box.mockRestore();
+      caret.mockRestore();
+      delete document.documentElement.scrollBy;
+    });
+
     it('comes at once in an empty field', async () => {
       show('');
       await import('./rich.js');
@@ -1078,6 +1121,31 @@ describe('RichEditor', () => {
       at.app.flush();
       expect(at.value).toBe('HelloX there');
       found.mockRestore();
+    });
+
+    it('goes on where someone clicked before they typed, not after', async () => {
+      const at = show('Hello there');
+      standIn().focus();
+      standIn().dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 40, clientY: 9 }));
+      press(standIn(), 'X');
+      standIn().dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 70, clientY: 9 }));
+      const found = vi.spyOn(EditorView.prototype, 'posAtCoords').mockReturnValue({ pos: 6, inside: 0 });
+      await arrived();
+      expect(found.mock.calls).toEqual([[{ left: 40, top: 9 }]]);
+      found.mockRestore();
+      at.app.flush();
+      expect(at.value).toBe('HelloX there');
+    });
+
+    it('Backspace takes a whole character from what was pasted meanwhile', async () => {
+      const at = show('Hello', { autofocus: true });
+      const paste = new Event('paste', { bubbles: true, cancelable: true });
+      paste.clipboardData = { getData: () => ' a👍', files: [], items: [], types: ['text/plain'] };
+      standIn().dispatchEvent(paste);
+      press(standIn(), 'Backspace');
+      await arrived();
+      at.app.flush();
+      expect(at.value).toBe('Hello a');
     });
 
     it('goes on where the caret was in the plain field', async () => {

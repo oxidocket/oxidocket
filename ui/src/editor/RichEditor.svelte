@@ -19,6 +19,7 @@
   import { isHeavy } from '../lib/denseText.js';
   import { fileIds, replaceIds, withoutFiles } from '../lib/attachments.js';
   import { holdPlace } from '../lib/keepPlace.js';
+  import { reveal } from '../lib/reveal.js';
   import { mentionNames } from '../lib/mentions.js';
   import { typedText } from '../lib/typeahead.js';
   import { difference, movedBy } from '../lib/typeInto.js';
@@ -211,6 +212,18 @@
   }
   const caretTop = () => (rich ?? source)?.caretRect()?.top;
 
+  /** For the plain field that goes: returns what puts the caret back to its height on the screen, or else in view. */
+  function holdCaret() {
+    const top = caretTop();
+    const holdPage = holdPlace(editor, caretTop);
+    return () => {
+      holder.scrollTop += caretTop() - top;
+      reveal(holder.firstElementChild, rich.caretRect());
+      // What the text cannot scroll itself.
+      holdPage();
+    };
+  }
+
   function takeOver() {
     if (composing) return void (waiting ??= { was: rich ? rich.getMarkdown() : text });
     // Where you write stays where it is on the screen.
@@ -267,12 +280,12 @@
       const focused = isInText();
       const caret = source ? { text, at: source.caret() ?? text.length } : (clicked ?? 'end');
       const scrolled = standIn?.scrollTop ?? 0;
-      const wasPlain = !!source;
+      const hold = source && holdCaret();
       rich = surface;
-      if (wasPlain && !kept) surface.goOnAfter(text);
-      else if (wasPlain || text !== started) surface.setMarkdown(text);
+      if (hold && !kept) surface.goOnAfter(text);
+      else if (hold || text !== started) surface.setMarkdown(text);
       phase = 'ready';
-      queueMicrotask(() => arrive(focused, caret, scrolled, wasPlain));
+      queueMicrotask(() => arrive(focused, caret, scrolled, hold));
     } catch (e) {
       console.warn('The rich editor could not be loaded', e);
       if (holder !== root) return;
@@ -335,12 +348,16 @@
     });
   }
 
-  function arrive(focused, place, scrolled, wasPlain) {
+  /** `hold`: puts the caret back to where it was in the plain field, if that was there. */
+  function arrive(focused, place, scrolled, hold) {
     if (!rich) return;
     holder.scrollTop = scrolled;
     // Whoever left meanwhile stays there, and finds the caret after what they typed.
-    if (focused || wasPlain || ahead.length) rich.place('x' in Object(place) ? { point: inWindow(place) } : place);
-    if (focused) rich.focus('here');
+    if (focused || hold || ahead.length) rich.place('x' in Object(place) ? { point: inWindow(place) } : place);
+    if (focused) {
+      rich.focus('here');
+      hold?.();
+    }
     for (const next of ahead) next.pasted ? rich.paste(next.pasted) : rich.type(next);
     const action = pendingAction;
     ahead = [];

@@ -4,6 +4,11 @@ import { flushSync, mount, tick, unmount } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('./pdfDocument.js', () => ({ MAX_PAGES: 1000, maxPixels: () => 2 ** 22, empty: vi.fn() }));
+vi.mock(import('./pageLayout.js'), async (original) => {
+  const actual = await original();
+  return { ...actual, arrange: vi.fn(actual.arrange) };
+});
+import { arrange } from './pageLayout.js';
 import { empty } from './pdfDocument.js';
 import PdfView from './PdfView.svelte';
 
@@ -339,6 +344,18 @@ describe('while someone scrolls', () => {
     scroller.dispatchEvent(new Event('scroll'));
     await meet(1, 2000);
     expect(places).toEqual([topOf(3) + 200 + HEIGHT]);
+  });
+
+  it('lays out the pages once for a size that waited, and not after each time someone scrolls', async () => {
+    await showLong();
+    await scroller.moveTo(topOf(3) + 100);
+    await meet(2, 2000);
+    await settle(1000);
+    expect(places).toHaveLength(1);
+    arrange.mockClear();
+    await scroller.moveTo(topOf(3) + 2000);
+    await settle(1000);
+    expect(arrange).not.toHaveBeenCalled();
   });
 
   it.each([
