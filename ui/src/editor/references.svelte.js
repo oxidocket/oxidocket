@@ -93,7 +93,7 @@ function decorate(doc, all, typing) {
       const card = f.kind === 'pages' ? pageRef(f.id) : null;
       const issue = f.kind === 'issues' ? issueRef(f.id) : null;
       const says = [f.title, card && pageInWords(card, placeOf), issue && issueInWords(issue), howToOpen()].filter(Boolean).join('\n');
-      shown.push(Decoration.inline(f.from, f.to, { ...(card && { class: 'ref-page' }), ...(issue && { class: 'ref ref-issue' }), title: says }));
+      shown.push(Decoration.inline(f.from, f.to, { ...((card || issue) && { class: `ref ref-title ${card ? 'ref-page' : 'ref-issue'}` }), title: says }));
       if (!(card || issue) || !f.plain || f.heading) continue;
       if (card) shown.push(beside(f.from, `page ${f.id}`, pageIcon, -1));
       if (!f.alone || f.bare || f.from === typing || !isAddressOf(f.text, f.id)) continue;

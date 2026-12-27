@@ -188,12 +188,21 @@
 .markdown .ref:hover .ref-title {
   text-decoration-color: var(--accent);
 }
+/* The first letter stays beside it, also where a long address breaks: a joiner that is
+   no part of the text, and a picture out of the line, beside which WebKit would break. */
 .markdown .ref-icon {
-  display: inline-block;
+  position: relative;
+  padding-left: 1.3em;
+}
+.markdown .ref-icon::after {
+  content: '\2060' / '';
+}
+.markdown .ref-icon svg {
+  position: absolute;
+  left: 0;
+  bottom: 0.05em;
   width: 1.05em;
   height: 1.05em;
-  margin-right: 0.25em;
-  vertical-align: -0.17em;
   color: var(--text-muted);
 }
 .markdown .ref-key {

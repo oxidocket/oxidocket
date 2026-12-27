@@ -36,7 +36,7 @@ export const el = (tag, className, ...inside) => {
 export function pageIcon() {
   const box = document.createElement('template');
   // Our own markup, not a text's.
-  box.innerHTML = `<svg class="ref-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">${icons.page}</svg>`;
+  box.innerHTML = `<span class="ref-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">${icons.page}</svg></span>`;
   return box.content.firstChild;
 }
 
