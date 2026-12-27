@@ -103,6 +103,48 @@ async fn world(app: &TestApp) -> World {
     }
 }
 
+/// The API's documentation says of every path in a project whether it takes a
+/// personal space, and whether also by name.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn the_docs_say_how_to_name_a_space(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let w = world(&app).await;
+    let ada = app.in_person(&w.ada).await;
+    let (id, name) = (text(&w.spaces[0], "id"), text(&w.spaces[0], "name"));
+    let spec = serde_json::to_value(oxidocket::api::openapi()).unwrap();
+    let paths = spec["paths"].as_object().unwrap();
+    let mut named = 0;
+    for (path, operations) in paths {
+        let Some(rest) = path.strip_prefix("/api/v1/projects/{key}") else {
+            continue;
+        };
+        // (Of one member it is as of the list of them.)
+        let list = rest.split("/{").next().unwrap();
+        let docs = &paths[&format!("/api/v1/projects/{{key}}{list}")];
+        if docs["get"].is_null() {
+            continue;
+        }
+        let mut takes = Vec::new();
+        for space in [id, "~me", &format!("~{name}")] {
+            let res = get(&app, &ada, &format!("/projects/{space}{list}")).await;
+            takes.push(res.status != 404);
+        }
+        named += usize::from(takes[1]);
+        for (method, operation) in operations.as_object().unwrap() {
+            let mut parameters = operation["parameters"].as_array().unwrap().iter();
+            let key = parameters.find(|p| p["name"] == "key").unwrap();
+            let words = text(key, "description");
+            let says = [
+                words.contains("personal space"),
+                words.contains("`~me`"),
+                words.contains("`~<name>`"),
+            ];
+            assert_eq!(says[..], takes[..], "{method} {path}: {words}");
+        }
+    }
+    assert_eq!(named, 3, "the lists of pages");
+}
+
 /// Every way to a space or to what is in it, for a token of its owner and of
 /// those it is shared with.
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]

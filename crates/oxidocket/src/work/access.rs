@@ -189,6 +189,9 @@ pub async fn project(
     find(&mut conn, user, ident, min, |p| p.kind == ProjectKind::Team).await
 }
 
+/// The API's words for an `ident` of [`project_or_space`].
+pub const PROJECT_OR_SPACE: &str = "Project key or id, or the id of a personal space";
+
 /// Same as [`project`], or a personal space: for the people in it.
 pub async fn project_or_space(
     db: &PgPool,

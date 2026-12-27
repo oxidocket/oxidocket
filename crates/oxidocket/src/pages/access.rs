@@ -71,6 +71,10 @@ fn ensure_pages(project: &ProjectAccess) -> ApiResult<()> {
     }
 }
 
+/// The API's words for an `ident` of [`project`].
+pub const PLACE: &str =
+    "Project key or id, or a personal space by its id or as `~<name>` (`~me`: your own)";
+
 /// The project whose pages the user reads or, with a higher `min`, changes:
 /// by key or id, or a personal space as `~<name>`, `~me` for their own.
 pub async fn project(

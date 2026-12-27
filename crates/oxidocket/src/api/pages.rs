@@ -50,7 +50,7 @@ fn writer<'c>(state: &'c AppState, conn: &'c mut PgConnection, user: &AuthUser) 
 /// trash. Children of one parent are in order.
 #[utoipa::path(
     get, path = "/projects/{key}/pages", tag = "pages", operation_id = "listPages",
-    params(("key" = String, Path, description = "Project key or id")),
+    params(("key" = String, Path, description = access::PLACE)),
     responses((status = 200, body = Vec<PageNode>), (status = 404, body = Problem))
 )]
 async fn list_pages(
@@ -74,7 +74,7 @@ async fn list_pages(
 /// List the pages at the top level of a project, in order.
 #[utoipa::path(
     get, path = "/projects/{key}/pages/top", tag = "pages", operation_id = "listTopPages",
-    params(("key" = String, Path, description = "Project key or id, or a personal space as `~<name>` (`~me`: your own)"), PageParams),
+    params(("key" = String, Path, description = access::PLACE), PageParams),
     responses((status = 200, body = ListPage<ChildPage>), (status = 404, body = Problem), (status = 422, body = Problem))
 )]
 async fn list_top_pages(
@@ -123,7 +123,7 @@ async fn children(
 /// Create a page (members).
 #[utoipa::path(
     post, path = "/projects/{key}/pages", tag = "pages", operation_id = "createPage",
-    params(("key" = String, Path, description = "Project key or id")),
+    params(("key" = String, Path, description = access::PLACE)),
     request_body = NewPage,
     responses((status = 201, body = WithFiles<Page>), (status = 403, body = Problem), (status = 404, body = Problem), (status = 409, body = Problem), (status = 422, body = Problem))
 )]
@@ -371,7 +371,7 @@ async fn delete_page(
 /// that went along with the page above them are counted, not listed.
 #[utoipa::path(
     get, path = "/projects/{key}/pages/trash", tag = "pages", operation_id = "listTrashedPages",
-    params(("key" = String, Path, description = "Project key or id"), PageParams),
+    params(("key" = String, Path, description = access::PLACE), PageParams),
     responses((status = 200, body = ListPage<TrashedPage>), (status = 403, body = Problem), (status = 404, body = Problem))
 )]
 async fn list_trash(
