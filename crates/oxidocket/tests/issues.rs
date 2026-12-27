@@ -769,7 +769,8 @@ async fn concurrent_hierarchy_rank_and_bulk_changes_do_not_deadlock(pool: PgPool
         ] {
             let method = if patch { Method::PATCH } else { Method::POST };
             let (app, member) = (&app, &t.member);
-            // (Bulk updates give up after 5 seconds, which can pass here.)
+            // (24 of these take turns in the project, and whoever has waited for 5 seconds
+            // is told to ask again: that is right, and can happen on a busy computer.)
             requests.push(until_answered(async move || {
                 let request = app.request(method.clone(), path).token(member);
                 request.json(body.clone()).send().await

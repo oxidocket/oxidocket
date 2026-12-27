@@ -93,15 +93,17 @@ async fn run(
     };
     let descriptions = long.as_ref().map(|(_, max_texts)| *max_texts);
     let db = state.db.clone();
-    let page = guard::run(&state.db, user.id, Class::Search, async move {
-        let req = Request {
-            oql: &oql,
-            page: &page,
-            descriptions,
-        };
-        issues::search(&db, &ctx, &req).await
-    })
-    .await?;
+    let page = state
+        .turns
+        .run(user.id, Class::Search, async move {
+            let req = Request {
+                oql: &oql,
+                page: &page,
+                descriptions,
+            };
+            issues::search(&db, &ctx, &req).await
+        })
+        .await?;
     Ok(match long {
         Some((room, _)) => room.answer(&page),
         None => Json(page).into_response(),
@@ -237,14 +239,16 @@ async fn unknown_names(
     refs: Vec<compile::NameRef>,
 ) -> SearchResult<Vec<OqlError>> {
     let db = state.db.clone();
-    guard::run(&state.db, user, Class::Interactive, async move {
-        let mut tx = guard::timed(&db).await?;
-        let scope = guard::scope(&mut tx, user).await?;
-        let found = names::unknown(&mut tx, &scope, &refs).await?;
-        tx.commit().await?;
-        Ok(found)
-    })
-    .await
+    state
+        .turns
+        .run(user, Class::Interactive, async move {
+            let mut tx = guard::timed(&db).await?;
+            let scope = guard::scope(&mut tx, user).await?;
+            let found = names::unknown(&mut tx, &scope, &refs).await?;
+            tx.commit().await?;
+            Ok(found)
+        })
+        .await
 }
 
 #[derive(Debug, Deserialize, IntoParams)]
@@ -276,10 +280,12 @@ async fn suggest_oql(
     }
     let cursor = q.cursor_pos.unwrap_or(usize::MAX);
     let (shared, user_id) = (state.clone(), user.id);
-    let found = guard::run(&state.db, user.id, Class::Interactive, async move {
-        Ok(suggest::suggest(&shared.db, shared.people(), user_id, &q.oql, cursor).await?)
-    })
-    .await?;
+    let found = state
+        .turns
+        .run(user.id, Class::Interactive, async move {
+            Ok(suggest::suggest(&shared.db, shared.people(), user_id, &q.oql, cursor).await?)
+        })
+        .await?;
     Ok(Json(found))
 }
 
@@ -340,10 +346,12 @@ async fn quick_search(
         user.viewer(),
         state.config.secret_key.clone(),
     );
-    let found = guard::run(&state.db, user.id, Class::Interactive, async move {
-        Ok(quick::search(&db, &key, viewer, &q.q, &kinds, limit).await?)
-    })
-    .await?;
+    let found = state
+        .turns
+        .run(user.id, Class::Interactive, async move {
+            Ok(quick::search(&db, &key, viewer, &q.q, &kinds, limit).await?)
+        })
+        .await?;
     Ok(Json(found))
 }
 
@@ -389,26 +397,28 @@ async fn search_pages(
     let q = pages::check_query(&query.q)?;
     let limit = query.limit.unwrap_or(10).clamp(1, 50);
     let shared = state.clone();
-    let found = guard::run(&state.db, user.id, Class::Search, async move {
-        let secret = &shared.config.secret_key;
-        let mut tx = guard::timed(&shared.db).await?;
-        let only = match &query.project {
-            Some(ident) => {
-                let min = ProjectRole::Viewer;
-                Some(
-                    page_access::project(&mut tx, secret, &user, ident, min)
-                        .await?
-                        .id,
-                )
-            }
-            None => None,
-        };
-        let scope = guard::page_scope(&mut tx, user.viewer(), only).await?;
-        let found = pages::search(&mut tx, secret, user.id, scope, &q, limit).await?;
-        tx.commit().await?;
-        Ok(found)
-    })
-    .await?;
+    let found = state
+        .turns
+        .run(user.id, Class::Search, async move {
+            let secret = &shared.config.secret_key;
+            let mut tx = guard::timed(&shared.db).await?;
+            let only = match &query.project {
+                Some(ident) => {
+                    let min = ProjectRole::Viewer;
+                    Some(
+                        page_access::project(&mut tx, secret, &user, ident, min)
+                            .await?
+                            .id,
+                    )
+                }
+                None => None,
+            };
+            let scope = guard::page_scope(&mut tx, user.viewer(), only).await?;
+            let found = pages::search(&mut tx, secret, user.id, scope, &q, limit).await?;
+            tx.commit().await?;
+            Ok(found)
+        })
+        .await?;
     Ok(Json(PageResults {
         items: found.hits,
         incomplete: found.incomplete,
@@ -738,10 +748,12 @@ async fn search_facets(
     }
     let ctx = ctx(&state, &user, &q.oql).await?;
     let db = state.db.clone();
-    let facets = guard::run(&state.db, user.id, Class::Search, async move {
-        issues::status_facets(&db, &ctx, &q.oql).await
-    })
-    .await?;
+    let facets = state
+        .turns
+        .run(user.id, Class::Search, async move {
+            issues::status_facets(&db, &ctx, &q.oql).await
+        })
+        .await?;
     Ok(Json(facets))
 }
 

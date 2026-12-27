@@ -231,7 +231,7 @@ async fn get_board_cfd(
     .await?;
     let tz = time_zone(&state, &user, range.tz.as_deref()).await?;
     Ok(Json(
-        reports::cfd(&state.db, state.people(), user.id, &b.board, &range, tz).await?,
+        reports::cfd(&state, user.id, &b.board, &range, tz).await?,
     ))
 }
 
@@ -258,7 +258,7 @@ async fn get_board_cycle_time(
     .await?;
     let tz = time_zone(&state, &user, range.tz.as_deref()).await?;
     Ok(Json(
-        reports::cycle_time(&state.db, state.people(), user.id, &b.board, &range, tz).await?,
+        reports::cycle_time(&state, user.id, &b.board, &range, tz).await?,
     ))
 }
 

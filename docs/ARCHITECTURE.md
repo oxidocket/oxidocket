@@ -122,7 +122,7 @@ docs/                    this file, API and admin guides
 - `connections` counts every request with a caller, and sends every answer: a handler has nothing
   to do for that. A change has its slot before the handler runs, so `503` means that nothing
   was changed. A change that waits for the lock of a project for long, or that takes long (many issues,
-  their order), takes `search::guard::acquire_project` before its transaction, through
+  their order), takes `search::guard::Turns::acquire_project` before its transaction, through
   `connections::Slot::after`, so that it has no slot while it waits.
   See [What a request can keep in memory](#what-a-request-can-keep-in-memory).
 - Partial updates use `PATCH` with every field optional. Use
@@ -615,6 +615,10 @@ idempotent because they are retried with backoff.
 `tests/common::TestApp` through the full router with `#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]`,
 so every test gets its own throwaway database. Cover permissions
 (outsider, viewer, member, admin), validation errors and the success case.
+All tests of a file run in one process, beside each other: a limit of a pod belongs
+in `AppState`, not in a `static`, or one test uses up the turns of another. (Only the
+memory for hashes and for Jira files is of the process.) Wait for what happens, not
+for a number of seconds: on a busy computer everything takes longer.
 
 **Test database**: sqlx names per-test databases after the test path, so
 parallel checkouts sharing one Postgres collide. Use a private, per-checkout
@@ -668,8 +672,8 @@ Over a limit the answer is `503`, or `429` where it says so, and nothing was cha
 | Answer in the system | 64 KiB (Linux: 128 KiB) for each connection | by the number of connections | `connections::listen` |
 | Client that takes nothing | disconnected after 60 seconds | the same | `Limits::stalled` |
 | Client that reads slowly | disconnected after 60 seconds if others need its place | the same | `connections` |
-| Wait for the lock of a project (many issues, their order, moved cards) | 2, without a database connection or a slot for changes, then `429` | one for each project, and a quarter of the database connections | `search::guard::acquire_project`, `connections::Slot` |
-| Search | 2, then `429` | half of the database connections | `search::guard::acquire` |
+| Wait for the lock of a project (many issues, their order, moved cards) | 2, without a database connection or a slot for changes, then `429` | one for each project, and a quarter of the database connections | `search::guard::Turns::acquire_project`, `connections::Slot` |
+| Search | 2, then `429` | half of the database connections | `search::guard::Turns::acquire` |
 | Stream of events: up to 256 events that wait | 32 | 4,096 | `Limits::events`, `coord::events` |
 | Audit export, download of an archive: one batch or part at a time | in a room (3 MiB each) | the same | `Rooms::stream` |
 | Archive that is sent to the server: one chunk of 1 MiB, with a database connection | 1 | a fifth of the database connections, at most 2 | `Limits::uploads` |
