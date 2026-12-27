@@ -6,7 +6,7 @@ mod common;
 mod work_support;
 
 use axum::http::Method;
-use common::{TestApp, TestResponse, TestUser};
+use common::{TestApp, TestResponse, TestUser, until_answered};
 use futures_util::future::join_all;
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -769,16 +769,11 @@ async fn concurrent_hierarchy_rank_and_bulk_changes_do_not_deadlock(pool: PgPool
         ] {
             let method = if patch { Method::PATCH } else { Method::POST };
             let (app, member) = (&app, &t.member);
-            requests.push(async move {
-                loop {
-                    let request = app.request(method.clone(), path).token(member);
-                    let res = request.json(body.clone()).send().await;
-                    // Bulk updates give up after 5 seconds, which can pass here.
-                    if res.status != 429 {
-                        return res;
-                    }
-                }
-            });
+            // (Bulk updates give up after 5 seconds, which can pass here.)
+            requests.push(until_answered(async move || {
+                let request = app.request(method.clone(), path).token(member);
+                request.json(body.clone()).send().await
+            }));
         }
     }
     // Every request must succeed: no deadlocks (500) and no spurious 404s.

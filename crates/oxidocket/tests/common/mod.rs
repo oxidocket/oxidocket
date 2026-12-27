@@ -147,6 +147,22 @@ pub async fn own_pool_with(options: sqlx::postgres::PgConnectOptions) -> PgPool 
         .expect("a pool")
 }
 
+/// `ask` again while the server is too busy (429, 503), as people are told to.
+/// On a busy computer that can take a while, but not without end.
+pub async fn until_answered(ask: impl AsyncFn() -> TestResponse) -> TestResponse {
+    let answered = async {
+        loop {
+            let res = ask().await;
+            if !matches!(res.status.as_u16(), 429 | 503) {
+                return res;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    };
+    let answered = tokio::time::timeout(std::time::Duration::from_mins(3), answered).await;
+    answered.expect("the server stays too busy")
+}
+
 impl TestApp {
     pub fn new(pool: PgPool) -> Self {
         Self::with_config(pool, Config::for_tests("postgres://unused"))

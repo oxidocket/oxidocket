@@ -39,11 +39,15 @@ impl Write for Logs {
 impl Logs {
     /// Capture at the most verbose level an operator can choose.
     pub fn capture(&self) -> tracing::subscriber::DefaultGuard {
+        self.capture_only("trace")
+    }
+    /// Capture what this filter lets through, as in `RUST_LOG`.
+    pub fn capture_only(&self, filter: &str) -> tracing::subscriber::DefaultGuard {
         LazyLock::force(&SEVERAL);
         let writer = self.clone();
         tracing::subscriber::set_default(
             tracing_subscriber::fmt()
-                .with_max_level(tracing::Level::TRACE)
+                .with_env_filter(filter)
                 .with_ansi(false)
                 .with_writer(move || writer.clone())
                 .finish(),
