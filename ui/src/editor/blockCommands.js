@@ -36,6 +36,21 @@ function canStandHere({ selection, schema }) {
   return $from.parent.type.name !== 'table' && $from.depth > 0 && $from.node(-1).canReplaceWith($from.index(-1), $from.index(-1), schema.nodes.layout_file);
 }
 
+/** Files as blocks: `{ src, name, isImage, ref }`. */
+const asBlocks = (files, { nodes }) => files.map((f) => (f.isImage ? nodes.paragraph.create(null, nodes.image.create({ src: f.src, alt: '' })) : nodes.layout_file.create({ ref: f.ref, label: f.name, view: 'card', width: 100, align: 'center' })));
+
+/** Put files between blocks at `at`, with the caret after them. */
+export function insertFilesAt(files, at) {
+  return ({ tr, schema, doc }, dispatch) => {
+    const blocks = asBlocks(files, schema);
+    if (at === doc.content.size) blocks.push(schema.nodes.paragraph.create());
+    tr.insert(at, blocks);
+    const end = tr.mapping.map(at);
+    const caret = at === doc.content.size ? Selection.atEnd(tr.doc) : (Selection.findFrom(tr.doc.resolve(end), 1, true) ?? Selection.near(tr.doc.resolve(at), -1));
+    dispatch(tr.setSelection(caret).scrollIntoView());
+  };
+}
+
 /**
  * Put files at the selection: `{ src, name, isImage, ref }`. Each is a block of
  * its own where one can stand; in a list, quote or cell an image or a link.
@@ -47,17 +62,16 @@ export function insertFiles(files) {
     if (state.selection.$headCell) state = state.apply(state.tr.setSelection(Selection.near(state.doc.resolve(state.selection.$headCell.pos + state.selection.$headCell.nodeAfter.nodeSize), -1)));
     const { schema, selection } = state;
     const { image, paragraph, layout_file: file } = schema.nodes;
-    const picture = ({ src }) => image.create({ src, alt: '' });
     const inCaption = selection.$from.parent.type.name === 'layout_figure';
     if (!inCaption && !canStandHere(state) && selection.$from.parent.inlineContent) {
       const { tr } = state;
-      const parts = files.flatMap((f, i) => [...(i ? [schema.text(' ')] : []), f.isImage ? picture(f) : schema.text(f.name, [schema.marks.link.create({ href: f.src })])]);
+      const parts = files.flatMap((f, i) => [...(i ? [schema.text(' ')] : []), f.isImage ? image.create({ src: f.src, alt: '' }) : schema.text(f.name, [schema.marks.link.create({ href: f.src })])]);
       tr.replaceWith(selection.from, selection.to, Fragment.from(parts));
       // What is typed next is no part of the link.
       dispatch?.(tr.setSelection(TextSelection.create(tr.doc, tr.mapping.map(selection.to))).setStoredMarks([]).scrollIntoView());
       return true;
     }
-    const blocks = files.map((f) => (f.isImage ? paragraph.create(null, picture(f)) : file.create({ ref: f.ref, label: f.name, view: 'card', width: 100, align: 'center' })));
+    const blocks = asBlocks(files, schema);
     const { tr, at } = placeForBlocks(state, file);
     // In place of the empty line with the caret.
     const before = tr.doc.resolve(at).nodeBefore;
@@ -142,7 +156,7 @@ export function arrangementOf(state) {
 const canJoin = (node) => node.type.name !== 'layout_columns' || node.childCount < 4;
 
 /** Select the block that starts at `pos`, or the image in it. */
-function selectBlock(tr, pos) {
+export function selectBlock(tr, pos) {
   const node = tr.doc.nodeAt(pos);
   let at = pos;
   if (node.type.name === 'paragraph') node.forEach((child, offset) => child.type.name === 'image' && (at = pos + 1 + offset));

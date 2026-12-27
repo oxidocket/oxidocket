@@ -2,16 +2,17 @@
 
 /**
  * The keys of a toolbar (WAI-ARIA): one tab stop, arrows inside, Escape
- * leaves. Only the button used last is in the tab order.
- * @param {() => HTMLElement} bar @param {() => void} leave
+ * leaves. Only the button used last is in the tab order, and that only while
+ * `reachable` says so.
+ * @param {() => HTMLElement} bar @param {() => void} leave @param {() => boolean} [reachable]
  */
-export function barKeys(bar, leave) {
+export function barKeys(bar, leave, reachable = () => true) {
   let stop = 0;
   const stops = () => [...bar().querySelectorAll(':scope > button, :scope > .group > button')];
   /** To be called when the buttons change. */
   const refresh = () => {
     const all = stops();
-    all.forEach((b, i) => (b.tabIndex = i === Math.min(stop, all.length - 1) ? 0 : -1));
+    all.forEach((b, i) => (b.tabIndex = reachable() && i === Math.min(stop, all.length - 1) ? 0 : -1));
   };
   return {
     refresh,

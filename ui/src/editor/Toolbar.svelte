@@ -8,10 +8,10 @@
   import { barKeys } from './barKeys.js';
   import { BUTTONS, INSERT, IN_TABLE, STYLES, guessHint, inColumns, kindItems, orderItems } from './toolbar.js';
 
-  /** `format`: what is on at the selection (rich.js). `narrow`: move the rarer buttons into the menu.
-   * @type {{ format: { on: Record<string, boolean>, style: string, inTable: boolean, columns: number, order: () => any }, narrow: boolean, controls: string,
+  /** `format`: what is on at the selection (rich.js). `narrow`: move the rarer buttons into the menu. `reachable`: whether Tab stops here.
+   * @type {{ format: { on: Record<string, boolean>, style: string, inTable: boolean, columns: number, order: () => any }, narrow: boolean, reachable: boolean, controls: string,
    *          onaction: (id: string) => void, onleave: () => void }} */
-  let { format, narrow, controls, onaction, onleave } = $props();
+  let { format, narrow, reachable, controls, onaction, onleave } = $props();
 
   const RARE = ['strike', 'code', 'numbers'];
   const groups = $derived(BUTTONS.map((g) => (narrow ? g.filter((b) => !RARE.includes(b.id)) : g)));
@@ -26,10 +26,10 @@
   ]);
 
   /** @type {HTMLElement} */ let bar;
-  const { onkeydown, onfocusin, focus, refresh } = barKeys(() => bar, () => onleave());
+  const { onkeydown, onfocusin, focus, refresh } = barKeys(() => bar, () => onleave(), () => reachable);
   export { focus };
   $effect(() => {
-    narrow;
+    void [narrow, reachable];
     refresh();
   });
 </script>

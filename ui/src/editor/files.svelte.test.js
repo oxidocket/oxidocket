@@ -3,6 +3,7 @@
 
 // Files in the editor: from the paste to the text that is saved.
 import { Blob, File } from 'node:buffer';
+import { EditorView } from '@milkdown/prose/view';
 import { flushSync, mount, unmount } from 'svelte';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { api, ApiError } from '../lib/api.js';
@@ -157,6 +158,22 @@ describe.each(['rich', 'source'])('%s', (mode) => {
     await settled();
     expect(sent.map((s) => s.file.name).sort()).toEqual(['a.png', 'r.pdf']);
   });
+
+  if (mode === 'rich')
+    it.each([true, false])('puts files between the blocks under the pointer, also when they are dropped while it loads (%s)', async (loaded) => {
+      rememberMode(mode);
+      const at = show('# Heading\n\nText');
+      if (loaded) await ready();
+      const hit = vi.spyOn(EditorView.prototype, 'posAtCoords').mockReturnValue({ pos: 4, inside: 0 });
+      send('drop', loaded ? surface().querySelector('h1') : document.querySelector('[aria-busy]'), { files: [png()] });
+      await ready();
+      await settled(100);
+      hit.mockRestore();
+      sent[0].done();
+      await settled();
+      at.app.flush();
+      expect(at.value.trim()).toBe(`# Heading\n\n${IMG(1)}\n\nText`);
+    });
 
   it('begins again with another text, or the same one, without the files on their way', async () => {
     const { at, field } = await open(mode, 'Hello');

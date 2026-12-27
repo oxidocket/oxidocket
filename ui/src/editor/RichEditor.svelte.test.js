@@ -3,6 +3,7 @@
 
 import { flushSync, mount, tick, unmount } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { EditorView } from '@milkdown/prose/view';
 import vectors from '../../../crates/oxidocket/tests/fixtures/markdown_blocks.json';
 import RichEditor from './RichEditor.svelte';
 import { rememberMode } from './mode.js';
@@ -16,6 +17,12 @@ vi.mock(import('../lib/api.js'), async (original) => {
 
 const paused = vi.hoisted(() => ({ on: false }));
 vi.mock(import('../state/instance.svelte.js'), async (original) => ({ ...(await original()), writesPaused: () => paused.on }));
+
+const broken = vi.hoisted(() => ({ on: false }));
+vi.mock(import('./rich.js'), async (original) => {
+  const actual = await original();
+  return { ...actual, mountRich: (...given) => (broken.on ? Promise.reject(new Error('offline')) : actual.mountRich(...given)) };
+});
 
 let mounted;
 beforeEach(() => {
@@ -735,6 +742,131 @@ describe('RichEditor', () => {
     const people = await ready();
     expect(people.getAttribute('role')).toBe('combobox');
     expect(people.hasAttribute('aria-placeholder')).toBe(false);
+  });
+
+  describe('nothing typed goes elsewhere while it loads', () => {
+    const outside = () => {
+      const title = document.createElement('input');
+      document.body.prepend(title);
+      return title;
+    };
+    const standIn = () => document.querySelector('[aria-busy]');
+    const arrived = async () => (await ready(), await pause(0));
+    /** What Tab can reach in the editor, in order. */
+    const stops = () => [...document.querySelectorAll('.editor :is(button, textarea, [tabindex], [contenteditable="true"])')].filter((el) => (el.tabIndex >= 0 || el.isContentEditable !== false && el.hasAttribute('contenteditable')) && !el.closest('[hidden]'));
+
+    it.each([['', 'textarea'], ['Hello', '[aria-busy]']])('Tab leads to the text first, and from there back to the bar (%j)', async (value, text) => {
+      show(value, { project: 'OXI' });
+      expect(stops()[0]).toBe(document.querySelector(text));
+      stops()[0].focus();
+      flushSync();
+      expect(stops().slice(0, 3).map((el) => el.getAttribute('aria-label'))).toEqual(['Text style: Text', 'Add images or files', 'Edit as Markdown']);
+      await arrived();
+      expect(document.activeElement).toBe(surface());
+      expect(stops()[0].getAttribute('aria-label')).toBe('Text style: Text');
+      outside().focus();
+      flushSync();
+      expect(stops()[0]).toBe(surface());
+    });
+
+    it('the focus stays in the toolbar and its menu', async () => {
+      const at = show('');
+      const field = document.querySelector('textarea');
+      field.focus();
+      field.value = 'T';
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+      const style = document.querySelector('.text-style');
+      style.focus();
+      await arrived();
+      expect(document.activeElement).toBe(style);
+      at.app.flush();
+      expect(at.value).toBe('T');
+    });
+
+    it.each([
+      ['autofocus', { autofocus: true }, () => {}],
+      ['focus()', {}, (at) => at.app.focus()],
+      ['a button of the toolbar', {}, () => document.querySelector('.toolbar .icon-btn').click()],
+      ['the switch of the mode', {}, () => (document.querySelector('[aria-label="Edit as Markdown"]').click(), flushSync(), document.querySelector('[aria-label="Edit as Markdown"]').click())],
+    ])('the focus stays where someone went after %s', async (_, more, ask) => {
+      const at = show('Hello', more);
+      ask(at);
+      flushSync();
+      await tick();
+      const title = outside();
+      title.focus();
+      await arrived();
+      expect(document.activeElement).toBe(title);
+      expect(at.value).toBe('Hello');
+    });
+
+    it('takes the letters at once when it is asked for the focus', async () => {
+      const at = show('Hello');
+      outside().focus();
+      at.app.focus();
+      expect(document.activeElement).toBe(standIn());
+      press(standIn(), '?');
+      press(standIn(), 'Backspace');
+      press(standIn(), '!');
+      const paste = new Event('paste', { bubbles: true, cancelable: true });
+      paste.clipboardData = { getData: () => ' More', files: [], items: [], types: ['text/plain'] };
+      standIn().dispatchEvent(paste);
+      await arrived();
+      expect(document.activeElement).toBe(surface());
+      at.app.flush();
+      expect(at.value).toBe('Hello! More');
+    });
+
+    it('puts what was typed at the end, also when the focus left', async () => {
+      const at = show('Hello', { autofocus: true });
+      press(standIn(), '!');
+      outside().focus();
+      await arrived();
+      at.app.flush();
+      expect(at.value).toBe('Hello!');
+    });
+
+    it.each([true, false])('goes on in the source when it cannot be loaded, if you were in the text (%s)', async (stays) => {
+      broken.on = true;
+      const warn = vi.spyOn(console, 'warn').mockReturnValue();
+      const at = show('Hello', { autofocus: true });
+      press(standIn(), '!');
+      const title = outside();
+      if (!stays) title.focus();
+      const field = await vi.waitFor(() => document.querySelector('textarea') ?? Promise.reject(new Error('not yet')));
+      await pause(0);
+      broken.on = false;
+      warn.mockRestore();
+      expect(document.activeElement).toBe(stays ? field : title);
+      expect(at.value).toBe('Hello!');
+    });
+
+    it('goes on where someone clicked in the reading view', async () => {
+      const at = show('Hello there');
+      standIn().focus();
+      standIn().dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 40, clientY: 9 }));
+      press(standIn(), 'X');
+      const found = vi.spyOn(EditorView.prototype, 'posAtCoords').mockReturnValue({ pos: 6, inside: 0 });
+      await arrived();
+      expect(found).toHaveBeenCalledWith({ left: 40, top: 9 });
+      at.app.flush();
+      expect(at.value).toBe('HelloX there');
+      found.mockRestore();
+    });
+
+    it('goes on where the caret was in the plain field', async () => {
+      const at = show('');
+      const field = document.querySelector('textarea');
+      field.focus();
+      field.value = '1. One, three\n2. **Four** [five](https://six.example/7) eight';
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+      const caret = field.value.indexOf('eight');
+      field.setSelectionRange(caret, caret);
+      await arrived();
+      at.app.insertText('seven ');
+      at.app.flush();
+      expect(at.value).toBe('1. One, three\n2. **Four** [five](https://six.example/7) seven eight');
+    });
   });
 
   it('names its error', async () => {

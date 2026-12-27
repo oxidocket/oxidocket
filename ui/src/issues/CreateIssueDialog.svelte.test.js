@@ -64,7 +64,7 @@ const summary = (value) => {
 };
 async function describeIt(words) {
   const box = () => dialog().querySelector('.editor');
-  if (!box().querySelector('.ProseMirror')) box().querySelector('textarea, [tabindex]')?.focus();
+  if (!box().querySelector('.ProseMirror')) box().querySelector('textarea, .text[tabindex]')?.focus();
   paste(await vi.waitFor(() => box().querySelector('.rich:not([hidden]) .ProseMirror') ?? Promise.reject(new Error('not ready')), { timeout: 4000 }), words);
 }
 async function open(words) {

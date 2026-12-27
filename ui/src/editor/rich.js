@@ -24,8 +24,7 @@ import {
   toggleStrikethroughCommand,
   toggleTaskListCommand,
 } from '@milkdown/preset-gfm';
-import { dropCursor } from '@milkdown/prose/dropcursor';
-import { gapCursor } from '@milkdown/prose/gapcursor';
+import { GapCursor, gapCursor } from '@milkdown/prose/gapcursor';
 import { isHistoryTransaction } from '@milkdown/prose/history';
 import { InputRule } from '@milkdown/prose/inputrules';
 import { Fragment, Slice } from '@milkdown/prose/model';
@@ -39,8 +38,9 @@ import { linkedAddresses } from '../lib/bareLinks.js';
 import { isSafeHref } from '../lib/markdown.js';
 import { findMentions } from '../lib/mentions.js';
 import { reveal } from '../lib/reveal.js';
-import { addColumn, arrangedAt, arrangementOf, beside, columnsAt, deleteColumns, insertColumns, insertFiles, moveBlock, moveColumn, naturalSize, placeForBlocks, removeBlock, removeFile, setBlock, stackColumns, widthFor, writeCaption } from './blockCommands.js';
+import { addColumn, arrangedAt, arrangementOf, beside, columnsAt, deleteColumns, insertColumns, insertFiles, insertFilesAt, moveBlock, moveColumn, naturalSize, placeForBlocks, removeBlock, removeFile, setBlock, stackColumns, widthFor, writeCaption } from './blockCommands.js';
 import { namedFiles } from './copying.js';
+import { dropping, handleDrop, holdPlace, takePlace } from './dropping.js';
 import { createEngine } from './engine.js';
 import { expressible, isWhole, pasteWhole } from './expressible.js';
 import { plainEnds } from './keepSource.js';
@@ -235,6 +235,9 @@ function typeBelow(view) {
   view.dispatch(tr.setSelection(Selection.atEnd(tr.doc)));
 }
 
+/** Whether the caret is below the last block, a table say. Firefox would take it back into that one with the next ArrowDown. */
+const isBelowAll = (selection) => selection instanceof GapCursor && selection.head === selection.$from.doc.content.size;
+
 const edited = new PluginKey('EDITED');
 /** What someone picked is put in. */
 const PICKED = 'oxidocket.picked';
@@ -313,13 +316,14 @@ export async function mountRich({ root, value, attributes, remoteImages, lookup,
   /** What was copied or dragged last, as it stands here, if it left without some of its files. */
   let copied = null;
 
+  const drops = dropping();
   engine = await createEngine({
     root,
     value,
-    extend: [expressible, watch, looksPlugin(lookup), $prose(referenceChips), taskCheckboxPlugin, escapedAtRule, taskRule, ruleRule, $prose(() => gapCursor()), $prose(() => dropCursor({ color: false, class: 'drop-cursor', width: 3 })), ...nodeViews({ remoteImages, node: viewedNode, files })].flat(),
+    extend: [expressible, watch, looksPlugin(lookup), $prose(referenceChips), taskCheckboxPlugin, escapedAtRule, taskRule, ruleRule, $prose(() => gapCursor()), ...drops.plugins.map((p) => $prose(() => p)), ...nodeViews({ remoteImages, node: viewedNode, files })].flat(),
     view: {
       attributes,
-      handleKeyDown: (view, e) => onkey(e) || (e.key === 'Enter' && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey && (deleteBlocks(view) || splitDoneTask(engine.ctx, view))),
+      handleKeyDown: (view, e) => onkey(e) || (e.key === 'Enter' && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey && (deleteBlocks(view) || splitDoneTask(engine.ctx, view))) || (e.key === 'ArrowDown' && !e.shiftKey && isBelowAll(view.state.selection)),
       clipboardTextParser: (text, $context, plain) => (plain ? undefined : markdownSlice(text)),
       clipboardTextSerializer: (slice) => {
         const text = asMarkdown(slice);
@@ -353,6 +357,7 @@ export async function mountRich({ root, value, attributes, remoteImages, lookup,
         }
         return pasteWhole(view, slice);
       },
+      handleDrop,
       // The editor goes on from there: it scrolls to the caret, and knows nothing of bars.
       handleScrollToSelection: (view) => {
         showCell(view);
@@ -385,6 +390,20 @@ export async function mountRich({ root, value, attributes, remoteImages, lookup,
   /** Whether anyone has been in the text: until then, its caret says nothing. */
   let entered = false;
   root.addEventListener('focusin', () => (entered = true), { once: true });
+  function afterLetters({ letters, before }) {
+    let left = letters + (before ? 1 : 0);
+    let at = null;
+    view.state.doc.descendants((node, pos) => {
+      if (at !== null || !node.isText) return at === null;
+      for (const { index, 0: letter } of node.text.matchAll(/[\p{L}\p{N}]/gu)) {
+        if (--left) continue;
+        at = pos + index + (before ? 0 : letter.length);
+        break;
+      }
+      return false;
+    });
+    return at;
+  }
   const toEnd = () => view.dispatch(view.state.tr.setSelection(Selection.atEnd(view.state.doc)));
   // A shortcut for a block (`# `, `---`) is a text in a cell or caption: it
   // would tear the table or replace the figure. And in place of a selected
@@ -413,9 +432,18 @@ export async function mountRich({ root, value, attributes, remoteImages, lookup,
       root.removeEventListener('dragstart', ondragstart);
       return engine.destroy();
     },
-    /** Focus, by default with the caret at the end. */
+    /**
+     * Focus with the caret at the 'end' or 'start', where it is ('here'), after so many letters
+     * (`before`: just before the next one), or at a point of the window.
+     * @param {'end' | 'start' | 'here' | { letters: number, before: boolean } | { point: { left: number, top: number } }} [where]
+     */
     focus(where = 'end') {
       if (where === 'end') toEnd();
+      else if (typeof where === 'object') {
+        const at = where.point ? (view.posAtCoords(where.point)?.pos ?? null) : afterLetters(where);
+        if (at === null) toEnd();
+        else view.dispatch(view.state.tr.setSelection(Selection.near(view.state.doc.resolve(at))));
+      }
       view.focus();
     },
     /** Insert text at the caret as if typed: one undo step. */
@@ -443,23 +471,21 @@ export async function mountRich({ root, value, attributes, remoteImages, lookup,
       else engine.run(command[0], payload ?? command[1]);
     },
     /**
-     * Put files into the text, `{ id, name, isImage }`, at the selection or at a point of the window;
-     * after the text if nobody has been in it.
-     * @param {{ left: number, top: number }} [point]
+     * Put files into the text, `{ id, name, isImage }`, at the selection or in a place that was held
+     * for them; after the text if nobody has been in it.
+     * @param {object} [place] from `holdPlace`
      */
-    insertFiles(items, point) {
-      const at = point && view.posAtCoords(point);
-      if (at) {
-        const { doc, tr } = view.state;
-        // On a block without text: after it.
-        const $at = doc.resolve(at.pos);
-        const inside = at.inside >= 0 && doc.nodeAt(at.inside);
-        view.dispatch(tr.setSelection($at.parent.inlineContent ? TextSelection.create(doc, at.pos) : inside && NodeSelection.isSelectable(inside) ? NodeSelection.create(doc, at.inside) : Selection.near($at, -1)));
-      } else if (!entered && view.state.selection.eq(Selection.atStart(view.state.doc))) toEnd();
+    insertFiles(items, place, focus = true) {
+      const at = takePlace(view, place);
+      if (at === null && !entered && view.state.selection.eq(Selection.atStart(view.state.doc))) toEnd();
       const list = items.map(({ id, name, isImage }) => ({ ref: id, src: contentUrl(id), name: labelFor(name), isImage }));
-      insertFiles(list)(view.state, view.dispatch);
-      view.focus();
+      (at === null ? insertFiles(list) : insertFilesAt(list, at))(view.state, view.dispatch);
+      if (focus) view.focus();
     },
+    /** Show where files over this point of the window would go; null: no longer. */
+    aim: (point) => drops.aim(view, point),
+    /** Keep that place for files that are not in the text yet: for `insertFiles`. */
+    holdPlace: (point) => holdPlace(view, point),
     /** Whether something is dragged from this text. */
     get isDragging() {
       return !!view.dragging;
