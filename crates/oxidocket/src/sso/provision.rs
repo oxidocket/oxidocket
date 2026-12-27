@@ -119,6 +119,7 @@ async fn resolve_once(
     }
     let source = provider.kind.as_str();
     let ext_id = external_id(provider.id, subject);
+    let ext_bidx = external::blind_index(key, &ext_id);
     let mapping = provider.config.mapping();
     let wants_admin = mapping.grants_admin(&ident.groups);
     let email = ident
@@ -132,20 +133,32 @@ async fn resolve_once(
           WHERE auth_source = $1 AND external_id_bidx = $2 FOR NO KEY UPDATE",
     )
     .bind(source)
-    .bind(external::blind_index(key, &ext_id).as_slice())
+    .bind(ext_bidx.as_slice())
     .fetch_optional(&mut **tx)
     .await?;
 
     let Some(user) = linked else {
-        let email_taken: bool = match email {
+        // Another first login of this person can have committed since the query
+        // above. Then the address is their own: look again. One query, so that
+        // an account is seen with both or not at all.
+        let (email_taken, linked_now): (bool, bool) = match email {
             Some(e) => {
-                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users WHERE email_bidx = $1)")
-                    .bind(user_email::blind_index(key, e).as_slice())
-                    .fetch_one(&mut **tx)
-                    .await?
+                sqlx::query_as(
+                    "SELECT EXISTS (SELECT 1 FROM users WHERE email_bidx = $1),
+                            EXISTS (SELECT 1 FROM users
+                                     WHERE auth_source = $2 AND external_id_bidx = $3)",
+                )
+                .bind(user_email::blind_index(key, e).as_slice())
+                .bind(source)
+                .bind(ext_bidx.as_slice())
+                .fetch_one(&mut **tx)
+                .await?
             }
-            None => false,
+            None => (false, false),
         };
+        if linked_now {
+            return Ok(None);
+        }
         // Never link by e-mail automatically: users can set their own address
         // without proving it (`PATCH /me`), so a squatter could pre-claim a
         // colleague's address and inherit their SSO login. An administrator

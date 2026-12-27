@@ -1388,6 +1388,42 @@ async fn concurrent_first_logins_resolve_to_one_user(pool: PgPool) {
     assert_eq!(n, 1);
 }
 
+/// The first login commits at any moment of the second one: that finds the
+/// account, and does not take its address for that of somebody else.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_first_login_that_commits_meanwhile_is_no_conflict(pool: PgPool) {
+    let app = TestApp::new(common::own_pool(pool).await);
+    let root = app.admin("root").await;
+    let s = saml_provider(&app, &root, default_mapping()).await;
+    let provider = oxidocket::sso::get_provider(app.db(), s.id)
+        .await
+        .unwrap()
+        .unwrap();
+    for n in 0..300_u64 {
+        let ident = oxidocket::sso::ExternalIdentity {
+            subject: format!("erin{n}"),
+            username: Some(format!("erin{n}")),
+            email: Some(format!("erin{n}@example.org")),
+            ..Default::default()
+        };
+        let key = &app.state.config.secret_key;
+        let mut tx1 = app.db().begin().await.unwrap();
+        let mut tx2 = app.db().begin().await.unwrap();
+        let first = oxidocket::sso::provision::resolve_user(&mut tx1, key, &provider, &ident)
+            .await
+            .unwrap();
+        let (second, ()) = tokio::join!(
+            oxidocket::sso::provision::resolve_user(&mut tx2, key, &provider, &ident),
+            async {
+                tokio::time::sleep(std::time::Duration::from_micros(n % 30 * 100)).await;
+                tx1.commit().await.unwrap();
+            }
+        );
+        tx2.commit().await.unwrap();
+        assert_eq!(second.unwrap().unwrap(), first.unwrap(), "round {n}");
+    }
+}
+
 /// Someone calls their space like the person who signs on for the first time,
 /// before that and at the same moment: the account gets another username.
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
