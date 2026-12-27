@@ -171,7 +171,7 @@ function currentProjectCommands() {
   // One per settings tab, named like the tab, so "workflow" or "statuses"
   // lands here rather than in the admin console.
   return [
-    { ...at('project-settings', `${p.name} settings`, 'settings', base, 'details name description visibility tickets pages areas archive export'), hint: p.key },
+    { ...at('project-settings', `${p.name} settings`, 'settings', base, 'details name description visibility issues tickets pages areas archive export'), hint: p.key },
     tickets && at('project-workflow', 'Project settings: Workflow', 'arrow-right', `${base}/workflow`, 'workflow transitions flow moves'),
     tickets && at('project-statuses', 'Project settings: Statuses', 'layers', `${base}/statuses`, 'statuses status columns states'),
     at('project-members', 'Project settings: Members', 'users', `${base}/members`, 'members people team roles access invite'),
@@ -182,7 +182,12 @@ function currentProjectCommands() {
 /** Commands for the palette: base and context actions, the project in view, plus one entry per project. */
 export function paletteCommands(extra = []) {
   // One entry per id: the palette keys its list by id. The first wins, and
-  // screens' own commands (in allCommands) come before the generic ones.
-  const seen = new Set();
-  return [...allCommands().filter((c) => c.palette !== false), ...currentProjectCommands(), ...projects.items.map(projectCommand), ...sharedSpaces().map(spaceCommand), ...extra].filter((c) => !seen.has(c.id) && seen.add(c.id));
+  // screens' own commands (in allCommands) come before the generic ones, and are
+  // found by the words of those too.
+  const byId = new Map();
+  for (const c of [...allCommands().filter((c) => c.palette !== false), ...currentProjectCommands(), ...projects.items.map(projectCommand), ...sharedSpaces().map(spaceCommand), ...extra]) {
+    const first = byId.get(c.id);
+    byId.set(c.id, first ? { ...first, keywords: [first.keywords, c.keywords].filter(Boolean).join(' ') } : c);
+  }
+  return [...byId.values()];
 }
