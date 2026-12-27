@@ -60,7 +60,10 @@ export class OpenPage {
     const mine = ++this.#asked;
     try {
       const page = await api.get(url);
-      if (mine === this.#asked) this.adopt(page);
+      if (mine !== this.#asked) return;
+      // Asked before a save of ours, and answered after it. The same version may have moved.
+      if (this.#shows(page) && page.version < this.page.version) return this.#retry.worked();
+      this.#show(page);
     } catch (e) {
       if (mine !== this.#asked) return;
       if (e?.status === 404) {
@@ -74,10 +77,20 @@ export class OpenPage {
     }
   }
 
-  /** Show this state of the page (what a save or a move returned). */
+  #shows = (page) => this.status === 'ready' && this.page.id === page.id;
+
+  /**
+   * Show what a save of ours returned, unless there is something newer. That
+   * is anything asked for since the save (its version was there by then), also
+   * the same version: a move keeps it.
+   */
   adopt(page) {
-    // Answers asked for before this one are older.
-    this.#asked++;
+    // A page on its way may be newer still, so that goes on.
+    if (!this.#shows(page)) this.#asked++;
+    else if (page.version <= this.page.version) return;
+    this.#show(page);
+  }
+  #show(page) {
     this.page = { ...cleanTitle(page), ancestors: page.ancestors.map(cleanTitle) };
     this.status = 'ready';
     this.#retry.worked();
