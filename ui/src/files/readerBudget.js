@@ -5,6 +5,9 @@
 // go out costs the page people work in nothing. PDF.js has no such limits, and
 // its messages are no public interface: readerBudget.test.js runs the real one.
 
+/** All pages of a document that exist at the same time have this many times what one may cost. */
+const ALL = 2;
+
 export const LIMITS = {
   /** Orders to draw something, and the bytes of the paths in them. A browser takes 1 to 4 KB for an order. The largest real map we had needs 208,000. */
   orders: 500_000,
@@ -19,8 +22,8 @@ export const LIMITS = {
 /** No image gets smaller than this: 512 by 512, and 256 by 256 when there are many. */
 const SMALL = 2 ** 18;
 const SMALLEST = 2 ** 16;
-/** In PDF.js: a message that carries a part of a stream, and the kinds of image data. */
-const ENQUEUE = 4;
+/** In PDF.js: messages that end a stream early, and that carry a part of it, and the kinds of image data. */
+const [CANCEL, ENQUEUE] = [1, 4];
 const [GRAY_1BPP, RGB, RGBA] = [1, 2, 3];
 
 /** How many pixels an image may have when the page already has `used`. */
@@ -112,7 +115,10 @@ const bytesOf = (args) => {
 /**
  * Keep the pages that `port` sends within `limits`. A page that goes over ends
  * there, or goes on without its last images, and is reported once, as
- * `{ lacks: pageIndex }`.
+ * `{ lacks: pageIndex, crowded }`. `crowded`: it is the other pages that left
+ * too little. `{ reads: pageIndex }` says that a page is read anew.
+ * The viewer says `{ here: pageIndex }` and `{ gone: pageIndex }`: a page costs
+ * memory for as long as it is there, also when it is drawn.
  */
 export function limitPages(port, limits = LIMITS) {
   const turns = createTurns(limits.together);
@@ -121,32 +127,47 @@ export function limitPages(port, limits = LIMITS) {
   const missing = new Set();
   /** What each page has cost since it was asked for, by the names PDF.js has for it. */
   const pages = new Map();
+  /** The same by index: a page that is read again does not pay twice. */
+  const held = new Map();
   const streams = new Map();
-  const fresh = (index) => ({ index, orders: 0, pathBytes: 0, pixels: 0, ended: false, lacks: false });
+  const fresh = (index) => ({ index, orders: 0, pathBytes: 0, pixels: 0, reading: index !== null, gone: false, ended: false, lacks: false });
   // It pays for what has no page in its message: images of several pages, or of a font.
   let latest = fresh(null);
 
   port.addEventListener('message', ({ data }) => {
     if (data?.action === 'GetDocRequest') turns.limit(data.data.evaluatorOptions?.maxImageSize);
+    if (held.has(data?.here)) held.get(data.here).gone = false;
+    if (held.has(data?.gone)) held.get(data.gone).gone = true;
+    if (data?.stream === CANCEL && streams.has(data.streamId)) {
+      streams.get(data.streamId).reading = false;
+      streams.delete(data.streamId);
+    }
     if (data?.action !== 'GetOperatorList') return;
     const page = fresh(data.data.pageIndex);
     latest = page;
     pages.set(data.data.pageProxyId, page);
     streams.set(data.streamId, page);
+    held.set(page.index, page);
+    send({ reads: page.index });
   });
 
   const send = port.postMessage.bind(port);
-  const incomplete = (page) => {
-    if (!page.lacks && page.index !== null) send({ lacks: page.index });
+  const incomplete = (page, crowded = false) => {
+    if (!page.lacks && page.index !== null) send({ lacks: page.index, crowded });
     page.lacks = true;
   };
   // Called by PDF.js for an image over its `maxImageSize`, which it leaves out.
   globalThis.imageRemoved = () => incomplete(latest);
   /** Whether `page` can pay for it. */
   const pays = (page, what, cost) => {
-    page[what] += cost;
-    if (page[what] <= limits[what]) return true;
-    incomplete(page);
+    const own = page[what] + cost <= limits[what];
+    let all = cost;
+    for (const each of held.values()) if (!each.gone || each.reading) all += each[what];
+    if (own && all <= ALL * limits[what]) {
+      page[what] += cost;
+      return true;
+    }
+    incomplete(page, own);
     return false;
   };
 
@@ -160,10 +181,14 @@ export function limitPages(port, limits = LIMITS) {
         if (!orders || !bytes) {
           // For PDF.js the page ends here, so that it is drawn up to this place.
           page.ended = true;
+          page.reading = false;
           return send({ ...message, chunk: { ...chunk, fnArray: [], argsArray: [], length: 0, lastChunk: true } });
         }
         if (missing.size && chunk.argsArray.some((args) => missing.has(args?.[0]))) incomplete(page);
-        if (chunk.lastChunk) streams.delete(streamId);
+        if (chunk.lastChunk) {
+          page.reading = false;
+          streams.delete(streamId);
+        }
       }
     } else if ((action === 'obj' || action === 'commonobj') && data.at(-2) === 'Image') {
       turns.done(data[0]);

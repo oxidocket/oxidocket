@@ -1084,16 +1084,21 @@ place. On read, each reference is replaced by its address.
     room (`openDocuments.js`). At most 8 pages of a document exist at a time
     and at most 1000 are shown.
   - Each page has budgets of its own, counted where the costs arise, and a
-    document draws one page at a time, so no page pays for another. A page
-    that goes over ends there, with a note and the download link.
+    document draws one page at a time. A page that goes over ends there, with
+    a note and the download link.
     - Reading (`readerBudget.js`): 500,000 orders to draw (the largest real
       map we had needs 208,000), 32 MB of points in paths, 64 megapixels of
-      images. A browser takes 1 to 4 KB for an order, and gives that back
-      late: a page with 490,000 takes about 2 GB, and three of them 3 to 5.
-      Many images on a page are made
-      smaller, and large ones are unpacked one after the other. PDF.js cannot
-      do that, and leaves out one that is too large without a word:
-      `ui/vite-pdfjs.js` changes two places for that, and the build fails when
+      images. The pages of a document that exist at the same time share twice
+      that, from the moment a page is read until it is gone, since a browser
+      keeps the orders of what is drawn: 1 to 4 KB for each, and it gives them
+      back late. The nearest page is read first. One that finds too little left
+      ends there, too, and is drawn once more each time it becomes the page in
+      view. A file with twelve small pages of 497,000 orders takes 3 to 3.5 GB.
+      Each document has its own limits: three files with pages of 490,000
+      orders, open at once, take more than 6 GB.
+      Many images on a page are made smaller, and large ones are unpacked one
+      after the other. PDF.js cannot do that, and leaves out one that is too
+      large without a word: `ui/vite-pdfjs.js` changes two places for that, and the build fails when
       one of its places is gone.
     - Drawing (`pace.js`): each order has a price, the microseconds that it
       takes WebKit. One order may cost 250 ms, since nothing can interrupt it,

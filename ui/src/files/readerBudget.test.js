@@ -17,7 +17,7 @@ describe('with the real PDF.js', () => {
     task = openReal(pdf(contents, image), [page, reader], options);
     const doc = await task.promise;
     const signs = (sign) => () => reader.sent.filter((m) => sign in m).map((m) => m[sign]);
-    return { doc, lacks: signs('lacks'), sent: () => reader.sent };
+    return { doc, tell: (message) => page.postMessage(message), lacks: signs('lacks'), sent: () => reader.sent };
   }
   const LINE = (n) => Array.from({ length: n }, (_, i) => `${i} 0 m 9 9 l S`).join('\n');
 
@@ -33,6 +33,43 @@ describe('with the real PDF.js', () => {
     expect(lacks()).toEqual([2]);
     // Once: PDF.js would take what follows for another page.
     expect(sent().filter((m) => m.chunk?.lastChunk)).toHaveLength(3);
+  });
+
+  describe('all pages that exist at the same time', () => {
+    const read = async (doc, index) => {
+      const page = await doc.getPage(index + 1);
+      const { fnArray } = await page.getOperatorList();
+      page.cleanup();
+      return fnArray.length;
+    };
+
+    it('share twice of what one may have, and those that leave give it back', async () => {
+      const { doc, tell, lacks } = await open(Array(8).fill(LINE(1500)), { orders: 2000 });
+      const all = [];
+      for (let i = 0; i < 8; i++) all.push(await read(doc, i));
+      expect(all[0]).toBeGreaterThan(1400);
+      expect(all[1]).toBe(all[0]);
+      expect(all.reduce((a, b) => a + b)).toBeLessThanOrEqual(4000);
+      expect(all[7]).toBe(0);
+      expect(lacks()).toEqual([2, 3, 4, 5, 6, 7]);
+      // A page that is read again, for another size, does not pay twice.
+      for (let i = 0; i < 4; i++) expect(await read(doc, 0)).toBe(all[0]);
+      tell({ gone: 0 });
+      tell({ gone: 2 });
+      expect(await read(doc, 7)).toBe(all[0]);
+      expect(lacks()).toHaveLength(6);
+    });
+
+    it('share the points of their paths and the pixels of their images, too', async () => {
+      const line = `0 0 m ${'1 1 l 9 9 l '.repeat(200)} S`;
+      const paths = await open(Array(4).fill(line), { pathBytes: 6000 });
+      for (let i = 0; i < 4; i++) await read(paths.doc, i);
+      expect(paths.lacks()).toEqual([2, 3]);
+      await task.destroy();
+      const images = await open(Array(4).fill('/I Do'), { pixels: 500 }, [20, 20, 1]);
+      for (let i = 0; i < 4; i++) await read(images.doc, i);
+      await poll(images.lacks).toEqual([2, 3]);
+    });
   });
 
   it('counts the points of a path, of which one order can have any number', async () => {

@@ -25,6 +25,12 @@
   /** What is wrong with this page, for the reader. */
   let failed = $state('');
   let complete = $state(true);
+  /** Other pages left too little for this one. */
+  let crowded = $state(false);
+  /** How often it was to be drawn anew for that, and for which of them it was. */
+  let anew = $state(0);
+  let made = 0;
+  let tried = false;
   let text = $state.raw(null);
   let links = $state.raw([]);
   let gone = false;
@@ -56,17 +62,31 @@
     return text && !text.whole ? 'Not all text of this page can be selected and found: there is too much. Download the file to have it all.' : '';
   });
 
+  // It may have been read ahead, when others had used up what there is. Once it
+  // is the one in view, it gets another chance, one each time.
+  const here = $derived(distance() === 0);
+  $effect(() => {
+    if (!here) tried = false;
+    else if (crowded && !tried) {
+      tried = true;
+      page.release();
+      untrack(() => anew++);
+    }
+  });
   const wanted = $derived(canvasSize(size, density, maxPixels()));
   $effect(() => {
     const { width, height } = wanted;
-    if (!page || (canvas?.width === width && canvas.height === height)) return;
+    const time = anew;
+    if (!page || (canvas?.width === width && canvas.height === height && made === time)) return;
     const leaving = new AbortController();
     // While someone zooms, the old picture is stretched.
     const wait = setTimeout(async () => {
       try {
-        const { canvas: next, complete: all } = await page.draw({ width, height }, distance, leaving.signal);
+        const { canvas: next, complete: all, crowded: others } = await page.draw({ width, height }, distance, leaving.signal);
         if (leaving.signal.aborted) return empty(next);
         complete = all;
+        crowded = others;
+        made = time;
         failed = '';
         next.setAttribute('role', 'presentation');
         canvas ? canvas.replaceWith(next) : paper.prepend(next);
@@ -77,7 +97,7 @@
       } catch (e) {
         fail(e);
       }
-    }, canvas ? 150 : 0);
+    }, canvas && made === time ? 150 : 0);
     return () => {
       clearTimeout(wait);
       leaving.abort();
@@ -104,7 +124,7 @@
     gone = true;
     closing.abort();
     empty(canvas);
-    page?.release();
+    page?.leave();
   });
 
   // Dragging over a place without text would select half of the page. A block

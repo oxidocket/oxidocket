@@ -238,7 +238,7 @@ describe('drawing', () => {
     const first = await drawPage();
     first.task.frame();
     first.task.finish();
-    expect(await first.drawing).toEqual({ canvas: first.params.canvas, complete: true });
+    expect(await first.drawing).toMatchObject({ canvas: first.params.canvas, complete: true });
     const passed = new AbortController();
     const second = await drawPage(passed.signal);
     passed.abort();
@@ -290,7 +290,7 @@ describe('a document that takes too long', () => {
     await vi.advanceTimersByTimeAsync(29_000);
     expect(task.cancel).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1500);
-    expect(await drawing).toEqual({ canvas: params.canvas, complete: false });
+    expect(await drawing).toMatchObject({ canvas: params.canvas, complete: false });
     await vi.advanceTimersByTimeAsync(20_000);
     expect(onproblem).not.toHaveBeenCalled();
   });
@@ -318,6 +318,28 @@ describe('a document that takes too long', () => {
     expect(await drawn()).toBe(false);
   });
 
+  it('says when a page is gone, which is judged anew when it comes back', async () => {
+    await open();
+    const page = await opened.page(1);
+    const [reader] = pdfjs.workers;
+    const draw = async () => {
+      const drawing = page.draw(SIZE, () => 0, leaving.signal);
+      await settle();
+      return { drawing, ...pdfjs.renders.at(-1) };
+    };
+    const first = await draw();
+    reader.say({ lacks: 1 });
+    first.task.finish();
+    expect((await first.drawing).complete).toBe(false);
+    page.leave();
+    expect(reader.asked.at(-1)).toEqual({ gone: 1 });
+    const again = await draw();
+    expect(reader.asked).toContainEqual({ here: 1 });
+    reader.say({ reads: 1 });
+    again.task.finish();
+    expect((await again.drawing).complete).toBe(true);
+  });
+
   it('draws a page again later when it is costly and another one has the permit', async () => {
     await open();
     const other = await drawPage();
@@ -343,7 +365,7 @@ describe('a document that takes too long', () => {
     expect(asked()).toEqual([[1, false], [2, true]]);
     const again = pdfjs.renders.at(-1);
     again.task.finish();
-    expect(await drawing).toEqual({ canvas: again.params.canvas, complete: true });
+    expect(await drawing).toMatchObject({ canvas: again.params.canvas, complete: true });
   });
 
   /** Two documents that both want the permit: the one that has it, and one that waits. */

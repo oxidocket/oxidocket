@@ -37,6 +37,7 @@ beforeEach(() => {
     text: vi.fn(async () => ({ text: '', starts: [], pieces: [], whole: true })),
     links: async () => [],
     release: vi.fn(),
+    leave: vi.fn(),
   };
   doc = { pageCount: 3, size: SIZE, aPage: page, page: async () => page, textOf: vi.fn(async () => ({ text: '', starts: [] })) };
   box = document.body.appendChild(document.createElement('div'));
@@ -74,7 +75,23 @@ it('gives back the pictures of a page once it is drawn, and its canvas when it i
   unmount(app);
   app = null;
   expect(empty).toHaveBeenCalledWith(canvas);
-  expect(doc.aPage.release).toHaveBeenCalledTimes(2);
+  expect(doc.aPage.leave).toHaveBeenCalledTimes(1);
+});
+
+it('draws a page once more when it comes into view and others had left too little for it', async () => {
+  const drawn = [0, 0, 0];
+  const pages = drawn.map((_, i) => ({ ...doc.aPage, draw: async () => (drawn[i]++, { canvas: document.createElement('canvas'), complete: i !== 1, crowded: i === 1 }) }));
+  doc.page = async (index) => pages[index];
+  await show();
+  expect(drawn.slice(0, 2)).toEqual([1, 1]);
+  button('Next page').click();
+  // At once, before those that are read ahead take what became free.
+  await settle();
+  await settle();
+  expect(drawn[1]).toBe(2);
+  // It is still not complete, and is not drawn on and on.
+  await settle(1000);
+  expect(drawn[1]).toBe(2);
 });
 
 it('says that it draws a page when that takes a moment, and only then', async () => {

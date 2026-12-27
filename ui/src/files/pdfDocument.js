@@ -108,8 +108,12 @@ export async function openPdf(url, { signal, onproblem }) {
   let current = null;
   /** Pages that the first worker cut short. */
   const lacking = new Set();
+  /** Those of them that would have more if other pages were gone. */
+  const crowded = new Set();
   reader.addEventListener('message', ({ data }) => {
+    if (data?.reads !== undefined) for (const pages of [lacking, crowded]) pages.delete(data.reads);
     if (data?.lacks !== undefined) lacking.add(data.lacks);
+    if (data?.crowded) crowded.add(data.lacks);
   });
   painter.addEventListener('message', ({ data }) => {
     if (data?.lacks !== undefined && data.lacks === current?.number) current.lacks = true;
@@ -250,13 +254,15 @@ export async function openPdf(url, { signal, onproblem }) {
          * @param {{ width: number, height: number }} canvasSize in pixels
          * @param {() => number} distance from the reader
          * @param {AbortSignal} signal
-         * @returns {Promise<{ canvas: HTMLCanvasElement, complete: boolean }>} not complete: it took too long
+         * @returns {Promise<{ canvas: HTMLCanvasElement, complete: boolean, crowded: boolean }>} not complete: it took
+         *   too long, or cost too much. `crowded`: it may be complete when it is drawn again after other pages left.
          */
         draw: (canvasSize, distance, signal) =>
           enqueue(
             distance,
             (permit, large) => {
               const number = ++drawings;
+              reader.postMessage({ here: index });
               painter.postMessage({ drawing: number, permit, large, room: ROOM[device()][+large] });
               const drawing = draw(page, canvasSize, signal);
               /** Others have their turn. */
@@ -265,7 +271,7 @@ export async function openPdf(url, { signal, onproblem }) {
               const working = patiently(drawing.done, drawing.stop, PATIENCE, () => resting);
               return {
                 done: patiently(working, drawing.stop, PATIENCE_IN_ALL)
-                  .then(({ canvas, complete }) => ({ canvas, complete: complete && !mine.lacks && !lacking.has(index) }))
+                  .then(({ canvas, complete }) => ({ canvas, complete: complete && !mine.lacks && !lacking.has(index), crowded: crowded.has(index) }))
                   .finally(() => {
                     current = null;
                     painter.postMessage({ ended: number });
@@ -297,6 +303,11 @@ export async function openPdf(url, { signal, onproblem }) {
         links: () => patiently(linksOf(page)),
         /** Give back what drawing took. What is drawn stays, and it can be drawn again. */
         release: () => page.cleanup(),
+        /** The page is no longer there: others may use what it had. */
+        leave() {
+          page.cleanup();
+          if (!closed) reader.postMessage({ gone: index });
+        },
       };
     },
 
