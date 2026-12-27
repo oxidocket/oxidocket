@@ -58,13 +58,7 @@ pub fn relink_pages<S: BuildHasher>(text: &str, renamed: &HashMap<String, String
     }
     rewrite_pieces(text, |piece, out| match piece {
         Piece::Target(target) => page_target(target, renamed, out),
-        Piece::Prose(text)
-        | Piece::Label(text)
-        | Piece::Name(text)
-        | Piece::Code(text)
-        | Piece::Link(text) => {
-            out.push_str(text);
-        }
+        other => out.push_str(other.text()),
     })
 }
 
@@ -388,12 +382,61 @@ fn outside_code(text: &str, f: impl Fn(&str, &mut String)) -> String {
 
 /// The text with each piece outside of code blocks written by `f`.
 fn rewrite_pieces(text: &str, f: impl Fn(Piece<'_>, &mut String)) -> String {
-    let mut out = String::with_capacity(text.len());
+    let mut out = Rewritten::of(text);
     blocks(text, |block| match block {
-        Block::Code(raw) | Block::Marks(raw) => out.push_str(raw),
-        Block::Prose(prose) | Block::Fence(prose) => inline(prose, |piece| f(piece, &mut out)),
+        // As it is, like all that comes before the next piece.
+        Block::Code(_) | Block::Marks(_) => {}
+        Block::Prose(prose) | Block::Fence(prose) => inline(prose, |piece| out.put(piece, &f)),
     });
-    out
+    out.finish()
+}
+
+/// A text in which some pieces are written anew. All that is not in a piece is
+/// taken from the text itself: whatever a reader of Markdown leaves out, it stays.
+struct Rewritten<'a> {
+    text: &'a str,
+    /// How far it is written.
+    at: usize,
+    out: String,
+    in_order: bool,
+}
+
+impl<'a> Rewritten<'a> {
+    fn of(text: &'a str) -> Self {
+        Self {
+            text,
+            at: 0,
+            out: String::with_capacity(text.len()),
+            in_order: true,
+        }
+    }
+
+    /// Write `piece`, a part of the text, with `f`.
+    fn put(&mut self, piece: Piece<'a>, f: impl Fn(Piece<'_>, &mut String)) {
+        let part = piece.text();
+        if part.is_empty() {
+            return;
+        }
+        let start = (part.as_ptr().addr()).wrapping_sub(self.text.as_ptr().addr());
+        if let Some(before) = self.text.get(self.at..start) {
+            self.out.push_str(before);
+            f(piece, &mut self.out);
+            self.at = start + part.len();
+        } else {
+            self.in_order = false;
+        }
+    }
+
+    /// The text as it was, if a piece came twice: better an old link than a
+    /// damaged text.
+    fn finish(mut self) -> String {
+        if !self.in_order {
+            tracing::error!("a text is not rewritten: its pieces are not in order");
+            return self.text.to_owned();
+        }
+        self.out.push_str(&self.text[self.at..]);
+        self.out
+    }
 }
 
 /// A stretch of Markdown that inline syntax does not reach out of.
@@ -654,6 +697,8 @@ fn paragraph_blocks<'a>(
             each(Block::Marks(&row[at..at + bar]));
             at += bar;
         }
+        // Spaces and the end of the line, after the last bar.
+        each(Block::Marks(&row[at..]));
     }
 }
 
@@ -764,6 +809,19 @@ pub(crate) enum Piece<'a> {
     Label(&'a str),
     /// The `[label]:` of a link definition.
     Name(&'a str),
+}
+
+impl<'a> Piece<'a> {
+    fn text(self) -> &'a str {
+        match self {
+            Self::Prose(text)
+            | Self::Code(text)
+            | Self::Link(text)
+            | Self::Target(text)
+            | Self::Label(text)
+            | Self::Name(text) => text,
+        }
+    }
 }
 
 /// Split the text of a block into its code spans, link targets, autolinks and
@@ -1238,5 +1296,211 @@ mod tests {
             rewrite_mentions("https://x.test/@ada (see https://x.test/a_(b)) @ada", &ada),
             "https://x.test/@ada (see https://x.test/a_(b)) @ada-imported"
         );
+    }
+
+    /// The blocks of `text` one after the other, and the pieces of each.
+    fn put_together(text: &str) -> [String; 2] {
+        let [mut all, mut pieces] = [String::new(), String::new()];
+        blocks(text, |block| match block {
+            Block::Code(raw) | Block::Marks(raw) => {
+                all.push_str(raw);
+                pieces.push_str(raw);
+            }
+            Block::Prose(prose) | Block::Fence(prose) => {
+                all.push_str(prose.text);
+                inline(prose, |piece| pieces.push_str(piece.text()));
+            }
+        });
+        [all, pieces]
+    }
+
+    /// Nothing of `text` is left out, and rewriting changes what it is told to
+    /// and nothing else. (`NEW` and `bea` are not in it.)
+    fn stays_whole(text: &str) {
+        let [all, pieces] = put_together(text);
+        assert_eq!(all, text, "blocks");
+        assert_eq!(pieces, text, "pieces");
+        let there = pairs(&[("OXI", "NEW"), ("ada", "bea")]);
+        let back = pairs(&[("NEW", "OXI"), ("bea", "ada")]);
+
+        let page = |from: &str, to: &str| HashMap::from([(from.to_owned(), to.to_owned())]);
+        let rewritten = |text: &str, names: &[(String, String)], from: &str, to: &str| {
+            let text = rewrite_mentions(&rekey_references(text, names), names);
+            relink_pages(&text, &page(from, to))
+        };
+        let (here, away) = ("k7m2qx9a", "zzzzzzz9");
+        assert_eq!(rewritten(text, &back, away, here), text, "not rewritten");
+        let changed = rewritten(text, &there, here, away);
+        assert_eq!(rewritten(&changed, &back, away, here), text, "and back");
+    }
+
+    #[test]
+    fn nothing_of_a_table_is_left_out() {
+        for end in [
+            "", " ", "\t", "  \t ", "|", "||", "| |", " | | ", "\\|", "\\\\|", "| \\", "\u{a0}",
+            "|\u{a0}",
+        ] {
+            for stop in ["\n", "\r\n", " \r\n", "\r\r\n"] {
+                for mark in ["", "> ", "- ", "> - ", "1. ", "   "] {
+                    let go_on = if mark.contains(['-', '1']) {
+                        "    "
+                    } else {
+                        mark
+                    };
+                    for last in ["", "|", "||", "| OXI-1 |", " | "] {
+                        let text = format!(
+                            "{mark}| A | @ada{end}{stop}{go_on}| - | -{end}{stop}{go_on}| OXI-1 | b{end}{stop}{go_on}{last}{stop}after"
+                        );
+                        stays_whole(&text);
+                        stays_whole(text.drop_end(['a', 'f', 't', 'e', 'r', '\r', '\n']));
+                    }
+                }
+            }
+        }
+        let new = pairs(&[("OXI", "NEW")]);
+        assert_eq!(
+            rekey_references("| A | B |\n| - | - |\n| OXI-1 | b |  \r\n\nx", &new),
+            "| A | B |\n| - | - |\n| NEW-1 | b |  \r\n\nx"
+        );
+    }
+
+    /// Even if the blocks are wrong.
+    #[test]
+    fn what_no_piece_has_stays_in_the_text() {
+        let text = "| é | OXI-1 |\n| - | - |";
+        let loud = |piece: Piece<'_>, out: &mut String| out.push_str(&piece.text().to_uppercase());
+        let mut out = Rewritten::of(text);
+        out.put(Piece::Prose(&text[2..4]), loud);
+        assert_eq!(out.finish(), "| É | OXI-1 |\n| - | - |");
+        for again in [2..4, 0..4] {
+            let mut out = Rewritten::of(text);
+            out.put(Piece::Prose(&text[2..4]), loud);
+            out.put(Piece::Prose(&text[again]), loud);
+            assert_eq!(out.finish(), text);
+        }
+        let mut out = Rewritten::of(text);
+        out.put(Piece::Prose("from elsewhere"), loud);
+        assert_eq!(out.finish(), text);
+    }
+
+    /// What the generated texts are made of.
+    const PARTS: &[&str] = &[
+        "|",
+        "|",
+        " | ",
+        "\\|",
+        "|-|-|",
+        "| - | :-: |",
+        "|---|---|\n",
+        "| a | b |\n|---|---|\n",
+        "\\",
+        "\n",
+        "\n",
+        "\n",
+        "\r\n",
+        "\r",
+        "\n\n",
+        " ",
+        "  ",
+        "    ",
+        "\t",
+        "> ",
+        ">",
+        "- ",
+        "* ",
+        "1. ",
+        "2) ",
+        "# ",
+        "## ",
+        " #",
+        "---\n",
+        "===",
+        "```",
+        "```\n",
+        "~~~\n",
+        "`",
+        "``",
+        "::file[a]{ref=x}",
+        ":::figure\n",
+        ":::\n",
+        "::::columns\n",
+        "<div>",
+        "</div>\n",
+        "<!-- ",
+        " -->",
+        "<b",
+        "<https://x.io/OXI-1>",
+        "&amp;",
+        "[",
+        "]",
+        "![",
+        "](",
+        ")",
+        "(",
+        "[a](/p/k7m2qx9a)",
+        "[r]: /p/k7m2qx9a \"t\"\n",
+        "[r]:",
+        "www.x.io/@ada",
+        "@ada",
+        "@ada.",
+        "OXI-1",
+        "OXI-22 ",
+        "*",
+        "**",
+        "_",
+        "~~",
+        "!",
+        "a",
+        "word ",
+        "é",
+        "😀",
+        "\u{a0}",
+        "\u{200b}",
+        "\u{feff}",
+        "\u{ad}",
+        "\u{202e}",
+        "\u{b}",
+        "\u{c}",
+        "\u{85}",
+        "\u{2028}",
+        "\0",
+        "\u{1}",
+    ];
+
+    /// Whatever stands in a text, and however long it is.
+    #[test]
+    fn the_blocks_of_a_text_are_all_of_it() {
+        #[derive(serde::Deserialize)]
+        struct Document {
+            markdown: String,
+        }
+        let mut x = 88_172_645_463_325_252_u64;
+        let mut any = |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            usize::try_from(x % n as u64).unwrap()
+        };
+        for _ in 0..20_000 {
+            let text: String = (0..=any(30)).map(|_| PARTS[any(PARTS.len())]).collect();
+            stays_whole(&text);
+        }
+        // The largest that a page may have, all mixed, and each part again and again.
+        let most = |text: String| {
+            text.chars()
+                .take(crate::pages::MAX_BODY)
+                .collect::<String>()
+        };
+        let long = |_| PARTS[any(PARTS.len())];
+        stays_whole(&most((0..crate::pages::MAX_BODY).map(long).collect()));
+        for part in PARTS {
+            stays_whole(&most(part.repeat(crate::pages::MAX_BODY / part.len())));
+        }
+        let documents: Vec<Document> =
+            serde_json::from_str(include_str!("../../tests/fixtures/markdown_generated.json"))
+                .unwrap();
+        for document in documents {
+            stays_whole(&document.markdown);
+        }
     }
 }

@@ -41,30 +41,70 @@
   let hold = untrack(() => ({ place: { index: current, part: 0 }, at: GAP }));
   let middle = 0.5;
   // Where we scrolled to ourselves: that is no reason to look where we are.
-  let expected = -1;
+  let expected = NaN;
+  /** Counts the times that we have to scroll ourselves. */
+  let moves = $state(0);
+  // Runs while someone scrolls. Keys and wheels move smoothly, and WebKit ends
+  // such a movement when anyone sets the place.
+  const REST = 150;
+  let scrolling;
+  /** Pages whose size we met during that, and which would move what is in view. @type {Map<number, import('./pageLayout.js').Size>} */
+  const late = new Map();
+  // Someone pressed End. WebKit goes to where the end was then, and the last
+  // pages may turn out larger on the way.
+  let toEnd = false;
+  /** @type {HTMLElement|undefined} */ let ending = $state();
 
   const drawn = $derived(paused || !view.width ? [] : pagesToDraw(layout, view.top, view.top + view.height));
-  const spread = $derived(Math.max(layout.width + 2 * EDGE, view.width));
+  const spreadOf = (layout, width) => Math.max(layout.width + 2 * EDGE, width);
+  const spread = $derived(spreadOf(layout, view.width));
   const scale = $derived(layout.scales[current]);
 
-  /** Change sizes without losing the place. */
-  function resize(next) {
-    if (next.known) known = next.known;
-    if (next.zoom) zoom = next.zoom;
-    const { width = view.width, height = view.height } = next;
-    layout = arrange(known, count, zoom, Math.max(width - 2 * EDGE, 40));
+  /**
+   * Change sizes without losing the place. We scroll only if someone `asked`
+   * for another place, or if what is in view would move. With `patient` that
+   * waits until nobody scrolls: then it changes nothing, and returns false.
+   */
+  function resize({ sizes = known, zoom: wanted = zoom, width = view.width, height = view.height }, { asked = false, patient = false } = {}) {
+    if (asked) sizes = withLate(sizes);
+    const next = arrange(sizes, count, wanted, Math.max(width - 2 * EDGE, 40));
     // At once, so that no other pages are drawn in between.
-    const most = Math.max(0, layout.height - height);
-    view = { width, height, top: Math.min(Math.max(topOf(layout, hold.place) - hold.at, 0), most) };
+    const most = Math.max(0, next.height + (ending?.offsetHeight ?? 0) - height);
+    const top = Math.min(Math.max(topOf(next, hold.place) - hold.at, 0), most);
+    const stays = !asked && Math.abs(top - view.top) < 0.5 && spreadOf(next, width) === spread;
+    if (patient && scrolling && !stays) return false;
+    known = sizes;
+    zoom = wanted;
+    layout = next;
+    view = { width, height, top };
+    if (!stays) moves++;
+    return true;
   }
+  function withLate(sizes) {
+    if (!late.size) return sizes;
+    const all = sizes.slice();
+    for (const [index, size] of late) all[index] = size;
+    late.clear();
+    return all;
+  }
+  function rested() {
+    scrolling = undefined;
+    if (toEnd) {
+      toEnd = false;
+      hold = { place: { index: count - 1, part: 1 }, at: 0 };
+      turnTo(count - 1);
+      resize({}, { asked: true });
+    } else if (late.size) resize({ sizes: withLate(known) });
+  }
+  $effect(() => () => clearTimeout(scrolling));
   $effect(() => {
-    void layout;
-    settle();
+    void moves;
+    untrack(settle);
   });
   /** Put the scroller where `view` says; also after it was moved in the page. */
   export function settle() {
     if (!view.width || !scroller) return;
-    scroller.scrollTop = untrack(() => view.top);
+    scroller.scrollTop = view.top;
     scroller.scrollLeft = middle * spread - view.width / 2;
     expected = scroller.scrollTop;
   }
@@ -79,7 +119,9 @@
     const top = scroller.scrollTop;
     middle = (scroller.scrollLeft + view.width / 2) / spread;
     if (Math.abs(top - expected) < 2) return;
-    expected = -1;
+    expected = NaN;
+    clearTimeout(scrolling);
+    scrolling = setTimeout(rested, REST);
     view = { ...view, top };
     hold = { place: placeAt(layout, top), at: 0 };
     const atEnd = top + view.height >= layout.height - 2;
@@ -107,11 +149,12 @@
   let said = $state('');
   /** Show the page at `index` from its top. */
   export function show(index) {
+    toEnd = false;
     const to = clampPage(index);
     hold = { place: { index: to, part: 0 }, at: GAP };
     turnTo(to);
     entry = String(to + 1);
-    resize({});
+    resize({}, { asked: true });
   }
   function goTo(index) {
     show(index);
@@ -129,25 +172,27 @@
   function sized(index, size) {
     const now = known[index] ?? first;
     if (now.width === size.width && now.height === size.height) return;
-    const next = known.slice();
-    next[index] = size;
-    resize({ known: next });
+    const sizes = known.slice();
+    sizes[index] = size;
+    if (!resize({ sizes }, { patient: true })) late.set(index, size);
   }
 
   // ---- zoom -------------------------------------------------------------
   /** `at`: what stays in its place, in pixels below the top. */
   function zoomTo(next, at = 0) {
     hold = { place: placeAt(layout, view.top + at), at };
-    resize({ zoom: next });
+    resize({ zoom: next }, { asked: true });
   }
   const step = (direction) => zoomTo(zoomStep(scale, direction));
   /** Pinching on a touch pad arrives as a wheel with Ctrl. */
   function wheel(e) {
+    toEnd = false;
     if (!e.ctrlKey) return;
     e.preventDefault();
     zoomTo(zoomBy(scale, Math.exp(-e.deltaY / 100)), e.clientY - scroller.getBoundingClientRect().top);
   }
   function key(e) {
+    toEnd = e.key === 'End';
     if (e.altKey || e.ctrlKey || e.metaKey) return;
     const wide = scroller.scrollWidth > scroller.clientWidth + 1;
     const does = {
@@ -317,7 +362,7 @@
   {/snippet}
 
   <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions (it scrolls, by keyboard too) -->
-  <div class="scroller" role="region" aria-label="Pages of {name}" aria-describedby={noteId || undefined} tabindex="0" data-autofocus data-pages bind:this={scroller} {@attach measure} onscroll={scrolled} onwheel={wheel} onkeydown={key}>
+  <div class="scroller" role="region" aria-label="Pages of {name}" aria-describedby={noteId || undefined} tabindex="0" data-autofocus data-pages bind:this={scroller} {@attach measure} onscroll={scrolled} onwheel={wheel} onpointerdown={() => (toEnd = false)} onkeydown={key}>
     <div class="pages" style:width="{spread}px" style:height="{layout.height}px">
       {#each drawn as index (index)}
         <div class="place" style:top="{layout.tops[index]}px" style:left="{(spread - layout.sizes[index].width) / 2}px">
@@ -338,7 +383,7 @@
       {/each}
     </div>
     {#if cut || count < doc.pageCount}
-      <div class="cut">The preview ends after {count} pages. <!-- Not on the way through the page: the focus would jump to the end. The bar has the same link. -->
+      <div class="cut" bind:this={ending}>The preview ends after {count} pages. <!-- Not on the way through the page: the focus would jump to the end. The bar has the same link. -->
         <a {href} download target="_blank" rel="noopener" tabindex={current === count - 1 ? 0 : -1}>Download the file</a> to read the rest.</div>
     {/if}
   </div>
