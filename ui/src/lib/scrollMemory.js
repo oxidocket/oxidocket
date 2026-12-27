@@ -55,7 +55,8 @@ export function createScrollMemory(win) {
     // Moved, and not because the screen changed, perhaps to a short one and back
     // since the last look: a scroll bar sends no input.
     if (there && off && height === was) return settle();
-    there = to === goal;
+    // (`scrollY` can have a fraction, which the heights above do not.)
+    there = goal - to < 1;
     if ((complete || there) && Math.abs(win.scrollY - to) > 1) win.scrollTo({ top: to, behavior: 'instant' });
     if (Date.now() > until) settle();
     else frame = win.requestAnimationFrame(hold);
