@@ -597,31 +597,6 @@ async fn hold(conn: &mut PgConnection, a: &mut Activity) -> ApiResult<Option<Uui
     Ok(there)
 }
 
-/// SQL: lock the files that the rows `$1` of a table refer to, and those of the
-/// rows in a second one that go with them. Each lookup has its own index: with an
-/// `OR` over both, PostgreSQL reads the references of all texts there are. And each
-/// is a list of ids, not a join (docs/ARCHITECTURE.md, Database).
-macro_rules! files_of {
-    ($table:literal $(, $with:literal, $of:literal)?) => {
-        concat!(
-            "SELECT 1 FROM attachments WHERE id = ANY(ARRAY(
-                 SELECT attachment_id FROM attachment_refs WHERE owner_table = '",
-            $table,
-            "' AND owner_id = ANY($1)",
-            $(
-                " UNION SELECT attachment_id FROM attachment_refs WHERE owner_table = '",
-                $with,
-                "' AND owner_id = ANY(ARRAY(SELECT id FROM ",
-                $with,
-                " WHERE ",
-                $of,
-                " = ANY($1)))",
-            )?
-            ")) ORDER BY id FOR KEY SHARE"
-        )
-    };
-}
-
 /// What takes notifications with it when it is deleted for good.
 #[derive(Debug, Clone, Copy)]
 pub enum Subject {
@@ -641,33 +616,88 @@ pub async fn before_delete(
     what: Subject,
     ids: &[Uuid],
 ) -> sqlx::Result<()> {
-    let order: &[&str] = match what {
-        Subject::Pages => &[
-            "SELECT 1 FROM pages WHERE id = ANY($1) ORDER BY id FOR UPDATE",
-            files_of!("pages", "page_versions", "page_id"),
-            "SELECT 1 FROM notifications WHERE page_id = ANY($1) ORDER BY id FOR UPDATE",
-        ],
-        Subject::Issue => &[
-            "SELECT 1 FROM issues WHERE id = ANY($1) ORDER BY id FOR UPDATE",
+    match what {
+        Subject::Pages => {
+            ids_of(
+                conn,
+                "SELECT id FROM pages WHERE id = ANY($1) ORDER BY id FOR UPDATE",
+                ids,
+            )
+            .await?;
+            let versions = "SELECT id FROM page_versions WHERE page_id = ANY($1)";
+            let versions = ids_of(conn, versions, ids).await?;
+            lock_files_of(conn, &[("pages", ids), ("page_versions", &versions)]).await?;
+            let entries =
+                "SELECT id FROM notifications WHERE page_id = ANY($1) ORDER BY id FOR UPDATE";
+            ids_of(conn, entries, ids).await?;
+        }
+        Subject::Issue => {
+            ids_of(
+                conn,
+                "SELECT id FROM issues WHERE id = ANY($1) ORDER BY id FOR UPDATE",
+                ids,
+            )
+            .await?;
             // They go with it, and may be being deleted on their own.
             // And locked before the files, so that none gets another one meanwhile.
-            "SELECT 1 FROM comments WHERE issue_id = ANY($1) ORDER BY id FOR UPDATE",
-            files_of!("issues", "comments", "issue_id"),
-            "SELECT 1 FROM notifications WHERE issue_id = ANY($1) ORDER BY id FOR UPDATE",
-        ],
-        Subject::Comment => &[
-            "SELECT 1 FROM comments WHERE id = ANY($1) ORDER BY id FOR UPDATE",
-            files_of!("comments"),
+            let comments =
+                "SELECT id FROM comments WHERE issue_id = ANY($1) ORDER BY id FOR UPDATE";
+            let comments = ids_of(conn, comments, ids).await?;
+            lock_files_of(conn, &[("issues", ids), ("comments", &comments)]).await?;
+            let entries =
+                "SELECT id FROM notifications WHERE issue_id = ANY($1) ORDER BY id FOR UPDATE";
+            ids_of(conn, entries, ids).await?;
+        }
+        Subject::Comment => {
+            let issues = "SELECT issue_id FROM comments WHERE id = ANY($1) ORDER BY id FOR UPDATE";
+            let issues = ids_of(conn, issues, ids).await?;
+            lock_files_of(conn, &[("comments", ids)]).await?;
             // By the ticket, for which there is an index.
-            "SELECT 1 FROM notifications
-              WHERE issue_id = ANY(ARRAY(SELECT issue_id FROM comments WHERE id = ANY($1)))
-                AND comment_id = ANY($1)
-              ORDER BY id FOR UPDATE",
-        ],
-    };
-    for sql in order {
-        sqlx::query(*sql).bind(ids).execute(&mut *conn).await?;
+            sqlx::query(
+                "SELECT 1 FROM notifications WHERE issue_id = ANY($1) AND comment_id = ANY($2)
+                  ORDER BY id FOR UPDATE",
+            )
+            .persistent(false)
+            .bind(issues)
+            .bind(ids)
+            .execute(conn)
+            .await?;
+        }
     }
+    Ok(())
+}
+
+/// What `sql` finds for the list `ids`. A list for the next statement goes through
+/// here and not into a subquery: docs/ARCHITECTURE.md, Database.
+async fn ids_of(
+    conn: &mut PgConnection,
+    sql: &'static str,
+    ids: &[Uuid],
+) -> sqlx::Result<Vec<Uuid>> {
+    sqlx::query_scalar(sql)
+        .persistent(false)
+        .bind(ids)
+        .fetch_all(conn)
+        .await
+}
+
+/// Lock the files that these rows of tables refer to, all at once and by id.
+async fn lock_files_of(conn: &mut PgConnection, owners: &[(&str, &[Uuid])]) -> sqlx::Result<()> {
+    let mut files: Vec<Uuid> = Vec::new();
+    for (table, ids) in owners {
+        let found: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT DISTINCT attachment_id FROM attachment_refs
+              WHERE owner_table = $1 AND owner_id = ANY($2)",
+        )
+        .persistent(false)
+        .bind(table)
+        .bind(ids)
+        .fetch_all(&mut *conn)
+        .await?;
+        files.extend(found);
+    }
+    let lock = "SELECT id FROM attachments WHERE id = ANY($1) ORDER BY id FOR KEY SHARE";
+    ids_of(conn, lock, &files).await?;
     Ok(())
 }
 

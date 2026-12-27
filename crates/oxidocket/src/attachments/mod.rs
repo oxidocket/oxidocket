@@ -262,6 +262,7 @@ async fn lock_named(
     let used: Vec<Uuid> = sqlx::query_scalar(
         "SELECT attachment_id FROM attachment_refs WHERE owner_table = ANY($1) AND owner_id = ANY($2)",
     )
+    .persistent(false)
     .bind(&tables)
     .bind(&ids)
     .fetch_all(&mut *conn)
@@ -274,6 +275,7 @@ async fn lock_named(
           WHERE id = ANY($1 || $2) AND (project_id = $3 OR id = ANY($2))
           ORDER BY id FOR KEY SHARE",
     )
+    .persistent(false)
     .bind(wanted)
     .bind(&used)
     .bind(project_id)
@@ -334,6 +336,7 @@ async fn replace_refs(
         "DELETE FROM attachment_refs
           WHERE owner_table = $1 AND owner_id = $2 AND attachment_id <> ALL($3)",
     )
+    .persistent(false)
     .bind(table)
     .bind(id)
     .bind(wanted)
@@ -352,6 +355,7 @@ async fn replace_refs(
         ") AND NOT EXISTS (SELECT 1 FROM attachment_refs own WHERE own.attachment_id = a.id
                               AND own.owner_table = $4 AND own.owner_id = $5)"
     ))
+    .persistent(false)
     .bind(wanted)
     .bind(project_id)
     .bind(writer)
@@ -370,6 +374,7 @@ async fn replace_refs(
               WHERE id = ANY($1) AND (unused_since IS NOT NULL OR NOT was_used)
               ORDER BY id FOR NO KEY UPDATE)",
     )
+    .persistent(false)
     .bind(&new)
     .execute(&mut *conn)
     .await?;

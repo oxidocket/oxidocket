@@ -156,6 +156,7 @@ pub(super) async fn summaries(
             AND ",
         readable!()
     ))
+    .persistent(false)
     .bind(ids)
     .bind(viewer.user_id)
     .bind(viewer.reach)
@@ -388,17 +389,58 @@ pub async fn remove_abandoned(db: &PgPool) -> sqlx::Result<()> {
 /// file whose reference is written at the same moment is seen the next time:
 /// waiting for it, in no particular order, could end in a deadlock.
 pub(super) async fn mark_unused(db: &PgPool) -> sqlx::Result<()> {
-    sqlx::query(
-        "UPDATE attachments a SET unused_since = CASE WHEN unused_since IS NULL THEN now() END
-          WHERE id IN (
-             SELECT id FROM attachments f
-              WHERE state = 'ready' AND (unused_since IS NULL)
-                    = NOT EXISTS (SELECT 1 FROM attachment_refs r WHERE r.attachment_id = f.id)
-                FOR NO KEY UPDATE SKIP LOCKED)",
+    let mut last = Uuid::nil();
+    loop {
+        let files: Vec<(Uuid, bool)> = sqlx::query_as(
+            "SELECT id, unused_since IS NULL FROM attachments
+              WHERE state = 'ready' AND id > $1 ORDER BY id LIMIT $2",
+        )
+        .bind(last)
+        .bind(MARKED_AT_ONCE)
+        .fetch_all(db)
+        .await?;
+        let Some((id, _)) = files.last() else {
+            return Ok(());
+        };
+        last = *id;
+        let ids: Vec<Uuid> = files.iter().map(|f| f.0).collect();
+        let used = referred_to(db, &ids).await?;
+        for in_use in [true, false] {
+            let wrong: Vec<Uuid> = (files.iter())
+                .filter(|(id, marked_used)| *marked_used != in_use && used.contains(id) == in_use)
+                .map(|f| f.0)
+                .collect();
+            if !wrong.is_empty() {
+                mark(db, &wrong, in_use).await?;
+            }
+        }
+    }
+}
+
+/// How many files [`mark_unused`] looks at in one step.
+const MARKED_AT_ONCE: i64 = 10_000;
+
+/// Mark `files` as used or not, except those that someone has locked.
+async fn mark(db: &PgPool, files: &[Uuid], in_use: bool) -> sqlx::Result<()> {
+    let mut tx = db.begin().await?;
+    let files: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM attachments WHERE id = ANY($1) AND (unused_since IS NULL) <> $2
+            FOR NO KEY UPDATE SKIP LOCKED",
     )
-    .execute(db)
+    .persistent(false)
+    .bind(files)
+    .bind(in_use)
+    .fetch_all(&mut *tx)
     .await?;
-    Ok(())
+    sqlx::query(
+        "UPDATE attachments SET unused_since = CASE WHEN NOT $2 THEN now() END WHERE id = ANY($1)",
+    )
+    .persistent(false)
+    .bind(files)
+    .bind(in_use)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await
 }
 
 /// Some files that nothing has referred to for [`KEEP_UNUSED`]. This is asked
@@ -418,13 +460,11 @@ pub(super) async fn expired(db: &PgPool) -> sqlx::Result<Vec<Uuid>> {
 }
 
 /// Those of `files` that a text refers to.
-pub(super) async fn referred_to(
-    db: impl PgExecutor<'_>,
-    files: &[Uuid],
-) -> sqlx::Result<HashSet<Uuid>> {
+pub async fn referred_to(db: impl PgExecutor<'_>, files: &[Uuid]) -> sqlx::Result<HashSet<Uuid>> {
     let used: Vec<Uuid> = sqlx::query_scalar(
         "SELECT DISTINCT attachment_id FROM attachment_refs WHERE attachment_id = ANY($1)",
     )
+    .persistent(false)
     .bind(files)
     .fetch_all(db)
     .await?;

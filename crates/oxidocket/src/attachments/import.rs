@@ -6,7 +6,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
-use sqlx::PgConnection;
+use sqlx::{PgConnection, types::Json};
 use uuid::Uuid;
 
 use super::{
@@ -90,6 +90,7 @@ pub async fn refer(conn: &mut PgConnection, texts: &[(Uuid, Owner, &str)]) -> sq
         "SELECT id, project_id, was_used AND unused_since IS NULL FROM attachments
           WHERE id = ANY($1) AND state = 'ready'",
     )
+    .persistent(false)
     .bind(ids.into_iter().collect::<Vec<_>>())
     .fetch_all(&mut *conn)
     .await?
@@ -108,6 +109,7 @@ pub async fn refer(conn: &mut PgConnection, texts: &[(Uuid, Owner, &str)]) -> sq
         sqlx::query(
             "UPDATE attachments SET unused_since = NULL, was_used = true WHERE id = ANY($1)",
         )
+        .persistent(false)
         .bind(used.into_iter().collect::<Vec<_>>())
         .execute(&mut *conn)
         .await?;
@@ -144,11 +146,13 @@ pub async fn drop_unused(
     let used = store::referred_to(&mut *conn, files).await?;
     let unused = files.iter().filter(|f| !used.contains(f));
     sqlx::query("DELETE FROM attachments WHERE id = ANY($1)")
+        .persistent(false)
         .bind(unused.copied().collect::<Vec<_>>())
         .execute(&mut *conn)
         .await?;
     let left: Vec<Uuid> =
         sqlx::query_scalar("SELECT id FROM attachment_contents WHERE id = ANY($1)")
+            .persistent(false)
             .bind(contents)
             .fetch_all(conn)
             .await?;
@@ -159,6 +163,7 @@ pub async fn drop_unused(
 /// `projects` name that are not there.
 pub async fn forget_missing(conn: &mut PgConnection, projects: &[Uuid]) -> sqlx::Result<()> {
     let pages: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM pages WHERE project_id = ANY($1)")
+        .persistent(false)
         .bind(projects)
         .fetch_all(&mut *conn)
         .await?;
@@ -168,6 +173,7 @@ pub async fn forget_missing(conn: &mut PgConnection, projects: &[Uuid]) -> sqlx:
         return Ok(());
     }
     let there: HashSet<Uuid> = sqlx::query_scalar("SELECT id FROM attachments WHERE id = ANY($1)")
+        .persistent(false)
         .bind(&named)
         .fetch_all(&mut *conn)
         .await?
@@ -183,11 +189,34 @@ pub async fn forget_missing(conn: &mut PgConnection, projects: &[Uuid]) -> sqlx:
 /// Imported `files` whose bytes are here already, for other files of the same
 /// import: they are of the same kind.
 pub async fn share_kind(conn: &mut PgConnection, files: &[Uuid]) -> sqlx::Result<()> {
-    sqlx::query(
-        "UPDATE attachments a SET media_type = b.media_type FROM attachments b
-          WHERE a.id = ANY($1) AND b.content_id = a.content_id AND b.id <> ALL($1)",
+    let contents: Vec<Uuid> =
+        sqlx::query_scalar("SELECT content_id FROM attachments WHERE id = ANY($1)")
+            .persistent(false)
+            .bind(files)
+            .fetch_all(&mut *conn)
+            .await?;
+    let kinds: HashMap<Uuid, String> = sqlx::query_as(
+        "SELECT content_id, media_type FROM attachments
+          WHERE content_id = ANY($1) AND id <> ALL($2)",
     )
+    .persistent(false)
+    .bind(&contents)
     .bind(files)
+    .fetch_all(&mut *conn)
+    .await?
+    .into_iter()
+    .collect();
+    if kinds.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "UPDATE attachments SET media_type = $2 ->> content_id::text
+          WHERE id = ANY($1) AND content_id = ANY($3)",
+    )
+    .persistent(false)
+    .bind(files)
+    .bind(Json(&kinds))
+    .bind(kinds.keys().copied().collect::<Vec<_>>())
     .execute(conn)
     .await?;
     Ok(())

@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, NaiveDate, Utc};
 use serde_json::{Value, json};
-use sqlx::PgConnection;
+use sqlx::{PgConnection, types::Json};
 use uuid::Uuid;
 
 use super::{
@@ -639,6 +639,7 @@ impl<'a> Writer<'a> {
         let found: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT id FROM {table} WHERE id = ANY($1)"
         )))
+        .persistent(false)
         .bind(ids)
         .fetch_all(&mut *self.conn)
         .await?;
@@ -944,18 +945,16 @@ impl<'a> Writer<'a> {
         }
         self.flush().await?;
         self.issues_done = true;
-        let (child, parent): (Vec<Uuid>, Vec<Uuid>) = std::mem::take(&mut self.parents)
+        let parents: HashMap<Uuid, Uuid> = std::mem::take(&mut self.parents)
             .into_iter()
             .map(|(c, p)| (c, self.ids.get(p)))
-            .unzip();
-        sqlx::query(
-            "UPDATE issues i SET parent_id = u.parent FROM unnest($1::uuid[], $2::uuid[]) AS u(child, parent)
-              WHERE i.id = u.child",
-        )
-        .bind(child)
-        .bind(parent)
-        .execute(&mut *self.conn)
-        .await?;
+            .collect();
+        sqlx::query("UPDATE issues SET parent_id = ($2 ->> id::text)::uuid WHERE id = ANY($1)")
+            .persistent(false)
+            .bind(parents.keys().copied().collect::<Vec<_>>())
+            .bind(Json(parents))
+            .execute(&mut *self.conn)
+            .await?;
         for (project, seq) in &self.issue_seq {
             sqlx::query(
                 "UPDATE projects SET issue_seq = GREATEST(issue_seq, $2,

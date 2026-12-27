@@ -106,6 +106,7 @@ impl Rows {
         if !pages.is_empty() {
             let found: Vec<(Uuid, Uuid)> =
                 sqlx::query_as("SELECT id, project_id FROM pages WHERE id = ANY($1)")
+                    .persistent(false)
                     .bind(pages)
                     .fetch_all(&mut *conn)
                     .await?;
@@ -116,6 +117,7 @@ impl Rows {
         if !comments.is_empty() {
             let found: Vec<(Uuid, Uuid)> =
                 sqlx::query_as("SELECT id, issue_id FROM comments WHERE id = ANY($1)")
+                    .persistent(false)
                     .bind(comments)
                     .fetch_all(&mut *conn)
                     .await?;

@@ -251,57 +251,78 @@ impl From<SettingsRow> for SettingsRecord {
     }
 }
 
-/// Issues of the exported projects (`$1`).
-const ISSUES_OF: &str = "SELECT id FROM issues WHERE project_id = ANY($1)";
-
-/// An issue of the exported projects. An array, not `IN (SELECT ...)`: right
-/// after an import PostgreSQL could compare each row with every issue (see
+/// What is in the exported projects. Ids, not subqueries: right after an import
+/// PostgreSQL could compare each row with every issue, page or file (see
 /// docs/ARCHITECTURE.md, Database).
-const AN_ISSUE: &str = "= ANY(ARRAY(SELECT id FROM issues WHERE project_id = ANY($1)))";
-
-/// As [`AN_ISSUE`], for pages, in the trash or not.
-const A_PAGE: &str = "= ANY(ARRAY(SELECT id FROM pages WHERE project_id = ANY($1)))";
-
-/// A link between two of the exported issues. An array is not searched quickly
-/// where no index is used, so the second one is looked up.
-const A_LINK: &str = "source_id = ANY(ARRAY(SELECT id FROM issues WHERE project_id = ANY($1)))
-    AND (SELECT i.project_id FROM issues i WHERE i.id = target_id) = ANY($1)";
-
-/// Files `a` of the exported projects (`$1`): those that a text refers to. Only
-/// the person who uploaded one may know the name and content of any other, and
-/// it is deleted after a while.
-const EXPORTED_FILES: &str = "a.project_id = ANY($1) AND a.state = 'ready'
-    AND EXISTS (SELECT 1 FROM attachment_refs r WHERE r.attachment_id = a.id)";
-
-/// Every user the exported projects refer to (outside history values).
-fn referenced_users_sql() -> String {
-    format!(
-        "SELECT coalesce(array_agg(DISTINCT u), '{{}}') FROM (
-             SELECT lead_id AS u FROM projects WHERE id = ANY($1)
-             UNION ALL SELECT created_by FROM projects WHERE id = ANY($1) AND kind = 'team'
-             UNION ALL SELECT owner_id FROM projects WHERE id = ANY($1)
-             UNION ALL SELECT user_id FROM project_members WHERE project_id = ANY($1)
-             UNION ALL SELECT assignee_id FROM issues WHERE project_id = ANY($1)
-             UNION ALL SELECT reporter_id FROM issues WHERE project_id = ANY($1)
-             UNION ALL SELECT author_id FROM comments WHERE issue_id {AN_ISSUE}
-             UNION ALL SELECT created_by FROM issue_links
-                        WHERE {A_LINK}
-             UNION ALL SELECT user_id FROM issue_watchers WHERE issue_id {AN_ISSUE}
-             UNION ALL SELECT actor_id FROM issue_history WHERE issue_id {AN_ISSUE}
-             UNION ALL SELECT uploaded_by FROM attachments a WHERE {EXPORTED_FILES}
-             UNION ALL SELECT created_by FROM pages WHERE project_id = ANY($1)
-             UNION ALL SELECT updated_by FROM pages WHERE project_id = ANY($1)
-             UNION ALL SELECT deleted_by FROM pages WHERE project_id = ANY($1)
-             UNION ALL SELECT author_id FROM page_versions WHERE page_id {A_PAGE}
-             UNION ALL SELECT created_by FROM boards WHERE project_id = ANY($1)
-             UNION ALL SELECT created_by FROM sprints WHERE project_id = ANY($1)
-             UNION ALL SELECT owner_id FROM saved_filters
-                        WHERE visibility = 'project' AND project_id = ANY($1)
-             UNION ALL SELECT s.user_id FROM saved_filter_stars s JOIN saved_filters f ON f.id = s.filter_id
-                        WHERE f.visibility = 'project' AND f.project_id = ANY($1)
-         ) x WHERE u IS NOT NULL"
-    )
+#[derive(Default)]
+struct Contained {
+    issues: Vec<Uuid>,
+    /// In the trash or not.
+    pages: Vec<Uuid>,
+    /// Those that a text refers to. Only the person who uploaded one may know the
+    /// name and content of any other, and it is deleted after a while.
+    files: Vec<Uuid>,
+    contents: Vec<Uuid>,
 }
+
+impl Contained {
+    async fn of(read: &mut PgConnection, projects: &[Uuid]) -> sqlx::Result<Self> {
+        let issues = sqlx::query_scalar("SELECT id FROM issues WHERE project_id = ANY($1)")
+            .persistent(false)
+            .bind(projects)
+            .fetch_all(&mut *read)
+            .await?;
+        let pages = sqlx::query_scalar("SELECT id FROM pages WHERE project_id = ANY($1)")
+            .persistent(false)
+            .bind(projects)
+            .fetch_all(&mut *read)
+            .await?;
+        let mut files: Vec<(Uuid, Uuid)> = sqlx::query_as(
+            "SELECT id, content_id FROM attachments WHERE project_id = ANY($1) AND state = 'ready'",
+        )
+        .persistent(false)
+        .bind(projects)
+        .fetch_all(&mut *read)
+        .await?;
+        let ids: Vec<Uuid> = files.iter().map(|f| f.0).collect();
+        let used = attachments::store::referred_to(&mut *read, &ids).await?;
+        files.retain(|(id, _)| used.contains(id));
+        let (files, contents) = files.into_iter().unzip();
+        Ok(Self {
+            issues,
+            pages,
+            files,
+            contents,
+        })
+    }
+}
+
+/// Every user the exported projects (`$1`), their issues (`$2`), pages (`$3`)
+/// and files (`$4`) refer to (outside history values).
+const REFERENCED_USERS: &str = "SELECT coalesce(array_agg(DISTINCT u), '{}') FROM (
+     SELECT lead_id AS u FROM projects WHERE id = ANY($1)
+     UNION ALL SELECT created_by FROM projects WHERE id = ANY($1) AND kind = 'team'
+     UNION ALL SELECT owner_id FROM projects WHERE id = ANY($1)
+     UNION ALL SELECT user_id FROM project_members WHERE project_id = ANY($1)
+     UNION ALL SELECT assignee_id FROM issues WHERE project_id = ANY($1)
+     UNION ALL SELECT reporter_id FROM issues WHERE project_id = ANY($1)
+     UNION ALL SELECT author_id FROM comments WHERE issue_id = ANY($2)
+     UNION ALL SELECT created_by FROM issue_links
+                WHERE source_id = ANY($2) AND target_id = ANY($2)
+     UNION ALL SELECT user_id FROM issue_watchers WHERE issue_id = ANY($2)
+     UNION ALL SELECT actor_id FROM issue_history WHERE issue_id = ANY($2)
+     UNION ALL SELECT uploaded_by FROM attachments WHERE id = ANY($4)
+     UNION ALL SELECT created_by FROM pages WHERE project_id = ANY($1)
+     UNION ALL SELECT updated_by FROM pages WHERE project_id = ANY($1)
+     UNION ALL SELECT deleted_by FROM pages WHERE project_id = ANY($1)
+     UNION ALL SELECT author_id FROM page_versions WHERE page_id = ANY($3)
+     UNION ALL SELECT created_by FROM boards WHERE project_id = ANY($1)
+     UNION ALL SELECT created_by FROM sprints WHERE project_id = ANY($1)
+     UNION ALL SELECT owner_id FROM saved_filters
+                WHERE visibility = 'project' AND project_id = ANY($1)
+     UNION ALL SELECT s.user_id FROM saved_filter_stars s JOIN saved_filters f ON f.id = s.filter_id
+                WHERE f.visibility = 'project' AND f.project_id = ANY($1)
+ ) x WHERE u IS NOT NULL";
 
 /// Where encoded lines go: measured (pass 1) or packed (pass 2).
 enum Sink {
@@ -417,7 +438,7 @@ where
 {
     let mut query = sqlx::query_as::<_, T>(sqlx::AssertSqlSafe(sql));
     if let Some(ids) = bind {
-        query = query.bind(ids.to_vec());
+        query = query.persistent(false).bind(ids.to_vec());
     }
     let mut stream = query.fetch(&mut *read);
     let (mut batch, mut bytes) = (Vec::with_capacity(BATCH), 0);
@@ -480,6 +501,7 @@ struct Plan<'a> {
     req: &'a ExportJob,
     key: &'a SecretKey,
     projects: Vec<Uuid>,
+    contained: Contained,
     users: Vec<Uuid>,
     /// Full-instance scope: the personal spaces and their owners.
     spaces: Vec<(Uuid, Option<Uuid>)>,
@@ -498,6 +520,10 @@ async fn entity(
 ) -> ApiResult<()> {
     let instance = p.req.scope == ScopeKind::Instance;
     let ids = Some(p.projects.as_slice());
+    let issues = Some(p.contained.issues.as_slice());
+    let pages = Some(p.contained.pages.as_slice());
+    let files = Some(p.contained.files.as_slice());
+    let contents = Some(p.contained.contents.as_slice());
     match e {
         Entity::Users => {
             let sql = format!("SELECT {USER_COLUMNS} FROM users WHERE id = ANY($1) ORDER BY id");
@@ -586,11 +612,12 @@ async fn entity(
             rows(read, sql.to_owned(), ids, out, |r: TransitionRecord| r).await
         }
         Entity::Attachments => {
-            let sql = format!(
-                "SELECT id, project_id, content_id, uploaded_by, name_ct, size_bytes, sha256, created_at
-                   FROM attachments a WHERE {EXPORTED_FILES} ORDER BY project_id, id"
-            );
-            rows_try(read, sql, ids, out, |r: FileRow| r.into_record(p.key)).await
+            let sql = "SELECT id, project_id, content_id, uploaded_by, name_ct, size_bytes, sha256, created_at
+                   FROM attachments WHERE id = ANY($1) ORDER BY project_id, id";
+            rows_try(read, sql.to_owned(), files, out, |r: FileRow| {
+                r.into_record(p.key)
+            })
+            .await
         }
         Entity::Pages => {
             let sql = "SELECT id, short_id, project_id, parent_id, slug, slug_is_custom, rank, version,
@@ -602,10 +629,10 @@ async fn entity(
         Entity::PageVersions => {
             let sql = format!(
                 "SELECT id, page_id, version, title, body, author_id, created_at, {}
-                   FROM page_versions WHERE page_id {A_PAGE} ORDER BY page_id, version",
+                   FROM page_versions WHERE page_id = ANY($1) ORDER BY page_id, version",
                 tokens("page_versions", "page_versions.id", &["title", "body"])
             );
-            rows(read, sql, ids, out, |r: Tokenised<PageVersionRecord>| {
+            rows(read, sql, pages, out, |r: Tokenised<PageVersionRecord>| {
                 r.open(p.key, "page_versions", |rec, batch, owner| {
                     batch.text(owner("title"), &mut rec.title);
                     batch.text(owner("body"), &mut rec.body);
@@ -614,12 +641,13 @@ async fn entity(
             .await
         }
         Entity::AttachmentData => {
-            let sql = format!(
-                "SELECT content_id, seq, data FROM attachment_chunks
-                  WHERE content_id IN (SELECT content_id FROM attachments a WHERE {EXPORTED_FILES})
-                  ORDER BY content_id, seq"
-            );
-            rows_try(read, sql, ids, out, |r: ChunkRow| r.into_record(p.key)).await
+            let sql = "SELECT content_id, seq, data FROM attachment_chunks
+                  WHERE content_id = ANY($1)
+                  ORDER BY content_id, seq";
+            rows_try(read, sql.to_owned(), contents, out, |r: ChunkRow| {
+                r.into_record(p.key)
+            })
+            .await
         }
         Entity::Issues => {
             let sql = format!(
@@ -640,10 +668,10 @@ async fn entity(
         Entity::Comments => {
             let sql = format!(
                 "SELECT id, issue_id, author_id, body, created_at, updated_at, {} FROM comments
-                  WHERE issue_id {AN_ISSUE} ORDER BY issue_id, created_at, id",
+                  WHERE issue_id = ANY($1) ORDER BY issue_id, created_at, id",
                 tokens("comments", "comments.id", &["body"])
             );
-            rows(read, sql, ids, out, |r: Tokenised<CommentRecord>| {
+            rows(read, sql, issues, out, |r: Tokenised<CommentRecord>| {
                 r.open(p.key, "comments", |rec, batch, owner| {
                     batch.text(owner("body"), &mut rec.body);
                 })
@@ -652,28 +680,25 @@ async fn entity(
         }
         Entity::Links => {
             // Both ends must be exported; the rest are counted as dropped.
-            let sql = format!(
+            let sql =
                 "SELECT id, source_id, target_id, kind, created_by, created_at FROM issue_links
-                  WHERE {A_LINK} ORDER BY id"
-            );
-            rows(read, sql, ids, out, |r: LinkRecord| r).await
+                  WHERE source_id = ANY($1) AND target_id = ANY($1) ORDER BY id";
+            rows(read, sql.to_owned(), issues, out, |r: LinkRecord| r).await
         }
         Entity::Watchers => {
-            let sql = format!(
-                "SELECT issue_id, user_id, added_at FROM issue_watchers
-                  WHERE issue_id {AN_ISSUE} ORDER BY issue_id, user_id"
-            );
-            rows(read, sql, ids, out, |r: WatcherRecord| r).await
+            let sql = "SELECT issue_id, user_id, added_at FROM issue_watchers
+                  WHERE issue_id = ANY($1) ORDER BY issue_id, user_id";
+            rows(read, sql.to_owned(), issues, out, |r: WatcherRecord| r).await
         }
         Entity::History => {
             // Insertion order breaks ties; imports re-insert in file order.
             let sql =
                 format!(
                 "SELECT issue_id, actor_id, at, field, old_value, new_value, {} FROM issue_history
-                  WHERE issue_id {AN_ISSUE} ORDER BY issue_id, at, id",
+                  WHERE issue_id = ANY($1) ORDER BY issue_id, at, id",
                 tokens("issue_history", "issue_history.id", &["old_value", "new_value"])
             );
-            rows(read, sql, ids, out, |r: Tokenised<HistoryRecord>| {
+            rows(read, sql, issues, out, |r: Tokenised<HistoryRecord>| {
                 r.open(p.key, "issue_history", |rec, batch, owner| {
                     for (column, value) in [
                         ("old_value", &mut rec.old_value),
@@ -755,6 +780,7 @@ async fn sealed_space(
         req: &own,
         key: p.key,
         projects: vec![space],
+        contained: Contained::of(read, &[space]).await?,
         users: Vec::new(),
         spaces: Vec::new(),
         agile: AgileData::default(),
@@ -902,21 +928,26 @@ pub async fn run(
     } else {
         projects.iter().map(|p| p.0).collect()
     };
+    let contained = Contained::of(&mut read, &project_ids).await?;
     let users: Vec<Uuid> = if instance {
         sqlx::query_scalar("SELECT coalesce(array_agg(id), '{}') FROM users")
             .fetch_one(&mut *read)
             .await?
     } else {
-        sqlx::query_scalar(sqlx::AssertSqlSafe(referenced_users_sql()))
+        sqlx::query_scalar(REFERENCED_USERS)
+            .persistent(false)
             .bind(&project_ids)
+            .bind(&contained.issues)
+            .bind(&contained.pages)
+            .bind(&contained.files)
             .fetch_one(&mut *read)
             .await?
     };
-    let dropped_links: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT count(*) FROM issue_links
-          WHERE (source_id IN ({ISSUES_OF})) <> (target_id IN ({ISSUES_OF}))"
-    )))
-    .bind(&project_ids)
+    let dropped_links: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM issue_links WHERE (source_id = ANY($1)) <> (target_id = ANY($1))",
+    )
+    .persistent(false)
+    .bind(&contained.issues)
     .fetch_one(&mut *read)
     .await?;
     let mut agile = AgileData::default();
@@ -932,6 +963,7 @@ pub async fn run(
         req,
         key: &state.config.secret_key,
         projects: project_ids.clone(),
+        contained,
         users,
         spaces,
         agile,

@@ -4,8 +4,10 @@
 //! times as they were. Nobody is told, and nothing is published: the project is
 //! new.
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
-use sqlx::PgConnection;
+use sqlx::{PgConnection, types::Json};
 use uuid::Uuid;
 
 use super::{MAX_BODY, MAX_TITLE, store, tree, versions};
@@ -149,13 +151,16 @@ pub async fn insert_versions(
     .execute(&mut *conn)
     .await?;
     if !current.is_empty() {
+        let texts: HashMap<Uuid, (&String, &String)> = (current.iter().map(|v| v.page_id))
+            .zip(page_titles.iter().zip(&page_bodies))
+            .collect();
         sqlx::query(
-            "UPDATE pages p SET title = x.title, body = x.body
-               FROM unnest($1::uuid[], $2::text[], $3::text[]) AS x(id, title, body) WHERE p.id = x.id",
+            "UPDATE pages SET title = $2 -> id::text ->> 0, body = $2 -> id::text ->> 1
+              WHERE id = ANY($1)",
         )
+        .persistent(false)
         .bind(current.iter().map(|v| v.page_id).collect::<Vec<_>>())
-        .bind(&page_titles)
-        .bind(&page_bodies)
+        .bind(Json(texts))
         .execute(&mut *conn)
         .await?;
     }

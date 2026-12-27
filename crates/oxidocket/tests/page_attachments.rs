@@ -25,7 +25,8 @@ use oxidocket::attachments::{
 use plan_support::{
     SIZES,
     Statistics::{Emptied, New, Old},
-    assert_in_line, explained_pool, for_each, measure, rows_handled,
+    UNTIL_PLANS_ARE_KEPT, assert_in_line, assert_linear, assert_no_list_is_searched,
+    explained_pool, for_each, measure, rows_handled, unindexed_pool,
 };
 use portability_support::{apply_import, drop_instance, fresh_instance, run_jobs};
 use serde_json::{Value, json};
@@ -376,9 +377,9 @@ async fn old_versions(app: &TestApp, page: Uuid, n: i32, files: &[Uuid]) {
     .unwrap();
 }
 
-/// `n` pages below `parent`, each with a version and a reference of both to
-/// every one of `files`, and with all else that goes along with a page.
-async fn children(app: &TestApp, parent: Uuid, n: i32, files: &[Uuid]) {
+/// `n` pages below `parent`, each with some `versions`, a reference of all these to
+/// every one of `files`, and all else that goes along with a page.
+async fn children(app: &TestApp, parent: Uuid, n: i32, versions: i32, files: &[Uuid]) {
     sqlx::query(
         "WITH pages AS (
              INSERT INTO pages (id, short_id, project_id, parent_id, title, slug, body, rank)
@@ -388,7 +389,7 @@ async fn children(app: &TestApp, parent: Uuid, n: i32, files: &[Uuid]) {
              RETURNING id),
          versions AS (
              INSERT INTO page_versions (id, page_id, version, title, body)
-             SELECT gen_random_uuid(), id, 1, 'n', '' FROM pages RETURNING id),
+             SELECT gen_random_uuid(), id, v, 'n', '' FROM pages, generate_series(1, $4) v RETURNING id),
          owners AS (
              SELECT 'pages' AS of, id FROM pages UNION ALL SELECT 'page_versions', id FROM versions),
          mentions AS (
@@ -409,6 +410,7 @@ async fn children(app: &TestApp, parent: Uuid, n: i32, files: &[Uuid]) {
     .bind(parent)
     .bind(n)
     .bind(files)
+    .bind(versions)
     .execute(app.db())
     .await
     .unwrap();
@@ -484,7 +486,7 @@ async fn thousands_of_references_go_in_a_few_statements(pool: PgPool) {
 
             let top = page(&app, &t.member, "BLK", &Value::Null, "").await;
             statistics.gather(&pool, false).await;
-            children(&app, id(&top), n, &files).await;
+            children(&app, id(&top), n, 1, &files).await;
             statistics.gather(&pool, true).await;
             assert_eq!(count(app.db(), refs).await, i64::from(n) * 10);
             let (trashed, ()) = measure(&pool, trash(&app, &t.member, &top)).await;
@@ -539,10 +541,75 @@ async fn a_trigger_does_not_compare_every_reference_with_every_version(pool: PgP
         drop(guard);
         let plans = logs.text();
         assert!(plans.contains("DELETE FROM attachment_refs"), "{plans}");
-        let rows = rows_handled(&plans);
+        let (rows, _) = rows_handled(&plans);
         assert!(rows < f64::from(n) * 100.0, "{rows} rows for {n} versions");
     }
     drop(conn);
+    pool.close().await;
+}
+
+/// Each time there are more than PostgreSQL knows about, from the time before. The
+/// foreign key of each page must not read the versions of all others.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn thousands_of_pages_with_many_versions_are_deleted(pool: PgPool) {
+    let pool = explained_pool(pool).await;
+    let app = TestApp::new(pool.clone());
+    let t = team(&app, "BLK").await;
+    let file = upload(&app, &t.member, "BLK").await;
+    for n in [1000, 2500] {
+        let top = page(&app, &t.member, "BLK", &Value::Null, "").await;
+        Old.gather(&pool, false).await;
+        children(&app, id(&top), n, 31, &[file]).await;
+        trash(&app, &t.member, &top).await;
+        let path = format!("/pages/{}?permanent=true", id(&top));
+        let delete = done(&app, &t.admin, Method::DELETE, &path, Value::Null);
+        let (purge, _) = measure(&pool, delete).await;
+        assert_eq!(count(app.db(), "attachment_refs").await, 0);
+        assert_linear("purge", Old, n * 32, &purge, i64::from(n) * 600);
+    }
+    pool.close().await;
+}
+
+/// Whatever PostgreSQL knows about the tables, and however often this was done
+/// before on the same connection.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_list_of_pages_is_not_searched_for_each_row(pool: PgPool) {
+    let pool = unindexed_pool(pool).await;
+    let app = TestApp::new(pool.clone());
+    let t = two_projects(&app).await;
+    let stays = page(&app, &t.member, "OLD", &Value::Null, "").await;
+    let logs = Logs::default();
+    for round in 0..UNTIL_PLANS_ARE_KEPT {
+        let (own, shared) = (
+            upload(&app, &t.member, "OLD").await,
+            upload(&app, &t.member, "OLD").await,
+        );
+        let body = format!("{} {}", link(own), link(shared));
+        let task = issue(&app, &t.member, "OLD", "x").await;
+        comment(&app, &t.member, &task, &link(shared)).await;
+        let mut top = page(&app, &t.member, "OLD", &Value::Null, &body).await;
+        if round == 0 {
+            Emptied.gather(&pool, false).await;
+        }
+        old_versions(&app, id(&top), 1010, &[own]).await;
+        children(&app, id(&top), 10, 1, &[own, shared]).await;
+        files_of(&app, id(&top), id(&stays), 10).await;
+        top["version"] = json!(top["version"].as_i64().unwrap() + 1010);
+        let _guard = logs.capture();
+        edit(&app, &t.member, &top, &body).await;
+        trash(&app, &t.member, &top).await;
+        let path = format!("/pages/{}/restore", id(&top));
+        done(&app, &t.member, Method::POST, &path, Value::Null).await;
+        move_to(&app, &t.admin, &top, "NEW")
+            .await
+            .assert_status(200);
+        trash(&app, &t.admin, &top).await;
+        let path = format!("/pages/{}?permanent=true", id(&top));
+        done(&app, &t.admin, Method::DELETE, &path, Value::Null).await;
+        let path = format!("/issues/{}", task["key"].as_str().unwrap());
+        done(&app, &t.admin, Method::DELETE, &path, Value::Null).await;
+    }
+    assert_no_list_is_searched(&logs.text());
     pool.close().await;
 }
 
@@ -1241,7 +1308,7 @@ async fn a_move_with_many_files_and_versions_is_quick_or_refused(pool: PgPool) {
         for n in SIZES {
             let top = page(&app, &t.member, "OLD", &Value::Null, &body).await;
             statistics.gather(&pool, false).await;
-            children(&app, id(&top), n, &[own, shared]).await;
+            children(&app, id(&top), n, 1, &[own, shared]).await;
             files_of(&app, id(&top), id(&stays), n).await;
             statistics.gather(&pool, true).await;
             let (took, res) = measure(&pool, move_to(&app, &t.admin, &top, "NEW")).await;

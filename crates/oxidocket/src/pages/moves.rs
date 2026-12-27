@@ -120,6 +120,7 @@ pub async fn move_page(
                 slug = CASE WHEN id = $1 THEN $4 ELSE slug END
           WHERE id = $1 OR ($5 AND id = ANY($6))",
     )
+    .persistent(false)
     .bind(page.id)
     .bind(target.id)
     .bind(to.parent_id)
@@ -173,17 +174,18 @@ pub async fn move_page(
 /// The sealed values in the texts of these pages and their versions, and the
 /// links in them, belong to the pages' new project.
 async fn move_texts(w: &mut Writer<'_>, project_id: Uuid, pages: &[Uuid]) -> ApiResult<()> {
+    let texts = files::texts_of(w.conn, pages).await?;
     sqlx::query(
         "UPDATE pi_values SET project_id = $1
-          WHERE (owner_table = 'pages' AND owner_id = ANY($2::uuid[]::text[]))
-             OR (owner_table = 'page_versions' AND owner_id = ANY(ARRAY(
-                    SELECT id::text FROM page_versions WHERE page_id = ANY($2))))",
+          WHERE owner_table IN ('pages', 'page_versions') AND owner_id = ANY($2::uuid[]::text[])",
     )
+    .persistent(false)
     .bind(project_id)
-    .bind(pages)
+    .bind(texts)
     .execute(&mut *w.conn)
     .await?;
     sqlx::query("UPDATE text_links SET project_id = $1 WHERE page_id = ANY($2)")
+        .persistent(false)
         .bind(project_id)
         .bind(pages)
         .execute(&mut *w.conn)

@@ -152,6 +152,7 @@ impl Writer<'_> {
         let short_ids: Vec<&str> = pages.iter().map(|(_, p)| p.short_id.as_str()).collect();
         let short_taken: Vec<String> =
             sqlx::query_scalar("SELECT short_id FROM pages WHERE short_id = ANY($1)")
+                .persistent(false)
                 .bind(&short_ids)
                 .fetch_all(&mut *self.conn)
                 .await?;

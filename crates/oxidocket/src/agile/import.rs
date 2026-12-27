@@ -514,6 +514,7 @@ pub async fn remap_history(
         "SELECT id, old_value, new_value FROM issue_history
           WHERE issue_id = ANY($1) AND field IN ('sprint', 'status')",
     )
+    .persistent(false)
     .bind(issue_ids)
     .fetch_all(&mut *conn)
     .await?;

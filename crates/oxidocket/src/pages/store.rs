@@ -168,6 +168,7 @@ pub(super) async fn ancestors(
          SELECT up.below, p.id, p.short_id, p.title, p.slug
            FROM up JOIN pages p ON p.id = up.parent_id ORDER BY up.n DESC",
     )
+    .persistent(false)
     .bind(pages)
     .fetch_all(conn)
     .await?;
@@ -432,6 +433,7 @@ pub(super) async fn save_text(
     owners.extend(old.iter().copied().map(Files::PageVersion));
     attachments::lock_files(w.conn, project_id, text.body, &owners).await?;
     sqlx::query("DELETE FROM page_versions WHERE id = ANY($1)")
+        .persistent(false)
         .bind(&old)
         .execute(&mut *w.conn)
         .await?;

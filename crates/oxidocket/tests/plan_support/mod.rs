@@ -5,7 +5,9 @@
 //! Database). The test needs `common` and `log_support` too.
 #![allow(dead_code, clippy::unwrap_used)]
 
-use sqlx::PgPool;
+use std::collections::BTreeSet;
+
+use sqlx::{PgPool, postgres::PgConnectOptions};
 
 use crate::{
     common::{blocks_touched, own_pool_with},
@@ -53,8 +55,9 @@ impl Statistics {
 pub struct Work {
     pub statements: usize,
     pub blocks: i64,
-    /// The most rows that a plan handled.
+    /// The most rows that a plan handled, and that of which statement.
     pub rows: f64,
+    pub most: String,
 }
 
 pub async fn measure<T>(pool: &PgPool, work: impl Future<Output = T>) -> (Work, T) {
@@ -64,10 +67,12 @@ pub async fn measure<T>(pool: &PgPool, work: impl Future<Output = T>) -> (Work, 
         work.await
     })
     .await;
+    let (rows, most) = rows_handled(&logs.text());
     let work = Work {
         statements: logs.statements(),
         blocks,
-        rows: rows_handled(&logs.text()),
+        rows,
+        most,
     };
     (work, out)
 }
@@ -111,36 +116,94 @@ pub fn for_each(n: i64) -> i64 {
 /// statements in the log, those of triggers and foreign keys too. One that compares thousands of rows
 /// with each other takes far longer than this limit on any computer.
 pub async fn explained_pool(pool: PgPool) -> PgPool {
-    let options = pool.connect_options().as_ref().clone().options([
+    own_pool_with(explained(&pool)).await
+}
+
+fn explained(pool: &PgPool) -> PgConnectOptions {
+    pool.connect_options().as_ref().clone().options([
         ("session_preload_libraries", "auto_explain"),
         ("auto_explain.log_min_duration", "5"),
         ("auto_explain.log_nested_statements", "on"),
         ("auto_explain.log_analyze", "on"),
         ("auto_explain.log_timing", "off"),
         ("auto_explain.log_level", "notice"),
-    ]);
-    own_pool_with(options).await
+    ])
+}
+
+/// [`explained_pool`] with every plan in the log, and no index. So each condition
+/// on a list of ids is one that is checked for each row, as it can be whenever
+/// PostgreSQL thinks that this is cheaper.
+pub async fn unindexed_pool(pool: PgPool) -> PgPool {
+    let settings = [
+        ("auto_explain.log_min_duration", "0"),
+        ("enable_indexscan", "off"),
+        ("enable_indexonlyscan", "off"),
+        ("enable_bitmapscan", "off"),
+    ];
+    own_pool_with(explained(&pool).options(settings)).await
+}
+
+/// How often something is done until PostgreSQL has a plan for any parameters,
+/// if it keeps one for the statement: from the sixth time on.
+pub const UNTIL_PLANS_ARE_KEPT: i32 = 7;
+
+/// No condition in the logged plans looks for a value in a list from its start,
+/// for each row. PostgreSQL does so if it does not know the list when it plans.
+/// Then thousands of rows and ids take many seconds, which shows neither in
+/// blocks nor in rows. One that it knows is in the plan, and is hashed.
+/// Projects, states and a session's tokens are left out: there are few.
+pub fn assert_no_list_is_searched(plans: &str) {
+    let unknown = |condition: &str| {
+        [" = ANY (", " <> ALL ("].iter().any(|op| {
+            condition.match_indices(op).any(|(at, _)| {
+                let list = condition[at + op.len()..].trim_start_matches('(');
+                let few = ["project_id", "token_hash", "status"];
+                (list.starts_with('$') || list.starts_with("InitPlan"))
+                    && !few.iter().any(|c| condition[..at].ends_with(c))
+            })
+        }) || condition.contains("array_position(")
+    };
+    let (mut query, mut conditions, mut searched) = ("", 0, BTreeSet::new());
+    for line in plans.lines().map(str::trim) {
+        if line.starts_with("Query Text: ") {
+            query = line;
+        } else if ["Filter: ", "Join Filter: ", "Recheck Cond: "]
+            .iter()
+            .any(|c| line.starts_with(c))
+        {
+            conditions += 1;
+            if unknown(line) {
+                searched.insert((query, line));
+            }
+        }
+    }
+    assert!(conditions > 0, "plans are logged");
+    assert!(searched.is_empty(), "{searched:#?}");
 }
 
 /// The most rows that the steps of one of the logged plans handled together,
-/// those they threw away included.
-pub fn rows_handled(plans: &str) -> f64 {
+/// those they threw away included, and the start of its statement.
+pub fn rows_handled(plans: &str) -> (f64, String) {
     let after = |line: &str, what: &str| -> Option<f64> {
         let rest = line.split_once(what)?.1;
         let end = rest.find(|c: char| c != '.' && !c.is_ascii_digit());
         rest[..end.unwrap_or(rest.len())].parse().ok()
     };
-    let (mut most, mut sum, mut loops) = (0.0_f64, 0.0, 0.0);
+    let (mut most, mut sum, mut loops) = ((0.0, ""), 0.0, 0.0);
+    let mut query = "";
     for line in plans.lines() {
         if line.starts_with("Query Text: ") {
             sum = 0.0;
+            query = line;
         } else if let Some(rows) = after(line, "(actual rows=") {
             loops = after(line, " loops=").unwrap();
             sum += rows * loops;
         } else if line.trim_start().starts_with("Rows Removed by") {
             sum += after(line, ": ").unwrap() * loops;
         }
-        most = most.max(sum);
+        if sum > most.0 {
+            most = (sum, query);
+        }
     }
-    most
+    (most.0, most.1.chars().take(200).collect())
 }

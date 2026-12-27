@@ -14,6 +14,7 @@ mod work_support;
 
 use attachment_support::count;
 use common::{TestApp, TestUser};
+use log_support::Logs;
 use oxidocket::{
     attachments::{
         self,
@@ -23,7 +24,8 @@ use oxidocket::{
 };
 use plan_support::{
     Statistics::{self, Emptied, New, Old},
-    assert_linear, explained_pool, measure,
+    UNTIL_PLANS_ARE_KEPT, assert_linear, assert_no_list_is_searched, explained_pool, measure,
+    unindexed_pool,
 };
 use portability_support::{apply_import, run_jobs, upload};
 use serde_json::json;
@@ -142,6 +144,52 @@ async fn clean_up(app: &TestApp) {
     run_jobs(app).await;
 }
 
+/// Delete all pages and tickets, their files and projects.
+async fn empty(pool: &PgPool) {
+    for table in [
+        "pages",
+        "issues",
+        "attachment_refs",
+        "attachments",
+        "projects",
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {table}")))
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+}
+
+/// Whatever PostgreSQL knows about the tables, and however often this was done
+/// before on the same connection.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_list_of_texts_is_not_searched_for_each_row(pool: PgPool) {
+    let pool = unindexed_pool(pool).await;
+    let app = TestApp::new(pool.clone());
+    let (root, ada) = (app.admin("root").await, app.user("ada").await);
+    seed(&app, &ada, "FEW", 0, 2).await;
+    seed(&app, &ada, "SRC", 100, 10).await;
+    let archive = export(&app, &ada).await;
+    let logs = Logs::default();
+    for round in 0..UNTIL_PLANS_ARE_KEPT {
+        empty(&pool).await;
+        if round == 0 {
+            Emptied.gather(&pool, false).await;
+        }
+        let _guard = logs.capture();
+        let plan = upload(&app, &root, "/api/v1/projects/import", archive.clone()).await;
+        plan.assert_status(201);
+        let id = plan.json["id"].as_str().unwrap();
+        Box::pin(apply_import(&app, &root, id, json!({}))).await;
+        export(&app, &root).await;
+        let unused = "UPDATE attachments SET unused_since = now() - interval '31 days'";
+        sqlx::raw_sql(unused).execute(&pool).await.unwrap();
+        clean_up(&app).await;
+    }
+    assert_no_list_is_searched(&logs.text());
+    pool.close().await;
+}
+
 /// An import cannot wait for new statistics: it is one transaction. What runs
 /// after it can come before the autovacuum does.
 async fn comes_and_goes(pool: PgPool, statistics: Statistics) {
@@ -153,18 +201,7 @@ async fn comes_and_goes(pool: PgPool, statistics: Statistics) {
     seed(&app, &ada, "FEW", 0, 2).await;
     seed(&app, &ada, "SRC", 100, N).await;
     let archive = export(&app, &ada).await;
-    for table in [
-        "pages",
-        "issues",
-        "attachment_refs",
-        "attachments",
-        "projects",
-    ] {
-        sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {table}")))
-            .execute(&pool)
-            .await
-            .unwrap();
-    }
+    empty(&pool).await;
     if statistics == New {
         seed(&app, &ada, "OLD", 100_000, N).await;
     }

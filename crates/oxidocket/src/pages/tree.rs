@@ -4,10 +4,10 @@
 //! and subtrees. Everything here runs under the project's lock when it is
 //! part of a write (see [`super::access::begin`]).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::{Value, json};
-use sqlx::PgConnection;
+use sqlx::{PgConnection, types::Json};
 use uuid::Uuid;
 
 use super::{Writer, paths};
@@ -100,6 +100,7 @@ async fn announce_ranks(
     let live: HashSet<Uuid> = sqlx::query_scalar(
         "SELECT id FROM pages WHERE id = ANY($1) AND id <> $2 AND deleted_at IS NULL",
     )
+    .persistent(false)
     .bind(&ids)
     .bind(moved)
     .fetch_all(&mut *w.conn)
@@ -205,6 +206,7 @@ pub(super) async fn subtree(
             "SELECT id FROM pages
               WHERE parent_id = ANY($1) AND ($2 OR trash_root_id IS NOT DISTINCT FROM $3)",
         )
+        .persistent(false)
         .bind(&level)
         .bind(below == Below::All)
         .bind(root)
@@ -237,6 +239,7 @@ pub(super) async fn leave_behind(
     let left: Vec<Uuid> = sqlx::query_scalar(
         "SELECT id FROM pages WHERE parent_id = ANY($1) AND id <> ALL($1) ORDER BY rank, id",
     )
+    .persistent(false)
     .bind(batch)
     .fetch_all(&mut *w.conn)
     .await?;
@@ -250,7 +253,7 @@ pub(super) async fn leave_behind(
             .fetch_one(&mut *w.conn)
             .await?;
     let mut respaced = Vec::new();
-    let ranks = if let Some(ranks) = rank::append(highest.as_deref(), left.len()) {
+    let ranks: Vec<String> = if let Some(ranks) = rank::append(highest.as_deref(), left.len()) {
         ranks
     } else {
         // The list is full at its end: spread all of it.
@@ -264,16 +267,15 @@ pub(super) async fn leave_behind(
         respaced = there.into_iter().zip(ranks).collect();
         rest
     };
+    let ranks: HashMap<Uuid, String> = left.iter().copied().zip(ranks).collect();
     defer_ranks(w.conn).await?;
-    sqlx::query(
-        "UPDATE pages p SET parent_id = $3, rank = x.rank
-           FROM unnest($1::uuid[], $2::text[]) AS x(id, rank) WHERE p.id = x.id",
-    )
-    .bind(&left)
-    .bind(&ranks)
-    .bind(parent)
-    .execute(&mut *w.conn)
-    .await?;
+    sqlx::query("UPDATE pages SET parent_id = $3, rank = $2 ->> id::text WHERE id = ANY($1)")
+        .persistent(false)
+        .bind(&left)
+        .bind(Json(ranks))
+        .bind(parent)
+        .execute(&mut *w.conn)
+        .await?;
     if !respaced.is_empty() {
         ranked(w, list).write(&respaced).await?;
         announce_ranks(w, project_id, list, root, &respaced).await?;

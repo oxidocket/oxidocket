@@ -570,6 +570,7 @@ async fn candidates(
           WHERE id = ANY($1) OR username_bidx = ANY($2) OR email_bidx = ANY($3)
              OR external_id_bidx = ANY($4)",
     )
+    .persistent(false)
     .bind(&ids)
     .bind(&names)
     .bind(&emails)
@@ -1003,6 +1004,7 @@ async fn plan_users(
     Ok(plans)
 }
 
+#[allow(clippy::too_many_lines)] // one check after the other
 async fn plan_projects(
     conn: &mut PgConnection,
     analysis: &Analysis,
@@ -1069,6 +1071,7 @@ async fn plan_projects(
                  OR EXISTS (SELECT 1 FROM issue_types WHERE id = ANY($2))
                  OR EXISTS (SELECT 1 FROM statuses WHERE id = ANY($3))",
         )
+        .persistent(false)
         .bind(p.id)
         .bind(&summary.type_ids)
         .bind(&summary.status_ids)
