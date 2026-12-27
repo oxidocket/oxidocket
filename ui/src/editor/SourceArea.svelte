@@ -128,8 +128,8 @@
   }
 
   export const caretRect = () => (area ? caretIn(area) : null);
-  /** The caret's offset in the text. */
-  export const caret = () => area?.selectionStart ?? 0;
+  /** The caret's offset in the text, or null while something is selected. */
+  export const caret = () => (area && area.selectionStart === area.selectionEnd ? area.selectionStart : null);
   /** Wait until no word is being composed and nothing picked. */
   export async function settled() {
     while (area && (composing || suggest.open)) await new Promise((done) => setTimeout(done, 50));

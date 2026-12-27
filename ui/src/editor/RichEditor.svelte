@@ -20,7 +20,7 @@
   import { fileIds, replaceIds, withoutFiles } from '../lib/attachments.js';
   import { holdPlace } from '../lib/keepPlace.js';
   import { mentionNames } from '../lib/mentions.js';
-  import { lettersIn, typedText } from '../lib/typeahead.js';
+  import { typedText } from '../lib/typeahead.js';
   import { difference, movedBy } from '../lib/typeInto.js';
   import { writesPaused } from '../state/instance.svelte.js';
   import { mentionResolver, requestMentions } from '../state/mentions.svelte.js';
@@ -87,7 +87,7 @@
   let spot = $state('');
 
   // What to do once the rich surface is there.
-  let typedAhead = '';
+  /** Letters, and texts that were pasted. @type {Array<string | { pasted: string }>} */ let ahead = [];
   /** Where in the reading view someone clicked, from its corner. @type {{ x: number, y: number } | null} */ let clicked = null;
   /** Where in it files were dropped. @type {{ x: number, y: number } | null} */ let droppedAt = null;
   let pendingAction = '';
@@ -142,9 +142,9 @@
   export function flush() {
     if (waiting && !composing) return release();
     // Typed while the rich surface is still loading.
-    if (typedAhead && !rich) {
-      const typed = typedAhead;
-      typedAhead = '';
+    if (ahead.length && !rich) {
+      const typed = aheadText();
+      ahead = [];
       write(text.replace(/\n+$/, '') + typed);
     }
     rich?.settle();
@@ -257,18 +257,22 @@
         onselect: selected,
       });
       if (mode !== RICH || holder !== root) return void surface.destroy();
-      // Not in the middle of a word being composed, or of picking something.
-      await source?.settled();
-      if (mode !== RICH || holder !== root) return void surface.destroy();
+      const isWanted = () => mode === RICH && holder === root;
+      const kept = await untilKept(surface, isWanted);
+      if (!isWanted()) return void surface.destroy();
+      if (isHeavy(text)) {
+        surface.destroy();
+        return standBack('heavy');
+      }
       const focused = isInText();
-      const caret = placeOfCaret();
+      const caret = source ? { text, at: source.caret() ?? text.length } : (clicked ?? 'end');
       const scrolled = standIn?.scrollTop ?? 0;
-      // Whoever left meanwhile stays there, and goes on after what they typed.
-      if (!focused) flush();
+      const wasPlain = !!source;
       rich = surface;
-      if (text !== started) surface.setMarkdown(text);
+      if (wasPlain && !kept) surface.goOnAfter(text);
+      else if (wasPlain || text !== started) surface.setMarkdown(text);
       phase = 'ready';
-      queueMicrotask(() => arrive(focused, caret, scrolled));
+      queueMicrotask(() => arrive(focused, caret, scrolled, wasPlain));
     } catch (e) {
       console.warn('The rich editor could not be loaded', e);
       if (holder !== root) return;
@@ -287,12 +291,33 @@
     const { left, top } = holder.getBoundingClientRect();
     return { left: left + x, top: top + y };
   }
-  /** Where to go on in the rich surface: see `focus` in rich.js. */
-  function placeOfCaret() {
-    if (standIn) return clicked ?? 'end';
-    const at = source?.caret() ?? text.length;
-    if (at === text.length) return 'end';
-    return at ? { letters: lettersIn(text.slice(0, at)), before: lettersIn(text.slice(at, at + 1)) > 0 } : 'start';
+  /** So long nobody has typed when the rich surface takes the place of the plain field (ms). */
+  const PAUSE = 400;
+  /**
+   * Wait while the change from the plain field to `surface` would be felt: between two keys, in a word
+   * that is composed, or where the next letter would not come to stand as in the field (`keeps`).
+   * True once it would not; false if there is something else to do first.
+   */
+  async function untilKept(surface, isWanted) {
+    await source?.settled();
+    let seen = null;
+    let since = 0;
+    let isTried = false;
+    while (isWanted() && source && text && !pendingAction && !isHeavy(text)) {
+      const caret = source.caret();
+      const now = `${caret} ${text}`;
+      if (now !== seen) {
+        seen = now;
+        since = performance.now();
+        isTried = false;
+      } else if (!isTried && caret !== null && performance.now() - since >= PAUSE) {
+        if (surface.keeps(text, caret)) return true;
+        isTried = true;
+      }
+      await new Promise((done) => setTimeout(done, 50));
+      await source?.settled();
+    }
+    return false;
   }
 
   /** Edit the text as source instead. */
@@ -300,8 +325,9 @@
     const focused = isInText();
     if (!focused) flush();
     phase = why;
-    const typed = typedAhead;
-    typedAhead = pendingAction = '';
+    const typed = aheadText();
+    ahead = [];
+    pendingAction = '';
     queueMicrotask(() => {
       if (focused) source?.focus();
       if (typed) source?.insertText(typed);
@@ -309,13 +335,16 @@
     });
   }
 
-  function arrive(focused, place, scrolled) {
+  function arrive(focused, place, scrolled, wasPlain) {
     if (!rich) return;
     holder.scrollTop = scrolled;
-    if (focused) rich.focus('x' in Object(place) ? { point: inWindow(place) } : place);
-    if (typedAhead) rich.insertText(typedAhead);
+    // Whoever left meanwhile stays there, and finds the caret after what they typed.
+    if (focused || wasPlain || ahead.length) rich.place('x' in Object(place) ? { point: inWindow(place) } : place);
+    if (focused) rich.focus('here');
+    for (const next of ahead) next.pasted ? rich.paste(next.pasted) : rich.type(next);
     const action = pendingAction;
-    typedAhead = pendingAction = '';
+    ahead = [];
+    pendingAction = '';
     clicked = null;
     if (action && focused) act(action);
     putHeld(undefined, focused);
@@ -324,7 +353,8 @@
   function unload() {
     composing = false;
     flush();
-    typedAhead = pendingAction = '';
+    ahead = [];
+    pendingAction = '';
     clicked = null;
     clearTimeout(timer);
     timer = null;
@@ -695,21 +725,26 @@
     return true;
   }
 
+  const aheadText = () => ahead.map((next) => next.pasted ?? next).join('');
   /** Keys while the reading view stands in for the rich surface. */
   function keepTyping(e) {
     if (onkey(e)) return;
     const text = typedText(e);
-    if (text === null && !(typedAhead && e.key === 'Backspace')) return;
+    if (text === null && !(ahead.length && e.key === 'Backspace')) return;
     // Not for the page's shortcuts either.
     e.preventDefault();
     e.stopPropagation();
-    typedAhead = text === null ? [...typedAhead].slice(0, -1).join('') : typedAhead + text;
+    if (text !== null) return void ahead.push(text);
+    const last = ahead.pop();
+    const left = last.pasted && [...last.pasted].slice(0, -1).join('');
+    if (left) ahead.push({ pasted: left });
   }
   function keepPasted(e) {
-    typedAhead += e.clipboardData.getData('text/plain').replace(/\r\n?/g, '\n');
+    const pasted = e.clipboardData.getData('text/plain').replace(/\r\n?/g, '\n');
+    if (pasted) ahead.push({ pasted });
   }
   function keepPlace(e) {
-    if (!typedAhead) clicked = fromCorner(e);
+    if (!ahead.length) clicked = fromCorner(e);
   }
 
   /** Focus the text, with the caret at the end. */
@@ -717,11 +752,11 @@
     if (rich) rich.focus();
     else (plain ? source : standIn)?.focus();
   }
-  /** Insert text at the caret as if typed. */
+  /** Type text at the caret. */
   export function insertText(text) {
-    if (rich) rich.insertText(text);
+    if (rich) rich.type(text);
     else if (plain) source?.insertText(text);
-    else typedAhead += text;
+    else ahead.push(...text);
   }
 
   $effect(() => {

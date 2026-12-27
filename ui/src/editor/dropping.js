@@ -5,7 +5,7 @@
 // line that is shown while they are dragged says the same.
 import { dropCursor } from '@milkdown/prose/dropcursor';
 import { Fragment } from '@milkdown/prose/model';
-import { NodeSelection, Plugin, PluginKey } from '@milkdown/prose/state';
+import { Plugin, PluginKey } from '@milkdown/prose/state';
 import { arrangedAt, selectBlock } from './blockCommands.js';
 
 /** What stands for files whose kind is not known yet: a place for a card has room for a picture, too. */
@@ -32,7 +32,7 @@ function placeAt(view, { left, top }, blocks) {
   const $hit = doc.resolve(hit.pos);
   // The block under the pointer, then those around it.
   const around = Array.from({ length: $hit.depth }, (_, i) => $hit.before($hit.depth - i));
-  if (hit.inside >= 0 && doc.nodeAt(hit.inside)?.isBlock && !around.includes(hit.inside)) around.unshift(hit.inside);
+  if (hit.inside >= 0) around.unshift(hit.inside);
   for (const pos of around) {
     const node = doc.nodeAt(pos);
     const box = view.nodeDOM(pos)?.getBoundingClientRect();
@@ -41,24 +41,22 @@ function placeAt(view, { left, top }, blocks) {
     const place = (isAbove ? edges : edges.reverse()).find((at) => fits(doc.resolve(at)));
     if (place !== undefined) return place;
   }
-  return !$hit.depth && fits($hit) ? hit.pos : null;
+  return fits($hit) ? hit.pos : null;
 }
 
 /** Put `blocks` at `at`, and take what was moved from where it was: `from` is its selection, or null for a copy. */
 function put(state, at, blocks, from) {
-  const { tr, schema } = state;
+  const { tr } = state;
   if (from) {
     const block = arrangedAt(from.node ? state.apply(state.tr.setSelection(from)) : state);
     const [start, end] = block?.alone ? [block.from, block.to] : [from.from, from.to];
     // It is there already.
     if (at >= start && at <= end) return tr.setSelection(from);
-    const $start = tr.doc.resolve(start);
-    if (!$start.parent.inlineContent && $start.parent.childCount === 1) tr.replaceWith(start, end, schema.nodes.paragraph.create());
-    else tr.delete(start, end);
+    tr.delete(start, end);
   }
   const place = tr.mapping.map(at);
   tr.insert(place, blocks);
-  return blocks.childCount === 1 && NodeSelection.isSelectable(blocks.firstChild) ? selectBlock(tr, place) : tr;
+  return blocks.childCount === 1 ? selectBlock(tr, place) : tr;
 }
 
 /** Drop pictures and blocks between blocks. Words go where ProseMirror puts them. */
@@ -67,7 +65,7 @@ export function handleDrop(view, e, slice, isMove) {
   const at = blocks && placeAt(view, { left: e.clientX, top: e.clientY }, blocks);
   if (at === null) return false;
   const from = isMove ? (view.dragging?.node ?? view.state.selection) : null;
-  view.dispatch(put(view.state, at, blocks, from).setMeta('uiEvent', 'drop').scrollIntoView());
+  view.dispatch(put(view.state, at, blocks, from).setMeta('uiEvent', 'drop'));
   view.focus();
   return true;
 }
@@ -79,27 +77,21 @@ const heldPlaces = new Plugin({
   state: {
     init: () => new Map(),
     apply(tr, places) {
-      const { hold, drop } = tr.getMeta(held) ?? {};
-      if (!hold && !drop && !(places.size && tr.docChanged)) return places;
-      const next = new Map([...places].filter(([id]) => id !== drop).map(([id, at]) => [id, tr.mapping.map(at)]));
-      return hold ? next.set(...hold) : next;
+      const hold = tr.getMeta(held);
+      return new Map([...places].map(([id, at]) => [id, tr.mapping.map(at)]).concat(hold ? [hold] : []));
     },
   },
 });
-/** Keep the place for files dropped at a point of the window: what `takePlace` finds it by, or undefined. */
+/** Keep the place for files dropped at a point of the window: what `heldPlace` finds it by, or undefined. */
 export function holdPlace(view, point) {
   const at = placeAt(view, point, anyFile(view.state.schema));
   if (at === null) return undefined;
   const id = {};
-  view.dispatch(view.state.tr.setMeta(held, { hold: [id, at] }));
+  view.dispatch(view.state.tr.setMeta(held, [id, at]));
   return id;
 }
-/** Give the place back: where it is now, or null. */
-export function takePlace(view, id) {
-  const at = held.getState(view.state).get(id) ?? null;
-  if (at !== null) view.dispatch(view.state.tr.setMeta(held, { drop: id }));
-  return at;
-}
+/** Where that place is now, or null. */
+export const heldPlace = (view, id) => held.getState(view.state).get(id) ?? null;
 
 /** The plugins for this, and `aim`: show the line for files over a point of the window, or none. */
 export function dropping() {

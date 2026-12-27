@@ -3,6 +3,7 @@
 
 import { flushSync, mount, tick, unmount } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { undoDepth } from '@milkdown/prose/history';
 import { EditorView } from '@milkdown/prose/view';
 import vectors from '../../../crates/oxidocket/tests/fixtures/markdown_blocks.json';
 import RichEditor from './RichEditor.svelte';
@@ -19,9 +20,23 @@ const paused = vi.hoisted(() => ({ on: false }));
 vi.mock(import('../state/instance.svelte.js'), async (original) => ({ ...(await original()), writesPaused: () => paused.on }));
 
 const broken = vi.hoisted(() => ({ on: false }));
+/** What happens while a surface is made. */
+const meanwhile = vi.hoisted(() => ({ run: () => {} }));
+/** The rich surfaces that were made. */
+const surfaces = vi.hoisted(() => []);
 vi.mock(import('./rich.js'), async (original) => {
   const actual = await original();
-  return { ...actual, mountRich: (...given) => (broken.on ? Promise.reject(new Error('offline')) : actual.mountRich(...given)) };
+  return {
+    ...actual,
+    async mountRich(...given) {
+      if (broken.on) throw new Error('offline');
+      const rich = await actual.mountRich(...given);
+      vi.spyOn(rich, 'keeps');
+      surfaces.push(rich);
+      meanwhile.run();
+      return rich;
+    },
+  };
 });
 
 let mounted;
@@ -841,6 +856,217 @@ describe('RichEditor', () => {
       expect(at.value).toBe('Hello!');
     });
 
+    // Every kind of thing that is half written at some moment.
+    const WHOLE = 'The big hammer \nLine two\n\n\nPara **bold** and _more_ a*b\n\n- one\n- two\n  - three\n\n# Title #x\n\n```js\nlet a;\n\nb\n```\n\n| a | b |\n| - | - |\n| c | d |\n\n1. x\n2. y\n\n> quote\n\n[l](https://a.example) `code` ~~s~~ @bob\n\nend';
+    const write = (field, text, caret = text.length) => {
+      field.value = text;
+      field.setSelectionRange(caret, caret);
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+      flushSync();
+    };
+    /** Put a letter where the caret is, in whatever surface is there. */
+    const typeOne = (at) => {
+      const field = document.querySelector('textarea');
+      if (!field) return at.app.insertText('x');
+      write(field, `${field.value.slice(0, field.selectionStart)}x${field.value.slice(field.selectionEnd)}`, field.selectionStart + 1);
+    };
+    const oneBreak = (text) => text.replace(/\n{3,}/g, '\n\n');
+
+    it('at every moment of a new text, the next letter comes where it would have come', async () => {
+      const root = document.body.appendChild(document.createElement('div'));
+      const { mountRich } = await import('./rich.js');
+      const rich = await mountRich({ root, value: '', attributes: () => ({}), remoteImages: () => false, lookup: () => null, onkey: () => false, onselect: () => {}, onchange: () => {} });
+      const kept = [];
+      for (let n = 1; n <= WHOLE.length; n++) {
+        for (const [text, at] of [[WHOLE.slice(0, n), n], [WHOLE, n]]) {
+          if (!rich.keeps(text, at)) continue;
+          rich.setMarkdown(text);
+          expect(rich.getMarkdown()).toBe(text);
+          rich.place({ text, at });
+          rich.insertText('x');
+          expect(oneBreak(rich.getMarkdown())).toBe(oneBreak(`${text.slice(0, at)}x${text.slice(at)}`));
+          if (at === text.length) kept.push(text);
+        }
+      }
+      rich.destroy();
+      for (const end of ['The', 'Line two', '# Ti', '# Title #x', 'end']) expect(kept.some((text) => text.endsWith(end)), end).toBe(true);
+      for (const end of ['The ', 'two\n', '\n\n', '**bo', '- one', '- ', '#', '```js', 'let a;', '| a', '| c', '1. x', '> qu', '[l](https']) expect(kept.filter((text) => text.endsWith(end)), end).toEqual([]);
+    }, 60_000);
+
+    it.each(['The big ', 'Line one\n', 'Para\n\n', 'a **bo', '- one\n- ', '```\ncode', '| a | b'])('stays the plain field after %j, until what is there is whole', async (start) => {
+      const at = show('');
+      const field = document.querySelector('textarea');
+      field.focus();
+      write(field, start);
+      await pause(900);
+      expect(surface()).toBeNull();
+      expect(document.activeElement).toBe(document.querySelector('textarea'));
+      // The same text is tried once.
+      expect(surfaces.at(-1).keeps).toHaveBeenCalledOnce();
+      typeOne(at);
+      expect(at.value).toBe(`${start}x`);
+    });
+
+    it.each(['The big ', 'Line one\n'])('and goes on after %j when it can', async (start) => {
+      const at = show('');
+      const field = document.querySelector('textarea');
+      field.focus();
+      write(field, start);
+      await pause(600);
+      write(field, `${start}h`);
+      await arrived();
+      expect(at.value).toBe(`${start}h`);
+      at.app.flush();
+      expect(at.value).toBe(`${start}h`);
+      at.app.insertText('ammer');
+      at.app.flush();
+      expect(at.value).toBe(`${start}hammer`);
+    });
+
+    it('does not come between two keys', async () => {
+      show('');
+      const field = document.querySelector('textarea');
+      field.focus();
+      for (let n = 1; n <= 8; n++) {
+        write(field, 'x'.repeat(n));
+        await pause(150);
+        expect(surface()).toBeNull();
+      }
+      await arrived();
+      expect(surface().textContent).toBe('xxxxxxxx');
+    });
+
+    it('comes at once in an empty field', async () => {
+      show('');
+      await import('./rich.js');
+      document.querySelector('textarea').focus();
+      await vi.waitFor(() => expect(surface()).not.toBeNull(), { timeout: 300 });
+    });
+
+    it('stays the plain field at once for a text that is too large', async () => {
+      show('');
+      const field = document.querySelector('textarea');
+      field.focus();
+      write(field, 'a');
+      await pause(200);
+      write(field, '>'.repeat(20).split('').join(' ') + ' deep');
+      await vi.waitFor(() => expect(document.querySelector('[role=status]').textContent).toContain('too large'), { timeout: 300 });
+      expect(surfaces.at(-1).keeps).not.toHaveBeenCalled();
+      expect(document.activeElement).toBe(document.querySelector('textarea'));
+    });
+
+    it('waits for the end of a word that is composed since', async () => {
+      show('');
+      const field = document.querySelector('textarea');
+      field.focus();
+      write(field, 'One');
+      await pause(200);
+      field.dispatchEvent(new Event('compositionstart', { bubbles: true }));
+      await pause(900);
+      expect(surface()).toBeNull();
+      field.dispatchEvent(new Event('compositionend', { bubbles: true }));
+      await arrived();
+    });
+
+    it('changes nothing in a new text by coming, and has the caret after it, also when the focus left', async () => {
+      const at = show('');
+      const field = document.querySelector('textarea');
+      field.focus();
+      write(field, 'One\n\n\n\nTwo');
+      outside().focus();
+      await arrived();
+      at.app.flush();
+      expect(at.value).toBe('One\n\n\n\nTwo');
+      at.app.insertText('!');
+      at.app.flush();
+      expect(at.value).toBe('One\n\nTwo!');
+    });
+
+    it('shows the text that came from outside meanwhile', async () => {
+      const at = show('Hello', { autofocus: true });
+      meanwhile.run = () => at.set('Other');
+      await arrived();
+      meanwhile.run = () => {};
+      expect(surface().textContent).toBe('Other');
+    });
+
+    it('tries a text in silence, and leaves nothing to undo', async () => {
+      const root = document.body.appendChild(document.createElement('div'));
+      const { mountRich } = await import('./rich.js');
+      const heard = vi.fn();
+      const rich = await mountRich({ root, value: '', attributes: () => ({}), remoteImages: () => false, lookup: () => null, onkey: () => false, onselect: heard, onchange: heard });
+      heard.mockClear();
+      expect(rich.keeps('(one) two', 0)).toBe(true);
+      expect(rich.keeps('one two ', 8)).toBe(false);
+      expect(heard).not.toHaveBeenCalled();
+      rich.goOnAfter('one two ');
+      expect(undoDepth(rich.view.state)).toBe(0);
+      expect(rich.view.state.doc.textContent).toBe('one two ');
+      rich.destroy();
+    });
+
+    it('waits while something is selected', async () => {
+      show('');
+      const field = document.querySelector('textarea');
+      field.focus();
+      write(field, 'One two');
+      field.setSelectionRange(0, 3);
+      await pause(900);
+      expect(surface()).toBeNull();
+      field.setSelectionRange(3, 3);
+      await arrived();
+    });
+
+    it.each([['The big ', 'The big hammer'], ['Line one\n', 'Line one\nhammer'], ['Para\n\n', 'Para\n\nhammer'], ['- one\n- ', '- one\n- hammer'], ['| a |\n| - |\n| b |\n\n', '| a |\n| - |\n| b |\n\nhammer'], ['```\nb\n```\n', '```\nb\n```\n\nhammer'], ['```\ncode\n', '```\ncode\nhammer\n```'], ['```js', '```js\nhammer\n```']])('comes at once for a button of the toolbar, with the end as typed: %j', async (start, now) => {
+      const at = show('');
+      const field = document.querySelector('textarea');
+      field.focus();
+      write(field, start);
+      await pause(600);
+      document.querySelector('.toolbar .icon-btn').click();
+      await arrived();
+      at.app.flush();
+      expect(at.value.trimEnd()).toBe(start.trimEnd() + ({ '```js': '', '```\ncode\n': '\n\n```' }[start] ?? ''));
+      // Bold is on, and off again.
+      document.querySelector('.toolbar .icon-btn').click();
+      at.app.insertText('hammer');
+      at.app.flush();
+      expect(at.value.trimEnd()).toBe(now);
+    });
+
+    it('at every moment, what is typed after a text is what the keys make of it there', async () => {
+      const keys = ' big \n# Title\nA **bold** word \n- one\ntwo\n\nend';
+      const results = new Set();
+      for (let n = 0; n <= keys.length; n += 1) {
+        const at = show('Hello', { autofocus: true });
+        for (const key of keys.slice(0, n)) press(standIn(), key === '\n' ? 'Enter' : key);
+        await arrived();
+        at.app.insertText(keys.slice(n));
+        at.app.flush();
+        results.add(at.value.trimEnd());
+        await unmount(mounted.app);
+        mounted = null;
+        document.body.replaceChildren();
+      }
+      expect([...results]).toEqual(['Hello big\n\n# Title\n\nA **bold** word\n\n- one\n- two\n\nend']);
+    }, 60_000);
+
+    it('what was pasted meanwhile is read as Markdown', async () => {
+      const at = show('Hello\n\n', { autofocus: true });
+      press(standIn(), 'Enter');
+      const paste = new Event('paste', { bubbles: true, cancelable: true });
+      paste.clipboardData = { getData: () => '- a\n- b', files: [], items: [], types: ['text/plain'] };
+      standIn().dispatchEvent(paste);
+      press(standIn(), 'Backspace');
+      press(standIn(), 'c');
+      const nothing = new Event('paste', { bubbles: true, cancelable: true });
+      nothing.clipboardData = { ...paste.clipboardData, getData: () => '' };
+      standIn().dispatchEvent(nothing);
+      await arrived();
+      at.app.flush();
+      expect(at.value.trimEnd()).toBe('Hello\n\n- a\n- c');
+    });
+
     it('goes on where someone clicked in the reading view', async () => {
       const at = show('Hello there');
       standIn().focus();
@@ -858,14 +1084,14 @@ describe('RichEditor', () => {
       const at = show('');
       const field = document.querySelector('textarea');
       field.focus();
-      field.value = '1. One, three\n2. **Four** [five](https://six.example/7) eight';
+      field.value = '1. One, three\n\n**Four** [five](https://six.example/7) eight';
       field.dispatchEvent(new Event('input', { bubbles: true }));
       const caret = field.value.indexOf('eight');
       field.setSelectionRange(caret, caret);
       await arrived();
       at.app.insertText('seven ');
       at.app.flush();
-      expect(at.value).toBe('1. One, three\n2. **Four** [five](https://six.example/7) seven eight');
+      expect(at.value).toBe('1. One, three\n\n**Four** [five](https://six.example/7) seven eight');
     });
   });
 
