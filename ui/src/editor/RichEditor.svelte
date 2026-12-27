@@ -19,6 +19,7 @@
   import { isHeavy } from '../lib/denseText.js';
   import { fileIds, replaceIds, withoutFiles } from '../lib/attachments.js';
   import { holdPlace } from '../lib/keepPlace.js';
+  import { reveal } from '../lib/reveal.js';
   import { mentionNames } from '../lib/mentions.js';
   import { typedText } from '../lib/typeahead.js';
   import { difference, movedBy } from '../lib/typeInto.js';
@@ -76,6 +77,7 @@
   /** @type {HTMLElement} */ let editor;
   /** @type {HTMLElement} */ let holder = $state();
   let source = $state();
+  /** The reading view that stands in for the rich surface. @type {HTMLElement} */ let standIn = $state();
   let toolbar = $state();
   let width = $state(800);
 
@@ -86,8 +88,9 @@
   let spot = $state('');
 
   // What to do once the rich surface is there.
-  let wantsFocus = untrack(() => autofocus);
-  let typedAhead = '';
+  /** Letters, and texts that were pasted. @type {Array<string | { pasted: string }>} */ let ahead = [];
+  /** Where in the reading view someone clicked, from its corner. @type {{ x: number, y: number } | null} */ let clicked = null;
+  /** Where in it files were dropped. @type {{ x: number, y: number } | null} */ let droppedAt = null;
   let pendingAction = '';
 
   // An empty editor nobody has turned to yet stays a plain field.
@@ -140,9 +143,9 @@
   export function flush() {
     if (waiting && !composing) return release();
     // Typed while the rich surface is still loading.
-    if (typedAhead && !rich) {
-      const typed = typedAhead;
-      typedAhead = '';
+    if (ahead.length && !rich) {
+      const typed = aheadText();
+      ahead = [];
       write(text.replace(/\n+$/, '') + typed);
     }
     rich?.settle();
@@ -209,6 +212,18 @@
   }
   const caretTop = () => (rich ?? source)?.caretRect()?.top;
 
+  /** For the plain field that goes: returns what puts the caret back to its height on the screen, or else in view. */
+  function holdCaret() {
+    const top = caretTop();
+    const holdPage = holdPlace(editor, caretTop);
+    return () => {
+      holder.scrollTop += caretTop() - top;
+      reveal(holder.firstElementChild, rich.caretRect());
+      // What the text cannot scroll itself.
+      holdPage();
+    };
+  }
+
   function takeOver() {
     if (composing) return void (waiting ??= { was: rich ? rich.getMarkdown() : text });
     // Where you write stays where it is on the screen.
@@ -227,7 +242,7 @@
   const RICH = 'rich';
   $effect(() => {
     // Once it is source, it stays so while someone types, until they ask.
-    if (mode === RICH && holder && (text || wantsFocus) && !untrack(() => unavailable)) load();
+    if (mode === RICH && holder && (text || autofocus) && !untrack(() => unavailable)) load();
   });
 
   async function load() {
@@ -255,15 +270,22 @@
         onselect: selected,
       });
       if (mode !== RICH || holder !== root) return void surface.destroy();
-      // Not in the middle of a word being composed, or of picking something.
-      await source?.settled();
-      if (mode !== RICH || holder !== root) return void surface.destroy();
-      const focused = wantsFocus || editor.contains(document.activeElement);
-      const caret = source?.caret();
+      const isWanted = () => mode === RICH && holder === root;
+      const kept = await untilKept(surface, isWanted);
+      if (!isWanted()) return void surface.destroy();
+      if (isHeavy(text)) {
+        surface.destroy();
+        return standBack('heavy');
+      }
+      const focused = isInText();
+      const caret = source ? { text, at: source.caret() ?? text.length } : (clicked ?? 'end');
+      const scrolled = standIn?.scrollTop ?? 0;
+      const hold = source && holdCaret();
       rich = surface;
-      if (text !== started) surface.setMarkdown(text);
+      if (hold && !kept) surface.goOnAfter(text);
+      else if (hold || text !== started) surface.setMarkdown(text);
       phase = 'ready';
-      queueMicrotask(() => arrive(focused, caret));
+      queueMicrotask(() => arrive(focused, caret, scrolled, hold));
     } catch (e) {
       console.warn('The rich editor could not be loaded', e);
       if (holder !== root) return;
@@ -271,34 +293,86 @@
     }
   }
 
+  /** Whether you are writing, and not in the bar, a menu or somewhere else. */
+  const isInText = () => editor.contains(document.activeElement) && !!document.activeElement.closest('.text');
+  // The rich surface comes to where the reading view was.
+  function fromCorner(e) {
+    const { left, top } = standIn.getBoundingClientRect();
+    return { x: e.clientX - left, y: e.clientY - top };
+  }
+  function inWindow({ x, y }) {
+    const { left, top } = holder.getBoundingClientRect();
+    return { left: left + x, top: top + y };
+  }
+  /** So long nobody has typed when the rich surface takes the place of the plain field (ms). */
+  const PAUSE = 400;
+  /**
+   * Wait while the change from the plain field to `surface` would be felt: between two keys, in a word
+   * that is composed, or where the next letter would not come to stand as in the field (`keeps`).
+   * True once it would not; false if there is something else to do first.
+   */
+  async function untilKept(surface, isWanted) {
+    await source?.settled();
+    let seen = null;
+    let since = 0;
+    let isTried = false;
+    while (isWanted() && source && text && !pendingAction && !isHeavy(text)) {
+      const caret = source.caret();
+      const now = `${caret} ${text}`;
+      if (now !== seen) {
+        seen = now;
+        since = performance.now();
+        isTried = false;
+      } else if (!isTried && caret !== null && performance.now() - since >= PAUSE) {
+        if (surface.keeps(text, caret)) return true;
+        isTried = true;
+      }
+      await new Promise((done) => setTimeout(done, 50));
+      await source?.settled();
+    }
+    return false;
+  }
+
   /** Edit the text as source instead. */
   function standBack(why) {
+    const focused = isInText();
+    if (!focused) flush();
     phase = why;
-    const typed = typedAhead;
-    typedAhead = pendingAction = '';
+    const typed = aheadText();
+    ahead = [];
+    pendingAction = '';
     queueMicrotask(() => {
-      if (wantsFocus || typed) source?.focus();
+      if (focused) source?.focus();
       if (typed) source?.insertText(typed);
-      wantsFocus = false;
-      putHeld();
+      putHeld(undefined, focused);
     });
   }
 
-  function arrive(focused, caret) {
+  /** `hold`: puts the caret back to where it was in the plain field, if that was there. */
+  function arrive(focused, place, scrolled, hold) {
     if (!rich) return;
-    if (focused) rich.focus(caret === 0 && text ? 'start' : 'end');
-    if (typedAhead) rich.insertText(typedAhead);
+    holder.scrollTop = scrolled;
+    // Whoever left meanwhile stays there, and finds the caret after what they typed.
+    if (focused || hold || ahead.length) rich.place('x' in Object(place) ? { point: inWindow(place) } : place);
+    if (focused) {
+      rich.focus('here');
+      hold?.();
+    }
+    for (const next of ahead) next.pasted ? rich.paste(next.pasted) : rich.type(next);
     const action = pendingAction;
-    wantsFocus = false;
-    typedAhead = pendingAction = '';
-    if (action) act(action);
-    putHeld();
+    ahead = [];
+    pendingAction = '';
+    clicked = null;
+    if (action && focused) act(action);
+    putHeld(undefined, focused);
   }
 
   function unload() {
     composing = false;
     flush();
-    typedAhead = pendingAction = '';
+    ahead = [];
+    pendingAction = '';
+    clicked = null;
     clearTimeout(timer);
     timer = null;
     suggest.close();
@@ -376,18 +450,17 @@
   /** @type {HTMLInputElement} */ let picker = $state();
   /** Another text: what is still being looked at belongs to the last one. */
   let added = 0;
-  async function add(list, point) {
+  /** `place`: held for them in the rich surface. */
+  async function add(list, place) {
     const text = added;
+    // The text loads now, and is where you go on.
+    if (!rich && mode === RICH && !unavailable && !isInText()) focus();
     looking++;
     const taken = await take(list, project).finally(() => looking--);
     if (text !== added) return taken.forEach((u) => u.stop());
     if (!taken.length || !editor) return;
     queue(taken);
-    if (rich || plain) putHeld(point);
-    if (!rich && mode === RICH && !unavailable) {
-      wantsFocus = true;
-      load();
-    }
+    if (rich || plain) putHeld(place);
   }
   const queue = (uploads) => (toPut = [...toPut, ...uploads.map(({ id, name, isImage }) => ({ id, name, isImage }))]);
   /** Begin again with another text. Files that are not there yet belong to the old one, which `value` may not show. */
@@ -413,12 +486,13 @@
     queue(since);
     putHeld();
   }
-  function putHeld(point) {
+  function putHeld(place, focused = true) {
     if (!toPut.length) return;
     const now = toPut;
     toPut = [];
-    if (rich) rich.insertFiles(now, point);
+    if (rich) rich.insertFiles(now, place ?? (droppedAt ? rich.holdPlace(inWindow(droppedAt)) : undefined), focused);
     else source.insertFiles(now);
+    droppedAt = null;
     flush();
   }
   const isText = (e) => !!e.target.closest?.('.text');
@@ -438,13 +512,20 @@
     e.stopPropagation();
     e.dataTransfer.dropEffect = 'copy';
     dragging = true;
+    rich?.aim(isText(e) ? { left: e.clientX, top: e.clientY } : null);
   }
   function ondrop(e) {
     if (!isDrop(e)) return;
     e.preventDefault();
     e.stopPropagation();
+    stopDragging();
+    if (!e.dataTransfer.files.length) return;
+    if (standIn && isText(e)) droppedAt = fromCorner(e);
+    add(e.dataTransfer.files, isText(e) ? rich?.holdPlace({ left: e.clientX, top: e.clientY }) : undefined);
+  }
+  function stopDragging() {
     dragging = false;
-    if (e.dataTransfer.files.length) add(e.dataTransfer.files, { left: e.clientX, top: e.clientY });
+    rich?.aim(null);
   }
   /** Beside the editor, the browser would open the file in place of the page. */
   function besideIt(e) {
@@ -595,7 +676,7 @@
   function act(id) {
     if (!rich) {
       pendingAction = id;
-      wantsFocus = true;
+      focus();
       return load();
     }
     // As if typed: the list opens by itself.
@@ -620,8 +701,7 @@
       mode = RICH;
     }
     rememberMode(mode);
-    wantsFocus = true;
-    if (mode === 'source') queueMicrotask(() => source?.focus());
+    tick().then(focus);
   }
 
   function cancel() {
@@ -662,37 +742,43 @@
     return true;
   }
 
+  const aheadText = () => ahead.map((next) => next.pasted ?? next).join('');
   /** Keys while the reading view stands in for the rich surface. */
   function keepTyping(e) {
     if (onkey(e)) return;
     const text = typedText(e);
-    if (text === null) return;
+    if (text === null && !(ahead.length && e.key === 'Backspace')) return;
     // Not for the page's shortcuts either.
     e.preventDefault();
     e.stopPropagation();
-    typedAhead += text;
+    if (text !== null) return void ahead.push(text);
+    const last = ahead.pop();
+    const left = last.pasted && [...last.pasted].slice(0, -1).join('');
+    if (left) ahead.push({ pasted: left });
+  }
+  function keepPasted(e) {
+    const pasted = e.clipboardData.getData('text/plain').replace(/\r\n?/g, '\n');
+    if (pasted) ahead.push({ pasted });
+  }
+  function keepPlace(e) {
+    if (!ahead.length) clicked = fromCorner(e);
   }
 
   /** Focus the text, with the caret at the end. */
   export function focus() {
     if (rich) rich.focus();
-    else if (plain) source?.focus();
-    else wantsFocus = true;
+    else (plain ? source : standIn)?.focus();
   }
-  /** Insert text at the caret as if typed. */
+  /** Type text at the caret. */
   export function insertText(text) {
-    if (rich) rich.insertText(text);
+    if (rich) rich.type(text);
     else if (plain) source?.insertText(text);
-    else typedAhead += text;
+    else ahead.push(...text);
   }
 
   $effect(() => {
-    if (untrack(() => autofocus && plain)) source?.focus();
+    if (untrack(() => autofocus)) untrack(focus);
   });
-  /** @param {HTMLElement} node */
-  const standIn = (node) => {
-    if (untrack(() => wantsFocus)) node.focus();
-  };
 </script>
 
 <svelte:window onpagehide={flush} onscroll={placeBar} ondragover={besideIt} ondrop={besideIt} />
@@ -713,18 +799,19 @@
   onpastecapture={onpaste}
   ondragovercapture={ondragover}
   ondropcapture={ondrop}
-  ondragleave={(e) => !editor.contains(e.relatedTarget) && (dragging = false)}
+  ondragleave={(e) => !editor.contains(e.relatedTarget) && stopDragging()}
   onpointerenter={() => mode === RICH && phase === 'idle' && import('./rich.js').catch(() => {})}
 >
+  <!-- Tab leads to the text first. From there, the bar is one step back (or Alt+F10). -->
   <div class="bar stays" bind:this={top} bind:offsetHeight={topHeight}>
     {#if mode === RICH && !unavailable}
-      <Toolbar bind:this={toolbar} {format} narrow={width < 520} controls="{uid}-text" onaction={act} onleave={() => rich?.focus('here')} />
+      <Toolbar bind:this={toolbar} {format} narrow={width < 520} reachable={within} controls="{uid}-text" onaction={act} onleave={() => (rich ? rich.focus('here') : focus())} />
     {:else}
       <span class="hint" role="status">{unavailable ?? `Markdown${project ? ' · @ to mention' : ''} · [[ to link a page`}</span>
     {/if}
     <span class="mode">
       {#if project}
-        <IconButton icon="paperclip" size="sm" label="Add images or files" placement="bottom-end" onclick={() => picker.click()} />
+        <IconButton icon="paperclip" size="sm" label="Add images or files" tabindex={within ? 0 : -1} placement="bottom-end" onclick={() => picker.click()} />
         <input bind:this={picker} type="file" multiple hidden onchange={() => (add([...picker.files]), (picker.value = ''))} />
       {/if}
       <IconButton
@@ -733,6 +820,7 @@
         label={unavailable ? 'Try the rich editor again' : 'Edit as Markdown'}
         pressed={unavailable ? undefined : mode === 'source'}
         placement="bottom-end"
+        tabindex={within ? 0 : -1}
         onclick={() => (unavailable ? load() : switchMode())}
       />
     </span>
@@ -744,7 +832,7 @@
     </div>
   {:else if phase !== 'ready'}
     <!-- svelte-ignore a11y_no_noninteractive_tabindex (it takes the typing until the editor is there) -->
-    <div class="text pad" tabindex="0" role="textbox" aria-multiline="true" aria-busy="true" {...field} onkeydown={keepTyping} {@attach standIn}>
+    <div class="text pad" tabindex="0" role="textbox" aria-multiline="true" aria-busy="true" {...field} bind:this={standIn} onkeydown={keepTyping} onpaste={keepPasted} onclick={keepPlace}>
       <Markdown {project} source={value} still />
     </div>
   {/if}
@@ -786,7 +874,7 @@
     {/if}
   {/if}
 
-  {#if dragging}<p class="drop" aria-hidden="true">Drop files to add them</p>{/if}
+  {#if dragging}<p class="drop" class:aims={phase === 'ready'} aria-hidden="true">Drop files to add them</p>{/if}
 
   {#if uploads.length || strangers.length}
     <UploadList {uploads} {strangers} onshow={show} onremove={remove} onbring={bring} />
@@ -852,6 +940,10 @@
     color: var(--accent-soft-text);
     font-weight: var(--weight-medium);
     pointer-events: none;
+  }
+  /* The line in the text shows the place: the text stays clear. */
+  .drop.aims {
+    background: none;
   }
   .hint {
     padding-left: var(--space-2);

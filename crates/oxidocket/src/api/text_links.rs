@@ -27,7 +27,7 @@ use crate::{
     work::access::{self, parse_issue_key},
 };
 
-/// What mentions a page: other pages, and tickets that link to it in their
+/// What mentions a page: other pages, and issues that link to it in their
 /// description or a comment. Last changed first; only what you can see.
 #[utoipa::path(
     get, path = "/pages/{page}/backlinks", tag = "pages", operation_id = "listPageBacklinks",
@@ -63,7 +63,7 @@ async fn page_backlinks(
     )))
 }
 
-/// The pages that mention a ticket by its key, last changed first; only those
+/// The pages that mention an issue by its key, last changed first; only those
 /// you can see.
 #[utoipa::path(
     get, path = "/issues/{issue_key}/pages", tag = "issues", operation_id = "listIssuePages",

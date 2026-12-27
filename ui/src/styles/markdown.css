@@ -52,11 +52,36 @@
   margin-left: calc(-1 * var(--space-5));
   padding-left: 22px;
 }
+/* Drawn here: browsers show one that is read-only so pale that it can hardly be seen. */
 .markdown input[type='checkbox'] {
-  width: 13px;
-  margin: 0 5px 0 -22px;
-  accent-color: var(--accent-solid);
-  vertical-align: -1px;
+  position: relative;
+  width: 14px;
+  height: 14px;
+  margin: 0 4px 0 -22px;
+  border: 1.5px solid var(--control-border);
+  border-radius: 3px;
+  background: none;
+  appearance: none;
+  vertical-align: -2px;
+}
+.markdown input[type='checkbox']:checked {
+  border-color: var(--accent-solid);
+  background: var(--accent-solid);
+}
+.markdown input[type='checkbox']:checked::before {
+  content: '';
+  position: absolute;
+  inset: 1px;
+  background: var(--on-accent);
+  clip-path: polygon(14% 44%, 0 65%, 43% 100%, 100% 18%, 82% 4%, 40% 66%);
+}
+@media print, (forced-colors: active) {
+  .markdown input[type='checkbox'] {
+    appearance: auto;
+  }
+  .markdown input[type='checkbox']:checked::before {
+    content: none;
+  }
 }
 .markdown blockquote {
   padding-left: var(--space-3);

@@ -18,12 +18,14 @@
   import PlanReview from './PlanReview.svelte';
   import { api } from '../lib/api.js';
   import { watchJob } from '../lib/portability/jobs.js';
-  import { applyState, checkedKey, freshChoices, optionsFor, plainMessage, resultRows, sniffMismatch, uploadErrorText } from '../lib/portability/plan.js';
+  import { applyState, checkedKey, freshChoices, optionsFor, plainMessage, resultRows, sniffMismatch, spaceOwner, uploadErrorText } from '../lib/portability/plan.js';
   import { confirmAction } from '../state/confirm.svelte.js';
   import { session } from '../state/session.svelte.js';
   import { errorText } from '../state/issues.svelte.js';
   import { toast } from '../state/toasts.svelte.js';
   import { loadProjects } from '../state/projects.svelte.js';
+  import { loadSpaces, mySpace } from '../state/spaces.svelte.js';
+  import { basePath } from '../lib/pages/paths.js';
 
   /** @type {{ importId: string|null, jobId: string|null, go: (href: string, opts?: any) => void }} */
   let { importId, jobId, go } = $props();
@@ -208,6 +210,7 @@
       async (j) => {
         if (j.status === 'succeeded') {
           loadProjects({ force: true });
+          loadSpaces({ force: true });
           return focusHeading();
         }
         // Failed: back to the review of the same choices, which shows why
@@ -261,6 +264,10 @@
   }
 
   const result = $derived(job?.status === 'succeeded' ? job.result : null);
+  // A space that came by itself: who has it now, and what can still be done.
+  const owner = $derived(spaceOwner(plan, result, choices.accounts));
+  const isOwn = $derived(!!owner && owner.id === session.user?.id);
+  const notes = $derived((result?.warnings ?? []).filter((w) => !(owner && w.code === 'space_owner_inactive')));
   const STEPS = [
     ['upload', 'Upload'],
     ['review', 'Review'],
@@ -345,11 +352,24 @@
         <div><dt>{r.label}</dt><dd>{r.value}{#if r.hint}<span class="muted"> · {r.hint}</span>{/if}{#if r.detail}<ul class="names">{#each r.detail as d (d)}<li>{d}</li>{/each}</ul>{/if}</dd></div>
       {/each}
     </dl>
-    {#if result.warnings?.length}
-      <ul class="notes">{#each result.warnings as w, i (i)}<li><Icon name="info" size={13} /><span>{plainMessage(w.message)}</span></li>{/each}</ul>
+    {#if owner}
+      <p class="arrived">
+        {#if isOwn}The space is yours.
+        {:else if owner.isNew}The space belongs to the new account <strong>{owner.username}</strong>. Nobody can sign on to it until you activate it and set a password. To give the space to someone else, leave the account inactive: after 7 days you can do that under Administration › Spaces.
+        {:else}The space belongs to {#if owner.username}<strong>{owner.username}</strong>{:else}the account you chose{/if}.{/if}
+      </p>
+    {/if}
+    {#if notes.length}
+      <ul class="notes">{#each notes as w, i (i)}<li><Icon name="info" size={13} /><span>{plainMessage(w.message, { done: true })}</span></li>{/each}</ul>
     {/if}
     <div class="actions">
       {#each result.projects ?? [] as p (p.id ?? p.key)}<Button href="/projects/{encodeURIComponent(p.key)}" icon="arrow-right">Open {p.key}</Button>{/each}
+      {#if isOwn && mySpace()}
+        <Button href={basePath({ space: mySpace().name })} icon="arrow-right">Open your space</Button>
+      {:else if owner && !isOwn}
+        <Button href="/admin/users?user={encodeURIComponent(owner.id)}" icon="arrow-right">Open the account</Button>
+        <Button href="/admin/spaces" variant="ghost">See all spaces</Button>
+      {/if}
       <Button variant="ghost" onclick={startOver}>Import something else</Button>
     </div>
   {/if}
@@ -508,6 +528,11 @@
   }
   .result dd {
     margin: 0;
+  }
+  .arrived {
+    max-width: 70ch;
+    margin: 0;
+    font-size: var(--text-sm);
   }
   .notes {
     display: grid;

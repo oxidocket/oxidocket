@@ -99,7 +99,7 @@
 {:else if !count}
   <div class="panel">
     <EmptyState level={2} icon="page" title={home.canEdit ? 'Write your first page' : 'No pages yet'}>
-      {mine && home.canEdit ? 'Notes, drafts, a plan that is not ready for a project: this is your place for them. When a page is ready, share your space or move the page to a project.' : home.canEdit ? 'Plans, decisions, how things work: pages keep what a ticket is too small for. Put pages inside pages to give them a place.' : home.space ? 'Pages show up here as soon as one is written.' : 'Members of this project can write pages here.'}
+      {mine && home.canEdit ? 'Notes, drafts, a plan that is not ready for a project: this is your place for them. When a page is ready, share your space or move the page to a project.' : home.canEdit ? 'Plans, decisions, how things work: pages keep what an issue is too small for. Put pages inside pages to give them a place.' : home.space ? 'Pages show up here as soon as one is written.' : 'Members of this project can write pages here.'}
       {#snippet actions()}{#if home.canEdit}<Button variant="primary" icon="plus" onclick={() => newPage(home)}>New page</Button>{/if}{/snippet}
     </EmptyState>
   </div>

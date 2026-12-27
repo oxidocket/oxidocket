@@ -25,7 +25,6 @@ export function answerFor(worker) {
   /** What has no answer yet. A stream has up to three: for its start, for more of it, and for its end. @type {Map<string, any>} */
   const open = new Map();
   let gone = false;
-  let timer;
 
   const nameOf = (side, { callbackId, streamId }) => `${side} ${callbackId ? 'question' : 'stream'} ${callbackId ?? streamId}`;
   function asked(message) {
@@ -66,10 +65,7 @@ export function answerFor(worker) {
     }
   }
   /** Not while PDF.js is asking. */
-  function soon() {
-    clearTimeout(timer);
-    timer = setTimeout(answer);
-  }
+  const soon = () => setTimeout(answer);
 
   function postMessage(message, transfer) {
     asked(message);

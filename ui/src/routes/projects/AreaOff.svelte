@@ -7,8 +7,8 @@
   import EmptyState from '../../components/EmptyState.svelte';
 
   const AREAS = {
-    tickets: { icon: 'ticket', title: 'Tickets', what: 'Its issues and boards are hidden, not deleted.' },
-    pages: { icon: 'page', title: 'Pages', what: 'They are hidden, not deleted.' },
+    tickets: { icon: 'ticket', title: 'Issues', word: 'issues', what: 'They are hidden with their boards, not deleted.' },
+    pages: { icon: 'page', title: 'Pages', word: 'pages', what: 'They are hidden, not deleted.' },
   };
 
   /** @type {{ area: 'tickets'|'pages', projectKey: string, name?: string, isAdmin?: boolean, level?: 1|2, onclose?: () => void }} */
@@ -18,7 +18,7 @@
 
 <EmptyState {level} icon={text.icon} title="{text.title} are off in {name}">
   {text.what}
-  {isAdmin ? `Turn ${area} on in the project settings to bring them back.` : 'A project admin can turn them back on.'}
+  {isAdmin ? `Turn ${text.word} on in the project settings to bring them back.` : 'A project admin can turn them back on.'}
   {#snippet actions()}
     {#if isAdmin}<Button variant="primary" icon="settings" href="/projects/{encodeURIComponent(projectKey)}/settings#areas">Open settings</Button>{/if}
     {#if onclose}<Button onclick={onclose}>Close</Button>{:else}<Button href="/projects">See your projects</Button>{/if}

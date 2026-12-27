@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { expect, it, vi } from 'vitest';
-import { answerFor } from './answers.js';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { answerFor, CANCEL, CANCEL_COMPLETE, CLOSE, ERROR, PULL, PULL_COMPLETE, START_COMPLETE } from './answers.js';
 import { connection, openReal, pdf } from './pdfForTests.js';
 
 // PDF.js takes as long as it takes on a busy computer.
@@ -75,4 +75,52 @@ it('answers a text that is canceled only when the worker is gone', async () => {
   await text.cancel(new Error('left'));
   await task.destroy();
   expect(answers.open).toBe(0);
+});
+
+describe('by hand', () => {
+  const [ASKED, ANSWERED] = [{ sourceName: 'page', targetName: 'worker', streamId: 1 }, { sourceName: 'worker', targetName: 'page', streamId: 1 }];
+  let worker, answers, heard;
+  const ask = (...messages) => messages.forEach((message) => answers.port.postMessage({ ...ASKED, ...message }));
+  const say = (stream) => worker.dispatchEvent(new MessageEvent('message', { data: { ...ANSWERED, stream } }));
+  /** What PDF.js hears once the worker has ended. */
+  const atTheEnd = async () => {
+    heard = [];
+    answers.end();
+    await turn();
+    return heard;
+  };
+  beforeEach(() => {
+    worker = Object.assign(new EventTarget(), { postMessage() {}, terminate() {} });
+    answers = answerFor(worker);
+    heard = [];
+    answers.port.addEventListener('message', ({ data }) => heard.push(data.stream));
+    ask({ action: 'GetTextContent' });
+  });
+
+  it('still answers a cancel when the stream was closed in the meantime', async () => {
+    say(START_COMPLETE);
+    ask({ stream: CANCEL });
+    say(CLOSE);
+    expect(await atTheEnd()).toEqual([CANCEL_COMPLETE]);
+    expect(answers.open).toBe(0);
+  });
+
+  it.each([
+    ['start', [], START_COMPLETE],
+    ['pull', [START_COMPLETE], PULL_COMPLETE],
+  ])('answers the %s of a stream that is over, and does not end it twice', async (_, before, missing) => {
+    before.forEach(say);
+    if (missing === PULL_COMPLETE) ask({ stream: PULL });
+    say(CLOSE);
+    expect(answers.open).toBe(1);
+    expect(await atTheEnd()).toEqual([missing]);
+    expect(answers.open).toBe(0);
+  });
+
+  it('passes on nothing that the worker still says after its end', async () => {
+    say(START_COMPLETE);
+    expect(await atTheEnd()).toEqual([ERROR]);
+    say(CLOSE);
+    expect(heard).toEqual([ERROR]);
+  });
 });

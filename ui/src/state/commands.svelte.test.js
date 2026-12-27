@@ -96,6 +96,8 @@ describe('current project targets', () => {
     stop();
     expect(new Set(ids(cmds)).size).toBe(cmds.length);
     expect(cmds.find((c) => c.id === 'project-settings').title).toBe('Open project settings');
+    // It is found by the same words as the generic one.
+    expect(cmds.find((c) => c.id === 'project-settings').keywords).toContain('issues tickets pages');
   });
   it('only to project admins and instance admins, where they do not dead-end', () => {
     const targets = () => ids(paletteCommands()).filter((id) => ['project-settings', 'project-workflow', 'project-members', 'project-statuses', 'project-types'].includes(id));
@@ -107,13 +109,19 @@ describe('current project targets', () => {
     session.user.is_admin = true;
     expect(targets()).toHaveLength(5);
   });
+  it('the switches for issues and pages are found by either word', () => {
+    projects.items = [project('OXI', 'OxiDocket', 'admin')];
+    issueUi.contextProject = 'OXI';
+    const { keywords } = paletteCommands().find((c) => c.id === 'project-settings');
+    for (const word of ['issues', 'tickets', 'pages']) expect(keywords.split(' ')).toContain(word);
+  });
   it('nothing about tickets where they are off, and `c` says why', () => {
     projects.items = [project('WIKI', 'Handbook', 'admin', { tickets_enabled: false }), project('OXI', 'OxiDocket', 'admin')];
     issueUi.contextProject = 'WIKI';
     const offered = ids(paletteCommands());
     for (const id of ['project-workflow', 'project-statuses', 'project-types', 'go-board', 'new-issue']) expect(offered).not.toContain(id);
     expect(offered).toContain('project-members');
-    expect(createIssueRefusal('WIKI')).toBe('Tickets are off in Handbook, so it takes no issues.');
+    expect(createIssueRefusal('WIKI')).toBe('Issues are off in Handbook.');
     expect(createIssueRefusal('OXI')).toBeNull();
     issueUi.contextProject = 'OXI';
     expect(ids(paletteCommands())).toContain('go-board');

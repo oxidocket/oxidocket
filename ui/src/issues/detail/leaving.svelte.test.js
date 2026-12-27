@@ -3,7 +3,7 @@
 // @vitest-environment jsdom
 // Every way out of writing on an issue: nobody loses text, and nobody is left
 // guessing. The same as for pages (routes/Pages.leaving.svelte.test.js).
-import { flushSync, mount, unmount } from 'svelte';
+import { flushSync, mount, tick, unmount } from 'svelte';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { modelModals } from '../../components/__fixtures__/modal.js';
 import { focusoutOnRemoval } from '../../components/__fixtures__/focusout.js';
@@ -102,7 +102,7 @@ const emit = (kind, data = {}) => [...listeners].forEach((f) => f({ kind, data: 
 /** Write into an editor, as a paste: it hands the text over only after a pause. */
 async function write(label, words) {
   await vi.waitFor(() => (flushSync(), expect(editor(label)).not.toBeNull()), { timeout: 4000 });
-  if (!editor(label).querySelector('.ProseMirror')) editor(label).querySelector('textarea, [tabindex]')?.focus();
+  if (!editor(label).querySelector('.ProseMirror')) editor(label).querySelector('textarea, .text[tabindex]')?.focus();
   const surface = await vi.waitFor(() => editor(label).querySelector('.rich:not([hidden]) .ProseMirror') ?? Promise.reject(new Error('not ready')), { timeout: 4000 });
   paste(surface, words);
   return surface;
@@ -199,6 +199,30 @@ it.each([['the same text', '', ''], ['another draft', 'Mine too', 'Mine too']])(
   expect(area().value).toBe(shown);
 });
 describe('writing on while it is being saved', () => {
+  it.each(['Save', 'Cancel'])('after "%s", the focus is on the button that opened the description, unless you went on', async (how) => {
+    for (const goesOn of [false, true]) {
+      const edit = () => button('Edit description');
+      await vi.waitFor(() => (flushSync(), expect(edit()).toBeTruthy()), { timeout: 4000 });
+      edit().click();
+      flushSync();
+      const surface = await write('Description', how === 'Save' ? ' more' : '');
+      surface.focus();
+      button(how, editor('Description')).click();
+      const elsewhere = document.querySelector('.summary-btn');
+      if (goesOn) elsewhere.focus();
+      await vi.waitFor(() => (flushSync(), expect(editor('Description')).toBeNull()), { timeout: 4000 });
+      await tick();
+      expect(document.activeElement).toBe(goesOn ? elsewhere : edit());
+    }
+  });
+  it('and after a comment was edited, on the button of that comment', async () => {
+    const surface = await edit('');
+    surface.focus();
+    press('Edit comment', 'Cancel');
+    await vi.waitFor(() => (flushSync(), expect(editor('Edit comment')).toBeNull()), { timeout: 4000 });
+    await tick();
+    expect(document.activeElement).toBe(button('Edit comment', document.getElementById('comment-c1')));
+  });
   it('a description stays open with what is newer, and saves that next', async () => {
     await writeAll();
     const first = slow(api.patch);
@@ -632,7 +656,7 @@ describe('Cancel', () => {
 
 const ENDS = [
   ['your access ends', () => ((gone = 'project'), emit('revoked')), 'You no longer have access to this project', 'It can’t be saved here any more.'],
-  ['tickets are switched off', () => ((project.tickets_enabled = false), emit('project.updated')), `Tickets are off in Oxi`, 'It can’t be saved while tickets are off.'],
+  ['tickets are switched off', () => ((project.tickets_enabled = false), emit('project.updated')), 'Issues are off in Oxi', 'It can’t be saved while issues are off.'],
 ];
 const RETURNS = [
   () => ((gone = false), dispatchEvent(new Event('focus'))),
@@ -668,7 +692,7 @@ describe.each(ENDS)('when %s', (_, happens, says, why) => {
     expect(panel().textContent).toContain('my comment');
     expect(panel().textContent).toContain('Mine my correction');
     // The screen beside it says the same, and stays until you close the issue.
-    expect(document.querySelector(says.startsWith('Tickets') && !path ? '.panel h2' : 'h1').textContent.trim()).toBe(says);
+    expect(document.querySelector(says.startsWith('Issues') && !path ? '.panel h2' : 'h1').textContent.trim()).toBe(says);
     expect(nav.path).toBe(at);
     button('Close', panel()).click();
     await vi.waitFor(() => (flushSync(), expect(panel()).toBeNull()));
@@ -680,7 +704,7 @@ describe.each(ENDS)('when %s', (_, happens, says, why) => {
       flushSync();
       expect(panel()).toBeNull();
     }
-    if (says.startsWith('Tickets') && !path) await vi.waitFor(() => (flushSync(), expect(nav.path).toBe(`/projects/${project.key}/pages`)));
+    if (says.startsWith('Issues') && !path) await vi.waitFor(() => (flushSync(), expect(nav.path).toBe(`/projects/${project.key}/pages`)));
   });
 });
 it.each([['a project that is not there', () => (gone = 'project'), 'No project called'], ['a project without tickets', () => (project.tickets_enabled = false), '']])('opens no side panel for a link into %s', async (_, happens, says) => {
@@ -710,7 +734,7 @@ it('a board of a project whose tickets were switched off opens no side panel, an
   await vi.waitFor(() => (flushSync(), expect(projectMeta(project.key).boards).toHaveLength(1)));
   project.tickets_enabled = false;
   emit('project.updated');
-  await shows('Tickets are off in Oxi');
+  await shows('Issues are off in Oxi');
   await leave();
   api.get.mockClear();
   visit(`?issue=${issue.key}`);

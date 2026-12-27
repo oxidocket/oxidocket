@@ -160,14 +160,14 @@ docs/                    this file, API and admin guides
   `mcp::tool_result`, which marks them as content and shows hidden characters.
 - Project access: `work::access`. `access::project` is for the project itself
   (settings, members, exports), `access::ticket_project` and `access::issue`
-  for its tickets, and `pages::access` for its pages. Use `Viewer` for reads, `Member` for edits, and `Admin` for
+  for its issues, and `pages::access` for its pages. Use `Viewer` for reads, `Member` for edits, and `Admin` for
   project settings.
-- Areas: a project has tickets, pages or both (`tickets_enabled`,
+- Areas: a project has issues, pages or both (`tickets_enabled`,
   `pages_enabled`). An area that is off is hidden and kept. Someone who can see
   the project gets 404 `tickets_disabled` or `pages_disabled`; everyone else
   gets the ordinary 404. Lists, searches and notifications leave its content
   out. Exports include it. `tests/project_areas.rs` calls every operation with
-  a ticket tag, so a new one is covered without being listed. `tests/pages.rs`
+  an issue tag, so a new one is covered without being listed. `tests/pages.rs`
   fails if an operation tagged `pages` is missing from its table of roles.
 - Switched accounts: tabs of one browser share the session cookie, so a tab
   can be showing a user the cookie no longer belongs to. The UI sends
@@ -191,7 +191,7 @@ docs/                    this file, API and admin guides
   4. `api_tokens` rows (by id). A new row that refers to a token locks it too, so
      insert several in the order of the token ids;
   5. project rows (by id: `work::lock_project`);
-  6. their content: boards and sprints, then tickets, comments and pages;
+  6. their content: boards and sprints, then issues, comments and pages;
   7. the files that the content refers to: `attachments` rows (by id), their
      `attachment_refs`, `attachment_contents` (by id), their `attachment_previews`
      (by content), and `attachment_usage` (by project);
@@ -209,14 +209,14 @@ docs/                    this file, API and admin guides
 - Every write to a page holds its project's lock, and a move to another project
   holds both. `pages::access::begin` takes them and checks access again under them.
 - **The space counter of a project** (`attachment_usage`): a transaction that has
-  one never waits for a project, a ticket, a comment or a file, so `project_id` is
+  one never waits for a project, an issue, a comment or a file, so `project_id` is
   no foreign key there: migration 0903 says why. Copy that shape for other counters.
 - **References to attachments.** Whatever adds or removes `attachment_refs` rows
   first locks the files they point to, by id, `FOR KEY SHARE`. A transaction that
   does so for several texts locks all of their files at once, before the first:
   `attachments::lock_files` (a page save that prunes, a bulk edit) and
   `notifications::before_delete` (a deletion of pages with their versions, or of a
-  ticket with its comments). `sync_refs` does it for one text, and so does the
+  issue with its comments). `sync_refs` does it for one text, and so does the
   `attachment_refs_owned_delete` trigger. Only an import does not need it
   (`attachments::import::refer`): it refers to files that it made itself, in the
   same transaction. A deletion of a file locks it
@@ -251,11 +251,11 @@ docs/                    this file, API and admin guides
   settings row and a person's row do the same for what is changed there, so
   change them after everything else that locks people, tokens or projects.
 - A foreign key with `ON DELETE CASCADE` or `SET NULL` locks rows in any order.
-  Before you delete a page, a ticket or a comment, call
+  Before you delete a page, an issue or a comment, call
   `notifications::before_delete`: it locks them, then their files, and then their
   notifications, each by id. Nothing deletes people, projects or `space_access`
   yet; what does so one day needs the same. To delete a project, edits and
-  deletions of tickets and comments must also lock the project before the ticket,
+  deletions of issues and comments must also lock the project before the issue,
   which not all of them do today.
 - Never lock a project `FOR UPDATE` either, and keep unique indexes on
   `projects` and `users` partial, unless the column never changes: otherwise
@@ -469,8 +469,8 @@ check of `is_admin`. It runs for every project in lists and searches, so the rul
 for spaces is in `space_role_of` (the same migration), which also takes the reach of the
 caller (`auth::Reach`; `'none'` for what has nothing to do with spaces). `auth::authz` and
 every query that filters by visibility use it, so the rule lives in one place.
-A query that shows ticket content of several projects uses `ticket_role_of`
-instead (migration 1000): the same role, but NULL while the tickets are off.
+A query that shows issue content of several projects uses `ticket_role_of`
+instead (migration 1000): the same role, but NULL while the issues are off.
 `page_role_of` is the same for pages; add `deleted_at IS NULL`, or the trash shows.
 
 **Ranks**: orderable things (issues, boards, pages) use `work::rank`:
@@ -492,7 +492,7 @@ in pages by one author, one entry per project stands for the others
 (`notification_pages`).
 - A delivery does not count. `notification.created` on `user:<id>` says that
   something is new, and the client asks for the badge, every 2 s at most.
-- The inbox and the badge go through the areas (tickets, pages) of the projects
+- The inbox and the badge go through the areas (issues, pages) of the projects
   that someone has entries in, those with the newest entries first, and only as
   far as they need. `notification_area_open` (SQL) decides who can open an area,
   every time and nowhere else. For this, the `project_id` of an entry follows its
@@ -978,7 +978,7 @@ place. On read, each reference is replaced by its address.
   In a dialog or panel it scrolls that, between its header and footer, and never the page behind.
 - A search as you type goes through `Lookup` (`search/lookup.svelte.js`): one request at a
   time, and the newest query waits. A canceled request keeps its search slot on the
-  server, and each person has two. The palette asks for pages apart from tickets, so
+  server, and each person has two. The palette asks for pages apart from issues, so
   that they never delay them.
 - An issue opened from a page stands beside it (`?issue=`, `issues/jump.js`).
 - Boards live in `ui/src/boards/` (screens) and `ui/src/lib/board/`
@@ -1066,6 +1066,10 @@ place. On read, each reference is replaced by its address.
   In the editor, a file has its preview once its upload has arrived. The
   viewer has no paragraphs, lists or tables: they would get the margins of the
   text.
+  Keys and wheels scroll it smoothly, and WebKit ends such a movement when
+  anyone sets the place. So `PdfView.svelte` scrolls only when someone asks for
+  a place, or when what is in view would move; the size of a page that would
+  move it waits until nobody scrolls.
 - **PDFs are drawn by PDF.js** (`files/pdfDocument.js`), which is loaded when a
   preview comes near the view; import it only dynamically. A document is
   untrusted, also one that our converter made:

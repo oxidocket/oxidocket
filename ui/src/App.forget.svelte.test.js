@@ -212,7 +212,7 @@ it('leaves nothing of the last person to the next', async () => {
 const input = (el, text) => ((el.value = text), el.dispatchEvent(new Event('input', { bubbles: true })), flushSync());
 const found = (selector) => vi.waitFor(() => (flushSync(), document.querySelector(selector) ?? Promise.reject(new Error(`no ${selector}`))), { timeout: 4000 });
 async function write(within, words) {
-  (await found(`${within} .editor`)).querySelector('textarea, [tabindex]')?.focus();
+  (await found(`${within} .editor`)).querySelector('textarea, .text[tabindex]')?.focus();
   paste(await found(`${within} .rich:not([hidden]) .ProseMirror`), words);
 }
 const press = (within, name) => [...document.querySelectorAll(`${within} button`)].find((b) => b.textContent.trim() === name).click();

@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: MPL-2.0 -->
 
 <script>
-  // The Tickets and Pages switches of a project. The last one that is on
+  // The Issues and Pages switches of a project. The last one that is on
   // cannot be switched off: a project needs at least one.
   import Switch from '../../components/Switch.svelte';
 
@@ -15,12 +15,12 @@
 <fieldset>
   <legend class:visually-hidden={hideLegend}>{legend}</legend>
   <div class="area">
-    <Switch bind:checked={tickets} disabled={disabled || (tickets && !pages)} describedby="{uid}-tickets" onchange={(on) => onchange?.({ tickets_enabled: on })}>Tickets</Switch>
-    <p id="{uid}-tickets">Issues, boards and sprints.{#if tickets && !pages}{' '}Turn on pages first to turn this off.{/if}</p>
+    <Switch bind:checked={tickets} disabled={disabled || (tickets && !pages)} describedby="{uid}-tickets" onchange={(on) => onchange?.({ tickets_enabled: on })}>Issues</Switch>
+    <p id="{uid}-tickets">With their boards and sprints.{#if tickets && !pages}{' '}Turn on pages first to turn this off.{/if}</p>
   </div>
   <div class="area">
     <Switch bind:checked={pages} disabled={disabled || (pages && !tickets)} describedby="{uid}-pages" onchange={(on) => onchange?.({ pages_enabled: on })}>Pages</Switch>
-    <p id="{uid}-pages">Documents, arranged in a tree.{#if pages && !tickets}{' '}Turn on tickets first to turn this off.{/if}</p>
+    <p id="{uid}-pages">Documents, arranged in a tree.{#if pages && !tickets}{' '}Turn on issues first to turn this off.{/if}</p>
   </div>
   {#if problem}<p class="problem" role="alert">{problem}</p>{/if}
 </fieldset>

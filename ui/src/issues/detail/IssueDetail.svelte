@@ -25,6 +25,7 @@
   import { writesPaused } from '../../state/instance.svelte.js';
   import SubIssues from './SubIssues.svelte';
   import Links from './Links.svelte';
+  import { goBackTo } from '../../lib/a11y.js';
   import Timeline from './Timeline.svelte';
   import { flushSync, tick, untrack } from 'svelte';
   import { api } from '../../lib/api.js';
@@ -448,6 +449,7 @@ function stopDesc() {
   descFor = '';
   editingDesc = false;
   conflict = null;
+  goBackTo(() => root?.querySelector('.desc-edit, .add-desc'));
 }
 
 async function cancelDesc() {
@@ -592,7 +594,7 @@ async function keepMine() {
   {:else if status === 'off'}
     <div class="pad">
       <TicketsOff {projectKey} name={meta.project?.name} isAdmin={meta.isAdmin} level={mode === 'page' ? 1 : 2} onclose={mode === 'panel' ? onclose : undefined} />
-      <KeptTexts {issueKey} why="It can’t be saved while tickets are off." />
+      <KeptTexts {issueKey} why="It can’t be saved while issues are off." />
     </div>
   {:else if ['deleted', 'noaccess', 'missing', 'error'].includes(status)}
     {@const gone = {

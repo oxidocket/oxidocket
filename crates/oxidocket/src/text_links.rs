@@ -211,7 +211,7 @@ pub async fn add<'a>(
 #[derive(Debug, Clone, Serialize, ToSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Backlink {
-    /// A ticket, in its description or a comment.
+    /// An issue, in its description or a comment.
     Ticket {
         ticket: LinkedIssue,
         updated_at: DateTime<Utc>,

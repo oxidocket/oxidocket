@@ -76,7 +76,7 @@
   }
 </script>
 
-<Dialog bind:open title="Create project" description="A project holds tickets, pages or both. You'll be its admin.">
+<Dialog bind:open title="Create project" description="A project holds issues, pages or both. You'll be its admin.">
   <form id="create-project" class="form" onsubmit={submit} {@attach submitOnModEnter} novalidate>
     <Input label="Name" bind:value={name} error={errors.name} placeholder="e.g. Payments" required autofocus maxlength={80} />
     <Input

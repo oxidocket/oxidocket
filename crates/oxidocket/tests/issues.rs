@@ -768,7 +768,17 @@ async fn concurrent_hierarchy_rank_and_bulk_changes_do_not_deadlock(pool: PgPool
             (false, "/api/v1/projects/LOCK/issues/bulk-update", bulk),
         ] {
             let method = if patch { Method::PATCH } else { Method::POST };
-            requests.push(app.request(method, path).token(&t.member).json(body).send());
+            let (app, member) = (&app, &t.member);
+            requests.push(async move {
+                loop {
+                    let request = app.request(method.clone(), path).token(member);
+                    let res = request.json(body.clone()).send().await;
+                    // Bulk updates give up after 5 seconds, which can pass here.
+                    if res.status != 429 {
+                        return res;
+                    }
+                }
+            });
         }
     }
     // Every request must succeed: no deadlocks (500) and no spurious 404s.

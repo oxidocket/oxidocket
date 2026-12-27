@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 // SPDX-License-Identifier: MPL-2.0
+import { GapCursor } from '@milkdown/prose/gapcursor';
 import { NodeSelection, TextSelection } from '@milkdown/prose/state';
 import { CellSelection } from '@milkdown/prose/tables';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -40,6 +41,17 @@ function caret(word, offset = 0) {
   rich.view.dispatch(rich.view.state.tr.setSelection(TextSelection.create(rich.view.state.doc, at)));
 }
 const text = () => rich.getMarkdown().trimEnd();
+
+it('below a table at the end, ArrowDown stays there: Firefox would go back into it', async () => {
+  await mount('| a |\n| - |\n| b |');
+  const { view } = rich;
+  const press = (more) => view.dom.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true, ...more }));
+  view.dispatch(view.state.tr.setSelection(new GapCursor(view.state.doc.resolve(view.state.doc.content.size))));
+  expect(press()).toBe(false);
+  expect(view.state.selection).toBeInstanceOf(GapCursor);
+  view.dispatch(view.state.tr.setSelection(new GapCursor(view.state.doc.resolve(0))));
+  expect(press()).toBe(true);
+});
 
 describe('putting files into the text', () => {
   it('takes the place of an empty text, and leaves a line to write on', async () => {

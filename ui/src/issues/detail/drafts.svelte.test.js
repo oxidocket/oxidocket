@@ -74,7 +74,7 @@ const editor = (label) => document.querySelector(`.editor[aria-label="${label}"]
 /** Open the rich surface of an editor and return what types into it. */
 async function writer(label) {
   await vi.waitFor(() => expect(editor(label)).not.toBeNull(), { timeout: 4000 });
-  editor(label).querySelector('textarea, [tabindex]')?.focus();
+  editor(label).querySelector('textarea, .text[tabindex]')?.focus();
   const surface = await vi.waitFor(() => editor(label).querySelector('.rich:not([hidden]) .ProseMirror') ?? Promise.reject(new Error('not ready')), { timeout: 4000 });
   return (text) => {
     surface.focus();

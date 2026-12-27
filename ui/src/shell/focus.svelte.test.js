@@ -7,6 +7,7 @@ import { flushSync, mount, unmount } from 'svelte';
 import ConfirmHost from './ConfirmHost.svelte';
 import InstanceBanner from '../components/InstanceBanner.svelte';
 import { modelModals } from '../components/__fixtures__/modal.js';
+import { goBackTo } from '../lib/a11y.js';
 import { confirmAction } from '../state/confirm.svelte.js';
 
 beforeAll(modelModals);
@@ -56,6 +57,20 @@ describe('focus', () => {
     };
     expect(ask('inert')).toBe('main');
     expect(ask('disabled')).not.toBe('main');
+  });
+
+  it('goes back to what opened a part that is gone, unless someone went on', async () => {
+    const [main, save] = [document.getElementById('main'), document.getElementById('save')];
+    // Safari gives a button that is clicked no focus: it falls to the page.
+    for (const nobody of [() => document.activeElement.blur(), () => main.focus()]) {
+      nobody();
+      await goBackTo(() => save);
+      expect(document.activeElement).toBe(save);
+    }
+    const field = document.body.appendChild(document.createElement('input'));
+    field.focus();
+    await goBackTo(() => save);
+    expect(document.activeElement).toBe(field);
   });
 
   it('goes to the page when a notice is dismissed', () => {

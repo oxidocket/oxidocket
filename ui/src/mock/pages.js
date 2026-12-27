@@ -236,7 +236,7 @@ export function pageRoutes({ Problem, invalid, notFound, findProject, publish })
       const from = readable(db).filter((p) => p.id !== target.id && mentions(p, `/p/${target.short_id}`));
       return onePage(from.map((p) => ({ kind: 'page', page: card(db, p), updated_at: p.updated_at })));
     }, { query: ['limit', 'cursor'] }),
-    route('GET', '/issues/{issue_key}/pages', 'listIssuePages', 'The pages that mention a ticket.', ({ db, params }) =>
+    route('GET', '/issues/{issue_key}/pages', 'listIssuePages', 'The pages that mention an issue.', ({ db, params }) =>
       onePage(readable(db).filter((p) => mentions(p, params.issue_key)).map((p) => card(db, p))), { tag: 'issues', query: ['limit', 'cursor'] }),
     route('GET', '/references', 'resolveReferences', 'Look up many issue keys and page ids at once.', ({ db, query }) => {
       const ids = (query.pages ?? '').split(',');

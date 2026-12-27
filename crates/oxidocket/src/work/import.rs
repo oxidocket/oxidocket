@@ -79,7 +79,7 @@ impl ImportedProject {
         }
         errors.text("name", &self.name, 1, 80);
         if !(self.tickets_enabled || self.pages_enabled) {
-            errors.add("pages_enabled", "tickets and pages cannot both be off");
+            errors.add("pages_enabled", "issues and pages cannot both be off");
         }
         projects::check_common(
             &mut errors,

@@ -136,7 +136,7 @@
     };
     try {
       await set(on);
-      saved(field === 'tickets_enabled' ? 'Tickets' : 'Pages', {
+      saved(field === 'tickets_enabled' ? 'Issues' : 'Pages', {
         verb: on ? 'turned on' : 'turned off',
         detail: on ? '' : 'Nothing was deleted.',
         undo: () => set(!on),
@@ -243,7 +243,7 @@
           </section>
 
           <section class="panel card" aria-labelledby="areas-h" id="areas">
-            <h2 id="areas-h" tabindex="-1">Tickets and pages</h2>
+            <h2 id="areas-h" tabindex="-1">Issues and pages</h2>
             <p class="lede">Turn off what this project doesn't need. It is hidden from everyone, kept as it is, and comes back when you turn it on again.</p>
             <AreaSwitches bind:tickets={areas.tickets} bind:pages={areas.pages} errors={areaErrors} legend="What this project holds" hideLegend disabled={meta.project.is_archived} onchange={saveAreas} />
           </section>

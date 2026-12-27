@@ -4,6 +4,7 @@
   // One timeline of comments and field changes, oldest first, with the
   // comment box at the end (members and admins can comment). Comments are Markdown; authors edit and delete
   // their own, project admins moderate.
+  import { goBackTo } from '../../lib/a11y.js';
   import { keepInView } from '../../lib/scroll.js';
   import Avatar from '../../components/Avatar.svelte';
   import Icon from '../../components/Icon.svelte';
@@ -281,7 +282,9 @@ $effect(() => {
 
   function stopEdit() {
     clearDraft(...editDraft);
+    const id = editing;
     editing = editDraft = null;
+    goBackTo(() => document.querySelector(`#comment-${CSS.escape(id)} [aria-label="Edit comment"]`));
   }
 
   async function cancelEdit() {

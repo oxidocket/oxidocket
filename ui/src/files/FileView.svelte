@@ -183,7 +183,10 @@
   const framed = $derived(preview && !gone && !problem && (shown ? shown.kind === 'ready' : extensionOf(label) === 'PDF'));
   const note = $derived.by(() => {
     if (!preview || framed || gone) return '';
-    return problem ? PROBLEMS[problem] : (shown?.note ?? '');
+    if (problem) return PROBLEMS[problem];
+    // Readers just get the card. Whoever asked for a preview hears why there is none.
+    if (shown?.kind === 'none' && host.closest('.ProseMirror')) return 'No preview: this server has none for files of this kind.';
+    return shown?.note ?? '';
   });
   const retry = $derived(['offline', 'changed', 'code', 'slow', 'refused', 'signedOut', 'maintenance'].includes(problem) || !!shown?.again);
   $effect(() => {
