@@ -18,8 +18,8 @@ const dom = (md) => {
 describe('shared mention vectors', () => {
   for (const { markdown, mentions } of shared.cases) {
     it(`agrees with the server on ${JSON.stringify(markdown)}`, () => {
-      expect(mentionNames(markdown)).toEqual(mentions);
-      // And exactly those become chips when everyone resolves.
+      expect(mentionNames(markdown)).toEqual(expect.arrayContaining(mentions));
+      // Exactly those become chips when everyone resolves.
       const t = document.createElement('template');
       t.innerHTML = renderMarkdown(markdown, { mentions: (name) => ({ username: name, display_name: name }) });
       const chips = [...t.content.querySelectorAll('.mention')].map((c) => c.textContent.slice(1).toLowerCase());
@@ -30,10 +30,12 @@ describe('shared mention vectors', () => {
 });
 
 describe('mentionNames', () => {
-  it('finds mentions outside code, like the server', () => {
+  it('finds everybody to look up; only the renderer knows what is code', () => {
     expect(mentionNames('hi @Ada and @bob.smith, see @ada.')).toEqual(['ada', 'bob.smith']);
-    expect(mentionNames('mail ana@example.com, `@code`, a/@path')).toEqual([]);
-    expect(mentionNames('```\n@fenced\n```\n    @indented\n@real')).toEqual(['real']);
+    expect(mentionNames('mail ana@example.com, a/@path')).toEqual([]);
+    expect(mentionNames('_@ada_ @bob\\_smith &#64;eve \\@no')).toEqual(expect.arrayContaining(['ada', 'bob_smith', 'eve']));
+    expect(mentionNames('\\@no')).toEqual([]);
+    expect(mentionNames('`@code`')).toEqual(['code']);
     expect(mentionNames('@a')).toEqual([]);
     expect(mentionNames(null)).toEqual([]);
   });

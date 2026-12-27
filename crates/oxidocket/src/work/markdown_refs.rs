@@ -10,10 +10,10 @@ use std::collections::BTreeSet;
 
 use uuid::Uuid;
 
-use super::access::parse_issue_key;
 use crate::portability::{
     look::Look,
-    text::{Block, PAGE_PATH, Piece, Prose, blocks, inline, issue_key_words, target_path},
+    references::{Reference, Spot, references},
+    text::Markdown,
 };
 
 /// The references in one text (or several, see [`Refs::add`]).
@@ -31,13 +31,10 @@ pub struct Refs {
 
 /// The references in `markdown`.
 ///
-/// Page links and issue keys are found by the structure of the text, which
-/// here is read a little more simply than in the UI. It can miss a page link
-/// that the UI shows: one split over two lines where the second leaves out the
-/// marks of a list in a quote (`> - [a](`, then `/p/…)`), one in a figure
-/// caption that starts with `~~~` or three backticks, and some next to `:::`
-/// lines that open no valid block. Do not delete anything only because it is
-/// not found here.
+/// Page links and issue keys are found by the structure of the text, as the
+/// reading view shows it: the tests compare the two over thousands of texts. A
+/// text can still be made that they read differently. Do not delete anything
+/// only because it is not found here.
 pub fn refs(markdown: &str) -> Refs {
     let mut out = Refs::default();
     out.add(markdown);
@@ -47,41 +44,18 @@ pub fn refs(markdown: &str) -> Refs {
 impl Refs {
     /// Add the references in another text.
     pub fn add(&mut self, markdown: &str) {
-        blocks(markdown, |block| match block {
-            Block::Code(_) | Block::Marks(_) => {}
-            Block::Prose(prose) => self.add_prose(prose),
-            Block::Fence(line) => match file_block(line.text) {
-                Some((id, _)) => drop(self.attachments.insert(id)),
-                None => self.add_prose(line),
-            },
+        references(&Markdown::read(markdown), |what, spot, _| match what {
+            Reference::Issue(project, number) if spot != Spot::Label => {
+                self.issues.insert(format!("{project}-{number}"));
+            }
+            Reference::Page(id) if is_short_id(id) => {
+                self.pages.insert(id.to_owned());
+            }
+            Reference::File(id) => {
+                self.attachments.insert(id);
+            }
+            _ => {}
         });
-    }
-
-    fn add_prose(&mut self, prose: Prose<'_>) {
-        inline(prose, |piece| match piece {
-            Piece::Prose(text) | Piece::Label(text) | Piece::Name(text) => self.issues.extend(
-                issue_key_words(text)
-                    .filter(|(_, key)| !key.has(|c: char| c.is_ascii_lowercase()))
-                    .filter_map(|(_, key)| parse_issue_key(key))
-                    .map(|(project, number)| format!("{project}-{number}")),
-            ),
-            Piece::Target(target) => self.add_target(target),
-            Piece::Code(_) | Piece::Link(_) => {}
-        });
-    }
-
-    /// `target` is `(/path "title")` or what follows `[label]:`.
-    fn add_target(&mut self, target: &str) {
-        let path = target_path(target).until(['?', '#']);
-        if let Some(id) = path.strip_prefix(PAGE_PATH).filter(|id| is_short_id(id)) {
-            self.pages.insert(id.to_owned());
-        } else if let Some(id) = path
-            .strip_prefix("/api/v1/attachments/")
-            .and_then(|rest| rest.strip_suffix("/content"))
-            .and_then(uuid)
-        {
-            self.attachments.insert(id);
-        }
     }
 }
 
@@ -92,64 +66,11 @@ pub fn is_short_id(id: &str) -> bool {
         && id.has(|c: char| c.is_ascii_digit())
 }
 
-/// A UUID in its hyphenated form only.
-fn uuid(text: &str) -> Option<Uuid> {
-    (text.len() == 36)
-        .then(|| Uuid::try_parse(text).ok())
-        .flatten()
-}
-
-/// The attachment and the label (as written) of a valid
-/// `::file[label]{ref=<uuid> …}` line. Any mistake in it makes the line
-/// ordinary text.
-pub(crate) fn file_block(line: &str) -> Option<(Uuid, &str)> {
-    let line = line.drop_end(['\n', '\r', ' ', '\t']);
-    let body = line.skip(' ');
-    if line.len() - body.len() > 3 {
-        return None;
-    }
-    let rest = body.strip_prefix("::file[")?;
-    let mut chars = rest.char_indices();
-    let label = loop {
-        match chars.next()? {
-            (_, '\\') => {
-                chars.next()?;
-            }
-            (_, '[') => return None,
-            (at, ']') => break at,
-            _ => {}
-        }
-    };
-    let attrs = rest[label + 1..].strip_prefix('{')?.strip_suffix('}')?;
-    if label == 0 || attrs.has(['{', '}']) {
-        return None;
-    }
-    let mut seen = BTreeSet::new();
-    let mut id = None;
-    for pair in attrs.split([' ', '\t']).filter(|p| !p.is_empty()) {
-        let end = pair.to('=')?;
-        let (name, value) = (&pair[..end], &pair[end + 1..]);
-        let valid = match name {
-            "ref" => {
-                id = uuid(value);
-                id.is_some()
-            }
-            "view" => matches!(value, "card" | "preview"),
-            "width" => matches!(value, "25" | "33" | "50" | "66" | "75" | "100"),
-            "align" => matches!(value, "left" | "center" | "right" | "full"),
-            _ => false,
-        };
-        if !valid || !seen.insert(name) {
-            return None;
-        }
-    }
-    Some((id?, &rest[..label]))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::portability::text::steps;
+    use crate::portability::examples::{self, Example};
+    use crate::portability::look::steps;
 
     /// The vectors the UI tests too (ui/src/lib/layoutBlocks.test.js).
     #[test]
@@ -202,6 +123,19 @@ mod tests {
             extra += usize::from(found.len() > pages.len());
         }
         assert!(extra * 20 < documents.len(), "{extra} with something extra");
+    }
+
+    #[test]
+    fn finds_the_keys_that_the_reading_view_shows() {
+        examples::compare(Example::keys, |example| refs(&example.markdown).issues);
+    }
+
+    #[test]
+    fn finds_the_pages_that_the_reading_view_links() {
+        examples::compare(
+            |example| example.pages.clone(),
+            |example| refs(&example.markdown).pages,
+        );
     }
 
     /// Only spaces and tabs can follow the end of a code block, and only they

@@ -510,8 +510,14 @@ in pages by one author, one entry per project stands for the others
 - Everything has a time limit (reading 2 s, "mark all read" 3 s). What was found
   out until then is kept, so whoever tries again gets further.
 
-`@mentions` stay plain Markdown text. The server and UI parsers share
-the test vectors in `crates/oxidocket/tests/fixtures/mentions.json`.
+`@mentions` and issue keys stay plain Markdown text. What the reading view shows
+as a link is the measure. The UI finds them with `lib/mentions.js` and
+`lib/references.js`, and the server with `portability::references`: notifications,
+"mentioned in" and imports all use that one. Both sides share the examples
+`mentions.json` and `markdown_references.json` in `crates/oxidocket/tests/fixtures`,
+and `markdown_references_generated.json` compares them over generated texts. What
+still differs is listed in `portability/examples.rs`. Titles and summaries are no
+Markdown: an import rewrites only the issue keys in them.
 
 **Pages** (`crate::pages`; the module docs have the details, and [pages.md](pages.md)
 what people see)

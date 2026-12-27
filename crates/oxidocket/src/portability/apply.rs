@@ -31,6 +31,7 @@ use super::{
     format::{FormatError, ScopeKind, clip},
     limits_for,
     plan::{self, Failure, ImportOptions, Upload},
+    references::Renames,
     store,
     write::{Forward, Import, InFlight, Writer},
 };
@@ -258,11 +259,11 @@ pub async fn apply(
         tokio::task::spawn_blocking(move || codec::read(source, &limits, &mut forward).map(|_| ()));
     let total = analysis.counts.values().sum::<u64>().max(1);
     // People who arrive under another username: their @mentions follow.
-    let mentions = plan
+    let people = plan
         .users
         .iter()
         .filter(|u| u.username != u.local_username)
-        .map(|u| (u.username.clone(), u.local_username.clone()))
+        .map(|u| (u.username.to_lowercase(), u.local_username.clone()))
         .collect();
     let mut writer = Writer::new(
         &mut tx,
@@ -274,7 +275,10 @@ pub async fn apply(
             scope: plan.scope,
             by: stored.created_by,
         },
-        mentions,
+        Renames {
+            people,
+            ..Renames::default()
+        },
     );
     let mut done = 0u64;
     while let Some((at, record, permit)) = rx.recv().await {

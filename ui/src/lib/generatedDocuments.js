@@ -3,7 +3,10 @@
 // Documents made of the pieces that are easy to read differently: the server
 // must find every reference that a reader can follow, and every word that a
 // reader sees (generatedDocuments.test.js).
+import { isBareLink } from './bareLinks.js';
 import { renderMarkdown } from './markdown.js';
+import { chipsIn } from './referenceChips.js';
+import { findIssueKeys, pageInHref } from './references.js';
 
 const PAGES = ['k7m2qx9a', 'p4x8w2nc', 'b3c4d5e6', 'q2w3r4t5'];
 
@@ -64,4 +67,78 @@ export function liveReferences(markdown) {
   t.innerHTML = renderMarkdown(markdown);
   const found = [...t.content.querySelectorAll('[href], [src]')].map((el) => /^\/p\/([a-z0-9]{8})(?:[?#]|$)/.exec(el.getAttribute('href') ?? el.getAttribute('src'))?.[1]);
   return [...new Set(found.filter(Boolean))].sort();
+}
+
+const MARKS = ['*', '**', '***', '_', '__', '___', '~~', '`', '``'];
+const PUNCTUATION = [...'!"#$%&\'()*+,-./:;<=>?@[\\]^_`{|}~'];
+const BESIDE = [...PUNCTUATION, ...PUNCTUATION.map((c) => `\\${c}`), ' ', ' ', ' ', 'a', '1', 'é', '看', '😀', '\u00a0', '\u202e', '&amp;', '&#64;', '&#95;', '&commat;', 'x@', 'x_', '_x', '/x/', '[w](/x)', '![i](/y.png)', '<https://x.io>', ' https://x.io/?q='];
+const AROUND = [...LINES, '\t\t', '- - - ', '- '.repeat(18), '> '.repeat(18), '::file[n.pdf]{ref=0197f0a2-1111-7abc-8def-0123456789ab}', '::file[n.pdf]', ':::figure\n![x](/x.png)\n', ':::table\n| a | b |\n|---|---|\n| c | d |\n:::', ':::', '<div>', '</div>', '<!-- x', '-->', '```js', '    '];
+const BEFORE = [...STARTS, '      ', '        ', '\t', '| ', '[r]: ', '[r]: /x ', '[r]: /x "', '- [ ] ', '## '];
+
+/** Hands out keys, names and short ids that come once in a text, so that each is also a place in it. */
+function candidates() {
+  let n = 0;
+  return { key: () => `OXI-${++n}`, name: () => `@ada${++n}`, page: () => `k7m2q${String(1000 + ++n).slice(1).replace(/[01]/g, (d) => 'xz'[d])}` };
+}
+
+/** A key and a name with each punctuation, and in each kind of emphasis: `[markdown]`. */
+export function besideMarks() {
+  const texts = [];
+  for (const make of ['key', 'name'])
+    for (const c of BESIDE.filter((c) => c !== ' ')) {
+      for (const [before, after] of [[c, ''], ['', c], [c, c], [`w${c}`, ''], ['', `${c}w`], [`${c}_`, '_'], ['_', `_${c}`]]) texts.push(`w ${before}${candidates()[make]()}${after} w`);
+    }
+  for (const make of ['key', 'name']) for (const a of MARKS) for (const b of ['', ...MARKS]) texts.push(`${a}${b}${candidates()[make]()}${b}${a}`, `w${a}${b}${candidates()[make]()}${b}${a}w`, `w ${a}${candidates()[make]()}${b} w`);
+  return texts;
+}
+
+/** The document of a seed, about keys, names and links to pages. */
+export function generateReferences(seed) {
+  const pick = random(seed);
+  const one = (list) => list[pick(list.length)];
+  const next = candidates();
+  const word = () => {
+    const what = pick(8);
+    // An address goes on to the next space.
+    if (what === 0) return one(INLINE).replace(/^www/, ' $&');
+    if (what === 1) return one(BESIDE);
+    if (what === 2) return one(LINKS)(next.page());
+    if (what === 3) return `[${one(['', 'a ', '`'])}${pick(2) ? next.key() : next.name()}](/x)`;
+    const mark = pick(2) ? one(MARKS) : '';
+    return `${pick(3) ? '' : one(BESIDE)}${mark}${pick(2) ? next.key() : next.name()}${pick(8) ? mark : ''}${pick(3) ? '' : one(BESIDE)}`;
+  };
+  let text = '';
+  for (let n = 1 + pick(8); n > 0; n--) {
+    text += pick(3) ? one(BEFORE) + Array.from({ length: 1 + pick(4) }, word).join(pick(4) ? ' ' : '') : one(AROUND);
+    text += pick(12) ? '\n' : one(['\r', '\r\n']);
+  }
+  return `${text}\n${next.key()} ${next.name()}`;
+}
+
+const written = (text) => [...text.matchAll(/OXI-\d+|@ada\d+/g)].map(([word]) => word);
+
+/**
+ * What a reader of `markdown` can follow, if all of it is there: people by
+ * `@name`, tickets by their key, pages by their short id. `words`: the keys in
+ * the words of a link or an image, which lead where that does. `code`: what
+ * stands in code.
+ */
+export function referencesIn(markdown) {
+  const root = document.createElement('div');
+  root.innerHTML = renderMarkdown(markdown, { mentions: (name) => ({ username: name }) });
+  const { issues, pages } = chipsIn(root);
+  // An image can lead there too.
+  for (const image of root.querySelectorAll('img')) pages.add(pageInHref(image.getAttribute('src')));
+  const code = [...root.querySelectorAll('code')].flatMap((node) => written(node.textContent));
+  root.querySelectorAll('code').forEach((node) => node.replaceWith('`'));
+  const links = [...root.querySelectorAll('a')].map((a) => a.textContent).filter((text) => !isBareLink(text));
+  const words = [...links, ...[...root.querySelectorAll('img')].map((image) => image.alt)].flatMap((text) => [...findIssueKeys(text)].map(({ key }) => key));
+  const sorted = (list) => [...new Set(list)].sort();
+  return {
+    mentions: sorted([...root.querySelectorAll('.mention')].map((chip) => chip.textContent.toLowerCase())),
+    issues: sorted(issues),
+    pages: sorted([...pages].filter(Boolean)),
+    words: sorted(words),
+    code: sorted(code),
+  };
 }

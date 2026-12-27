@@ -15,7 +15,9 @@ const keys = (text) => [...findIssueKeys(text)].map((k) => k.key);
 describe('issue keys', () => {
   it('are whole words in capitals', () => {
     expect(keys('OXI-4, (OXI-5) and OXI-6.')).toEqual(['OXI-4', 'OXI-5', 'OXI-6']);
-    expect(keys('oxi-4 xOXI-4 OXI-4x OXI-4_ _OXI-4 O-4 OXI- OXI-0 TOOLONGAKEY-1 4XI-4')).toEqual([]);
+    expect(keys('oxi-4 xOXI-4 OXI-4x OXI-4_x x_OXI-4 O-4 OXI- OXI-0 TOOLONGAKEY-1 4XI-4')).toEqual([]);
+    expect(keys('_OXI-4 OXI-5_ __OXI-6__')).toEqual(['OXI-4', 'OXI-5', 'OXI-6']);
+    expect(keys('@team-OXI-4 @OXI-5')).toEqual([]);
     // As the server reads them: the last word before the hyphen counts.
     expect(keys('A-OXI-4 and OXI-4-2')).toEqual(['OXI-4', 'OXI-4']);
   });
@@ -25,6 +27,7 @@ describe('issue keys', () => {
   it('are found in time that grows with the text', async () => {
     await expectLinear((n) => 'OXI-1A'.repeat(n), (text) => keys(text), 20_000);
     await expectLinear((n) => 'AB1-'.repeat(n), (text) => keys(text), 20_000);
+    for (const part of ['_', 'A_', '_A-1', '@ab-A1-1 ', '1_']) await expectLinear((n) => part.repeat(n), (text) => keys(text), 20_000);
   });
 });
 
