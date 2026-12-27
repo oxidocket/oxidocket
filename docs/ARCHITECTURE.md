@@ -929,7 +929,9 @@ place. On read, each reference is replaced by its address.
 - Judge what expires with `serverNow()` (`lib/clock.js`), never with `Date.now()`.
 - The router returns to the reading position on Back, on every screen
   (`lib/scrollMemory.js`). A screen that loads its text calls `contentReady()`
-  once it is there, and does not scroll while `returningToPlace()`.
+  once it is there. A screen with places of its own (`#part-3`, `#comment-…`) goes
+  there with `onArrival` or `showParts` (`state/arrival.svelte.js`), never by reading
+  `location.hash`: a link leads there each time, but Back and new content do not.
 - Nobody loses text, on pages and on issues alike. Drafts are kept per tab
   (`lib/drafts.js`). `guardUnsaved` asks before leaving, `signOut` before
   signing out; a session that ends by itself does not ask. When an editor has

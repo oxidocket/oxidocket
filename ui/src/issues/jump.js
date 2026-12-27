@@ -30,10 +30,8 @@ export function openIssue(key) {
  */
 export function followIssueLink(e, a) {
   if (a.search || a.hash || !shouldIntercept(e, a, location.origin)) return;
-  const key = issueInHref(a.href);
-  if (!key) return;
   e.preventDefault();
-  openIssue(key);
+  openIssue(issueInHref(a.href));
 }
 
 /** A palette command for a typed issue key (`oxi-42`), or a bare number inside a project. */

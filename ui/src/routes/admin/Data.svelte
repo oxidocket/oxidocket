@@ -8,6 +8,7 @@
   import ExportPanel from '../../portability/ExportPanel.svelte';
   import ImportWizard from '../../portability/ImportWizard.svelte';
   import { api } from '../../lib/api.js';
+  import { showParts } from '../../state/arrival.svelte.js';
   import { navigate } from '../../state/nav.svelte.js';
 
   /** @type {{ params: { id?: string }, query: Record<string,string> }} */
@@ -15,10 +16,8 @@
 
   const importId = $derived(params.id ?? null);
   const go = (href, opts) => navigate(href, { scroll: false, ...opts });
-  // From the palette (#import, #export): bring that part into view.
-  $effect(() => {
-    if (location.hash) queueMicrotask(() => document.getElementById(location.hash.slice(1))?.scrollIntoView({ block: 'start' }));
-  });
+  // From the palette (#import, #export).
+  showParts();
 </script>
 
 <div class="data">

@@ -295,9 +295,10 @@ describe('history and places', () => {
   }
   function start(path, guard) {
     const b = browser(path);
-    const router = createRouter([{ path: '*', name: 'any' }], { win: b.win, onChange: () => {}, guard });
+    const seen = [];
+    const router = createRouter([{ path: '*', name: 'any' }], { win: b.win, onChange: (loc) => seen.push(loc), guard });
     router.start();
-    return { ...b, router };
+    return { ...b, router, last: () => seen.at(-1) };
   }
   it('returns to where you were on each entry, also with the same address', () => {
     const { win, go, router } = start('/a');
@@ -312,6 +313,29 @@ describe('history and places', () => {
     expect(win.scrollY).toBe(700);
     go(1);
     expect(win.scrollY).toBe(1500);
+  });
+  it('says each time that someone goes to a place, also to the same address, but not when it is corrected', () => {
+    const { router, last } = start('/a#x');
+    expect(last().arrival).toEqual({ hash: '#x', returning: false });
+    router.navigate('/a#y');
+    const first = last().arrival;
+    expect(first).toEqual({ hash: '#y', returning: false });
+    router.navigate('/a#y');
+    expect(last().arrival).toEqual(first);
+    expect(last().arrival).not.toBe(first);
+    router.correct('/better');
+    expect(last()).toMatchObject({ corrected: true, path: '/better' });
+    expect(last()).not.toHaveProperty('arrival');
+  });
+  it('says when Back returns to where one was, unlike an address typed by hand', () => {
+    const { win, go, router, last, entries } = start('/a#x');
+    win.scrollTo(0, 700);
+    router.navigate('/b');
+    go(-1);
+    expect(last().arrival).toEqual({ hash: '#x', returning: true });
+    entries.push({ state: null, url: new URL('https://x.test/a#typed') });
+    go(entries.length - 1);
+    expect(last().arrival).toEqual({ hash: '#typed', returning: false });
   });
   it('knows the place even when the browser has not said yet that it scrolled', () => {
     const { win, go, router } = start('/a');

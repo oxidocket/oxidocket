@@ -23,6 +23,7 @@
   import { MISSING_PROJECT, VISIBILITY, hasTickets } from '../lib/projects.js';
   import AreaSwitches from './projects/AreaSwitches.svelte';
   import TicketsOff from './projects/TicketsOff.svelte';
+  import { showParts } from '../state/arrival.svelte.js';
   import { nav, page } from '../state/nav.svelte.js';
   import { projectMeta } from '../state/projectMeta.svelte.js';
   import { loadProjects } from '../state/projects.svelte.js';
@@ -65,19 +66,8 @@
     if (meta.project) page.title = meta.project.name;
     page.missing = meta.status === 'missing';
   });
-  // From the palette (#export) or the Projects list (#archive): bring that
-  // part into view once it renders, and take focus to its heading (after the
-  // route has focused the page heading). Once per link, not on reloads.
-  let shownHash = '';
-  $effect(() => {
-    if (!meta.project || !location.hash || shownHash === location.hash) return;
-    shownHash = location.hash;
-    setTimeout(() => {
-      const part = document.getElementById(location.hash.slice(1));
-      part?.scrollIntoView({ block: 'start' });
-      part?.querySelector('h2')?.focus({ preventScroll: true });
-    }, 60);
-  });
+  // From the palette (#export) or the Projects list (#archive).
+  showParts(() => !!meta.project);
   // On narrow screens the tabs scroll sideways: keep the current one in view.
   /** @type {HTMLElement} */ let tabsNav = $state();
   // (Only the strip scrolls, never the page.)

@@ -9,12 +9,14 @@ import { fakeLayout } from '../editor/testing.js';
 
 vi.mock('../lib/api.js', async (original) => ({ ...(await original()), api: { get: vi.fn(), post: vi.fn(), patch: vi.fn(), delete: vi.fn(), list: vi.fn(async () => []) } }));
 vi.mock('../state/live.svelte.js', () => ({ live: { subscribe: () => () => {} }, liveState: { status: 'live' } }));
-vi.mock('../state/nav.svelte.js', async (original) => ({ ...(await original()), navigate: vi.fn(), correctAddress: vi.fn() }));
+vi.mock('../state/nav.svelte.js', async (original) => ({ ...(await original()), navigate: vi.fn(), correctAddress: vi.fn(), contentReady: vi.fn() }));
 
 const { api } = await import('../lib/api.js');
 const { pageUi } = await import('./actions.svelte.js');
 const { answerConfirm, confirmState } = await import('../state/confirm.svelte.js');
-const { navigate } = await import('../state/nav.svelte.js');
+const { contentReady, navigate, startRouter } = await import('../state/nav.svelte.js');
+const { navigate: go, correctAddress } = await vi.importActual('../state/nav.svelte.js');
+startRouter();
 const { OpenPage } = await import('../state/openPage.svelte.js');
 const { pageTree } = await import('../state/pageTrees.svelte.js');
 const { contextCommands } = await import('../state/registry.svelte.js');
@@ -201,29 +203,93 @@ it('code and tables that scroll sideways can be reached by keyboard, others need
   reachScrolling(document.querySelector('.page-text'));
   expect(long.hasAttribute('tabindex')).toBe(false);
 });
-it('a link to a section changes the address first, then goes there', async () => {
-  start(PageView, { open: opened(page({ body: ['One', 'Two', 'Three'].map((h) => `## ${h}\n\nText`).join('\n\n') })), who: () => 'Grace' });
-  const link = await vi.waitFor(() => (flushSync(), document.querySelector('.drop a[href="#two"]') ?? Promise.reject(new Error('no link'))));
-  const steps = [];
-  navigate.mockImplementationOnce((href) => steps.push(new URL(href).hash));
-  Element.prototype.scrollIntoView = function () { steps.push(this.id); };
-  // The contents open over the text, and close once you chose or turn away.
-  const contents = document.querySelector('details');
-  const show = () => ((contents.open = true), contents.dispatchEvent(new Event('toggle')), flushSync());
-  show();
-  // Safari gives the focus to what surrounds a link that is pressed.
-  const main = document.body;
-  main.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
-  flushSync();
-  expect(contents.open).toBe(true);
-  link.click();
-  flushSync();
-  expect(steps).toEqual(['#two', 'section-two']);
-  expect(contents.open).toBe(false);
-  show();
-  contents.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
-  flushSync();
-  expect(contents.open).toBe(false);
+describe('a link to a section of the page one reads', () => {
+  const body = ['One', 'Two', 'Three'].map((h) => `## ${h}\n\nText`).join('\n\n');
+  const shown = page();
+  let went;
+  let open;
+  beforeEach(async () => {
+    went = [];
+    window.scrollTo = () => {};
+    Element.prototype.scrollIntoView = function () { went.push([location.hash, this.id]); };
+    go(shown.path);
+    open = opened(page({ body }));
+    start(PageView, { open, who: () => 'Grace' });
+    await vi.waitFor(() => (flushSync(), expect(document.querySelector('#section-two')).not.toBeNull()));
+  });
+  /** Where the view went since the last look, and what the address was then. */
+  const places = async (ms = 20) => (flushSync(), await new Promise((r) => setTimeout(r, ms)), went.splice(0));
+  function follow(href) {
+    const a = document.body.appendChild(Object.assign(document.createElement('a'), { href }));
+    a.click();
+    a.remove();
+  }
+  const two = [['#two', 'section-two']];
+
+  it('leads there from the contents, which close; the address changes first', async () => {
+    const link = await vi.waitFor(() => (flushSync(), document.querySelector('.drop a[href="#two"]') ?? Promise.reject(new Error('no link'))));
+    // The contents open over the text, and close once you chose or turn away.
+    const contents = document.querySelector('details');
+    const show = () => ((contents.open = true), contents.dispatchEvent(new Event('toggle')), flushSync());
+    show();
+    // Safari gives the focus to what surrounds a link that is pressed.
+    document.body.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    flushSync();
+    expect(contents.open).toBe(true);
+    link.click();
+    expect(await places()).toEqual(two);
+    flushSync();
+    expect(contents.open).toBe(false);
+    show();
+    contents.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    flushSync();
+    expect(contents.open).toBe(false);
+  });
+  it.each(['#two', '/p/x2345678#two', `${shown.path}#two`])('leads there each time, however it is written: %s', async (href) => {
+    for (let i = 0; i < 3; i++) {
+      follow(href);
+      expect(await places()).toEqual(two);
+      expect(document.activeElement.id).toBe('section-two');
+    }
+  });
+  it('leads there once: not again with a new version or a corrected path', async () => {
+    follow('/p/x2345678#two');
+    correctAddress(shown.path);
+    expect(await places()).toEqual(two);
+    open.adopt(page({ body: `${body}\n\nMore`, version: 4 }));
+    correctAddress('/projects/E/pages/renamed-x2345678');
+    expect(await places(500)).toEqual([]);
+  });
+  it('after Back, which itself returns to where one was, leads there again', async () => {
+    follow('#two');
+    await places();
+    const popped = new Promise((r) => addEventListener('popstate', r, { once: true }));
+    history.back();
+    await popped;
+    expect(await places()).toEqual([]);
+    follow('#two');
+    expect(await places()).toEqual(two);
+  });
+  it('Back to an address with a section does not lead there, and says that the text is in place', async () => {
+    follow('#two');
+    await places();
+    follow('#three');
+    await places();
+    contentReady.mockClear();
+    const popped = new Promise((r) => addEventListener('popstate', r, { once: true }));
+    history.back();
+    await popped;
+    expect(location.hash).toBe('#two');
+    expect(await places(500)).toEqual([]);
+    expect(contentReady).toHaveBeenCalledOnce();
+  });
+  it('waits for the page it is in, even if the one before has such a section', async () => {
+    follow('/p/y2345678#two');
+    expect(await places(100)).toEqual([]);
+    open.adopt(page({ id: 'y', short_id: 'y2345678', path: '/projects/E/pages/other-y2345678', body }));
+    correctAddress('/projects/E/pages/other-y2345678');
+    expect(await places(100)).toEqual(two);
+  });
 });
 it('a change above what you read does not move it', async () => {
   const body = '## One\n\nText\n\n## Two\n\nText';

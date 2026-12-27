@@ -110,8 +110,13 @@ export function createRouter(routes, { win = globalThis.window, onChange, guard 
     return { ...m, path: pathname, query: parseQuery(search), href: pathname + search + hash };
   };
   let shown = null;
-  const emit = (corrected = false) => {
-    const loc = { ...resolve(), corrected };
+  /**
+   * `arrival`: where someone goes with this, a new object each time, also for
+   * the same address. `returning`: to where they were, which `memory` finds.
+   * Nobody goes anywhere when an address is corrected, so then there is none.
+   */
+  const emit = ({ corrected = false, returning = false } = {}) => {
+    const loc = { ...resolve(), corrected, ...(!corrected && { arrival: { hash: win.location.hash, returning } }) };
     shown = loc.href;
     onChange(loc);
   };
@@ -143,7 +148,7 @@ export function createRouter(routes, { win = globalThis.window, onChange, guard 
     const next = path + (query === undefined ? search : `?${query}`);
     if (next === pathname + search) return;
     win.history.replaceState(win.history.state, '', next + hash);
-    emit(true);
+    emit({ corrected: true });
   }
 
   /**
@@ -158,11 +163,14 @@ export function createRouter(routes, { win = globalThis.window, onChange, guard 
     navigate(href, opts);
   }
 
-  /** The browser went to an entry: Back, Forward, a reload, or an address typed by hand. */
+  /** The browser went to an entry: Back, Forward, a reload, or an address typed by hand.
+   * @returns {boolean} whether it returns to where one was */
   function enter() {
     const known = win.history.state?.entry;
     if (!known) win.history.replaceState(newEntry(null), '', here());
-    if (!memory.arrive(win.history.state?.entry, { back: !!known }) && known && !win.location.hash) win.scrollTo?.(0, 0);
+    const returning = memory.arrive(win.history.state?.entry, { back: !!known });
+    if (!returning && known && !win.location.hash) win.scrollTo?.(0, 0);
+    return returning;
   }
 
   const onPop = () => {
@@ -174,8 +182,7 @@ export function createRouter(routes, { win = globalThis.window, onChange, guard 
       memory.arrive(state.entry);
       return;
     }
-    enter();
-    emit();
+    emit({ returning: enter() });
   };
   const onClick = (event) => {
     const a = event.target?.closest?.('a[href]');
@@ -194,10 +201,10 @@ export function createRouter(routes, { win = globalThis.window, onChange, guard 
       // The browser would restore the place before the content is there.
       if ('scrollRestoration' in win.history) win.history.scrollRestoration = 'manual';
       memory.start();
-      enter();
+      const returning = enter();
       win.addEventListener('popstate', onPop);
       win.addEventListener('click', onClick);
-      emit();
+      emit({ returning });
     },
     stop() {
       memory.stop();
