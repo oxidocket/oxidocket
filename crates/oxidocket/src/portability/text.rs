@@ -458,6 +458,17 @@ struct Html {
     ends: Ends,
 }
 
+/// What the UI takes for code is not known here, so all is.
+#[derive(Clone, Copy, PartialEq)]
+enum Lost {
+    /// Up to a line that starts something new for sure: after a blank line,
+    /// not indented, and no item of a list.
+    Soon,
+    /// Up to the end, or to one of our layout blocks: a fence or HTML came, and
+    /// nothing tells whether it is still open.
+    ToTheEnd,
+}
+
 /// What is open while the lines of a text are read. Each line is matched
 /// against the open blockquotes and list items first, as GFM does; what it is,
 /// is then decided inside them.
@@ -478,9 +489,8 @@ struct Reader<'a, 'l> {
     prose: bool,
     /// So many of its lines go up to the last one like the `|---|` of a table.
     ruled: usize,
-    /// An indented `|---|` came that makes no table. What the UI takes for code
-    /// after one is not known here, so all is, and the paragraph above too.
-    lost: bool,
+    /// Set by an indented `|---|` that makes no table.
+    lost: Option<Lost>,
 }
 
 impl<'a, 'l> Reader<'a, 'l> {
@@ -496,7 +506,7 @@ impl<'a, 'l> Reader<'a, 'l> {
             unquoted: false,
             prose: false,
             ruled: 0,
-            lost: false,
+            lost: None,
         }
     }
 
@@ -515,7 +525,7 @@ impl<'a, 'l> Reader<'a, 'l> {
             if let Some((block, to)) = block {
                 self.finish(n, each);
                 self.stack.clear();
-                (self.fence, self.html) = (None, None);
+                (self.fence, self.html, self.lost) = (None, None, None);
                 self.layout(&block, n..to, each);
                 n = to;
             } else {
@@ -591,7 +601,11 @@ impl<'a, 'l> Reader<'a, 'l> {
 
     fn line(&mut self, n: usize, each: Each<'a, '_>) {
         let line = self.all.each[n];
-        if self.lost {
+        if self.lost == Some(Lost::Soon) && self.starts_anew(n) {
+            *self = Self::new(self.all);
+        }
+        if self.lost.is_some() {
+            self.lose(line);
             return each(Block::Code(line));
         }
         let mut c = Cursor::new(line.drop_end(['\n', '\r']));
@@ -847,8 +861,10 @@ impl<'a, 'l> Reader<'a, 'l> {
                 let paragraph = std::mem::take(&mut self.paragraph);
                 let from = paragraph.first().map_or(row.start, |first| first.start);
                 each(Block::Code(&self.all.text[from..row.end]));
-                self.lost = true;
-                return;
+                for line in paragraph {
+                    self.lose(&self.all.text[line.body..line.end]);
+                }
+                return self.lose("");
             }
         }
         if rel >= 4 && (self.table || empty && !defined) {
@@ -881,6 +897,28 @@ impl<'a, 'l> Reader<'a, 'l> {
         } else {
             self.add(row);
         }
+    }
+
+    /// This line is code or not: nobody knows.
+    fn lose(&mut self, line: &str) {
+        let body = line.skip([' ', '\t', '>']);
+        let stays = line.has_text("```")
+            || line.has_text("~~~")
+            || html::start(body, true).is_some_and(|ends| !ends.is_empty());
+        if stays {
+            self.lost = Some(Lost::ToTheEnd);
+        }
+        self.lost.get_or_insert(Lost::Soon);
+    }
+
+    /// Whether nothing before the line `n` can still be open, but a fence or HTML.
+    fn starts_anew(&self, n: usize) -> bool {
+        let line = self.all.each[n];
+        let above = n.checked_sub(1).map_or("", |above| self.all.each[above]);
+        !line.starts_with([' ', '\t'])
+            && !line.blank()
+            && above.run([' ', '\n', '\r']) == above.len()
+            && !matches!(opens(&mut Cursor::new(line), false), Some(Mark::Item(_)))
     }
 
     /// Whether `row` is the `|---|` of a table, but the line above is no head

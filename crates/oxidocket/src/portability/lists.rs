@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
-//! Which lines a list item and a quote take, as `marked` decides it (`list` and
-//! `blockquote` in its Tokenizer; the names of its variables stand beside ours).
+//! Which lines a list item and a quote take, as `marked` 18.4.2 decides it (`list`
+//! and `blockquote` in its Tokenizer; the names of its variables stand beside ours).
 //! It gives each item its lines before it reads what is in them, so the
 //! outermost item decides first, and may end while a paragraph far inside is
 //! still open. This is that rule and no other: do not add cases to it from

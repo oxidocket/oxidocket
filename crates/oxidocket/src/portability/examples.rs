@@ -22,8 +22,10 @@
 //!   right after an address in an emphasis that starts before it
 //!   (`**see https://x.example**OXI-1`): that depends on all of the paragraph.
 //! - A key in an address in `<…>` with a user or a password, which is no link.
-//! - All after a line like `|---|` that is indented by three columns or more
-//!   and has no head of a table above it, and the paragraph above it.
+//! - What is around a line like `|---|` that is indented by three columns or more
+//!   and has no head of a table above it: from the start of the paragraph up to
+//!   a blank line and then one that is not indented and no item of a list. If a
+//!   fence or an HTML comment is in between, up to the end.
 //! - A paragraph that has both a link definition and a line like `| - |` in it,
 //!   and text indented by four columns or more after that.
 //! - In a quote that goes on without its `>`: indented text after a paragraph

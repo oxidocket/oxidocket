@@ -39,9 +39,9 @@ pub(super) fn start(body: &str, new: bool) -> Option<Ends> {
     let after = &tag[name(tag)..];
     let tag = tag[..name(tag)].to_ascii_lowercase();
     let ended = after.is_empty() || after.starts_with([' ', '\t', '\n', '>']);
-    if matches!(&*tag, "script" | "pre" | "style" | "textarea") {
+    if close.is_none() && matches!(&*tag, "script" | "pre" | "style" | "textarea") {
         let ends = &["</script>", "</pre>", "</style>", "</textarea>"][..];
-        return (close.is_none() && ended).then_some(ends);
+        return ended.then_some(ends);
     }
     if TAGS.split(' ').any(|block| block == tag) && (ended || after.starts_with("/>")) {
         return Some(&[]);
