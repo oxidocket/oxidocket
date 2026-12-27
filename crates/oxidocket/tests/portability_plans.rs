@@ -216,19 +216,19 @@ async fn comes_and_goes(pool: PgPool, statistics: Statistics) {
     plan.assert_status(201);
     let id = plan.json["id"].as_str().unwrap();
     let apply = Box::pin(apply_import(&app, &root, id, json!({})));
-    let (import, _) = measure(&pool, apply).await;
+    let (import, _) = measure(&app, apply).await;
     // Both pages and versions name a file that is not there.
     assert_eq!(count(&pool, "attachment_mentions").await, 0);
     let imported = "attachments a JOIN projects p ON p.id = a.project_id WHERE p.key = 'SRC'";
     assert_eq!(count(&pool, imported).await, n, "those that a text names");
     assert!(
-        import.statements < 5 * usize::try_from(N).unwrap(),
+        import.statements.len() < 5 * usize::try_from(N).unwrap(),
         "none for each text: {import:?}"
     );
     check("import", import, 2000);
 
     statistics.gather(&pool, true).await;
-    let (exported, _) = measure(&pool, export(&app, &root)).await;
+    let (exported, _) = measure(&app, export(&app, &root)).await;
     check("export", exported, 500);
 
     // Nothing refers to some of them any more, and all are marked wrongly.
@@ -239,7 +239,7 @@ async fn comes_and_goes(pool: PgPool, statistics: Statistics) {
     let used = "(SELECT DISTINCT attachment_id FROM attachment_refs) r";
     let (all, used) = (count(&pool, "attachments").await, count(&pool, used).await);
     assert!(all - used > n / 3, "{used} of {all}");
-    let (marked, ()) = measure(&pool, clean_up(&app)).await;
+    let (marked, ()) = measure(&app, clean_up(&app)).await;
     let unused = "attachments WHERE unused_since IS NOT NULL";
     assert_eq!(count(&pool, unused).await, all - used);
     check("marks", marked, 300);
@@ -247,7 +247,7 @@ async fn comes_and_goes(pool: PgPool, statistics: Statistics) {
         .execute(&pool)
         .await
         .unwrap();
-    let (removed, ()) = measure(&pool, clean_up(&app)).await;
+    let (removed, ()) = measure(&app, clean_up(&app)).await;
     assert_eq!(count(&pool, "attachments").await, used);
     check("removals", removed, 300);
     pool.close().await;

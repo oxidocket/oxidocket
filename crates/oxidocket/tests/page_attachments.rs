@@ -476,11 +476,11 @@ async fn thousands_of_references_go_in_a_few_statements(pool: PgPool) {
             statistics.gather(&pool, true).await;
             assert_eq!(count(app.db(), refs).await, i64::from(n) * 5);
             p["version"] = json!(p["version"].as_i64().unwrap() + i64::from(n) + 999);
-            let (prune, _) = measure(&pool, edit(&app, &t.member, &p, "x")).await;
+            let (prune, _) = measure(&app, edit(&app, &t.member, &p, "x")).await;
             assert_eq!(count(app.db(), refs).await, i64::from(n - n.min(99)) * 5);
             // The same trigger, for all the others at once.
             let delete = sqlx::query("DELETE FROM page_versions WHERE page_id = $1").bind(id(&p));
-            let (versions, res) = measure(&pool, delete.execute(&pool)).await;
+            let (versions, res) = measure(&app, delete.execute(&pool)).await;
             res.unwrap();
             assert_eq!(count(app.db(), refs).await, 0);
 
@@ -489,14 +489,14 @@ async fn thousands_of_references_go_in_a_few_statements(pool: PgPool) {
             children(&app, id(&top), n, 1, &files).await;
             statistics.gather(&pool, true).await;
             assert_eq!(count(app.db(), refs).await, i64::from(n) * 10);
-            let (trashed, ()) = measure(&pool, trash(&app, &t.member, &top)).await;
+            let (trashed, ()) = measure(&app, trash(&app, &t.member, &top)).await;
             let path = format!("/pages/{}/restore", id(&top));
             let restore = done(&app, &t.member, Method::POST, &path, Value::Null);
-            let (restored, _) = measure(&pool, restore).await;
+            let (restored, _) = measure(&app, restore).await;
             trash(&app, &t.member, &top).await;
             let path = format!("/pages/{}?permanent=true", id(&top));
             let delete = done(&app, &t.admin, Method::DELETE, &path, Value::Null);
-            let (purge, _) = measure(&pool, delete).await;
+            let (purge, _) = measure(&app, delete).await;
             assert_eq!(count(app.db(), refs).await, 0);
             let done = [prune, versions, trashed, restored, purge];
             for (work, one) in work.iter_mut().zip(done) {
@@ -563,7 +563,7 @@ async fn thousands_of_pages_with_many_versions_are_deleted(pool: PgPool) {
         trash(&app, &t.member, &top).await;
         let path = format!("/pages/{}?permanent=true", id(&top));
         let delete = done(&app, &t.admin, Method::DELETE, &path, Value::Null);
-        let (purge, _) = measure(&pool, delete).await;
+        let (purge, _) = measure(&app, delete).await;
         assert_eq!(count(app.db(), "attachment_refs").await, 0);
         assert_linear("purge", Old, n * 32, &purge, i64::from(n) * 600);
     }
@@ -1311,7 +1311,7 @@ async fn a_move_with_many_files_and_versions_is_quick_or_refused(pool: PgPool) {
             children(&app, id(&top), n, 1, &[own, shared]).await;
             files_of(&app, id(&top), id(&stays), n).await;
             statistics.gather(&pool, true).await;
-            let (took, res) = measure(&pool, move_to(&app, &t.admin, &top, "NEW")).await;
+            let (took, res) = measure(&app, move_to(&app, &t.admin, &top, "NEW")).await;
             res.assert_status(200);
             work.push(took);
             trash(&app, &t.admin, &top).await;

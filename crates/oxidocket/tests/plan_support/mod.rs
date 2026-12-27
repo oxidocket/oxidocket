@@ -5,12 +5,14 @@
 //! Database). The test needs `common` and `log_support` too.
 #![allow(dead_code, clippy::unwrap_used)]
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, fmt};
 
 use sqlx::{PgPool, postgres::PgConnectOptions};
 
+use oxidocket::admin::settings::{Lock, load};
+
 use crate::{
-    common::{blocks_touched, own_pool_with},
+    common::{TestApp, blocks_touched, own_pool_with},
     log_support::Logs,
 };
 
@@ -51,25 +53,59 @@ impl Statistics {
 
 /// What the database does for a request, in the triggers too. None of this
 /// depends on what else the computer does.
-#[derive(Debug)]
 pub struct Work {
-    pub statements: usize,
+    pub statements: Vec<String>,
     pub blocks: i64,
     /// The most rows that a plan handled, and that of which statement.
     pub rows: f64,
     pub most: String,
 }
 
-pub async fn measure<T>(pool: &PgPool, work: impl Future<Output = T>) -> (Work, T) {
+impl fmt::Debug for Work {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            statements,
+            blocks,
+            rows,
+            most,
+        } = self;
+        let n = statements.len();
+        write!(
+            f,
+            "{n} statements, {blocks} blocks, {rows} rows for {most:?}"
+        )
+    }
+}
+
+impl Work {
+    /// The statements that this has more often than `other`.
+    fn beyond(&self, other: &Self) -> Vec<&str> {
+        let mut left: Vec<&String> = other.statements.iter().collect();
+        let mut more = Vec::new();
+        for sql in &self.statements {
+            match left.iter().position(|l| *l == sql) {
+                Some(at) => drop(left.swap_remove(at)),
+                None => more.push(sql.as_str()),
+            }
+        }
+        more
+    }
+}
+
+/// Measure what `app` does for `work`. It reads its settings again when they are
+/// 30 seconds old. That is no part of the work, so they are read just before.
+pub async fn measure<T>(app: &TestApp, work: impl Future<Output = T>) -> (Work, T) {
+    let settings = load(app.db(), Lock::None).await.unwrap();
+    app.state.instance.store(settings);
     let logs = Logs::default();
-    let (blocks, out) = blocks_touched(pool, async {
+    let (blocks, out) = blocks_touched(app.db(), async {
         let _guard = logs.capture();
         work.await
     })
     .await;
     let (rows, most) = rows_handled(&logs.text());
     let work = Work {
-        statements: logs.statements(),
+        statements: logs.sql(),
         blocks,
         rows,
         most,
@@ -87,9 +123,11 @@ pub fn assert_in_line(
 ) {
     assert_eq!(work.len(), SIZES.len());
     for (one, n) in work.iter().zip(SIZES) {
-        assert_eq!(
-            one.statements, work[0].statements,
-            "{what} of {n}, {statistics:?} statistics: {work:?}"
+        assert!(
+            one.statements.len() == work[0].statements.len(),
+            "{what} of {n}, {statistics:?} statistics: {work:?}\nmore: {:#?}\nfewer: {:#?}",
+            one.beyond(&work[0]),
+            work[0].beyond(one)
         );
         assert_linear(what, statistics, n, one, blocks(n.into()));
     }
