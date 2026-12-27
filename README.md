@@ -55,7 +55,7 @@ OxiDocket is under active development; nothing is released yet.
 | Projects, workflows, issues, comments, links, history, live updates | ready |
 | Boards, sprints, backlog and reports (soft/hard WIP limits) | ready |
 | Search: OQL with autocomplete, saved filters, quick search | ready |
-| Pages and personal spaces | in progress |
+| Pages, files and personal spaces, one editor for pages and issues | ready |
 | Administration: live settings, maintenance mode, audit log, jobs, health checks | ready |
 | Web UI: issues, boards, search, admin console, settings, API explorer | ready |
 | Import and export (projects, whole instance, Jira) | ready |
@@ -170,5 +170,6 @@ changes.
 [MPL-2.0](LICENSE)
 
 The web interface contains [PDF.js](https://github.com/mozilla/pdf.js)
-(Apache-2.0), changed in two places (`ui/vite-pdfjs.js`), with its fonts,
+(Apache-2.0), changed in three places (`ui/vite-pdfjs.js`), with its fonts,
 character maps and image decoders. Their licenses are next to them in a build, in `assets/pdfjs-<version>/`.
+Those of the other bundled packages and of the fonts are in `licenses.md` and `licenses-fonts.txt`.
