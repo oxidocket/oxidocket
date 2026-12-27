@@ -9,7 +9,7 @@
 //! for queries over many projects.
 
 use serde::Serialize;
-use sqlx::{PgConnection, PgPool};
+use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -185,8 +185,12 @@ pub async fn project(
     ident: &str,
     min: ProjectRole,
 ) -> ApiResult<ProjectAccess> {
-    find(db, user, ident, min, |p| p.kind == ProjectKind::Team).await
+    let mut conn = db.acquire().await?;
+    find(&mut conn, user, ident, min, |p| p.kind == ProjectKind::Team).await
 }
+
+/// The API's words for an `ident` of [`project_or_space`].
+pub const PROJECT_OR_SPACE: &str = "Project key or id, or the id of a personal space";
 
 /// Same as [`project`], or a personal space: for the people in it.
 pub async fn project_or_space(
@@ -195,24 +199,39 @@ pub async fn project_or_space(
     ident: &str,
     min: ProjectRole,
 ) -> ApiResult<ProjectAccess> {
-    find(db, user, ident, min, |_| true).await
+    find(&mut *db.acquire().await?, user, ident, min, |_| true).await
 }
 
 async fn find(
-    db: &PgPool,
+    conn: &mut PgConnection,
     user: &AuthUser,
     ident: &str,
     min: ProjectRole,
     wanted: impl Fn(&ProjectAccess) -> bool,
 ) -> ApiResult<ProjectAccess> {
-    let p = find_project(db, user.viewer(), ident)
+    let p = find_project(&mut *conn, user.viewer(), ident)
         .await?
         .filter(wanted)
         .ok_or_else(|| ApiError::not_found("project"))?;
-    if p.role < min {
-        p.require(&mut *db.acquire().await?, min).await?;
-    }
+    p.require(conn, min).await?;
     Ok(p)
+}
+
+/// Same as [`project_or_space`], to change it: a transaction that holds the
+/// project's lock, and access as it is under that lock (someone may just have
+/// removed the user or changed their role).
+pub async fn begin(
+    db: &PgPool,
+    user: &AuthUser,
+    ident: &str,
+    min: ProjectRole,
+) -> ApiResult<(Transaction<'static, Postgres>, ProjectAccess)> {
+    let mut tx = db.begin().await?;
+    // Nobody without access takes the lock.
+    let p = find(&mut tx, user, ident, min, |_| true).await?;
+    super::lock_project(&mut tx, p.id).await?;
+    let p = find(&mut tx, user, &p.id.to_string(), min, |_| true).await?;
+    Ok((tx, p))
 }
 
 /// Same as [`project_or_space`] for writes that belong to neither area, such as

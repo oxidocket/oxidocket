@@ -185,7 +185,7 @@ struct MentionQuery {
 /// can see it. In a private space of someone else, only its owner and you.
 #[utoipa::path(
     get, path = "/projects/{key}/mentionable", tag = "notifications", operation_id = "listMentionable",
-    params(("key" = String, Path, description = "Project key or id"), MentionQuery),
+    params(("key" = String, Path, description = access::PROJECT_OR_SPACE), MentionQuery),
     responses((status = 200, body = Vec<UserRef>), (status = 404, body = Problem), (status = 422, body = Problem))
 )]
 async fn mentionable(

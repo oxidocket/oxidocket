@@ -305,7 +305,16 @@ async fn jobs_about_spaces_leave_no_trace(pool: PgPool) {
     let project = json!({ "scope": "project", "project_ids": [] });
     for (kind, payload, hidden) in [
         (export, &whole, true),
-        (import, &json!({ "import_id": uuid::Uuid::now_v7() }), true),
+        (
+            import,
+            &json!({ "import_id": Uuid::now_v7(), "scope": "project" }),
+            true,
+        ),
+        (
+            import,
+            &json!({ "import_id": Uuid::now_v7(), "scope": "instance" }),
+            true,
+        ),
         (export, &project, false),
         ("test.other", &json!({}), false),
     ] {
@@ -335,11 +344,78 @@ async fn jobs_about_spaces_leave_no_trace(pool: PgPool) {
         let path = format!("/admin/jobs/{id}/{action}");
         done(&app, &admin.person, Method::POST, &path, Value::Null).await;
     }
-    for (by, entries) in [(&admin.plain, 4), (&admin.full, 6)] {
+    for (by, entries) in [(&admin.plain, 6), (&admin.full, 8)] {
         let log = json_of(&app, by, "/admin/audit?action=job.").await;
         assert_eq!(log["items"].as_array().unwrap().len(), entries, "{log}");
-        assert_eq!(log.to_string().contains("zqx"), entries == 6, "{log}");
+        assert_eq!(log.to_string().contains("zqx"), entries == 8, "{log}");
     }
+}
+
+/// Nor does the import of a space: every entry and the job say that it is one.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn the_import_of_a_space_leaves_no_trace(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let (root, ada) = (app.admin("root").await, app.user("ada").await);
+    space_of(&app, &ada).await;
+    let own = export(&app, &ada, "/api/v1/me/space/export").await;
+    let gone = sqlx::query("DELETE FROM projects WHERE kind = 'personal'");
+    gone.execute(app.db()).await.unwrap();
+    let admin = ways(&app, &root).await;
+    let import = "/api/v1/projects/import";
+    let numbers = async |by: &TestUser| {
+        let log = json_of(&app, by, "/admin/audit?action=import.").await;
+        let mut actions: Vec<_> = (log["items"].as_array().unwrap().iter())
+            .map(|entry| entry["action"].as_str().unwrap().to_owned())
+            .collect();
+        actions.sort();
+        let jobs = json_of(&app, by, "/admin/jobs?kind=portability.import").await;
+        (actions, jobs["total"].as_u64().unwrap())
+    };
+    let start = async |id: Uuid| {
+        let path = format!("/imports/{id}/apply");
+        let started = send(&app, &admin.full, Method::POST, &path, json!({})).await;
+        started.assert_status(202);
+        started.json["job_id"].as_str().unwrap().to_owned()
+    };
+    let plan = upload(&app, &admin.full, import, own.clone()).await;
+    let job = start(id(&plan.json)).await;
+    let (path, console) = (format!("/jobs/{job}"), format!("/admin/jobs/{job}"));
+    for action in ["cancel", "retry"] {
+        let path = format!("{console}/{action}");
+        let refused = send(&app, &admin.plain, Method::POST, &path, Value::Null).await;
+        refused.assert_status(404);
+        done(&app, &admin.full, Method::POST, &path, Value::Null).await;
+    }
+    run_jobs(&app).await;
+    for path in [&path, &console] {
+        assert_eq!(admin.get(&app, path).await, [404, 200, 200], "{path}");
+    }
+    assert_eq!(
+        json_of(&app, &admin.full, &path).await["status"],
+        "succeeded"
+    );
+    let other = upload(&app, &admin.full, import, own).await;
+    let discard = format!("/imports/{}", id(&other.json));
+    done(&app, &admin.full, Method::DELETE, &discard, Value::Null).await;
+
+    assert_eq!(numbers(&admin.plain).await, (vec![], 0));
+    let all = ["apply", "delete", "start", "upload", "upload"].map(|a| format!("import.{a}"));
+    assert_eq!(numbers(&admin.full).await, (all.to_vec(), 1));
+    for (by, entries) in [(&admin.plain, 0), (&admin.full, 2)] {
+        let log = json_of(&app, by, "/admin/audit?action=job.").await;
+        assert_eq!(log["items"].as_array().unwrap().len(), entries, "{log}");
+    }
+
+    // Of a project they read all of it.
+    create_project(&app, &root, "DOC").await;
+    let project = export(&app, &root, "/api/v1/projects/DOC/export").await;
+    let plan = upload(&app, &admin.plain, import, project).await;
+    let options = json!({ "project_key": "TWO", "user_mapping": { root.id.to_string(): root.id } });
+    let path = format!("/imports/{}/apply", id(&plan.json));
+    let started = send(&app, &admin.plain, Method::POST, &path, options).await;
+    started.assert_status(202);
+    let all = ["start", "upload"].map(|a| format!("import.{a}"));
+    assert_eq!(numbers(&admin.plain).await, (all.to_vec(), 1));
 }
 
 /// A backup is imported with its spaces, whoever does it, but only those who may

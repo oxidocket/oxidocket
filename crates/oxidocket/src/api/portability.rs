@@ -575,8 +575,7 @@ async fn store_upload(
             target_type: "import",
             target_id: id.to_string(),
             project_id: None,
-            // (What it is of, not where it was sent: one of a space comes with projects.)
-            data: json!({ "scope": analysis.manifest.scope.kind.as_str(), "source": source, "bytes": received, "sha256": sha }),
+            data: json!({ "scope": analysis.scope().as_str(), "source": source, "bytes": received, "sha256": sha }),
         },
     )
     .await?;
@@ -617,7 +616,7 @@ fn as_seen_by(user: &AuthUser, plan: Plan) -> Plan {
 
 /// The archive of one personal space is only for those who may know of spaces.
 fn ensure_reach(user: &AuthUser, analysis: &Analysis) -> ApiResult<()> {
-    match analysis.manifest.scope.kind {
+    match analysis.scope() {
         ScopeKind::Space => spaces::store::ensure_reach(user.viewer()),
         ScopeKind::Project | ScopeKind::Instance => Ok(()),
     }
@@ -893,6 +892,7 @@ async fn apply_import(
     let payload = serde_json::to_value(ImportJob {
         fingerprint: Some(plan.fingerprint.clone()),
         import_id: id,
+        scope: analysis.scope(),
         options,
     })
     .map_err(anyhow::Error::from)?;
@@ -910,7 +910,7 @@ async fn apply_import(
             target_type: "import",
             target_id: id.to_string(),
             project_id: None,
-            data: json!({ "job_id": job_id }),
+            data: json!({ "scope": analysis.scope().as_str(), "job_id": job_id }),
         },
     )
     .await?;
@@ -930,10 +930,7 @@ async fn delete_import(
     admin: AdminAccount,
     Path(id): Path<Uuid>,
 ) -> ApiResult<StatusCode> {
-    store::get(&state.db, id)
-        .await?
-        .filter(|a| a.kind == "upload" && a.created_by == admin.id)
-        .ok_or_else(|| ApiError::not_found("import"))?;
+    let (_, analysis) = own_upload(&state, &admin, id).await?;
     let mut tx = state.db.begin().await?;
     store::delete(&mut *tx, id).await?;
     audit::record(
@@ -944,7 +941,7 @@ async fn delete_import(
             target_type: "import",
             target_id: id.to_string(),
             project_id: None,
-            data: json!({}),
+            data: json!({ "scope": analysis.scope().as_str() }),
         },
     )
     .await?;

@@ -49,6 +49,8 @@ use crate::{
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImportJob {
     pub import_id: Uuid,
+    /// [`Analysis::scope`](super::analysis::Analysis::scope): who may know of the job.
+    pub scope: ScopeKind,
     pub options: ImportOptions,
     /// The plan this job carries out (kept with a failure).
     #[serde(default)]
@@ -213,7 +215,7 @@ pub async fn apply(
         .ok_or_else(|| ApiError::conflict("the upload was not analyzed; upload it again"))?;
     // First in the lock order, and written last (`Writer::finish`). What the plan
     // compares stays as it is from here on.
-    if analysis.manifest.scope.kind == ScopeKind::Instance {
+    if analysis.scope() == ScopeKind::Instance {
         settings::load(&mut *tx, Lock::Update).await?;
     }
     let mut upload = Upload::of(&stored, &state.config.secret_key);

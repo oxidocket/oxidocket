@@ -562,7 +562,7 @@ pub struct Known {
 
 /// The attachment `id`, if `viewer` may know of it: they may read it, or they
 /// administer its project and nothing refers to it (see [`unused`]).
-pub async fn known(db: &PgPool, viewer: Viewer, id: Uuid) -> ApiResult<Known> {
+pub async fn known(db: impl PgExecutor<'_>, viewer: Viewer, id: Uuid) -> ApiResult<Known> {
     sqlx::query_as(concat!(
         "SELECT a.project_id, a.uploaded_by, a.media_type, a.size_bytes, NOT ",
         readable!(),
@@ -582,23 +582,17 @@ pub async fn known(db: &PgPool, viewer: Viewer, id: Uuid) -> ApiResult<Known> {
     .ok_or_else(|| ApiError::not_found("attachment"))
 }
 
-/// Lock an attachment of a project for its deletion, after the project, which
-/// the audit entry refers to. Returns whether anything refers to the
-/// attachment. It is not found if it went to another project meanwhile, where
-/// the caller may have no access.
+/// Lock an attachment of a project for its deletion. The caller holds the
+/// project's lock. Returns whether anything refers to the attachment. It is not
+/// found if it went to another project meanwhile, where the caller may have no
+/// access.
 pub async fn lock(conn: &mut PgConnection, project_id: Uuid, id: Uuid) -> ApiResult<bool> {
-    let gone = || ApiError::not_found("attachment");
-    sqlx::query("SELECT 1 FROM projects WHERE id = $1 FOR KEY SHARE")
-        .bind(project_id)
-        .fetch_optional(&mut *conn)
-        .await?
-        .ok_or_else(gone)?;
     sqlx::query("SELECT 1 FROM attachments WHERE id = $1 AND project_id = $2 FOR UPDATE")
         .bind(id)
         .bind(project_id)
         .fetch_optional(&mut *conn)
         .await?
-        .ok_or_else(gone)?;
+        .ok_or_else(|| ApiError::not_found("attachment"))?;
     Ok(
         sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM attachment_refs WHERE attachment_id = $1)",

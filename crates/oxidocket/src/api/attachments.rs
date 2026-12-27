@@ -106,7 +106,7 @@ async fn next_piece<E: std::fmt::Display>(
 #[utoipa::path(
     post, path = "/projects/{key}/attachments", tag = TAG, operation_id = "uploadAttachment",
     params(
-        ("key" = String, Path, description = "Project key or id, or the id of a personal space"),
+        ("key" = String, Path, description = access::PROJECT_OR_SPACE),
         UploadParams,
         ("Content-Disposition" = Option<String>, Header, description = "`attachment; filename*=UTF-8''report.pdf`"),
         ("Content-Length" = Option<u64>, Header, description = "Without it, space for the largest allowed file must be free in the project"),
@@ -217,7 +217,7 @@ async fn upload_attachment(
 /// The space a project's attachments take, and the limits.
 #[utoipa::path(
     get, path = "/projects/{key}/attachments/usage", tag = TAG, operation_id = "getAttachmentUsage",
-    params(("key" = String, Path, description = "Project key or id, or the id of a personal space")),
+    params(("key" = String, Path, description = access::PROJECT_OR_SPACE)),
     responses((status = 200, body = AttachmentUsage), (status = 404, body = Problem))
 )]
 async fn attachment_usage(
@@ -241,7 +241,7 @@ async fn attachment_usage(
 /// names are not here. To delete one, use `?unused_only=true`.
 #[utoipa::path(
     get, path = "/projects/{key}/attachments/unused", tag = TAG, operation_id = "listUnusedAttachments",
-    params(("key" = String, Path, description = "Project key or id, or the id of a personal space"), PageParams),
+    params(("key" = String, Path, description = access::PROJECT_OR_SPACE), PageParams),
     responses(
         (status = 200, body = Page<UnusedAttachment>),
         (status = 404, body = Problem),
@@ -532,14 +532,11 @@ async fn delete_attachment(
     QueryParams(params): QueryParams<DeleteParams>,
 ) -> ApiResult<StatusCode> {
     let file = store::known(&state.db, user.viewer(), id).await?;
-    let project = access::active_project(
-        &state.db,
-        &user,
-        &file.project_id.to_string(),
-        ProjectRole::Member,
-    )
-    .await?;
-    let mut tx = state.db.begin().await?;
+    let project = file.project_id.to_string();
+    let (mut tx, project) = access::begin(&state.db, &user, &project, ProjectRole::Member).await?;
+    project.ensure_active()?;
+    // Again, as what they may know of it can have changed, too.
+    let file = store::known(&mut *tx, user.viewer(), id).await?;
     let in_use = store::lock(&mut tx, project.id, id).await?;
     let is_admin = project.role >= ProjectRole::Admin;
     if !is_admin && file.uploaded_by != Some(user.id) {

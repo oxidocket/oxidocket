@@ -9,7 +9,7 @@ use sqlx::{PgConnection, PgExecutor};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use super::{lock_project, project_topic, publish_project};
+use super::{project_topic, publish_project};
 use crate::{
     audit,
     auth::authz::ProjectRole,
@@ -127,6 +127,9 @@ async fn record(
     Ok(())
 }
 
+/// Add a member. Here and below, the caller holds the project's lock
+/// ([`access::begin`](super::access::begin)): what a member can see follows by a
+/// trigger, which locks more (docs/ARCHITECTURE.md, Database).
 pub async fn add(
     conn: &mut PgConnection,
     events: &Events,
@@ -136,9 +139,6 @@ pub async fn add(
     user_id: Uuid,
     role: ProjectRole,
 ) -> ApiResult<Member> {
-    // The project first, here and below: what a member can see follows by a
-    // trigger, which locks more (docs/ARCHITECTURE.md, Database).
-    lock_project(conn, project_id).await?;
     if !super::is_active_user(&mut *conn, user_id).await? {
         return Err(ApiError::invalid("user_id", "no such active user"));
     }
@@ -198,7 +198,6 @@ pub async fn change_role(
     user_id: Uuid,
     role: ProjectRole,
 ) -> ApiResult<Member> {
-    lock_project(conn, project_id).await?;
     let current = get(&mut *conn, key, project_id, user_id).await?;
     if current.role == role {
         return Ok(current);
@@ -233,7 +232,6 @@ pub async fn remove(
     project_id: Uuid,
     user_id: Uuid,
 ) -> ApiResult<()> {
-    lock_project(conn, project_id).await?;
     let current = get(&mut *conn, key, project_id, user_id).await?;
     if current.role == ProjectRole::Admin {
         ensure_other_admin(conn, project_id, user_id).await?;

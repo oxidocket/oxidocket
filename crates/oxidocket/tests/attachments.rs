@@ -32,7 +32,7 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use tokio::sync::mpsc;
 use uuid::Uuid;
-use work_support::{Team, add_member, create_issue, create_project, team};
+use work_support::{Team, add_member, create_issue, create_project, meanwhile, set_role, team};
 
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n not really a picture";
 
@@ -1271,6 +1271,42 @@ async fn a_file_used_again_during_its_cleanup_is_kept(pool: PgPool) {
     assert_eq!(count(app.db(), "attachment_refs").await, 1);
     drop(app);
     own.close().await;
+}
+
+/// What someone may do is what they may under the lock of the project, not when they asked.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn who_loses_access_meanwhile_deletes_no_file(pool: PgPool) {
+    let app = TestApp::new(own_pool(pool).await);
+    let t = team(&app, "RCE").await;
+    let file = upload(&app, &t.member, "RCE", "a", PNG).await;
+    let path = format!("/api/v1/attachments/{}", id(&file));
+    let delete = |by: &TestUser| app.delete(&path).token(by).send();
+    let used = upload(&app, &t.member, "RCE", "b", PNG).await;
+    let issue = work_support::issue(&app, &t.member, "RCE", "x").await;
+    comment(
+        &app,
+        &t.member,
+        issue["key"].as_str().unwrap(),
+        &image(&used),
+    )
+    .await;
+    let delete_used = app.delete(&format!("/api/v1/attachments/{}", id(&used)));
+    let delete_used = delete_used.token(&t.admin).send();
+
+    let (admin, member) = (t.admin.id, t.member.id);
+    let res = meanwhile(&app, &t, admin, Some("member"), delete_used).await;
+    res.assert_status(403);
+    // They no longer know of a file of someone else that nothing uses.
+    set_role(app.db(), &t, admin, Some("admin")).await;
+    let res = meanwhile(&app, &t, admin, Some("member"), delete(&t.admin)).await;
+    res.assert_status(404);
+    let res = meanwhile(&app, &t, member, Some("viewer"), delete(&t.member)).await;
+    res.assert_status(403);
+    assert_eq!(
+        count(app.db(), "attachments WHERE state = 'ready'").await,
+        2
+    );
+    app.db().close().await;
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
