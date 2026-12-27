@@ -522,15 +522,22 @@ pub async fn build(
 
     let failure = upload.failure;
     let hash = |purpose: &str, text: &str| kept_hash(key, upload.id, purpose, text);
-    let fingerprint = fingerprint(
-        hash,
+    let decisions = decisions(
         options,
         &projects,
         &spaces,
         &users,
-        &settings_changes,
         &res,
         [&errors, &warnings],
+    );
+    // The settings apart: a refusal says whether it was them that changed.
+    let fingerprint = format!(
+        "{}-{}",
+        hash(
+            "portability.plan.settings.v1",
+            &serde_json::json!(settings_changes).to_string()
+        ),
+        hash("portability.plan.decisions.v1", &decisions.to_string())
     );
     let blocked_by_failure = failure.as_ref().is_some_and(|f| {
         f.permanent && f.fingerprint.as_deref() == Some(fingerprint.as_str()) && !options.retry
@@ -1184,20 +1191,17 @@ fn plan_details(
     }
 }
 
-/// The plan's fingerprint: a hash of the settings it would change, and one of
-/// everything else that the review shows and that can change here: also what it
-/// says in words, such as that a space gets another name. They name people, and a
-/// failure and the job keep them.
-fn fingerprint(
-    hash: impl Fn(&str, &str) -> String,
+/// What the plan's fingerprint covers besides the settings: everything that the
+/// review shows and that can change here, also what it says in words, such as that a
+/// space gets another name. It names people, so only its keyed hash is kept.
+fn decisions(
     options: &ImportOptions,
     projects: &[ProjectPlan],
     spaces: &[SpacePlan],
     users: &[UserPlan],
-    settings: &serde_json::Map<String, serde_json::Value>,
     res: &Resolution,
     findings: [&[Finding]; 2],
-) -> String {
+) -> Value {
     // An account whose id is taken here gets another one in each plan.
     let known = |u: &UserPlan| match u.action {
         UserAction::Match | UserAction::NeedsReview => Some(u.local_id),
@@ -1205,11 +1209,11 @@ fn fingerprint(
     };
     // How many tokens are over the maximum changes by itself, as they expire.
     let said = |f: &Finding| {
-        let message = Some(f.message.clone()).filter(|_| f.code != "tokens_over_maximum");
+        let message = (f.code != "tokens_over_maximum").then(|| f.message.clone());
         (f.code.clone(), message)
     };
     let findings = findings.map(|all| all.iter().map(said).collect::<Vec<_>>());
-    let decisions = serde_json::json!({
+    serde_json::json!({
         "project_key": options.project_key,
         "project_keys": options.project_keys,
         "projects_here": projects.iter().map(|p| (&p.key, &p.new_name, &p.new_color)).collect::<Vec<_>>(),
@@ -1220,15 +1224,7 @@ fn fingerprint(
         "providers": res.providers.iter().collect::<BTreeSet<_>>(),
         "strangers": res.strangers.iter().collect::<BTreeSet<_>>(),
         "findings": findings,
-    });
-    format!(
-        "{}-{}",
-        hash(
-            "portability.plan.settings.v1",
-            &serde_json::json!(settings).to_string()
-        ),
-        hash("portability.plan.decisions.v1", &decisions.to_string())
-    )
+    })
 }
 
 /// The space for attachments. A restored instance gets back what it had, also
