@@ -150,6 +150,25 @@ describe('pages that share what they may cost', () => {
     await settle();
     expect(pages[1].drawn).toBe(2);
   });
+
+  it('say that they are drawn when that takes a moment, and lay out their text only once', async () => {
+    await showPages([]);
+    const { draw } = pages[1];
+    const ready = Promise.withResolvers();
+    pages[1].draw = async (...args) => (await ready.promise, draw(...args));
+    const busy = () => box.querySelectorAll('.busy')[1].textContent;
+    const texts = doc.aPage.text.mock.calls.length;
+    pages[1].onyield();
+    await settle(400);
+    expect(busy()).toBe('');
+    await settle(200);
+    expect(busy()).toBe('Drawing page 2…');
+    ready.resolve();
+    await settle();
+    await settle();
+    expect(busy()).toBe('');
+    expect(doc.aPage.text).toHaveBeenCalledTimes(texts);
+  });
 });
 
 it('says that it draws a page when that takes a moment, and only then', async () => {

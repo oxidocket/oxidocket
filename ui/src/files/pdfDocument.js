@@ -14,6 +14,7 @@
 // This module is large. Import it only dynamically, when a preview is in view.
 import { AnnotationMode, getDocument, GlobalWorkerOptions, PDFDataRangeTransport, PDFWorker, RenderingCancelledException, TextLayer, VerbosityLevel } from 'pdfjs-dist/legacy/build/pdf.min.mjs';
 import { safeHref } from '../lib/markdown.js';
+import { createBroken } from './broken.js';
 import { COSTLY, createDrawQueue, LARGE } from './drawQueue.js';
 import { joinText } from './findText.js';
 import { MAX_PIXELS } from './pageLayout.js';
@@ -92,8 +93,7 @@ function problemOf(e) {
  */
 export async function openPdf(url, { signal, onproblem }) {
   if (!canPaint()) throw new FileProblem('browser');
-  const broken = promised();
-  broken.promise.catch(() => {});
+  const broken = createBroken();
   const file = await openFile(url, { onproblem: broken.reject });
   signal.throwIfAborted();
 
@@ -132,6 +132,7 @@ export async function openPdf(url, { signal, onproblem }) {
   function close() {
     if (closed) return;
     closed = true;
+    signal.removeEventListener('abort', close);
     file.close();
     // Ends workers that no longer listen, too.
     for (const each of workers) each.terminate();
@@ -154,7 +155,7 @@ export async function openPdf(url, { signal, onproblem }) {
       stillThere().catch(() => {});
     }, resting);
     try {
-      return await Promise.race([answer, broken.promise]);
+      return await broken.or(answer);
     } finally {
       end();
     }
@@ -173,7 +174,7 @@ export async function openPdf(url, { signal, onproblem }) {
         }),
     );
     const end = patience.start(limit, () => broken.reject(new FileProblem('slow')));
-    await Promise.race([Promise.all(answers), broken.promise]).finally(end);
+    await broken.or(Promise.all(answers)).finally(end);
   }
 
   /** Give PDF.js the file and the workers. */
@@ -228,7 +229,7 @@ export async function openPdf(url, { signal, onproblem }) {
     close();
     throw signal.aborted ? signal.reason : problemOf(e);
   }
-  broken.promise.catch((problem) => {
+  broken.told.then((problem) => {
     if (closed) return;
     close();
     onproblem(problemOf(problem));

@@ -69,7 +69,9 @@
   /** The one in view needs what this one has. */
   function giveWay() {
     if (gone) return;
+    // The old picture has to go first: it is what takes the memory.
     empty(canvas);
+    drawn = false;
     again();
   }
   // It may have been read ahead, when others had used up what there is. The
@@ -110,8 +112,10 @@
   });
 
   // What can be seen comes first.
+  let asked = false;
   $effect(() => {
-    if (!drawn) return;
+    if (!drawn || asked) return;
+    asked = true;
     page.text(layer, closing.signal).then((laid) => {
       if (gone) return;
       text = laid;

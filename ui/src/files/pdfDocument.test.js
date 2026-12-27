@@ -78,6 +78,11 @@ const fakeWorker = vi.hoisted(() => (name) => ({
 }));
 vi.mock('./pdfReader.worker.js?worker', () => fakeWorker('reader'));
 vi.mock('./pdfPainter.worker.js?worker', () => fakeWorker('painter'));
+const broke = vi.hoisted(() => ({ last: null }));
+vi.mock('./broken.js', async (original) => {
+  const { createBroken } = await original();
+  return { createBroken: () => (broke.last = createBroken()) };
+});
 const file = vi.hoisted(() => ({ close: null, waiting: false }));
 vi.mock('./rangeFile.js', async (original) => ({ ...(await original()), openFile: async () => Object.assign(file, { size: 4, start: new Uint8Array(4), read: async () => null }) }));
 
@@ -316,6 +321,38 @@ describe('a document that takes too long', () => {
     expect(await drawn([reader, 0])).toBe(false);
     // PDF.js may have kept the list, and then the first worker says nothing.
     expect(await drawn()).toBe(false);
+  });
+
+  it('keeps no answer for as long as the document is open', async () => {
+    await open();
+    expect(broke.last.waiting).toBe(0);
+    const good = await drawPage();
+    expect(broke.last.waiting).toBeGreaterThan(0);
+    good.task.finish();
+    await good.drawing;
+    expect(broke.last.waiting).toBe(0);
+
+    const leaving = new AbortController();
+    const canceled = await drawPage(leaving.signal);
+    leaving.abort();
+    await expect(canceled.drawing).rejects.toMatchObject({ name: 'AbortError' });
+    expect(broke.last.waiting).toBe(0);
+
+    const { drawing } = await drawPage();
+    pdfjs.workers[0].dispatchEvent(new Event('error'));
+    await expect(drawing).rejects.toMatchObject({ reason: 'damaged' });
+    await expect(opened.page(1)).rejects.toMatchObject({ reason: 'damaged' });
+    expect(broke.last.waiting).toBe(0);
+  });
+
+  it('is let go when it breaks, though its viewer is still there', async () => {
+    const removed = vi.spyOn(leaving.signal, 'removeEventListener');
+    await open();
+    expect(removed).not.toHaveBeenCalled();
+    pdfjs.workers[0].dispatchEvent(new Event('error'));
+    await settle();
+    expect(problem()).toBe('damaged');
+    expect(removed).toHaveBeenCalledWith('abort', expect.any(Function));
   });
 
   it('tells a page that it has to give way, for as long as it is there', async () => {
