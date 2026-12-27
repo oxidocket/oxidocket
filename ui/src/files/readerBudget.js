@@ -117,8 +117,10 @@ const bytesOf = (args) => {
  * there, or goes on without its last images, and is reported once, as
  * `{ lacks: pageIndex, crowded }`. `crowded`: it is the other pages that left
  * too little. `{ reads: pageIndex }` says that a page is read anew.
- * The viewer says `{ here: pageIndex }` and `{ gone: pageIndex }`: a page costs
- * memory for as long as it is there, also when it is drawn.
+ * The viewer says `{ here: pageIndex, current }` and `{ gone: pageIndex }`: a
+ * page costs memory for as long as it is there, also when it is drawn. The
+ * `current` one has all that one page may have. If others have it, they give
+ * way, the farthest first: `{ yields: pageIndex }`.
  */
 export function limitPages(port, limits = LIMITS) {
   const turns = createTurns(limits.together);
@@ -129,6 +131,8 @@ export function limitPages(port, limits = LIMITS) {
   const pages = new Map();
   /** The same by index: a page that is read again does not pay twice. */
   const held = new Map();
+  /** The index of the page in view, if it is the one that is read, or -1. */
+  let current = -1;
   const streams = new Map();
   const fresh = (index) => ({ index, orders: 0, pathBytes: 0, pixels: 0, reading: index !== null, gone: false, ended: false, lacks: false });
   // It pays for what has no page in its message: images of several pages, or of a font.
@@ -136,7 +140,10 @@ export function limitPages(port, limits = LIMITS) {
 
   port.addEventListener('message', ({ data }) => {
     if (data?.action === 'GetDocRequest') turns.limit(data.data.evaluatorOptions?.maxImageSize);
-    if (held.has(data?.here)) held.get(data.here).gone = false;
+    if (data?.here !== undefined) {
+      current = data.current ? data.here : -1;
+      if (held.has(data.here)) held.get(data.here).gone = false;
+    }
     if (held.has(data?.gone)) held.get(data.gone).gone = true;
     if (data?.stream === CANCEL && streams.has(data.streamId)) {
       streams.get(data.streamId).reading = false;
@@ -161,8 +168,17 @@ export function limitPages(port, limits = LIMITS) {
   /** Whether `page` can pay for it. */
   const pays = (page, what, cost) => {
     const own = page[what] + cost <= limits[what];
-    let all = cost;
-    for (const each of held.values()) if (!each.gone || each.reading) all += each[what];
+    const others = [...held.values()].filter((each) => each !== page && each[what] && (!each.gone || each.reading));
+    let all = others.reduce((sum, each) => sum + each[what], page[what] + cost);
+    if (own && page.index === current) {
+      others.sort((a, b) => Math.abs(a.index - current) - Math.abs(b.index - current));
+      while (all > ALL * limits[what] && others.length) {
+        const far = others.pop();
+        all -= far[what];
+        far.gone = true;
+        send({ yields: far.index });
+      }
+    }
     if (own && all <= ALL * limits[what]) {
       page[what] += cost;
       return true;

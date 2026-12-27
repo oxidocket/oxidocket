@@ -318,6 +318,23 @@ describe('a document that takes too long', () => {
     expect(await drawn()).toBe(false);
   });
 
+  it('tells a page that it has to give way, for as long as it is there', async () => {
+    await open();
+    const page = await opened.page(1);
+    const [reader] = pdfjs.workers;
+    const giveWay = vi.fn();
+    page.draw(SIZE, () => 2, leaving.signal, giveWay).catch(() => {});
+    await settle();
+    expect(reader.asked).toContainEqual({ here: 1, current: false });
+    reader.say({ yields: 0 });
+    expect(giveWay).not.toHaveBeenCalled();
+    reader.say({ yields: 1 });
+    expect(giveWay).toHaveBeenCalledTimes(1);
+    page.leave();
+    reader.say({ yields: 1 });
+    expect(giveWay).toHaveBeenCalledTimes(1);
+  });
+
   it('says when a page is gone, which is judged anew when it comes back', async () => {
     await open();
     const page = await opened.page(1);
@@ -334,7 +351,7 @@ describe('a document that takes too long', () => {
     page.leave();
     expect(reader.asked.at(-1)).toEqual({ gone: 1 });
     const again = await draw();
-    expect(reader.asked).toContainEqual({ here: 1 });
+    expect(reader.asked).toContainEqual({ here: 1, current: true });
     reader.say({ reads: 1 });
     again.task.finish();
     expect((await again.drawing).complete).toBe(true);

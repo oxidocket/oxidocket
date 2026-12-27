@@ -8,6 +8,88 @@ import { createTurns, limitPages, LIMITS, roomFor, shrink } from './readerBudget
 vi.setConfig({ testTimeout: 60_000 });
 const poll = (what) => expect.poll(what, { timeout: 50_000 });
 
+describe('pages that exist at the same time', () => {
+  /** What PDF.js and the viewer say, one after the other. */
+  function talk(limits) {
+    const port = new EventTarget();
+    const sent = [];
+    port.postMessage = (message) => sent.push(message);
+    limitPages(port, { ...LIMITS, ...limits });
+    const tell = (data) => port.dispatchEvent(Object.assign(new Event('message'), { data }));
+    const signs = (sign) => sent.filter((m) => sign in m);
+    /** Each reading has its own number. */
+    let streamId = 0;
+    const ask = (index) => (tell({ action: 'GetOperatorList', streamId: ++streamId, data: { pageIndex: index, pageProxyId: index } }), streamId);
+    const give = (streamId, orders, lastChunk = true) =>
+      port.postMessage({ stream: 4, streamId, chunk: { fnArray: Array(orders).fill(1), argsArray: Array(orders).fill(null), length: orders, lastChunk } });
+    const image = (index) => {
+      port.postMessage({ action: 'obj', data: [`i${index}`, index, 'Image', { width: 10, height: 10, data: new Uint8Array(1) }] });
+      return sent.at(-1).data[3];
+    };
+    const read = (index, orders, current = false) => {
+      tell({ here: index, current });
+      give(ask(index), orders);
+      return sent.at(-1).chunk.length === orders;
+    };
+    return { tell, ask, give, image, read, lacks: () => signs('lacks'), yields: () => signs('yields').map((m) => m.yields) };
+  }
+
+  it('say whether it is the others that left too little', () => {
+    const { read, lacks } = talk({ orders: 10 });
+    expect([read(0, 11), read(1, 10), read(2, 9), read(3, 2)]).toEqual([false, true, true, false]);
+    expect(lacks()).toEqual([{ lacks: 0, crowded: false }, { lacks: 3, crowded: true }]);
+  });
+
+  it('count again when they come back before PDF.js forgot what it had read', () => {
+    const { tell, read } = talk({ orders: 10 });
+    for (const index of [0, 1]) read(index, 10);
+    tell({ gone: 0 });
+    tell({ here: 0 });
+    expect(read(2, 10)).toBe(false);
+    tell({ gone: 0 });
+    expect(read(2, 10)).toBe(true);
+  });
+
+  it('count while they are still read, also when they are gone', () => {
+    for (const end of [(t, id) => t.give(id, 0), (t, id) => t.tell({ stream: 1, streamId: id })]) {
+      const it = talk({ orders: 10 });
+      const id = it.ask(0);
+      it.give(id, 10, false);
+      it.tell({ gone: 0 });
+      it.read(1, 10);
+      expect(it.read(2, 10)).toBe(false);
+      end(it, id);
+      expect(it.read(2, 10)).toBe(true);
+    }
+  });
+
+  it('give way to the one in view, the farthest first, and no more than it needs', () => {
+    const { read, lacks, yields } = talk({ orders: 10 });
+    for (const index of [0, 1, 2, 3, 4]) expect(read(index, 4)).toBe(true);
+    expect(read(3, 9, true)).toBe(true);
+    expect(yields()).toEqual([0, 1]);
+    expect(lacks()).toEqual([]);
+    // One that gave way gets what is left, and takes nothing from the others.
+    expect(read(0, 4)).toBe(false);
+    expect(read(0, 3)).toBe(true);
+    // Nobody has more than one page may have.
+    expect(read(3, 11, true)).toBe(false);
+    expect(lacks().at(-1)).toEqual({ lacks: 3, crowded: false });
+    expect(yields()).toEqual([0, 1]);
+  });
+
+  it('give way with their images, too', () => {
+    const { tell, ask, image, yields } = talk({ pixels: 100 });
+    const shown = [0, 1, 2].map((index) => {
+      tell({ here: index, current: index === 2 });
+      ask(index);
+      return image(index);
+    });
+    expect(shown.map((it) => it?.width)).toEqual([10, 10, 10]);
+    expect(yields()).toEqual([0]);
+  });
+});
+
 describe('with the real PDF.js', () => {
   let task;
   afterEach(() => task?.destroy());

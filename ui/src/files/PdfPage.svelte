@@ -30,7 +30,6 @@
   /** How often it was to be drawn anew for that, and for which of them it was. */
   let anew = $state(0);
   let made = 0;
-  let tried = false;
   let text = $state.raw(null);
   let links = $state.raw([]);
   let gone = false;
@@ -62,16 +61,22 @@
     return text && !text.whole ? 'Not all text of this page can be selected and found: there is too much. Download the file to have it all.' : '';
   });
 
-  // It may have been read ahead, when others had used up what there is. Once it
-  // is the one in view, it gets another chance, one each time.
+  function again() {
+    page.release();
+    crowded = false;
+    anew++;
+  }
+  /** The one in view needs what this one has. */
+  function giveWay() {
+    if (gone) return;
+    empty(canvas);
+    again();
+  }
+  // It may have been read ahead, when others had used up what there is. The
+  // page in view gets all it needs.
   const here = $derived(distance() === 0);
   $effect(() => {
-    if (!here) tried = false;
-    else if (crowded && !tried) {
-      tried = true;
-      page.release();
-      untrack(() => anew++);
-    }
+    if (here && crowded) untrack(again);
   });
   const wanted = $derived(canvasSize(size, density, maxPixels()));
   $effect(() => {
@@ -82,7 +87,7 @@
     // While someone zooms, the old picture is stretched.
     const wait = setTimeout(async () => {
       try {
-        const { canvas: next, complete: all, crowded: others } = await page.draw({ width, height }, distance, leaving.signal);
+        const { canvas: next, complete: all, crowded: others } = await page.draw({ width, height }, distance, leaving.signal, giveWay);
         if (leaving.signal.aborted) return empty(next);
         complete = all;
         crowded = others;

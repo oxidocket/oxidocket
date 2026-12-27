@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // @vitest-environment jsdom
 import { flushSync, mount, tick, unmount } from 'svelte';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('./pdfDocument.js', () => ({ MAX_PAGES: 1000, maxPixels: () => 2 ** 22, empty: vi.fn() }));
 import { empty } from './pdfDocument.js';
@@ -78,20 +78,78 @@ it('gives back the pictures of a page once it is drawn, and its canvas when it i
   expect(doc.aPage.leave).toHaveBeenCalledTimes(1);
 });
 
-it('draws a page once more when it comes into view and others had left too little for it', async () => {
-  const drawn = [0, 0, 0];
-  const pages = drawn.map((_, i) => ({ ...doc.aPage, draw: async () => (drawn[i]++, { canvas: document.createElement('canvas'), complete: i !== 1, crowded: i === 1 }) }));
-  doc.page = async (index) => pages[index];
-  await show();
-  expect(drawn.slice(0, 2)).toEqual([1, 1]);
-  button('Next page').click();
-  // At once, before those that are read ahead take what became free.
-  await settle();
-  await settle();
-  expect(drawn[1]).toBe(2);
-  // It is still not complete, and is not drawn on and on.
-  await settle(1000);
-  expect(drawn[1]).toBe(2);
+describe('pages that share what they may cost', () => {
+  let pages;
+  /** The page in view gets all; `short` are those that get too little when they are read ahead. */
+  const showPages = async (short, count = 3) => {
+    doc.pageCount = count;
+    pages = Array.from({ length: count }, (_, i) => {
+      const page = { ...doc.aPage, release: vi.fn(), drawn: 0 };
+      page.draw = async (size, distance, signal, onyield) => {
+        Object.assign(page, { drawn: page.drawn + 1, onyield, canvas: document.createElement('canvas') });
+        const crowded = short.includes(i) && distance() > 0;
+        return { canvas: Object.assign(page.canvas, size), complete: !crowded, crowded };
+      };
+      return page;
+    });
+    doc.page = async (index) => pages[index];
+    await show();
+  };
+  const go = async (label) => {
+    button(label).click();
+    await settle();
+    await settle();
+  };
+  const notes = () => [...box.querySelectorAll('.leaf')].map((leaf) => !!leaf.querySelector('.partly'));
+
+  it('are drawn once more, at once, when they come into view', async () => {
+    await showPages([1]);
+    expect(notes()).toEqual([false, true]);
+    // At once, before those that are read ahead take what became free.
+    await go('Next page');
+    expect(pages[1].drawn).toBe(2);
+    expect(notes()).toEqual([false, false, false]);
+    await settle(1000);
+    expect(pages.map((page) => page.drawn)).toEqual([1, 2, 1]);
+  });
+
+  it('are drawn again each time others left them too little', async () => {
+    await showPages([1]);
+    await go('Next page');
+    await go('Previous page');
+    pages[1].onyield();
+    await settle();
+    await settle();
+    expect(pages[1].drawn).toBe(3);
+    expect(notes().slice(0, 2)).toEqual([false, true]);
+    await go('Next page');
+    expect(pages[1].drawn).toBe(4);
+    expect(notes()[1]).toBe(false);
+  });
+
+  it('are drawn again when the reader was elsewhere as that began, and is back when it ends', async () => {
+    await showPages([1]);
+    const { draw } = pages[1];
+    pages[1].draw = (size, _, ...more) => ((pages[1].draw = draw), draw(size, () => 1, ...more));
+    await go('Next page');
+    await settle(500);
+    await settle(500);
+    expect(pages[1].drawn).toBe(3);
+    expect(notes()[1]).toBe(false);
+  });
+
+  it('give back their picture at once when they have to give way', async () => {
+    await showPages([]);
+    const { canvas } = pages[1];
+    empty.mockClear();
+    pages[1].release.mockClear();
+    pages[1].onyield();
+    expect(empty).toHaveBeenCalledWith(canvas);
+    expect(pages[1].release).toHaveBeenCalled();
+    await settle();
+    await settle();
+    expect(pages[1].drawn).toBe(2);
+  });
 });
 
 it('says that it draws a page when that takes a moment, and only then', async () => {

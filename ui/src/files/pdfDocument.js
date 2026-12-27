@@ -110,10 +110,13 @@ export async function openPdf(url, { signal, onproblem }) {
   const lacking = new Set();
   /** Those of them that would have more if other pages were gone. */
   const crowded = new Set();
+  /** What to call when a page has to give way to the one in view. @type {Map<number, () => void>} */
+  const giveWay = new Map();
   reader.addEventListener('message', ({ data }) => {
     if (data?.reads !== undefined) for (const pages of [lacking, crowded]) pages.delete(data.reads);
     if (data?.lacks !== undefined) lacking.add(data.lacks);
     if (data?.crowded) crowded.add(data.lacks);
+    if (data?.yields !== undefined) giveWay.get(data.yields)?.();
   });
   painter.addEventListener('message', ({ data }) => {
     if (data?.lacks !== undefined && data.lacks === current?.number) current.lacks = true;
@@ -254,15 +257,17 @@ export async function openPdf(url, { signal, onproblem }) {
          * @param {{ width: number, height: number }} canvasSize in pixels
          * @param {() => number} distance from the reader
          * @param {AbortSignal} signal
+         * @param {() => void} [onyield] the page in view needs what this one has: it has to be drawn anew
          * @returns {Promise<{ canvas: HTMLCanvasElement, complete: boolean, crowded: boolean }>} not complete: it took
          *   too long, or cost too much. `crowded`: it may be complete when it is drawn again after other pages left.
          */
-        draw: (canvasSize, distance, signal) =>
+        draw: (canvasSize, distance, signal, onyield) =>
           enqueue(
             distance,
             (permit, large) => {
               const number = ++drawings;
-              reader.postMessage({ here: index });
+              reader.postMessage({ here: index, current: distance() === 0 });
+              giveWay.set(index, onyield);
               painter.postMessage({ drawing: number, permit, large, room: ROOM[device()][+large] });
               const drawing = draw(page, canvasSize, signal);
               /** Others have their turn. */
@@ -306,6 +311,7 @@ export async function openPdf(url, { signal, onproblem }) {
         /** The page is no longer there: others may use what it had. */
         leave() {
           page.cleanup();
+          giveWay.delete(index);
           if (!closed) reader.postMessage({ gone: index });
         },
       };

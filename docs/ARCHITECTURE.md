@@ -1091,15 +1091,22 @@ place. On read, each reference is replaced by its address.
       images. The pages of a document that exist at the same time share twice
       that, from the moment a page is read until it is gone, since a browser
       keeps the orders of what is drawn: 1 to 4 KB for each, and it gives them
-      back late. The nearest page is read first. One that finds too little left
-      ends there, too, and is drawn once more each time it becomes the page in
-      view. A file with twelve small pages of 497,000 orders takes 3 to 3.5 GB.
+      back late. The page in view always has all that one page may have: if the
+      others have it, they give way, the farthest first, and are drawn anew
+      with what is left. One that finds too little left ends there, too, and
+      is drawn again when it becomes the page in view.
+      The limit is for the pages that are there, not for memory that the
+      browser has yet to free. Someone who pages on quickly through a file of
+      200 pages of 497,000 orders gets Chromium to 5 GB, and sometimes 6. With
+      garbage collection forced it is 2.2 GB, so nothing of ours holds it; at
+      rest Chromium collects by itself after about 15 seconds. WebKit stays at
+      2.7 GB. A file with twelve such pages takes 3 to 3.5 GB when it is opened.
       Each document has its own limits: three files with pages of 490,000
       orders, open at once, take more than 6 GB.
       Many images on a page are made smaller, and large ones are unpacked one
       after the other. PDF.js cannot do that, and leaves out one that is too
-      large without a word: `ui/vite-pdfjs.js` changes two places for that, and the build fails when
-      one of its places is gone.
+      large without a word: `ui/vite-pdfjs.js` changes two places for that,
+      and the build fails when one of its places is gone.
     - Drawing (`pace.js`): each order has a price, the microseconds that it
       takes WebKit. One order may cost 250 ms, since nothing can interrupt it,
       and all dashed lines of a page 5 seconds. What does not fit is left out.
