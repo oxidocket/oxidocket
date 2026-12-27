@@ -84,7 +84,8 @@ crates/oxidocket/
   tests/common/mod.rs    TestApp harness (real router + fresh DB per test)
 ui/                      Svelte 5 + Vite SPA (JavaScript), built to ui/dist
 deploy/                  Containerfile, Kubernetes manifests / Helm chart
-scripts/                 check.rb (quality gate), age_gate.rb, spdx.rb, hash_api_key.rb
+scripts/                 check.rb (quality gate), age_gate.rb, spdx.rb, hash_api_key.rb,
+                         clean_builds.rb (build folders of deleted worktrees)
 docs/                    this file, API and admin guides
 ```
 
@@ -619,6 +620,11 @@ so every test gets its own throwaway database. Cover permissions
 parallel checkouts sharing one Postgres collide. Use a private, per-checkout
 container: `ruby scripts/test_db.rb up && eval "$(ruby scripts/test_db.rb env)"`
 (`down` removes it).
+
+**Build folders**: with `build.build-dir = "…/{workspace-path-hash}"` in
+`~/.cargo/config.toml`, each worktree gets a build folder that stays when the
+worktree is deleted. `ruby scripts/clean_builds.rb` lists those left over;
+`--delete` deletes them.
 
 **License headers**: every source file starts with a comment carrying
 `SPDX-License-Identifier: MPL-2.0` (after a shebang or doctype; Helm templates
