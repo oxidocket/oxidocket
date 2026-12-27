@@ -349,6 +349,59 @@ async fn a_copy_refers_to_its_own_pages_and_files(pool: PgPool) {
     assert_same(&comparable(&archive), &comparable(&again));
 }
 
+/// A new key is written into every text. All else in it stays, to the byte.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_copy_has_the_same_tables(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    let t = team(&app, "OXI").await;
+    let table = |of: &str| {
+        format!(
+            "Of {of}:\n\n| A | OXI-1 |\n| - | - |\n| a\\|b | OXI-1 | \n| | |\nx | y\n\n\
+             > | A | B |\t\n> |---|:-:|\n> | OXI-1 | |\n\n- | A | B |\r\n  | - | - |\r\n  | 1 | OXI-1 ||\r\n\nEnd"
+        )
+    };
+    let first = page(
+        &app,
+        &t.member,
+        "OXI",
+        &Value::Null,
+        &table("an old version"),
+    )
+    .await;
+    edit(&app, &t.member, &first, &table("a page")).await;
+    let issue = json!({ "summary": "s", "description": table("an issue") });
+    let issue = create_issue(&app, &t.member, "OXI", issue).await;
+    comment(&app, &t.member, &issue, &table("a comment")).await;
+    let archive = export(&app, &root, "/api/v1/projects/OXI/export").await;
+    import(&app, &root, archive, json!({ "project_key": "COPY" })).await;
+    let texts = async |key: &str| -> Vec<String> {
+        sqlx::query_scalar(
+            "WITH p AS (SELECT id FROM projects WHERE key = $1)
+             SELECT body FROM pages WHERE project_id = (TABLE p)
+             UNION ALL SELECT v.body FROM page_versions v JOIN pages g ON g.id = v.page_id
+                        WHERE g.project_id = (TABLE p)
+             UNION ALL SELECT description FROM issues WHERE project_id = (TABLE p)
+             UNION ALL SELECT c.body FROM comments c JOIN issues i ON i.id = c.issue_id
+                        WHERE i.project_id = (TABLE p)
+             ORDER BY 1",
+        )
+        .bind(key)
+        .fetch_all(app.db())
+        .await
+        .unwrap()
+    };
+    let before = texts("OXI").await;
+    for of in ["an old version", "a page", "an issue", "a comment"] {
+        assert!(before.contains(&table(of)), "{of}: {before:?}");
+    }
+    let expected: Vec<String> = before
+        .iter()
+        .map(|t| t.replace("OXI-1", "COPY-1"))
+        .collect();
+    assert_eq!(texts("COPY").await, expected);
+}
+
 /// The archive with the records of `file` changed.
 fn altered(archive: &[u8], file: &str, change: impl Fn(&mut Vec<Value>)) -> Vec<u8> {
     let mut members = unpack(archive);
