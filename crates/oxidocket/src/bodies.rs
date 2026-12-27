@@ -57,7 +57,7 @@ const REFUSED: Duration = Duration::from_secs(20);
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
     /// Bytes beyond [`SMALL`], of all bodies of people who are signed on. A pod has
-    /// 512 MiB, and a request takes a few times the size of its body.
+    /// 768 MiB, and a request takes a few times the size of its body.
     pub total: usize,
     /// The same, of one person. All who are not signed on count as one, and
     /// their part is not in `total`: they take nothing from the others.

@@ -2313,14 +2313,23 @@ async fn the_number_of_projects_does_not_matter(pool: PgPool) {
         for _ in 0..6 {
             assert_eq!(unread(&app, &t.viewer).await, expected);
         }
-        // Without what an index still has of rows that are gone.
-        let vacuum = sqlx::query("VACUUM notification_areas");
-        vacuum.execute(app.db()).await.expect("vacuum");
-        rows_read(&app, async |conn| {
-            let count = notifications::unread_count(conn, Viewer::in_person(me)).await;
-            assert_eq!(count.expect("badge"), expected);
-        })
-        .await
+        // Without what an index still has of rows that are gone. They stay while
+        // anything older runs, such as the statistics that PostgreSQL makes.
+        let mut tries = 1;
+        loop {
+            let vacuum = sqlx::query("VACUUM notification_areas");
+            vacuum.execute(app.db()).await.expect("vacuum");
+            let rows = rows_read(&app, async |conn| {
+                let count = notifications::unread_count(conn, Viewer::in_person(me)).await;
+                assert_eq!(count.expect("badge"), expected);
+            })
+            .await;
+            if rows < 60 || tries == 20 {
+                break rows;
+            }
+            tries += 1;
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
     };
     let rows = badge(3).await;
     assert!(rows < 60, "{rows} rows with many hidden projects");

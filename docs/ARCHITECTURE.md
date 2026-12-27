@@ -632,7 +632,7 @@ dependency age gate. It must pass before every commit.
 
 ## What a request can keep in memory
 
-A pod has 512 MiB. These are the ways in which a request makes the server keep memory while
+A pod has 768 MiB. These are the ways in which a request makes the server keep memory while
 it runs or waits, or after its handler is done. Whoever adds another one adds a row, and a limit.
 Over a limit the answer is `503`, or `429` where it says so, and nothing was changed.
 
@@ -703,11 +703,12 @@ signed on: anyone could use such a limit to lock out the others. A connection wi
 costs a few KiB; one that sends up to about 400 KiB of headers keeps those. The Ingress limits both.
 
 Measured with all of this at once (20 people who fill every share and do not read, 400 strangers who
-do not read the UI files, 60 addresses that sign on, and exports; 1,300 connections): the server
-had about 300 MiB allocated, and 460 to 500 MiB in use with what the allocator keeps (release build on
-macOS, not measured on Linux yet). Someone who took no part had every change saved and every page
-opened within 3 seconds, and people signed on within 4 (files are sent in another way since then, within
-the same 20 MiB). Not in it: a Jira file, which takes several times its size, a document that is
+do not read the UI files, 60 addresses that sign on, and exports; 1,300 connections), in the shipped
+image on Linux: 577 MiB at most, 638 when the changes are sent first, and 255 to 298 afterwards, which
+the next attack uses again. About 155 MiB of that are the buffers of the sockets, which count for a
+container. With 512 MiB the server was killed after 2 seconds. On macOS, someone who took no part had
+every change saved and every page opened within 3 seconds, and people signed on within 4 (files are
+sent in another way since then, within the same 20 MiB). Not in it: a Jira file, which takes several times its size, a document that is
 converted (up to about 85 MiB), and more connections of strangers (about 130 KiB for each that does not
 read a large file). Lower a share, or measure again, when you add a row.
 

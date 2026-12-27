@@ -12,6 +12,8 @@ mod plan_support;
 mod portability_support;
 mod work_support;
 
+use std::{collections::BTreeMap, path::Path};
+
 use attachment_support::count;
 use common::{TestApp, TestUser};
 use log_support::Logs;
@@ -266,4 +268,111 @@ async fn thousands_of_pages_and_tickets_where_there_were_many_before(pool: PgPoo
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn thousands_of_pages_and_tickets_beside_as_many(pool: PgPool) {
     Box::pin(comes_and_goes(pool, New)).await;
+}
+
+/// How many queries with a list, or with SQL from a variable, may keep their plan in
+/// each file: they are for what a request names, one page of results, a sprint, or
+/// the people or spaces of an archive, not for all pages, tickets or files.
+const KEPT_PLANS: &[(&str, usize)] = &[
+    ("agile/boards.rs", 1),
+    ("agile/filter.rs", 2),
+    ("agile/reports.rs", 2),
+    ("agile/sprints.rs", 7),
+    ("agile/view.rs", 6),
+    ("agile/wip.rs", 2),
+    ("api/admin/audit.rs", 2),
+    ("api/admin/jobs.rs", 1),
+    ("api/auth/limiter.rs", 1),
+    ("api/events.rs", 2),
+    ("api/issues.rs", 1),
+    ("auth/mod.rs", 1),
+    ("auth/token_policy.rs", 1),
+    ("coord/jobs.rs", 2),
+    ("notifications/mod.rs", 11),
+    ("pages/cards.rs", 1),
+    ("pi/admin.rs", 1),
+    ("pi/store.rs", 3),
+    ("portability/export.rs", 2),
+    ("portability/plan_spaces.rs", 3),
+    ("search/names.rs", 1),
+    ("search/quick.rs", 1),
+    ("search/recent.rs", 2),
+    ("search/suggest.rs", 1),
+    ("spaces/admin.rs", 1),
+    ("spaces/store.rs", 1),
+    ("sso/guards.rs", 1),
+    ("text_links.rs", 3),
+    ("users.rs", 1),
+    ("users/directory.rs", 1),
+    ("work/issues.rs", 2),
+    ("work/links.rs", 1),
+    ("work/rank.rs", 1),
+];
+
+/// A query that looks up a list of ids, or whose SQL is in a variable, is planned
+/// each time with `.persistent(false)`: docs/ARCHITECTURE.md, Database. No run of a
+/// query shows reliably that this is missing, because it only matters from the sixth
+/// time on the same connection, and with some statistics.
+#[test]
+fn each_query_with_a_long_list_is_planned_anew() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut found = BTreeMap::new();
+    let mut dirs = vec![src.clone()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                let kept = kept_plans(&std::fs::read_to_string(&path).unwrap());
+                if !kept.is_empty() {
+                    let name = path.strip_prefix(&src).unwrap().to_str().unwrap();
+                    found.insert(name.to_owned(), kept);
+                }
+            }
+        }
+    }
+    let short: BTreeMap<&str, usize> = KEPT_PLANS.iter().copied().collect();
+    for name in found
+        .keys()
+        .map(String::as_str)
+        .chain(short.keys().copied())
+    {
+        let lines = found.get(name).map_or(&[][..], Vec::as_slice);
+        assert!(
+            lines.len() == short.get(name).copied().unwrap_or(0),
+            "src/{name}: add `.persistent(false)` to the query with a list, or change \
+             KEPT_PLANS if the list stays short. Queries without it are in the lines {lines:?}"
+        );
+    }
+}
+
+/// The lines of the queries with a list, or with SQL from a variable, whose plan
+/// can be kept.
+fn kept_plans(source: &str) -> Vec<usize> {
+    let mut lines = Vec::new();
+    for (at, _) in source.match_indices("sqlx::query") {
+        let rest = &source[at..];
+        let Some(end) = [".fetch", ".execute("]
+            .iter()
+            .filter_map(|e| rest.find(e))
+            .min()
+        else {
+            continue;
+        };
+        let query = &rest[..end];
+        let (sql, binds) = query.split_once(".bind(").unwrap_or((query, ""));
+        let list = ["= ANY", "<> ALL"].iter().any(|op| {
+            sql.split(op).skip(1).any(|l| {
+                let l = l.trim_start();
+                l.starts_with("($") || l.starts_with("({")
+            })
+        });
+        // `of_texts!` of the attachments has a list in it.
+        let unknown = (!sql.contains('"') && !binds.is_empty()) || sql.contains("of_texts!");
+        if (list || unknown) && !query.contains(".persistent(false)") {
+            lines.push(source[..at].matches('\n').count() + 1);
+        }
+    }
+    lines
 }

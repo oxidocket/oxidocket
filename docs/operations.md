@@ -311,7 +311,9 @@ Guidance:
   requests. The default request is `100m`; size requests from the real load
   you observe, because the HPA computes utilization from them.
 - **Memory**: an idle pod used about 3 MiB in local testing; usage grows with
-  concurrent requests and large jobs. The 512 MiB limit leaves room for one
+  concurrent requests and large jobs. 50 people at work took 40 MiB, and an
+  import of 6,000 pages 77. The limit of 768 MiB is for people who try to use
+  up the memory: with 512 MiB they can get a pod killed. It leaves room for one
   large export or import at a time per pod (`OXIDOCKET_PORTABILITY_JOBS=1`).
   Add about 150 MiB of limit per extra job slot; the measurements are in
   [data-ownership.md](data-ownership.md#sizing-and-limits). Adjust the limit
