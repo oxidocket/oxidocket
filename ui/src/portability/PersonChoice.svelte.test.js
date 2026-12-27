@@ -69,3 +69,7 @@ it('says that only of the owner of a space', () => {
   show({ value: 'create' });
   expect(text()).not.toContain('The space');
 });
+it('shows the email address of someone new, and none of an account that is not there', () => {
+  show({ person: { ...owner, email: 'grace@example.test' } });
+  expect(document.querySelector('.emails').textContent).toBe('In the archive: grace@example.test');
+});

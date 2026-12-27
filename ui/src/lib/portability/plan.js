@@ -241,13 +241,13 @@ export function ownerFix(code, owner) {
   return owner.isFixed ? 'Nobody can have two, and this one can only go back to its owner.' : 'Nobody can have two. Under People above, choose another account or a new one.';
 }
 
-/** The account here that got the space that came by itself, or null. `accounts`: those picked in the review. */
-export function spaceOwner(plan, result, accounts = {}) {
-  const u = result?.spaces ? ownerIn(plan) : null;
-  const id = u && result.user_map?.[u.archive_id];
+/** The account here that got the space that came by itself, or null. */
+export function spaceOwner(plan, result) {
+  const u = ownerIn(plan);
+  const id = u && result?.user_map?.[u.archive_id];
   if (!id) return null;
   const created = result.users_created?.find((c) => c.id === id);
-  const username = created?.username ?? accounts[u.archive_id]?.username ?? (u.local_id === id ? u.local_username : '');
+  const username = created?.username ?? (u.local_id === id ? u.local_username : '');
   return { id, username, isNew: !!created };
 }
 

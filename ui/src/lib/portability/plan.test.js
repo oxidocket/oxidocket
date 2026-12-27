@@ -274,11 +274,11 @@ describe('the owner of a space that comes by itself', () => {
   it('is known after the import, also when the page was loaded again', () => {
     const result = (id, more = {}) => ({ spaces: 1, user_map: { 'a-ada': id, 'a-bob': 'b' }, users_created: [], ...more });
     expect(spaceOwner(planOf(), result('n', { users_created: [{ id: 'n', username: 'ada-imported' }] }))).toEqual({ id: 'n', username: 'ada-imported', isNew: true });
-    expect(spaceOwner(planOf(), result('g'), { 'a-ada': { username: 'grace' } })).toEqual({ id: 'g', username: 'grace', isNew: false });
     expect(spaceOwner(planOf(match('email')), result('l1'))).toEqual({ id: 'l1', username: 'ada.here', isNew: false });
     expect(spaceOwner(planOf(), result('g'))).toEqual({ id: 'g', username: '', isNew: false });
     expect(spaceOwner(planOf({}, { scope: 'instance' }), result('g'))).toBeNull();
     expect(spaceOwner(null, result('g'))).toBeNull();
+    expect(spaceOwner(planOf(), null)).toBeNull();
   });
 });
 
