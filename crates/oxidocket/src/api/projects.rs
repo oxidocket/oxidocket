@@ -238,8 +238,7 @@ async fn add_member(
     Path(key): Path<String>,
     JsonBody(body): JsonBody<NewMember>,
 ) -> ApiResult<(StatusCode, Json<Member>)> {
-    let p = access::project_or_space(&state.db, &user, &key, ProjectRole::Admin).await?;
-    let mut tx = state.db.begin().await?;
+    let (mut tx, p) = access::begin(&state.db, &user, &key, ProjectRole::Admin).await?;
     share(
         &state,
         &mut tx,
@@ -276,8 +275,7 @@ async fn update_member(
     Path((key, user_id)): Path<(String, Uuid)>,
     JsonBody(body): JsonBody<MemberPatch>,
 ) -> ApiResult<Json<Member>> {
-    let p = access::project_or_space(&state.db, &user, &key, ProjectRole::Admin).await?;
-    let mut tx = state.db.begin().await?;
+    let (mut tx, p) = access::begin(&state.db, &user, &key, ProjectRole::Admin).await?;
     share(&state, &mut tx, &p, user.viewer(), user_id, Some(body.role)).await?;
     let m = members::change_role(
         &mut tx,
@@ -310,8 +308,7 @@ async fn remove_member(
     } else {
         ProjectRole::Admin
     };
-    let p = access::project_or_space(&state.db, &user, &key, min).await?;
-    let mut tx = state.db.begin().await?;
+    let (mut tx, p) = access::begin(&state.db, &user, &key, min).await?;
     share(&state, &mut tx, &p, user.viewer(), user_id, None).await?;
     members::remove(
         &mut tx,

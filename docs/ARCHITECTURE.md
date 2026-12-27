@@ -209,6 +209,7 @@ docs/                    this file, API and admin guides
   can end in a deadlock, and has to be tried again.
 - Every write to a page holds its project's lock, and a move to another project
   holds both. `pages::access::begin` takes them and checks access again under them.
+  `work::access::begin` does the same for members and for the deletion of a file.
 - **The space counter of a project** (`attachment_usage`): a transaction that has
   one never waits for a project, an issue, a comment or a file, so `project_id` is
   no foreign key there: migration 0903 says why. Copy that shape for other counters.
@@ -225,8 +226,8 @@ docs/                    this file, API and admin guides
   never waits for one. It takes one file at a time; a project's deletion takes all
   of its files by id (`attachments_lock` trigger), and a move those of the moved
   pages. Whoever waited for a file checks that it is still in its project. A
-  deletion that writes an audit entry locks the project `FOR KEY SHARE` before the
-  file. `tests/attachment_locks.rs` checks this.
+  person's deletion of a file holds the project's lock before the file.
+  `tests/attachment_locks.rs` checks this.
 - Lock people with `FOR NO KEY UPDATE`, never `FOR UPDATE`. `FOR UPDATE` also
   waits for everyone who only refers to a person, such as an audit entry or an
   import, which can take minutes. With `FOR NO KEY UPDATE` a reference to a

@@ -1402,7 +1402,7 @@ async fn whoever_changes_access_locks_the_project_first(pool: PgPool) {
                     let done = sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned()));
                     done.execute(app.db()).await.expect(sql);
                 }
-                _ => call(&app, by, method, &path, body.clone()).await,
+                _ => call(&app, by, method.clone(), &path, body.clone()).await,
             }
         };
         tokio::join!(change, async {
@@ -1421,7 +1421,19 @@ async fn whoever_changes_access_locks_the_project_first(pool: PgPool) {
                 let free = sqlx::query(sql).bind(project).execute(&mut *holder);
                 free.await.expect(&what);
             }
-            holder.commit().await.expect("commit");
+            // That does not see a row that was only just added: whoever adds the
+            // same one waits for it.
+            if method == Method::POST && path.ends_with("/members") {
+                let patience = "SET LOCAL lock_timeout = '2s'";
+                sqlx::query(patience)
+                    .execute(&mut *holder)
+                    .await
+                    .expect("set");
+                let sql = "INSERT INTO project_members (project_id, user_id, role) VALUES ($1::uuid, $2, 'viewer')";
+                let same = sqlx::query(sql).bind(project).bind(outsider);
+                same.execute(&mut *holder).await.expect(&what);
+            }
+            holder.rollback().await.expect("rollback");
         });
     }
     app.db().close().await;

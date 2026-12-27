@@ -14,8 +14,9 @@ use oxidocket::coord::events::Event;
 use serde_json::{Value, json};
 use tokio::sync::broadcast::Receiver;
 use tower::ServiceExt;
+use uuid::Uuid;
 
-use crate::common::{TestApp, TestUser};
+use crate::common::{TestApp, TestResponse, TestUser};
 
 pub struct Team {
     /// Project admin (and creator).
@@ -139,6 +140,39 @@ pub fn assert_invalid(res: &crate::common::TestResponse, field: &str) {
         "expected a validation error on {field}: {}",
         res.text()
     );
+}
+
+/// Give someone this role in the team's project, or none any more.
+pub async fn set_role(db: impl sqlx::PgExecutor<'_>, team: &Team, user: Uuid, role: Option<&str>) {
+    let sql = if role.is_some() {
+        "INSERT INTO project_members (project_id, user_id, role) VALUES ($1::uuid, $2, $3)
+         ON CONFLICT (project_id, user_id) DO UPDATE SET role = $3"
+    } else {
+        "DELETE FROM project_members WHERE project_id = $1::uuid AND user_id = $2 AND $3::text IS NULL"
+    };
+    let set = sqlx::query(sql).bind(team.id()).bind(user).bind(role);
+    set.execute(db).await.expect("role");
+}
+
+/// The answer to `request`, if someone's role in the project changes after it was
+/// asked and before it has the lock of the project.
+pub async fn meanwhile(
+    app: &TestApp,
+    team: &Team,
+    user: Uuid,
+    role: Option<&str>,
+    request: impl Future<Output = TestResponse>,
+) -> TestResponse {
+    let mut other = app.db().begin().await.expect("tx");
+    let project = team.id().parse().expect("id");
+    let lock = oxidocket::work::lock_project(&mut other, project).await;
+    lock.expect("the lock");
+    set_role(&mut *other, team, user, role).await;
+    let (answer, ()) = tokio::join!(request, async {
+        app.someone_waits_for_a_lock().await;
+        other.commit().await.expect("commit");
+    });
+    answer
 }
 
 // ------------------------------------------------------------------- realtime

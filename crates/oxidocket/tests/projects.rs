@@ -5,10 +5,10 @@
 mod common;
 mod work_support;
 
-use common::TestApp;
-use serde_json::json;
+use common::{TestApp, own_pool};
+use serde_json::{Value, json};
 use sqlx::PgPool;
-use work_support::{assert_invalid, create_project, team};
+use work_support::{assert_invalid, create_project, meanwhile, set_role, team};
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn creating_a_project_makes_the_creator_admin_and_seeds_defaults(pool: PgPool) {
@@ -434,6 +434,42 @@ async fn member_management(pool: PgPool) {
             .await
             .unwrap();
     assert!(audit >= 5);
+}
+
+/// Whoever is no longer an administrator when it is their turn changes nothing,
+/// although they were one when they asked.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn members_are_changed_by_who_is_an_administrator_under_the_lock(pool: PgPool) {
+    let app = TestApp::new(own_pool(pool).await);
+    let t = team(&app, "RCE").await;
+    let members = "/api/v1/projects/RCE/members";
+    let viewer = format!("{members}/{}", t.viewer.id);
+    let new = json!({ "user_id": t.outsider.id, "role": "viewer" });
+    let who = async || {
+        let list = app.get(members).token(&t.member).send().await.json;
+        let of = |m: &Value| (m["user"]["id"].to_string(), m["role"].to_string());
+        let mut who: Vec<_> = list.as_array().unwrap().iter().map(of).collect();
+        who.sort();
+        who
+    };
+    let before = who().await;
+    for (request, role, status) in [
+        (app.post(members).json(new.clone()), Some("member"), 403),
+        (
+            app.patch(&viewer).json(json!({ "role": "admin" })),
+            Some("member"),
+            403,
+        ),
+        (app.delete(&viewer), Some("member"), 403),
+        (app.post(members).json(new), None, 404),
+    ] {
+        let request = request.token(&t.admin).send();
+        let res = meanwhile(&app, &t, t.admin.id, role, request).await;
+        res.assert_status(status);
+        set_role(app.db(), &t, t.admin.id, Some("admin")).await;
+        assert_eq!(who().await, before);
+    }
+    app.db().close().await;
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]

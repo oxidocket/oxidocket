@@ -532,14 +532,11 @@ async fn delete_attachment(
     QueryParams(params): QueryParams<DeleteParams>,
 ) -> ApiResult<StatusCode> {
     let file = store::known(&state.db, user.viewer(), id).await?;
-    let project = access::active_project(
-        &state.db,
-        &user,
-        &file.project_id.to_string(),
-        ProjectRole::Member,
-    )
-    .await?;
-    let mut tx = state.db.begin().await?;
+    let project = file.project_id.to_string();
+    let (mut tx, project) = access::begin(&state.db, &user, &project, ProjectRole::Member).await?;
+    project.ensure_active()?;
+    // Again, as what they may know of it can have changed, too.
+    let file = store::known(&mut *tx, user.viewer(), id).await?;
     let in_use = store::lock(&mut tx, project.id, id).await?;
     let is_admin = project.role >= ProjectRole::Admin;
     if !is_admin && file.uploaded_by != Some(user.id) {
