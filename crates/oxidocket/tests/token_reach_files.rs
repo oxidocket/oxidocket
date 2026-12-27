@@ -316,7 +316,12 @@ async fn jobs_about_spaces_leave_no_trace(pool: PgPool) {
             assert!(shown(&admin.person, id).await.contains(error));
             let seen = shown(&admin.plain, id).await;
             assert_eq!(!seen.contains("zqx"), hidden, "{kind}: {seen}");
-            told.push(seen.replace(&id.to_string(), "").len());
+            // (Times differ, also in how many digits they have.)
+            let mut seen: Value = serde_json::from_str(&seen).unwrap();
+            for its_own in ["id", "created_at", "run_at", "finished_at"] {
+                assert!(seen[its_own].take().is_string(), "{its_own}");
+            }
+            told.push(seen);
             if hidden {
                 let retry = format!("/admin/jobs/{id}/retry");
                 done(&app, &admin.person, Method::POST, &retry, Value::Null).await;

@@ -2515,10 +2515,10 @@ async fn hard_wip_refuses_oql_on_related_data(pool: PgPool) {
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn oql_board_views_do_not_stall_the_pool(pool: PgPool) {
-    // A small pool that gives up quickly: a view holding a connection while
-    // waiting for the evaluator's would exhaust it and time out others.
+    // One connection: a view that held it while it waits for that of the evaluator
+    // would wait for itself, and fail.
     let small = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(4)
+        .max_connections(1)
         .acquire_timeout(std::time::Duration::from_secs(10))
         .connect_with(pool.connect_options().as_ref().clone())
         .await

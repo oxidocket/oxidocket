@@ -917,7 +917,7 @@ impl<'a, 'l> Reader<'a, 'l> {
         let above = n.checked_sub(1).map_or("", |above| self.all.each[above]);
         !line.starts_with([' ', '\t'])
             && !line.blank()
-            && above.run([' ', '\n', '\r']) == above.len()
+            && above.run([' ', '\n']) == above.len()
             && !matches!(opens(&mut Cursor::new(line), false), Some(Mark::Item(_)))
     }
 

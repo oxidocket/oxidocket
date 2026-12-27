@@ -7,17 +7,15 @@
 mod common;
 mod work_support;
 
-use std::time::Duration;
+use std::cell::Cell;
 
 use common::{TestApp, TestUser};
-use futures_util::future::join_all;
+use futures_util::{FutureExt, future::join_all};
 use oxidocket::search::guard::{Class, settings};
 use serde_json::json;
 use sqlx::PgPool;
+use uuid::Uuid;
 use work_support::{issue, team};
-
-/// Sooner than anyone gets a connection who waits for a bulk update.
-const SOON: Duration = Duration::from_secs(10);
 
 /// The same database, with enough connections that there is room for another person.
 async fn large(pool: &PgPool, connections: u32) -> PgPool {
@@ -58,15 +56,11 @@ async fn page_searches_at_once_are_limited_for_each_person(pool: PgPool) {
 /// each: everyone else finds one. Who sends too many is told so.
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn many_bulk_updates_leave_connections_to_others(pool: PgPool) {
-    let app = TestApp::new(large(&pool, 16).await);
+    const MANY: usize = 24; // more than there are connections
+    // (So two can have a turn at once: whoever has this project, and one elsewhere.)
+    let app = TestApp::new(large(&pool, 8).await);
     let t = team(&app, "BLK").await;
     issue(&app, &t.member, "BLK", "One").await;
-    // Something else holds the project for a while.
-    let mut other = app.db().begin().await.unwrap();
-    sqlx::query("SELECT 1 FROM projects WHERE key = 'BLK' FOR UPDATE")
-        .execute(&mut *other)
-        .await
-        .unwrap();
     let free = team(&app, "FRE").await;
     issue(&app, &free.member, "FRE", "Other").await;
     let bulk_in = |project: &str, by: &TestUser| {
@@ -75,29 +69,39 @@ async fn many_bulk_updates_leave_connections_to_others(pool: PgPool) {
         let path = format!("/api/v1/projects/{project}/issues/bulk-update");
         app.post(&path).token(by).json(body).send()
     };
-    let bulk = || bulk_in("BLK", &t.member);
+    // Something else has the turn of the project until all have given up.
+    let project = t.id().parse().unwrap();
+    let turn = app.state.turns.acquire_project(Uuid::now_v7(), project);
+    let turn = turn.await.unwrap();
+    let ended = Cell::new(0);
+    let waiting = (0..MANY).map(|_| {
+        let bulk = bulk_in("BLK", &t.member);
+        bulk.inspect(|_| ended.set(ended.get() + 1))
+    });
     let others = async {
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        for _ in 0..5 {
-            let asked = app.get("/api/v1/me").token(&t.viewer).send();
-            let res = tokio::time::timeout(SOON, asked).await;
-            res.expect("a connection").assert_status(200);
-        }
         // Another project is not held up.
-        let asked = bulk_in("FRE", &free.member);
-        let res = tokio::time::timeout(SOON, asked).await;
-        res.expect("a turn").assert_status(200);
-        // Longer than a bulk update waits for its turn.
-        tokio::time::sleep(Duration::from_millis(5500)).await;
-        other.rollback().await.unwrap();
+        bulk_in("FRE", &free.member).await.assert_status(200);
+        while ended.get() < MANY {
+            let me = app.get("/api/v1/me").token(&t.viewer).send();
+            me.await.assert_status(200);
+            // Who has begun a transaction has a connection, and nobody may yet.
+            let begun: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_activity
+                  WHERE datname = current_database() AND state = 'idle in transaction'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(begun, 0, "they wait with a connection");
+        }
     };
-    let (done, ()) = tokio::join!(join_all((0..12).map(|_| bulk())), others);
-    let count = |status: u16| done.iter().filter(|r| r.status.as_u16() == status).count();
-    assert!(count(200) >= 1, "{}", count(200));
-    assert_eq!(count(200) + count(429), 12);
-    assert!(count(429) >= 10);
+    let (done, ()) = tokio::join!(join_all(waiting), others);
+    for res in done {
+        res.assert_status(429);
+    }
+    drop(turn);
     // And then there is room again.
-    bulk().await.assert_status(200);
+    bulk_in("BLK", &t.member).await.assert_status(200);
 }
 
 /// Each server counts for itself: another one in the same process, whose turns
