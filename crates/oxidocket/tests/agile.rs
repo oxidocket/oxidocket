@@ -13,6 +13,7 @@ use futures_util::future::join_all;
 use oxidocket::{
     agile::{filter, sprints},
     coord::events::Event,
+    state::AppState,
     work::rank,
 };
 use serde_json::{Value, json};
@@ -708,8 +709,7 @@ async fn oql_scope_is_stored_and_evaluated_through_the_hook(pool: PgPool) {
     impl filter::OqlEvaluator for Summaries {
         fn matching<'a>(
             &'a self,
-            db: &'a PgPool,
-            _people: filter::People<'a>,
+            state: &'a AppState,
             _user: Uuid,
             project: Uuid,
             oql: &'a str,
@@ -721,7 +721,7 @@ async fn oql_scope_is_stored_and_evaluated_through_the_hook(pool: PgPool) {
                 )
                 .bind(project)
                 .bind(word)
-                .fetch_all(db)
+                .fetch_all(&state.db)
                 .await?)
             })
         }

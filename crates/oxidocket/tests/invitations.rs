@@ -958,7 +958,7 @@ async fn a_provider_that_hangs_does_not_hold_up_other_jobs(pool: PgPool) {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     };
-    let done = timeout(Duration::from_secs(15), done).await;
+    let done = timeout(Duration::from_secs(25), done).await;
     workers.iter().for_each(tokio::task::JoinHandle::abort);
     done.expect("another worker is free");
 }

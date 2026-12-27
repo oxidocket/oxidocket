@@ -13,7 +13,7 @@
 // Render the output only through components/Markdown.svelte.
 import { Lexer, Marked, Renderer, Tokenizer } from 'marked';
 import createDOMPurify from 'dompurify';
-import { stripBidi } from './text.js';
+import { decodeReferences, stripBidi } from './text.js';
 import { mapDenseDelimiters } from './denseText.js';
 import { parseAroundBlocks } from './layoutBlocks.js';
 import { extensionOf } from './fileNames.js';
@@ -22,26 +22,6 @@ import { ESCAPED_AT, linkMentions } from './mentions.js';
 
 const ESC = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 const escape = (s = '') => String(s).replace(/[&<>"']/g, (c) => ESC[c]);
-
-/**
- * The characters that character references (`&amp;`, `&#9;`) stand for, once
- * and only once: `&amp;#9;` is the text `&#9;`. marked leaves them in
- * addresses, titles and image names, where they must be read before anything
- * is checked.
- */
-function decode(s) {
-  if (!s.includes('&')) return s;
-  const field = globalThis.document.createElement('textarea');
-  const read = new Map();
-  return s.replace(/&(?:#\d{1,7}|#[xX][\da-fA-F]{1,6}|[a-zA-Z][a-zA-Z\d]{1,40});/g, (ref) => {
-    if (!read.has(ref)) {
-      field.innerHTML = ref;
-      // `&notit;` is no reference, though a browser reads the `&not` in it.
-      read.set(ref, field.value.endsWith(';') && ref !== '&semi;' && !ref.startsWith('&#') ? ref : field.value);
-    }
-    return read.get(ref);
-  });
-}
 
 // Outside a page (tests of plain functions) no address is ours but a path.
 const here = () => globalThis.location ?? { href: 'https://localhost/', origin: 'https://localhost' };
@@ -107,17 +87,17 @@ const marked = new Marked({
     html: ({ text }) => escape(text),
     link({ href, title, tokens }) {
       const text = this.parser.parseInline(tokens);
-      const to = safeHref(decode(href));
+      const to = safeHref(decodeReferences(href));
       if (to === null) return text;
-      const t = title ? ` title="${escape(decode(title))}"` : '';
+      const t = title ? ` title="${escape(decodeReferences(title))}"` : '';
       return `<a href="${escape(to)}"${t}>${text}</a>`;
     },
     image({ href, title, tokens }) {
       const alt = plain(tokens);
-      const show = imagePolicy(decode(href), alt, allowRemoteImages);
+      const show = imagePolicy(decodeReferences(href), alt, allowRemoteImages);
       if (!show) return escape(alt);
       if (show.href) return `<a href="${escape(show.href)}">Image: <bdi>${escape(show.name)}</bdi> (<bdi>${escape(show.host)}</bdi>)</a>`;
-      const t = title ? ` title="${escape(decode(title))}"` : '';
+      const t = title ? ` title="${escape(decodeReferences(title))}"` : '';
       return `<img src="${escape(show.src)}" alt="${escape(alt)}"${t}>`;
     },
     table(token) {
@@ -210,7 +190,7 @@ function sortedTable({ table, attrs }, links) {
 
 const textIn = (tokens) => tokens.map((t) => (t.tokens ? textIn(t.tokens) : (t.text ?? ''))).join('');
 /** What tokens say, without their formatting. */
-const plain = (tokens) => decode(textIn(tokens));
+const plain = (tokens) => decodeReferences(textIn(tokens));
 
 const ALLOWED_TAGS = [
   'a', 'bdi', 'blockquote', 'br', 'code', 'del', 'div', 'em', 'figcaption', 'figure', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hr', 'img', 'input', 'li',
@@ -307,7 +287,7 @@ export function renderMarkdown(source, { remoteImages = false, mentions } = {}) 
   allowRemoteImages = remoteImages;
   markEscapes = !!mentions;
   try {
-    return renderSafely(defuseEmphasis(stripBidi(capNesting(String(source)))), (text) => finish(sanitize(text), mentions));
+    return renderSafely(defuseEmphasis(stripBidi(capNesting(String(source).replace(/\r\n?/g, '\n')))), (text) => finish(sanitize(text), mentions));
   } finally {
     allowRemoteImages = markEscapes = false;
   }
@@ -315,7 +295,7 @@ export function renderMarkdown(source, { remoteImages = false, mentions } = {}) 
 
 /** @returns {DocumentFragment} */
 function sanitize(source) {
-  const raw = toHtml(source.replace(/\r\n?/g, '\n'));
+  const raw = toHtml(source);
   return purifier().sanitize(raw, {
     ALLOWED_TAGS,
     ALLOWED_ATTR: [...ALLOWED_ATTR, 'target', 'rel', 'loading', 'referrerpolicy'],

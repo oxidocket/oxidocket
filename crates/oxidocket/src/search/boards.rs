@@ -22,7 +22,7 @@
 use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
-use sqlx::{Acquire, PgConnection, PgPool};
+use sqlx::{Acquire, PgConnection};
 use uuid::Uuid;
 
 use super::{
@@ -36,11 +36,11 @@ use super::{
 };
 use crate::{
     agile::filter::{
-        MAX_OQL_ISSUES, OqlEvaluator, OqlInfo, People, WipScope, priority_name,
-        register_oql_evaluator,
+        MAX_OQL_ISSUES, OqlEvaluator, OqlInfo, WipScope, priority_name, register_oql_evaluator,
     },
     crypto::SecretKey,
     error::{ApiError, ApiResult},
+    state::AppState,
     users::directory::Snapshot,
     work::hooks::ProposedValues,
 };
@@ -58,13 +58,12 @@ pub struct BoardOql;
 impl OqlEvaluator for BoardOql {
     fn matching<'a>(
         &'a self,
-        db: &'a PgPool,
-        people: People<'a>,
+        state: &'a AppState,
         user_id: Uuid,
         project_id: Uuid,
         oql: &'a str,
     ) -> BoxFuture<'a, ApiResult<Vec<Uuid>>> {
-        Box::pin(matching(db, people, user_id, project_id, oql.to_owned()))
+        Box::pin(matching(state, user_id, project_id, oql.to_owned()))
     }
 
     fn inspect(&self, oql: &str) -> ApiResult<OqlInfo> {
@@ -118,27 +117,26 @@ pub fn inspect(oql: &str) -> Result<OqlInfo, OqlError> {
 /// if they cannot see the project); up to [`MAX_OQL_ISSUES`] + 1 in project
 /// rank order. OQL errors are 422s on `filter_oql`.
 pub async fn matching(
-    db: &PgPool,
-    people: People<'_>,
+    state: &AppState,
     user_id: Uuid,
     project_id: Uuid,
     oql: String,
 ) -> ApiResult<Vec<Uuid>> {
+    let people = state.people();
     let mut ctx = Ctx::new(user_id, people.key);
     let mut compiled = compile::check(&oql, &ctx)
         .map_err(SearchError::oql)
         .map_err(on_field)?;
     if compiled.0.needs_people {
         // Names are encrypted: match them in the per-pod directory.
-        ctx = ctx.with_people(people.snapshot(db).await?);
+        ctx = ctx.with_people(people.snapshot(&state.db).await?);
         compiled = compile::check(&oql, &ctx)
             .map_err(SearchError::oql)
             .map_err(on_field)?;
     }
     let (plan, mut sql) = compiled;
-    let db = db.clone();
-    let pool = db.clone();
-    guard::run(&pool, user_id, Class::Board, async move {
+    let db = state.db.clone();
+    let work = state.turns.run(user_id, Class::Board, async move {
         let mut tx = guard::timed(&db).await?;
         let scope = guard::scope(&mut tx, user_id).await?;
         if !scope.projects.contains(&project_id) {
@@ -156,9 +154,8 @@ pub async fn matching(
         let ids = fetch_ids(&mut tx, text, &sql).await?;
         tx.commit().await?;
         Ok(ids)
-    })
-    .await
-    .map_err(on_field)
+    });
+    work.await.map_err(on_field)
 }
 
 /// The directory of names for a hard-WIP check: this pod's own (shared with

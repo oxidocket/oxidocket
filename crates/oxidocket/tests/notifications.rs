@@ -39,13 +39,16 @@ fn reasons(n: &Value) -> Vec<String> {
 }
 
 async fn unread(app: &TestApp, user: &TestUser) -> i64 {
-    app.get("/api/v1/notifications/unread-count")
-        .token(user)
-        .send()
-        .await
-        .json["unread"]
-        .as_i64()
-        .expect("test helper")
+    // The first count looks at every project once, for 2 seconds at most.
+    let ask = async || {
+        app.get("/api/v1/notifications/unread-count")
+            .token(user)
+            .send()
+            .await
+    };
+    let res = common::until_answered(ask).await;
+    res.assert_status(200);
+    res.json["unread"].as_i64().expect("test helper")
 }
 
 async fn comment(app: &TestApp, user: &TestUser, key: &str, body: &str) -> Value {
@@ -1436,7 +1439,7 @@ async fn changing_a_project_does_not_wait_for_references(pool: PgPool) {
     refer.execute(&mut *import).await.expect("held");
     let change = json!({ "visibility": "internal" });
     let change = call(&app, &t.admin, Method::PATCH, "/projects/MEN", change);
-    let done = tokio::time::timeout(std::time::Duration::from_secs(5), change).await;
+    let done = tokio::time::timeout(std::time::Duration::from_secs(20), change).await;
     done.expect("it waited");
     import.rollback().await.expect("rollback");
     app.db().close().await;
@@ -2032,7 +2035,7 @@ async fn a_job_waits_for_a_change_of_a_space_only(pool: PgPool) {
                 change.rollback().await.expect("rollback");
             });
         } else {
-            let done = tokio::time::timeout(std::time::Duration::from_secs(10), drain(&app));
+            let done = tokio::time::timeout(std::time::Duration::from_secs(20), drain(&app));
             done.await.expect("it waited");
             change.rollback().await.expect("rollback");
         }

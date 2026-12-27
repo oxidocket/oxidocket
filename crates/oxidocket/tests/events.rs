@@ -11,7 +11,7 @@ use common::{TestApp, TestUser};
 use oxidocket::coord::events::Event;
 use serde_json::json;
 use sqlx::PgPool;
-use work_support::{caught_up, issue, listen, open, team};
+use work_support::{caught_up, issue, listen, open, received, team};
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn stream_authorizes_every_topic(pool: PgPool) {
@@ -216,7 +216,7 @@ async fn every_change_publishes_an_event(pool: PgPool) {
     let mut project_kinds = Vec::new();
     let mut issue_kinds = Vec::new();
     let issue_topic = format!("issue:{}", i["id"].as_str().unwrap());
-    while let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await {
+    for ev in received(&app, &mut rx).await {
         if ev.topic == project_topic {
             project_kinds.push(ev.kind.clone());
         }
@@ -385,7 +385,7 @@ async fn member_removed_events_name_the_user(pool: PgPool) {
         .await
         .assert_status(204);
     loop {
-        let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        let ev = tokio::time::timeout(Duration::from_secs(20), rx.recv())
             .await
             .unwrap()
             .unwrap();

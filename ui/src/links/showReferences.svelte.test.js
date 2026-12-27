@@ -11,6 +11,7 @@ const { toasts } = await import('../state/toasts.svelte.js');
 const { forgetPerson } = await import('../lib/forget.js');
 const { noteFiles, refsHeard } = await import('../state/references.svelte.js');
 const { nav, navigate } = await import('../state/nav.svelte.js');
+const { asWritten } = await import('../lib/referenceChips.js');
 const { default: Markdown } = await import('../issues/Markdown.svelte');
 const { default: PageText } = await import('../pages/PageText.svelte');
 
@@ -64,6 +65,31 @@ describe('a text shows what it refers to', () => {
     expect(a.getAttribute('href')).toBe(href);
     expect(a.title).toBe('Install guide (Operations / Runbooks)');
     expect(a.hasAttribute('target')).toBe(false);
+  });
+  it('the address from the address bar: the title of the page', async () => {
+    await show(`${location.origin}/projects/OPS/pages/runbooks/install-k7m2qx9a`);
+    expect(box().textContent.trim()).toBe('Install guide');
+    expect(box().querySelector('a.ref-page').href).toBe(`${location.origin}/projects/OPS/pages/runbooks/install-k7m2qx9a`);
+  });
+  it('the address of an issue: key, title and status, or the words of its author', async () => {
+    const address = `${location.origin}/issues/OXI-4`;
+    await show(`${address}\n\nSee [the keys](/issues/OXI-4 "Soon") and ${address} today.\n\n[OXI-4](/issues/OXI-4)`);
+    const [alone, words, inside, key] = box().querySelectorAll('a.ref-issue');
+    expect(alone.textContent).toBe('OXI-4 Rotate the keys In progress');
+    expect(alone.className).toContain('is-doing');
+    expect(words.textContent).toBe('the keys');
+    expect(words.title).toBe('Soon\nOXI-4 Rotate the keys (In progress)');
+    expect([inside.textContent, key.textContent]).toEqual([address, 'OXI-4']);
+    expect(words.hasAttribute('target')).toBe(false);
+    // A copy has what was written.
+    const copy = asWritten(/** @type {HTMLElement} */ (box().cloneNode(true)));
+    expect(copy.textContent.split(/\n+/).filter(Boolean)).toEqual([address, `See the keys and ${address} today.`, 'OXI-4']);
+    expect([...copy.querySelectorAll('a')].map((a) => [a.getAttribute('href'), a.title])).toEqual([[address, ''], ['/issues/OXI-4', 'Soon'], [address, ''], ['/issues/OXI-4', '']]);
+    issues = {};
+    refsHeard({ kind: 'resync' });
+    await settle(480);
+    expect(box().querySelector('.ref-issue')).toBeNull();
+    expect(box().querySelector('a').textContent).toBe(address);
   });
   it('nobody changes a sentence by renaming a page', async () => {
     await show('Payments over 10,000 need [approval by the board](/p/k7m2qx9a "Ask early").');

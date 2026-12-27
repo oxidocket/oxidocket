@@ -119,7 +119,7 @@ describe('what is quoted', () => {
   });
   it('is the key and the address, not what a chip shows for them', () => {
     const root = render('Fix OXI-4, see /p/k7m2qx9a');
-    root.querySelector('p').innerHTML = `Fix <a class="ref" data-issue="OXI-4">OXI-4 <span>Rotate</span> <span>Done</span></a>, see <a class="ref" href="/p/k7m2qx9a" data-page="k7m2qx9a" data-written="${location.origin}/p/k7m2qx9a"><svg></svg><span class="ref-title">Guide</span></a>`;
+    root.querySelector('p').innerHTML = `Fix <a class="ref" data-issue="OXI-4">OXI-4 <span>Rotate</span> <span>Done</span></a>, see <a class="ref" href="/p/k7m2qx9a" data-leads="k7m2qx9a" data-written="${location.origin}/p/k7m2qx9a"><svg></svg><span class="ref-title">Guide</span></a>`;
     const range = document.createRange();
     range.selectNodeContents(root);
     const lines = linesOf(range.cloneContents());

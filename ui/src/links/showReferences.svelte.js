@@ -44,10 +44,11 @@ export const showReferences = (html) => (/** @type {HTMLElement} */ root) => {
 
   /** An issue opens beside the page you read. @param {MouseEvent} e */
   const open = (e) => {
-    const a = /** @type {Element} */ (e.target).closest?.('a[data-issue]');
+    const a = /** @type {Element} */ (e.target).closest?.('a.ref-issue');
     if (!a || !shouldIntercept(e, a, location.origin)) return;
     e.preventDefault();
-    openIssue(/** @type {HTMLElement} */ (a).dataset.issue);
+    const { issue, leads } = /** @type {HTMLElement} */ (a).dataset;
+    openIssue(issue ?? leads);
   };
   /** With any key and button, but for the one that opens a menu. @param {MouseEvent} e */
   const openFiles = (e) => {

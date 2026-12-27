@@ -50,7 +50,7 @@
 use std::{
     collections::HashMap,
     future::Future,
-    sync::{Arc, LazyLock, Mutex, OnceLock},
+    sync::{Arc, LazyLock, Mutex},
     time::Duration,
 };
 
@@ -108,7 +108,7 @@ pub enum Class {
     Interactive,
     /// Evaluating a board's OQL scope (agile boards).
     Board,
-    /// Changing many issues or their order ([`acquire_project`]).
+    /// Changing many issues or their order ([`Turns::acquire_project`]).
     Bulk,
 }
 
@@ -120,27 +120,18 @@ pub fn global_cap(pool: u32, configured: Option<usize>) -> usize {
     configured.unwrap_or_else(|| usize::try_from(pool / 2).unwrap_or(2).max(2))
 }
 
-static GLOBAL: OnceLock<Arc<Semaphore>> = OnceLock::new();
-/// Board scopes have their own share (half the global cap, on top of it),
-/// so busy boards never make other people's searches queue.
-static BOARDS: OnceLock<Arc<Semaphore>> = OnceLock::new();
-/// As have changes of many issues.
-static BULK: OnceLock<Arc<Semaphore>> = OnceLock::new();
-type Slots = HashMap<(Uuid, Class), Arc<Semaphore>>;
-static USERS: LazyLock<Mutex<Slots>> = LazyLock::new(Mutex::default);
-
-/// The slots of a person, or of a project.
-fn slots(of: Uuid, class: Class, many: usize) -> Arc<Semaphore> {
-    let mut map = USERS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if map.len() > 10_000 {
-        // Forget idle users (nobody else holds their semaphore).
-        map.retain(|_, s| Arc::strong_count(s) > 1);
-    }
-    map.entry((of, class))
-        .or_insert_with(|| Arc::new(Semaphore::new(many)))
-        .clone()
+/// Who may search, or change many issues, now. Each pod has its own
+/// ([`AppState::turns`](crate::state::AppState::turns)).
+#[derive(Debug)]
+pub struct Turns {
+    global: Arc<Semaphore>,
+    /// Board scopes have their own share (half the global cap, on top of it),
+    /// so busy boards never make other people's searches queue.
+    boards: Arc<Semaphore>,
+    /// As have changes of many issues.
+    pub bulk: Arc<Semaphore>,
+    /// Those of each person, and of each project.
+    each: Mutex<HashMap<(Uuid, Class), Arc<Semaphore>>>,
 }
 
 /// The slots a running search holds; released when dropped.
@@ -158,60 +149,82 @@ async fn wait(sem: Arc<Semaphore>, patience: Duration) -> ApiResult<OwnedSemapho
     }
 }
 
-/// Take a user slot of `class` and a global slot, waiting briefly.
-pub async fn acquire(db: &PgPool, user: Uuid, class: Class) -> ApiResult<Permit> {
-    let s = settings();
-    let cap = global_cap(db.options().get_max_connections(), s.global);
-    let global = match class {
-        Class::Board => BOARDS.get_or_init(|| Arc::new(Semaphore::new((cap / 2).max(1)))),
-        Class::Search | Class::Interactive | Class::Bulk => {
-            GLOBAL.get_or_init(|| Arc::new(Semaphore::new(cap)))
+impl Turns {
+    /// For a pool of so many connections.
+    pub fn new(pool: u32) -> Self {
+        let cap = global_cap(pool, settings().global);
+        let share = || Arc::new(Semaphore::new((cap / 2).max(1)));
+        Self {
+            global: Arc::new(Semaphore::new(cap)),
+            boards: share(),
+            bulk: share(),
+            each: Mutex::default(),
         }
     }
-    .clone();
-    let user = wait(slots(user, class, s.per_user), USER_WAIT).await?;
-    let global = wait(global, GLOBAL_WAIT).await?;
-    Ok(Permit {
-        _user: user,
-        _project: None,
-        _global: global,
-    })
-}
 
-/// Before a change of many issues of a project, or of their order: these wait for
-/// each other, and this lets them do so without a connection. Take it before
-/// the transaction, through [`Slot::after`](crate::connections::Slot::after): those who
-/// wait do not keep others from changing something either.
-pub async fn acquire_project(db: &PgPool, user: Uuid, project: Uuid) -> ApiResult<Permit> {
-    let s = settings();
-    let cap = global_cap(db.options().get_max_connections(), s.global);
-    let global = BULK.get_or_init(|| Arc::new(Semaphore::new((cap / 2).max(1))));
-    let user = wait(slots(user, Class::Bulk, s.per_user), BULK_WAIT).await?;
-    let project = wait(slots(project, Class::Bulk, 1), BULK_WAIT).await?;
-    let global = wait(global.clone(), BULK_WAIT).await?;
-    Ok(Permit {
-        _user: user,
-        _project: Some(project),
-        _global: global,
-    })
-}
+    /// The slots of a person, or of a project.
+    fn slots(&self, of: Uuid, class: Class, many: usize) -> Arc<Semaphore> {
+        let mut map = self
+            .each
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map.len() > 10_000 {
+            // Forget idle users (nobody else holds their semaphore).
+            map.retain(|_, s| Arc::strong_count(s) > 1);
+        }
+        map.entry((of, class))
+            .or_insert_with(|| Arc::new(Semaphore::new(many)))
+            .clone()
+    }
 
-/// Run `work` holding the caller's slots until it has finished, even if the
-/// client goes away first (its statement keeps running until done or
-/// timed out, and must keep counting against the limits).
-pub async fn run<T, F>(db: &PgPool, user: Uuid, class: Class, work: F) -> SearchResult<T>
-where
-    T: Send + 'static,
-    F: Future<Output = SearchResult<T>> + Send + 'static,
-{
-    let permit = acquire(db, user, class).await?;
-    let task = tokio::spawn(async move {
-        let result = work.await;
-        drop(permit);
-        result
-    });
-    task.await
-        .map_err(|e| ApiError::Internal(anyhow::anyhow!("search task failed: {e}")))?
+    /// Take a user slot of `class` and a global slot, waiting briefly.
+    pub async fn acquire(&self, user: Uuid, class: Class) -> ApiResult<Permit> {
+        let global = match class {
+            Class::Board => &self.boards,
+            Class::Search | Class::Interactive | Class::Bulk => &self.global,
+        };
+        let user = wait(self.slots(user, class, settings().per_user), USER_WAIT).await?;
+        let global = wait(global.clone(), GLOBAL_WAIT).await?;
+        Ok(Permit {
+            _user: user,
+            _project: None,
+            _global: global,
+        })
+    }
+
+    /// Before a change of many issues of a project, or of their order: these wait for
+    /// each other, and this lets them do so without a connection. Take it before
+    /// the transaction, through [`Slot::after`](crate::connections::Slot::after): those who
+    /// wait do not keep others from changing something either.
+    pub async fn acquire_project(&self, user: Uuid, project: Uuid) -> ApiResult<Permit> {
+        let user = self.slots(user, Class::Bulk, settings().per_user);
+        let user = wait(user, BULK_WAIT).await?;
+        let project = wait(self.slots(project, Class::Bulk, 1), BULK_WAIT).await?;
+        let global = wait(self.bulk.clone(), BULK_WAIT).await?;
+        Ok(Permit {
+            _user: user,
+            _project: Some(project),
+            _global: global,
+        })
+    }
+
+    /// Run `work` holding the caller's slots until it has finished, even if the
+    /// client goes away first (its statement keeps running until done or
+    /// timed out, and must keep counting against the limits).
+    pub async fn run<T, F>(&self, user: Uuid, class: Class, work: F) -> SearchResult<T>
+    where
+        T: Send + 'static,
+        F: Future<Output = SearchResult<T>> + Send + 'static,
+    {
+        let permit = self.acquire(user, class).await?;
+        let task = tokio::spawn(async move {
+            let result = work.await;
+            drop(permit);
+            result
+        });
+        task.await
+            .map_err(|e| ApiError::Internal(anyhow::anyhow!("search task failed: {e}")))?
+    }
 }
 
 /// A transaction whose statements are cancelled after the search timeout.
@@ -403,7 +416,8 @@ mod tests {
     #[tokio::test]
     async fn per_user_slots_are_per_class_and_wait_briefly() {
         let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
-        let sem = |u, c| slots(u, c, 2);
+        let turns = Turns::new(20);
+        let sem = |u, c| turns.slots(u, c, 2);
         let first = wait(sem(a, Class::Search), USER_WAIT).await.expect("1");
         let _second = wait(sem(a, Class::Search), USER_WAIT).await.expect("2");
         assert!(matches!(
@@ -417,30 +431,31 @@ mod tests {
         let _other = wait(sem(b, Class::Search), USER_WAIT).await.expect("b");
         // A slot freed while waiting is taken.
         let waiter = tokio::spawn(wait(sem(a, Class::Search), USER_WAIT));
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::task::yield_now().await;
         drop(first);
         assert!(waiter.await.expect("join").is_ok());
     }
 
     #[tokio::test]
     async fn slots_are_held_until_the_work_ends_even_if_the_caller_goes_away() {
-        let db = PgPool::connect_lazy("postgres://unused@localhost/unused").expect("lazy pool");
+        let turns = Arc::new(Turns::new(20));
         let user = Uuid::now_v7();
         let (started, started_rx) = tokio::sync::oneshot::channel::<()>();
         let (finish, finish_rx) = tokio::sync::oneshot::channel::<()>();
-        let db2 = db.clone();
+        let of_pod = turns.clone();
         let request = tokio::spawn(async move {
-            run(&db2, user, Class::Search, async move {
-                let _ = started.send(());
-                let _ = finish_rx.await;
-                Ok(())
-            })
-            .await
+            of_pod
+                .run(user, Class::Search, async move {
+                    let _ = started.send(());
+                    let _ = finish_rx.await;
+                    Ok(())
+                })
+                .await
         });
         started_rx.await.expect("work started");
         request.abort(); // the client disconnects
         tokio::time::sleep(Duration::from_millis(20)).await;
-        let sem = slots(user, Class::Search, settings().per_user);
+        let sem = turns.slots(user, Class::Search, settings().per_user);
         assert_eq!(
             sem.available_permits(),
             settings().per_user - 1,

@@ -18,37 +18,36 @@ use std::{
 use crate::{
     pi::reference,
     portability::{
+        layout::file_block,
         look::{Look, last},
-        text::{Block, Piece, Prose, blocks, inline},
+        text::{Block, Markdown, Piece, Prose, entity, inline},
     },
-    work::markdown_refs::file_block,
 };
 
 /// What a reader sees of `markdown` (as stored: references to personal values
 /// stay whole). Each block is a line, or more.
 pub fn seen(markdown: &str) -> String {
+    let markdown = Markdown::read(markdown);
     let mut out = Text {
-        labels: labels(markdown),
+        labels: labels(&markdown),
         ..Text::default()
     };
     // The text is that of a list item, where `[x]` can be a box.
     let mut item = false;
-    blocks(markdown, |block| match block {
+    markdown.blocks(|block| match block {
         Block::Marks(marks) => {
             item = marks
                 .drop_end([' ', '\t'])
                 .ends_with(['-', '+', '*', '.', ')']);
         }
-        Block::Code(line) => {
+        Block::Code(line) | Block::Raw(line) => {
             out.shown.push_str(line);
             out.end();
         }
-        Block::Fence(line) => {
-            if let Some((_, label)) = file_block(line.text) {
+        Block::File(line) => {
+            if let Some((_, label)) = file_block(line) {
                 out.unescaped(label);
                 out.end();
-            } else if !is_layout(line.text) {
-                out.prose(line, false);
             }
         }
         Block::Prose(prose) => out.prose(prose, std::mem::take(&mut item)),
@@ -60,12 +59,12 @@ pub fn seen(markdown: &str) -> String {
 const QUOTE: [char; 3] = [' ', '\t', '>'];
 
 /// The labels that links by reference can use: those of `[label]: address`.
-fn labels(markdown: &str) -> HashSet<String> {
+fn labels(markdown: &Markdown<'_>) -> HashSet<String> {
     let mut found = HashSet::new();
-    if !markdown.has_text("]:") {
+    if !markdown.text().has_text("]:") {
         return found;
     }
-    blocks(markdown, |block| {
+    markdown.blocks(|block| {
         if let Block::Prose(prose) = block {
             inline(prose, |piece| {
                 if let Piece::Name(text) = piece
@@ -86,17 +85,6 @@ fn label(text: &str) -> Option<String> {
         let words: Vec<&str> = text.split_whitespace().collect();
         words.join(" ").to_lowercase()
     })
-}
-
-/// A line that opens or closes one of our blocks: `:::figure{…}`, `:::`.
-fn is_layout(line: &str) -> bool {
-    let line = line.core();
-    let name = line.skip(':');
-    let kind = name.until('{');
-    line.len() - name.len() >= 3
-        && (name.is_empty()
-            || matches!(kind, "figure" | "table" | "column" | "columns")
-                && (name.len() == kind.len() || name.ends_with('}')))
 }
 
 /// A run of `*`, `_` or `~` that may be marks.
@@ -418,37 +406,6 @@ fn pair_up(text: &str, mut runs: Vec<Run>, marks: &mut Vec<Range<usize>>) {
     }
 }
 
-/// The character that `text` starts with, which starts with `&`, and how many
-/// bytes that is. Only what people need to write is known by name. One that
-/// stands for part of a reference to a personal value stays as written: it
-/// would be taken for one.
-fn entity(text: &str) -> (char, usize) {
-    // As many digits as there can be, and the `;`.
-    if let Some(number) = text.strip_prefix("&#").map(|text| text.first(9))
-        && let Some(end) = number.to(';')
-    {
-        let number = &number[..end];
-        let code = match number.strip_prefix(['x', 'X']) {
-            Some(hex) => u32::from_str_radix(hex, 16),
-            None => number.parse(),
-        };
-        let c = code.ok().and_then(char::from_u32);
-        if let Some(c) = c.filter(|c| *c != '\0' && !reference::is_part(*c)) {
-            return (c, "&#;".len() + number.len());
-        }
-    }
-    [
-        ("&amp;", '&'),
-        ("&lt;", '<'),
-        ("&gt;", '>'),
-        ("&quot;", '"'),
-        ("&nbsp;", '\u{a0}'),
-    ]
-    .into_iter()
-    .find_map(|(name, shown)| text.starts_with(name).then_some((shown, name.len())))
-    .unwrap_or(('&', 1))
-}
-
 #[cfg(test)]
 mod tests {
     use uuid::Uuid;
@@ -457,7 +414,7 @@ mod tests {
     use crate::{
         portability::{
             look::steps,
-            text::{rekey_references, relink_pages, rewrite_mentions},
+            references::{Renames, rewrite},
         },
         work::markdown_refs::refs,
     };
@@ -649,6 +606,7 @@ mod tests {
     /// Four times the text is four times the work, however it is made and
     /// wherever its characters begin.
     #[test]
+    #[allow(clippy::too_many_lines)] // the shapes
     fn the_work_grows_with_the_text_and_not_faster() {
         type Make<'a> = &'a dyn Fn(usize) -> String;
         let closed = |n: usize| format!("{}a{}", "[".repeat(n), "]".repeat(n));
@@ -715,6 +673,42 @@ mod tests {
             ("attributes of files", &|n| {
                 format!("::file[a]{{{}}}", "view=card ".repeat(n))
             }),
+            ("figures without an end", &|n| {
+                ":::figure\n![x](/x)\n".repeat(n)
+            }),
+            ("a figure and lines", &|n| {
+                format!(":::figure\n![x](/x)\n{}", "a\n".repeat(n))
+            }),
+            ("columns without an end", &|n| {
+                "::::columns\n:::column\na\n".repeat(n)
+            }),
+            ("columns that are too many", &|n| {
+                format!("::::columns\n{}", ":::column\n:::\n".repeat(n))
+            }),
+            ("figures in a column", &|n| {
+                format!(
+                    "::::columns\n:::column\n{}",
+                    ":::figure\n![x](/x)\n:::\n".repeat(n)
+                )
+            }),
+            ("tables of ours", &|n| ":::table\n|a|\n|-|\n".repeat(n)),
+            ("open definitions", &|n| "[a]: /x \"".repeat(n)),
+            ("lines of definitions", &|n| "[a]: /x\n\"".repeat(n)),
+            ("definitions and underlines", &|n| {
+                format!("> {}x\n{}", "[a]: /b\n".repeat(n), "===\n".repeat(n))
+            }),
+            ("addresses that lead nowhere", &|n| {
+                "www.a.b[OXI-1](/x) ".repeat(n)
+            }),
+            ("marks beside keys", &|n| {
+                format!("{}OXI-1{}", "_".repeat(n), "_".repeat(n))
+            }),
+            ("keys and marks", &|n| "OXI-1_".repeat(n)),
+            ("escapes", &|n| "\\@ada&#64;".repeat(n)),
+            ("local parts", &|n| "a.b@".repeat(n)),
+            ("old line ends", &|n| "a\r".repeat(n)),
+            ("html", &|n| "<div>\n\n<b a=\"".repeat(n)),
+            ("html that never ends", &|n| "<!--\na".repeat(n)),
             ("groups", &|n| ":::a{\n".repeat(n)),
         ];
         for (name, make) in shapes {
@@ -722,14 +716,17 @@ mod tests {
                 let work = |n| {
                     let text = make(n) + "\n\n[a]: /b";
                     assert!(seen(&text).len() <= text.len() + 1, "{name}");
-                    let renamed = [("oxi".to_owned(), "new".to_owned())];
-                    let pages = HashMap::from([("ab2cd3ef".to_owned(), "new".to_owned())]);
+                    let new = |old: &str| HashMap::from([(old.to_owned(), "new".to_owned())]);
+                    let renames = Renames {
+                        people: new("oxi"),
+                        projects: new("OXI"),
+                        pages: new("ab2cd3ef"),
+                        ..Renames::default()
+                    };
                     let steps = steps(|| {
                         drop(seen(&text));
                         drop(refs(&text));
-                        drop(rewrite_mentions(&text, &renamed));
-                        drop(rekey_references(&text, &renamed));
-                        drop(relink_pages(&(text.clone() + "/p/"), &pages));
+                        drop(rewrite(&text, &renames));
                     });
                     (steps, text.len())
                 };

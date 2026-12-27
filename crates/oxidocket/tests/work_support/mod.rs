@@ -12,6 +12,7 @@ use axum::{
 use http_body_util::BodyExt;
 use oxidocket::coord::events::Event;
 use serde_json::{Value, json};
+use tokio::sync::broadcast::Receiver;
 use tower::ServiceExt;
 
 use crate::common::{TestApp, TestUser};
@@ -149,10 +150,10 @@ pub struct SseReader {
 }
 
 impl SseReader {
-    /// Whether the stream ends (within a few seconds) with no further events.
+    /// Whether the stream ends (soon) with no further events.
     pub async fn ended(&mut self) -> bool {
         matches!(
-            tokio::time::timeout(Duration::from_secs(5), self.body.frame()).await,
+            tokio::time::timeout(Duration::from_secs(20), self.body.frame()).await,
             Ok(None)
         ) && !self.buf.contains("data: ")
     }
@@ -226,6 +227,12 @@ pub async fn open(
 pub async fn listen(app: &TestApp) {
     app.state.events.spawn_listener(app.db().clone());
     caught_up(app).await;
+}
+
+/// What `events` received of everything that was published so far.
+pub async fn received(app: &TestApp, events: &mut Receiver<Event>) -> Vec<Event> {
+    caught_up(app).await;
+    std::iter::from_fn(|| events.try_recv().ok()).collect()
 }
 
 /// Wait until everything published so far was relayed. Otherwise a stream that

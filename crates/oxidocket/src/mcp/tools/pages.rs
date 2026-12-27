@@ -15,7 +15,8 @@ use uuid::Uuid;
 use super::{Args, Ctx, MAX_CURSOR, MAX_NAME, Tool, project_key};
 use crate::{
     auth::grants::{self, Grant},
-    mcp::{api::ToolError, origin},
+    config::origin,
+    mcp::api::ToolError,
     pages::{MAX_BODY, MAX_TITLE, paths},
     search::quick::MAX_QUERY_LEN,
 };

@@ -13,13 +13,13 @@ use std::sync::{Arc, OnceLock};
 
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
-use sqlx::{PgConnection, PgPool};
+use sqlx::PgConnection;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-pub use crate::users::directory::People;
 use crate::{
     error::ApiResult,
+    state::AppState,
     work::{FieldErrors, hooks::ProposedValues, issues::Priority},
 };
 
@@ -238,8 +238,7 @@ pub trait OqlEvaluator: Send + Sync {
     /// should be an `ApiError::Validation` on the field `filter_oql`.
     fn matching<'a>(
         &'a self,
-        db: &'a PgPool,
-        people: People<'a>,
+        state: &'a AppState,
         user_id: Uuid,
         project_id: Uuid,
         oql: &'a str,
@@ -309,8 +308,7 @@ pub struct Scope {
 /// `(None, false)` when OQL cannot be evaluated (no search engine).
 /// Call it before taking locks: the evaluator uses its own connection.
 pub async fn oql_ids(
-    db: &PgPool,
-    people: People<'_>,
+    state: &AppState,
     user_id: Uuid,
     board: &super::boards::Board,
 ) -> ApiResult<(Option<Vec<Uuid>>, bool)> {
@@ -319,10 +317,7 @@ pub async fn oql_ids(
     };
     match oql_evaluator() {
         Some(e) => Ok((
-            Some(
-                e.matching(db, people, user_id, board.project_id, oql)
-                    .await?,
-            ),
+            Some(e.matching(state, user_id, board.project_id, oql).await?),
             true,
         )),
         None => Ok((None, false)),
@@ -361,12 +356,11 @@ impl Scope {
     /// The scope of a board for `user_id`, and whether its filter was fully
     /// applied. Evaluates OQL: call it before acquiring other connections.
     pub async fn of_board(
-        db: &PgPool,
-        people: People<'_>,
+        state: &AppState,
         user_id: Uuid,
         board: &super::boards::Board,
     ) -> ApiResult<(Self, bool)> {
-        let (ids, applied) = oql_ids(db, people, user_id, board).await?;
+        let (ids, applied) = oql_ids(state, user_id, board).await?;
         Ok((Self::for_board(board, ids), applied))
     }
 }

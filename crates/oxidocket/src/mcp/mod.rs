@@ -133,16 +133,8 @@ fn origin_allowed(headers: &HeaderMap, public_url: &str) -> bool {
     let Some(origin) = headers.get(header::ORIGIN) else {
         return true;
     };
-    let own = self::origin(public_url);
-    own.is_some() && origin.to_str().ok().and_then(self::origin) == own
-}
-
-/// Scheme, host and port of an address.
-fn origin(address: &str) -> Option<url::Origin> {
-    url::Url::parse(address)
-        .ok()
-        .map(|u| u.origin())
-        .filter(url::Origin::is_tuple)
+    let own = crate::config::origin(public_url);
+    own.is_some() && origin.to_str().ok().and_then(crate::config::origin) == own
 }
 
 fn unauthorized() -> Response {

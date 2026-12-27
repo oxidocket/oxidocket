@@ -31,14 +31,14 @@ use super::{
     },
     oql::rekey_oql,
     plan::Resolution,
+    references::{Renames, rewrite, rewrite_plain},
     sealed::{Opener, person_digest},
-    text::{rekey_references, rewrite_mentions},
     write_pages::Contents,
 };
 use crate::{
     admin::settings::{self, Lock, Settings},
     agile::import::{self as agile_import, AgileData},
-    attachments::{Owner, import::refer},
+    attachments::{self, Owner, import::refer},
     auth::authz::ProjectRole,
     coord::events::Events,
     crypto::SecretKey,
@@ -104,7 +104,12 @@ impl IdMap {
 }
 
 /// Rewrite ids (and renamed issue keys) inside a history value, at any depth.
-fn remap_value(v: &mut Value, ids: &IdMap, users: &HashMap<Uuid, Uuid>, keys: &[(String, String)]) {
+fn remap_value(
+    v: &mut Value,
+    ids: &IdMap,
+    users: &HashMap<Uuid, Uuid>,
+    keys: &HashMap<String, String>,
+) {
     match v {
         Value::String(s) => {
             if let Ok(id) = Uuid::try_parse(s) {
@@ -112,12 +117,12 @@ fn remap_value(v: &mut Value, ids: &IdMap, users: &HashMap<Uuid, Uuid>, keys: &[
                 if new != id {
                     *s = new.to_string();
                 }
-            } else if let Some((old, new)) = keys.iter().find(|(old, _)| {
-                s.strip_prefix(old.as_str())
-                    .and_then(|r| r.strip_prefix('-'))
-                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-            }) {
-                *s = format!("{new}{}", &s[old.len()..]);
+            } else if let Some((old, number)) = s.split_once('-')
+                && !number.is_empty()
+                && number.bytes().all(|b| b.is_ascii_digit())
+                && let Some(new) = keys.get(old)
+            {
+                *s = format!("{new}-{number}");
             }
         }
         Value::Array(items) => items
@@ -214,7 +219,7 @@ pub struct Writer<'a> {
     pub(super) res: &'a Resolution,
     import: Import,
     pub ids: IdMap,
-    pub(super) renamed: Vec<(String, String)>,
+    pub(super) renames: Renames,
     issue_seq: HashMap<Uuid, i64>,
     locked: HashSet<Uuid>,
     /// (issue, archive parent) to attach once every issue exists.
@@ -225,8 +230,6 @@ pub struct Writer<'a> {
     space_owner: Option<(Uuid, Option<Uuid>)>,
     /// Archive project id -> key here.
     pub keys: HashMap<Uuid, String>,
-    /// Jira imports: `@archive_name` -> `@local_name`.
-    mentions: Vec<(String, String)>,
     pending: Pending,
     agile: AgileData,
     /// New ids of the issues of copied projects (for their agile history).
@@ -246,7 +249,7 @@ impl<'a> Writer<'a> {
         key: &'a SecretKey,
         res: &'a Resolution,
         import: Import,
-        mentions: Vec<(String, String)>,
+        renames: Renames,
     ) -> Self {
         Self {
             conn,
@@ -255,7 +258,7 @@ impl<'a> Writer<'a> {
             res,
             import,
             ids: IdMap::default(),
-            renamed: Vec::new(),
+            renames,
             issue_seq: HashMap::new(),
             locked: HashSet::new(),
             parents: Vec::new(),
@@ -263,7 +266,6 @@ impl<'a> Writer<'a> {
             members: HashMap::new(),
             space_owner: None,
             keys: HashMap::new(),
-            mentions,
             pending: Pending::default(),
             agile: AgileData::default(),
             copied_issues: Vec::new(),
@@ -343,8 +345,8 @@ impl<'a> Writer<'a> {
             Record::History(h) => {
                 let mut old = h.old_value.unwrap_or(Value::Null);
                 let mut new = h.new_value.unwrap_or(Value::Null);
-                remap_value(&mut old, &self.ids, &self.res.users, &self.renamed);
-                remap_value(&mut new, &self.ids, &self.res.users, &self.renamed);
+                remap_value(&mut old, &self.ids, &self.res.users, &self.renames.projects);
+                remap_value(&mut new, &self.ids, &self.res.users, &self.renames.projects);
                 let change = ImportedChange {
                     issue_id: self.ids.get(h.issue_id),
                     actor_id: user_opt(self.res, h.actor_id),
@@ -407,7 +409,7 @@ impl<'a> Writer<'a> {
         imported.reporter_id = user_opt(self.res, i.reporter_id);
         imported.parent_id = None;
         imported.description = self.rewrite(&imported.description);
-        imported.summary = rekey_references(&imported.summary, &self.renamed);
+        imported.summary = rewrite_plain(&imported.summary, &self.renames);
         self.pending
             .issues
             .push((at, what, self.ids.get(i.project_id), imported));
@@ -417,8 +419,7 @@ impl<'a> Writer<'a> {
     /// issue keys, and pages and files with new ids following (code left alone,
     /// but for the ids of files).
     pub(super) fn rewrite(&self, text: &str) -> String {
-        let text = rekey_references(&rewrite_mentions(text, &self.mentions), &self.renamed);
-        self.rewrite_ids(&text)
+        attachments::replace_ids(&rewrite(text, &self.renames), |id| self.ids.changed(id))
     }
 
     /// Whether the archive's member of a personal space becomes one here: its
@@ -497,7 +498,7 @@ impl<'a> Writer<'a> {
                 }
                 let key = self.res.keys[&p.id].clone();
                 if key != p.key {
-                    self.renamed.push((p.key.clone(), key.clone()));
+                    self.renames.projects.insert(p.key.clone(), key.clone());
                 }
                 let id = self.ids.own(copy, p.id);
                 self.keys.insert(p.id, key.clone());
@@ -1026,7 +1027,7 @@ impl<'a> Writer<'a> {
         let mut mapped = data.remap(&f);
         for b in &mut mapped.boards {
             if let Some(q) = &b.filter_oql {
-                b.filter_oql = Some(rekey_oql(q, &self.renamed));
+                b.filter_oql = Some(rekey_oql(q, &self.renames.projects));
             }
         }
         agile_import::insert(self.conn, self.key, &mapped)
@@ -1074,7 +1075,7 @@ impl<'a> Writer<'a> {
                 n += 1;
                 name = format!("{} (imported{})", clip(&f.name), if n > 2 { format!(" {}", n - 1) } else { String::new() });
             }
-            let mut oql = rekey_oql(&f.oql, &self.renamed);
+            let mut oql = rekey_oql(&f.oql, &self.renames.projects);
             let mut description = f.description.clone();
             let scope = f
                 .project_id

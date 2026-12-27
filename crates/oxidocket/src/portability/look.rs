@@ -5,7 +5,8 @@
 //! Anybody can save a text of 200,000 marks. If one mark in it makes us look at
 //! all the rest, for its end or only for a space, reading takes hours of work
 //! instead of milliseconds. So the readers of Markdown (`portability::text`,
-//! `work::markdown_refs`, `search::seen`) look on only with [`Look`], which
+//! `portability::layout`, `portability::references`, `work::markdown_refs`,
+//! `search::seen`) look on only with [`Look`], which
 //! counts how far. Their tests compare the work for a text and for one four
 //! times as long, and `readers_look_on_only_in_ways_that_count` keeps the
 //! uncounted ways of `str` out of them.
@@ -178,6 +179,10 @@ mod tests {
         ];
         for (name, source) in [
             ("text.rs", include_str!("text.rs")),
+            ("lists.rs", include_str!("lists.rs")),
+            ("html.rs", include_str!("html.rs")),
+            ("layout.rs", include_str!("layout.rs")),
+            ("references.rs", include_str!("references.rs")),
             ("markdown_refs.rs", include_str!("../work/markdown_refs.rs")),
             ("seen.rs", include_str!("../search/seen.rs")),
         ] {

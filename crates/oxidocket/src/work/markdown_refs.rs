@@ -8,12 +8,12 @@
 
 use std::collections::BTreeSet;
 
+use url::Origin;
 use uuid::Uuid;
 
-use super::access::parse_issue_key;
 use crate::portability::{
-    look::Look,
-    text::{Block, PAGE_PATH, Piece, Prose, blocks, inline, issue_key_words, target_path},
+    references::{Reference, Spot, references},
+    text::{ISSUE_PATH, Markdown, PAGE_PATH},
 };
 
 /// The references in one text (or several, see [`Refs::add`]).
@@ -22,22 +22,23 @@ pub struct Refs {
     /// From `/api/v1/attachments/<uuid>/content` in links and images, and
     /// from `::file[…]{ref=<uuid>}`.
     pub attachments: BTreeSet<Uuid>,
-    /// Short ids, from links to `/p/<short_id>`.
+    /// From links to pages: the short id, and from full addresses
+    /// what [`page_on`] makes of it. Which of those are ours is for whoever
+    /// reads them: that changes with the address of the server, not the text.
     pub pages: BTreeSet<String>,
     /// Issue keys written in prose or link text (`OXI-42`). Whether the
     /// project and the issue exist is for the caller to find out.
     pub issues: BTreeSet<String>,
+    /// From full addresses of issues: what [`issue_on`] makes of them.
+    pub issues_elsewhere: BTreeSet<String>,
 }
 
 /// The references in `markdown`.
 ///
-/// Page links and issue keys are found by the structure of the text, which
-/// here is read a little more simply than in the UI. It can miss a page link
-/// that the UI shows: one split over two lines where the second leaves out the
-/// marks of a list in a quote (`> - [a](`, then `/p/…)`), one in a figure
-/// caption that starts with `~~~` or three backticks, and some next to `:::`
-/// lines that open no valid block. Do not delete anything only because it is
-/// not found here.
+/// Page links and issue keys are found by the structure of the text, as the
+/// reading view shows it: the tests compare the two over thousands of texts. A
+/// text can still be made that they read differently. Do not delete anything
+/// only because it is not found here.
 pub fn refs(markdown: &str) -> Refs {
     let mut out = Refs::default();
     out.add(markdown);
@@ -47,109 +48,47 @@ pub fn refs(markdown: &str) -> Refs {
 impl Refs {
     /// Add the references in another text.
     pub fn add(&mut self, markdown: &str) {
-        blocks(markdown, |block| match block {
-            Block::Code(_) | Block::Marks(_) => {}
-            Block::Prose(prose) => self.add_prose(prose),
-            Block::Fence(line) => match file_block(line.text) {
-                Some((id, _)) => drop(self.attachments.insert(id)),
-                None => self.add_prose(line),
-            },
-        });
-    }
-
-    fn add_prose(&mut self, prose: Prose<'_>) {
-        inline(prose, |piece| match piece {
-            Piece::Prose(text) | Piece::Label(text) | Piece::Name(text) => self.issues.extend(
-                issue_key_words(text)
-                    .filter(|(_, key)| !key.has(|c: char| c.is_ascii_lowercase()))
-                    .filter_map(|(_, key)| parse_issue_key(key))
-                    .map(|(project, number)| format!("{project}-{number}")),
-            ),
-            Piece::Target(target) => self.add_target(target),
-            Piece::Code(_) | Piece::Link(_) => {}
-        });
-    }
-
-    /// `target` is `(/path "title")` or what follows `[label]:`.
-    fn add_target(&mut self, target: &str) {
-        let path = target_path(target).until(['?', '#']);
-        if let Some(id) = path.strip_prefix(PAGE_PATH).filter(|id| is_short_id(id)) {
-            self.pages.insert(id.to_owned());
-        } else if let Some(id) = path
-            .strip_prefix("/api/v1/attachments/")
-            .and_then(|rest| rest.strip_suffix("/content"))
-            .and_then(uuid)
-        {
-            self.attachments.insert(id);
-        }
-    }
-}
-
-/// A page's short id: 8 characters without look-alikes, at least one digit.
-pub fn is_short_id(id: &str) -> bool {
-    id.len() == 8
-        && id.run(|c| matches!(c, '2'..='9' | 'a'..='z') && !matches!(c, 'i' | 'l' | 'o')) == 8
-        && id.has(|c: char| c.is_ascii_digit())
-}
-
-/// A UUID in its hyphenated form only.
-fn uuid(text: &str) -> Option<Uuid> {
-    (text.len() == 36)
-        .then(|| Uuid::try_parse(text).ok())
-        .flatten()
-}
-
-/// The attachment and the label (as written) of a valid
-/// `::file[label]{ref=<uuid> …}` line. Any mistake in it makes the line
-/// ordinary text.
-pub(crate) fn file_block(line: &str) -> Option<(Uuid, &str)> {
-    let line = line.drop_end(['\n', '\r', ' ', '\t']);
-    let body = line.skip(' ');
-    if line.len() - body.len() > 3 {
-        return None;
-    }
-    let rest = body.strip_prefix("::file[")?;
-    let mut chars = rest.char_indices();
-    let label = loop {
-        match chars.next()? {
-            (_, '\\') => {
-                chars.next()?;
+        references(&Markdown::read(markdown), |what, spot, _| match what {
+            Reference::Issue(project, number, Some(server)) => {
+                let issue = issue_on(server, project, number);
+                self.issues_elsewhere.extend(issue);
             }
-            (_, '[') => return None,
-            (at, ']') => break at,
+            Reference::Issue(project, number, None) if spot != Spot::Label => {
+                self.issues.insert(format!("{project}-{number}"));
+            }
+            Reference::Page(id, server) => {
+                let page = server.map_or_else(|| Some(id.to_owned()), |s| page_on(s, id));
+                self.pages.extend(page);
+            }
+            Reference::File(id) => {
+                self.attachments.insert(id);
+            }
             _ => {}
-        }
-    };
-    let attrs = rest[label + 1..].strip_prefix('{')?.strip_suffix('}')?;
-    if label == 0 || attrs.has(['{', '}']) {
-        return None;
+        });
     }
-    let mut seen = BTreeSet::new();
-    let mut id = None;
-    for pair in attrs.split([' ', '\t']).filter(|p| !p.is_empty()) {
-        let end = pair.to('=')?;
-        let (name, value) = (&pair[..end], &pair[end + 1..]);
-        let valid = match name {
-            "ref" => {
-                id = uuid(value);
-                id.is_some()
-            }
-            "view" => matches!(value, "card" | "preview"),
-            "width" => matches!(value, "25" | "33" | "50" | "66" | "75" | "100"),
-            "align" => matches!(value, "left" | "center" | "right" | "full"),
-            _ => false,
-        };
-        if !valid || !seen.insert(name) {
-            return None;
-        }
-    }
-    Some((id?, &rest[..label]))
+}
+
+/// The page `id` of a server, as one word: `https://host/p/<id>`. `None` if the
+/// name of the host is longer than any that exists.
+pub fn page_on(server: &Origin, id: &str) -> Option<String> {
+    on(server, &format!("{PAGE_PATH}{id}"))
+}
+
+/// An issue of a server, in the same way: `https://host/issues/OXI-42`.
+pub fn issue_on(server: &Origin, project: &str, number: i64) -> Option<String> {
+    on(server, &format!("{ISSUE_PATH}{project}-{number}"))
+}
+
+fn on(server: &Origin, path: &str) -> Option<String> {
+    let address = server.ascii_serialization() + path;
+    (address.len() <= 300).then_some(address)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::portability::text::steps;
+    use crate::portability::examples::{self, Example};
+    use crate::portability::look::steps;
 
     /// The vectors the UI tests too (ui/src/lib/layoutBlocks.test.js).
     #[test]
@@ -166,11 +105,8 @@ mod tests {
             let attachments: Vec<String> =
                 found.attachments.iter().map(ToString::to_string).collect();
             assert_eq!(attachments, list("attachments"), "attachments of {name}");
-            assert_eq!(
-                Vec::from_iter(found.pages),
-                list("pages"),
-                "pages of {name}"
-            );
+            let here = found.pages.into_iter().filter(|page| !page.contains(':'));
+            assert_eq!(Vec::from_iter(here), list("pages"), "pages of {name}");
             assert_eq!(
                 Vec::from_iter(found.issues),
                 list("issues"),
@@ -202,6 +138,32 @@ mod tests {
             extra += usize::from(found.len() > pages.len());
         }
         assert!(extra * 20 < documents.len(), "{extra} with something extra");
+    }
+
+    #[test]
+    fn finds_the_keys_that_the_reading_view_shows() {
+        examples::compare(Example::keys, |example| {
+            let mut found = refs(&example.markdown);
+            let ours = format!("{}/issues/", examples::SERVER);
+            let there = found.issues_elsewhere.iter();
+            let here = there.filter_map(|issue| issue.strip_prefix(&ours));
+            found.issues.extend(here.map(str::to_owned));
+            found.issues
+        });
+    }
+
+    #[test]
+    fn finds_the_pages_that_the_reading_view_links() {
+        examples::compare(
+            |example| example.pages.clone(),
+            |example| {
+                let ours = format!("{}/p/", examples::SERVER);
+                let mut pages = refs(&example.markdown).pages;
+                pages.retain(|page| !page.contains("://") || page.starts_with(&ours));
+                let ids = pages.iter().map(|page| page.replace(&ours, ""));
+                ids.collect()
+            },
+        );
     }
 
     /// Only spaces and tabs can follow the end of a code block, and only they
@@ -248,6 +210,43 @@ mod tests {
         }
         // Without a table, only `1.` starts a list in a paragraph.
         assert_eq!(refs(&format!("a\n2. x\n\n    {link}")), Refs::default());
+    }
+
+    #[test]
+    fn the_name_of_a_definition_mentions_nothing() {
+        assert_eq!(refs("[OXI-1]: /x"), Refs::default());
+    }
+
+    #[test]
+    fn a_full_address_is_kept_with_its_server() {
+        let pages = |text: &str| Vec::from_iter(refs(text).pages);
+        assert_eq!(
+            pages("HTTPS://Host.Example:443/p/k7m2qx9a http://host.example/p/k7m2qx9a"),
+            [
+                "http://host.example/p/k7m2qx9a",
+                "https://host.example/p/k7m2qx9a"
+            ]
+        );
+        // Longer than an index takes.
+        let long = "a".repeat(4_000);
+        assert_eq!(
+            pages(&format!("https://{long}.example/p/k7m2qx9a")).len(),
+            0
+        );
+    }
+
+    #[test]
+    fn long_addresses_name_the_same_things() {
+        let text = "[a](/projects/OXI/pages/x/caf%C3%A9-k7m2qx9a#b) [b](/u/ada/n-p4x8w2nc/) \
+                    [c](/issues/OXI-007?x) [d](/issues/oxi-8) [e](/issues/OXI-9/x) \
+                    [f](/issues/OXI-+9) [g](/issues/12-9) \
+                    HTTPS://Host.example/u/ada/n-k7m2qx9a https://host.example/issues/OXI-10";
+        let found = refs(text);
+        let pages = ["https://host.example/p/k7m2qx9a", "k7m2qx9a", "p4x8w2nc"];
+        assert_eq!(Vec::from_iter(found.pages), pages);
+        assert_eq!(Vec::from_iter(found.issues), ["OXI-7"]);
+        let there = ["https://host.example/issues/OXI-10"];
+        assert_eq!(Vec::from_iter(found.issues_elsewhere), there);
     }
 
     #[test]

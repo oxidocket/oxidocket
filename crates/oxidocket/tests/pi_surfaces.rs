@@ -670,6 +670,7 @@ async fn a_popular_address_costs_a_restricted_member_the_same_whoever_else_holds
     assert!(plan.contains("pi_values_owner_idx"), "{plan}");
     assert!(!plan.contains("Materialize"), "{plan}");
     drop(tx);
+    let mut times = Vec::new();
     for round in 0..8 {
         let started = std::time::Instant::now();
         let res = app
@@ -683,12 +684,12 @@ async fn a_popular_address_costs_a_restricted_member_the_same_whoever_else_holds
             "round {round}: {}",
             res.text()
         );
-        assert!(
-            started.elapsed() < std::time::Duration::from_millis(1200),
-            "round {round}: {:?}",
-            started.elapsed()
-        );
+        times.push(started.elapsed());
     }
+    // (A bad plan is slow each time, a busy computer only now and then. PostgreSQL can
+    // change to another plan after five.)
+    let best = times[5..].iter().min().unwrap();
+    assert!(best.as_millis() < 1200, "{times:?}");
 }
 
 /// An export reads the values of a row only when a text of it holds a

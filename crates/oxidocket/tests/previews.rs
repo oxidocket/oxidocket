@@ -480,7 +480,8 @@ async fn the_converter_learns_nothing_but_the_document(pool: PgPool) {
     assert!(members["word/document.xml"].contains(marker));
     assert!(body.contains("filename=\"document.docx\""));
     assert!(body.contains("name=\"nativePages\"\r\n\r\n1-201\r\n"));
-    for secret in ["ada", "salary", "SEC", &file.to_string(), t.id()] {
+    // (Not just "ada": the separator is a random number in hexadecimal.)
+    for secret in ["ada@", "salary", "SEC", &file.to_string(), t.id()] {
         assert!(!body.contains(secret), "{secret}");
         assert!(!format!("{:?}", sent.headers).contains(secret), "{secret}");
     }
@@ -642,7 +643,8 @@ async fn documents_are_made_again(pool: PgPool) {
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn a_failure_because_of_the_document_is_final(pool: PgPool) {
     let fake = Fake::start().await;
-    let app = fake.app_with(pool, |c| c.timeout = Duration::from_millis(300));
+    let app = fake.app(pool.clone());
+    let hurried = fake.app_with(pool, |c| c.timeout = Duration::from_millis(300));
     let t = team(&app, "BAD").await;
     let late = Duration::from_millis(150);
     let large = [pdf(1), vec![b' '; converter::MAX_RESULT]].concat();
@@ -685,18 +687,19 @@ async fn a_failure_because_of_the_document_is_final(pool: PgPool) {
             3,
         ),
     ] {
+        let app = if reason == "timeout" { &hurried } else { &app };
         let before = fake.received().len();
         fake.answer(answer);
-        let file = upload_bytes(&app, &t.member, "BAD", docx(what)).await;
-        let failed = converted(&app, &t.member, file).await;
+        let file = upload_bytes(app, &t.member, "BAD", docx(what)).await;
+        let failed = converted(app, &t.member, file).await;
         assert_eq!(failed["state"], "failed", "{what}");
         assert_eq!(failed["reason"], reason, "{what}");
         assert_eq!(failed["retry_at"], Value::Null, "{what}");
         assert_eq!(fake.received().len() - before, tries, "{what}");
         // Asking again is no use, now or later.
         fake.answer(Answer::Now(200, pdf(1)));
-        assert_eq!(converted(&app, &t.member, file).await, failed, "{what}");
-        content(&app, &t.member, file).await.assert_status(404);
+        assert_eq!(converted(app, &t.member, file).await, failed, "{what}");
+        content(app, &t.member, file).await.assert_status(404);
     }
     assert_eq!(count(app.db(), "attachment_preview_chunks").await, 0);
     // A document that cannot be converted is no failed job, and what the
@@ -757,7 +760,8 @@ async fn a_busy_converter_is_asked_again_for_a_while(pool: PgPool) {
     assert_eq!(converted(&app, &t.member, file).await["state"], "ready");
     assert_eq!(fake.received().len(), 3);
 
-    let app = fake.app_with(pool, |c| c.timeout = Duration::from_millis(900));
+    // (A pause is half a second: after one, a third of this is over.)
+    let app = fake.app_with(pool, |c| c.timeout = Duration::from_millis(1_450));
     fake.answer(Answer::Now(429, vec![]));
     let file = upload_bytes(&app, &t.member, "BSY", docx("other")).await;
     let failed = converted(&app, &t.member, file).await;

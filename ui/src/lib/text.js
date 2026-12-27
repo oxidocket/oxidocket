@@ -9,6 +9,26 @@ const BIDI_CONTROLS = /[‪-‮⁦-⁩]/g;
 /** Remove invisible bidi controls from user text. Non-strings pass through. */
 export const stripBidi = (s) => (typeof s === 'string' ? s.replace(BIDI_CONTROLS, '') : s);
 
+/**
+ * The characters that character references (`&amp;`, `&#9;`) stand for, once
+ * and only once: `&amp;#9;` is the text `&#9;`. marked leaves them in
+ * addresses, titles and image names, where they must be read before anything
+ * is checked.
+ */
+export function decodeReferences(s) {
+  if (!s.includes('&')) return s;
+  const field = globalThis.document.createElement('textarea');
+  const read = new Map();
+  return s.replace(/&(?:#\d{1,7}|#[xX][\da-fA-F]{1,6}|[a-zA-Z][a-zA-Z\d]{1,40});/g, (ref) => {
+    if (!read.has(ref)) {
+      field.innerHTML = ref;
+      // `&notit;` is no reference, though a browser reads the `&not` in it.
+      read.set(ref, field.value.endsWith(';') && ref !== '&semi;' && !ref.startsWith('&#') ? ref : field.value);
+    }
+    return read.get(ref);
+  });
+}
+
 /** "a", "a and b", "a, b and 3 more". @param {string[]} names */
 export function inWords(names, most = 3) {
   const shown = names.length > most ? [...names.slice(0, most - 1), `${names.length - most + 1} more`] : names;
