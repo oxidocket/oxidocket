@@ -14,16 +14,16 @@
   import RichEditor from '../../editor/RichEditor.svelte';
   import { tick, untrack } from 'svelte';
   import { onArrival } from '../../state/arrival.svelte.js';
-  import { ApiError, api } from '../../lib/api.js';
-  import { serverNow } from '../../lib/clock.js';
+  import { api } from '../../lib/api.js';
   import KeptDraft from '../../components/KeptDraft.svelte';
   import KeptTexts from './KeptTexts.svelte';
   import { takeStrayKeys } from '../../lib/strayKeys.js';
   import { showsIssue } from '../../lib/issueKeys.js';
   import { askDiscard, guardUnsaved } from '../../state/leaveGuard.js';
   import { hasArrived, onItsWay, sendNew, takeAnswers } from '../../state/outbox.svelte.js';
+  import { sendOnce } from '../../state/sendOnce.js';
   import { withNew } from '../../lib/lists.js';
-  import { STILL_UNSAVED, clearDraft, clearSent, keptText, loadDraft, loadSent, noteSent, restAfter, saveDraft } from '../../lib/drafts.js';
+  import { STILL_UNSAVED, clearDraft, clearSent, keptText, loadDraft, loadSent, restAfter, saveDraft } from '../../lib/drafts.js';
   import { writesPaused } from '../../state/instance.svelte.js';
   import { describeChange } from '../../lib/activityText.js';
   import { formatDateTime, relativeTime } from '../../lib/format.js';
@@ -217,16 +217,12 @@
     if (!text.trim()) return;
     const at = key;
     try {
-      await sendNew(outgoing(at), text, () => sendOnce(at, text), () => saveDraft(at, 'comment', restAfter(text, loadDraft(at, 'comment') ?? '')));
+      await sendNew(outgoing(at), text, () => postOnce(at, text), () => saveDraft(at, 'comment', restAfter(text, loadDraft(at, 'comment') ?? '')));
     } catch (e) {
       if (loadSent(at, 'comment')) toast.error(`The server did not answer, so your comment${on(at)} may or may not be posted. If you send the same text again, we check first.`);
       else failToast(`Your comment${on(at)} wasn't posted`, e);
     }
   }
-  /** Longer, and nobody knows any more (ms). */
-  const PATIENCE = 30_000;
-  /** Not when nothing answered, or only something in between: then it may have arrived. */
-  const isAnswer = (e) => e instanceof ApiError && (e.blocked || ![0, 502, 504].includes(e.status));
   /** The comment that `sent` became, if it is in the list. */
   const madeFrom = (sent, list) => {
     const a = list.find((x) => x.kind === 'comment' && x.actor?.id === session.user?.id && x.body.trim() === sent.text.trim() && Date.parse(x.at) >= sent.since);
@@ -243,32 +239,11 @@
     toast.success('Your comment was posted');
   }
   /** Post a comment, unless it turns out that it arrived the last time. */
-  async function sendOnce(at, text) {
-    const path = `/issues/${encodeURIComponent(at)}/comments`;
-    const sentBefore = loadSent(at, 'comment');
-    const before = sentBefore?.text === text ? sentBefore : null;
-    if (before) {
-      const list = await activityOf(at, (first) => api.get(first, { signal: AbortSignal.timeout(PATIENCE) }));
-      const made = madeFrom(before, list);
-      if (made) {
-        clearSent(at, 'comment');
-        return made;
-      }
-    }
-    // The clock of the server, give or take a little.
-    const note = before ?? { text, since: serverNow() - 5000 };
-    noteSent(at, 'comment', note);
-    // Another comment may be on its way by the time this one is answered.
-    const settled = () => loadSent(at, 'comment')?.since === note.since && clearSent(at, 'comment');
-    try {
-      const made = await api.post(path, { body: text }, { signal: AbortSignal.timeout(PATIENCE) });
-      settled();
-      return made;
-    } catch (e) {
-      if (isAnswer(e)) settled();
-      throw e;
-    }
-  }
+  const postOnce = (at, text) =>
+    sendOnce(at, 'comment', text, {
+      find: async (sent, patiently) => madeFrom(sent, await activityOf(at, (first) => api.get(first, patiently()))),
+      send: (options) => api.post(`/issues/${encodeURIComponent(at)}/comments`, { body: text }, options),
+    });
   function posted(c, text) {
     composer?.flush();
     const writing = !!document.activeElement?.closest('.composer');

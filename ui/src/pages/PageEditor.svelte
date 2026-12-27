@@ -14,7 +14,7 @@
   import HeldSave from '../uploads/HeldSave.svelte';
   import { api } from '../lib/api.js';
   import { movedFiles, replaceIds } from '../lib/attachments.js';
-  import { STILL_UNSAVED } from '../lib/drafts.js';
+  import { STILL_UNSAVED, loadSent } from '../lib/drafts.js';
   import { clearPageDraft, loadPageDraft, newPageKey, savePageDraft } from '../lib/pages/drafts.js';
   import { baseFrom, changedFields, clashes, rebase, savePage } from '../lib/pages/edit.js';
   import { pagesHref, shortIdIn } from '../lib/pages/paths.js';
@@ -29,6 +29,8 @@
   import { navigate } from '../state/nav.svelte.js';
   import { onItsWay, sendNew, takeAnswers } from '../state/outbox.svelte.js';
   import { registerCommands } from '../state/registry.svelte.js';
+  import { sendOnce } from '../state/sendOnce.js';
+  import { session } from '../state/session.svelte.js';
   import { saved, toast } from '../state/toasts.svelte.js';
   import { pageUi } from './actions.svelte.js';
   import PageText from './PageText.svelte';
@@ -38,6 +40,8 @@
    * @type {{ home: import('./home.svelte.js').Home, open?: import('../state/openPage.svelte.js').OpenPage | null, parent?: any, after?: any, oncreated?: (page: any) => void }} */
   let { home, open = null, parent = null, after = null, oncreated } = $props();
 
+  /** Where it is noted that a new page was sent. */
+  const SENT = 'page-sent';
   const EMPTY = { version: 0, title: '', body: '' };
   let key = untrack(() => open?.page.short_id ?? newPageKey(home.ref));
   /** What a new page became, when writing went on while it was created, until it is `open`. */
@@ -231,6 +235,7 @@
       await (page ? update(now) : create(now));
     } catch (e) {
       if (e?.fieldErrors?.title) titleError = errorText({ fieldErrors: { title: e.fieldErrors.title } });
+      else if (!name && loadSent(key, SENT)) toast.error('The server did not answer, so the page may or may not be there. If you create it again, we check first.', gone ? undefined : { action: { label: 'Try again', run: save } });
       else failToast(name ? `${name} wasn't saved` : "The page wasn't created", e, gone ? undefined : save);
     } finally {
       updating = false;
@@ -264,13 +269,20 @@
   async function create(now) {
     const { ref, store } = home;
     const under = place?.id ?? null;
-    const request = () =>
-      api.post(`/projects/${encodeURIComponent(ref)}/pages`, {
-        title: now.title.trim(),
-        body: now.body,
-        parent_id: under,
-        ...(after && !atTop ? { after_id: after.id } : {}),
-      });
+    const path = `/projects/${encodeURIComponent(ref)}/pages`;
+    const text = { title: now.title.trim(), body: now.body };
+    /** What was sent, if it arrived: a page of mine with this text. */
+    async function find({ since }, patiently) {
+      const isRecent = (at) => Date.parse(at) >= since;
+      for (const n of await api.get(path, patiently())) {
+        if (n.title !== text.title || !isRecent(n.updated_at)) continue;
+        const p = await api.get(`/pages/${n.id}`, patiently());
+        if (p.created_by?.id === session.user?.id && isRecent(p.created_at) && p.body === text.body) return p;
+      }
+      return null;
+    }
+    const send = (options) => api.post(path, { ...text, parent_id: under, ...(after && !atTop ? { after_id: after.id } : {}) }, options);
+    const request = () => sendOnce(key, SENT, JSON.stringify(text), { find, send });
     // It belongs in the tree, whoever is looking.
     const made = async () => {
       const next = await request();
