@@ -466,7 +466,7 @@ pub async fn build(
     analysis: &Analysis,
     options: &ImportOptions,
 ) -> ApiResult<(Plan, Resolution)> {
-    let scope = analysis.manifest.scope.kind;
+    let scope = analysis.scope();
     let mut errors = analysis.errors.clone();
     let mut warnings = analysis.warnings.clone();
     let mut res = Resolution::default();
@@ -872,7 +872,7 @@ async fn plan_users(
     let lower = |s: &str| s.to_lowercase();
     let locals = candidates(conn, key, analysis, options).await?;
     let by_id: HashMap<Uuid, &Local> = locals.iter().map(|l| (l.id, l)).collect();
-    let scope = analysis.manifest.scope.kind;
+    let scope = analysis.scope();
     if let Some(unknown) = options
         .user_mapping
         .keys()
@@ -1244,7 +1244,7 @@ async fn plan_space(
         )
     });
     // What a sealed space takes is nobody's business but its owner's.
-    let restore = analysis.manifest.scope.kind == ScopeKind::Instance;
+    let restore = analysis.scope() == ScopeKind::Instance;
     let spaces = (analysis.spaces.iter())
         .filter(|_| !restore)
         .map(|s| ("the space".to_owned(), "", s.attachment_bytes));

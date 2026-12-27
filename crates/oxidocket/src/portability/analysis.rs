@@ -138,6 +138,15 @@ pub struct Analysis {
     pub outside_refs: Vec<OutsideRefs>,
 }
 
+impl Analysis {
+    /// What it is an archive of. (Not where it was sent, which is what the row of the
+    /// upload says: one of a personal space comes with projects.) The import's job and
+    /// all its audit entries carry this, or they would tell of a space.
+    pub fn scope(&self) -> ScopeKind {
+        self.manifest.scope.kind
+    }
+}
+
 /// Projects named in one query that the archive does not carry.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OutsideRefs {

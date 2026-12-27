@@ -75,8 +75,8 @@ pub struct Job {
     pub waiting_for: Option<String>,
 }
 
-/// Whether a job with this payload exports one personal space, which not everyone may
-/// know of. [`NO_SPACE`] is the same in SQL.
+/// Whether a job with this payload exports or imports one personal space, which not
+/// everyone may know of. [`NO_SPACE`] is the same in SQL.
 pub fn of_a_space(payload: &Value) -> bool {
     payload.get("scope").and_then(Value::as_str) == Some(ScopeKind::Space.as_str())
 }
@@ -96,8 +96,8 @@ pub fn error_tells_of_spaces(kind: &str, payload: &Value) -> bool {
 impl Job {
     /// The job as `viewer` (`None`: the master key) may read it, if they may know of
     /// it at all: a token that does not include personal spaces is not told of an
-    /// export of one. Which space it is, only the person who asked for it is told:
-    /// an administrator has another way in, which is audited.
+    /// export or an import of one. Which space it is, only the person who asked for it
+    /// is told: an administrator has another way in, which is audited.
     ///
     /// It opens the personal values sealed inside the result (an import names the
     /// accounts it created), and leaves out what a notification was about and how many
