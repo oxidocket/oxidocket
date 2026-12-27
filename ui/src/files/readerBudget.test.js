@@ -153,7 +153,7 @@ describe('with the real PDF.js', () => {
 describe('images', () => {
   it('get what is left, the first the most', () => {
     // As docs/ARCHITECTURE.md says.
-    expect(LIMITS).toMatchObject({ orders: 1_000_000, pathBytes: 32 * 2 ** 20, pixels: 64 * 2 ** 20 });
+    expect(LIMITS).toMatchObject({ orders: 500_000, pathBytes: 32 * 2 ** 20, pixels: 64 * 2 ** 20 });
     let used = 0;
     const sizes = Array.from({ length: 40 }, () => {
       const size = Math.min(roomFor(used), 16e6);

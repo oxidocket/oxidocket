@@ -1086,10 +1086,11 @@ place. On read, each reference is replaced by its address.
   - Each page has budgets of its own, counted where the costs arise, and a
     document draws one page at a time, so no page pays for another. A page
     that goes over ends there, with a note and the download link.
-    - Reading (`readerBudget.js`): 1,000,000 orders to draw, 32 MB of points
-      in paths, 64 megapixels of images. A browser takes 1 to 4 KB for an
-      order, and gives that back late, so a page with that many takes 1 to 2 GB
-      in Chromium, and three of them 3 to 5. Many images on a page are made
+    - Reading (`readerBudget.js`): 500,000 orders to draw (the largest real
+      map we had needs 208,000), 32 MB of points in paths, 64 megapixels of
+      images. A browser takes 1 to 4 KB for an order, and gives that back
+      late: a page with 490,000 takes about 2 GB, and three of them 3 to 5.
+      Many images on a page are made
       smaller, and large ones are unpacked one after the other. PDF.js cannot
       do that, and leaves out one that is too large without a word:
       `ui/vite-pdfjs.js` changes two places for that, and the build fails when

@@ -6,8 +6,8 @@
 // its messages are no public interface: readerBudget.test.js runs the real one.
 
 export const LIMITS = {
-  /** Orders to draw something, and the bytes of the paths in them. Some millions would end the tab. */
-  orders: 1_000_000,
+  /** Orders to draw something, and the bytes of the paths in them. A browser takes 1 to 4 KB for an order. The largest real map we had needs 208,000. */
+  orders: 500_000,
   pathBytes: 2 ** 25,
   /** Pixels of all images together. */
   pixels: 2 ** 26,
