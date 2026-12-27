@@ -8,10 +8,9 @@
   import Button from '../components/Button.svelte';
   import Icon from '../components/Icon.svelte';
   import Lozenge from '../components/Lozenge.svelte';
-  import { openIssue } from '../issues/jump.js';
+  import { followIssueLink } from '../issues/jump.js';
   import { api } from '../lib/api.js';
   import { withMore } from '../lib/lists.js';
-  import { shouldIntercept } from '../lib/router.js';
   import { cleanTitle } from '../lib/text.js';
   import { placeOf, titleOf } from '../pages/cards.js';
   import { onAccessLost } from '../state/access.svelte.js';
@@ -93,11 +92,6 @@
     });
   });
 
-  function openTicket(e, key) {
-    if (!shouldIntercept(e, e.currentTarget, location.origin)) return;
-    e.preventDefault();
-    openIssue(key);
-  }
 </script>
 
 <svelte:document onvisibilitychange={onBack} />
@@ -115,7 +109,7 @@
               <span class="place">{placeOf(page)}</span>
             </a>
           {:else}
-            <a href="/issues/{encodeURIComponent(ticket.key)}" onclick={(e) => openTicket(e, ticket.key)}>
+            <a href="/issues/{encodeURIComponent(ticket.key)}" onclick={(e) => followIssueLink(e, e.currentTarget)}>
               <Icon name="ticket" size={16} />
               <span class="mono key">{ticket.key}</span>
               <span class="title" dir="auto">{cleanTitle(ticket.summary)}</span>

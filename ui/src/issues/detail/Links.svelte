@@ -16,7 +16,7 @@
   import { issuePaths } from '../../lib/prefetch.js';
   import { fetchSection, LINK_KINDS, errorText, failToast } from '../../state/issues.svelte.js';
   import { toast } from '../../state/toasts.svelte.js';
-  import { openIssue } from '../jump.js';
+  import { followIssueLink } from '../jump.js';
 
   /** @type {{ issue: any, meta: any, rev?: number }} */
   let { issue, meta, level = 3, rev = 0 } = $props();
@@ -128,7 +128,7 @@
       <ul>
         {#each g.links as l (l.id)}
           <li>
-            <a href="/issues/{encodeURIComponent(l.issue.key)}" onclick={(e) => (e.preventDefault(), openIssue(l.issue.key))} class:done={l.issue.status.category === 'done'}>
+            <a href="/issues/{encodeURIComponent(l.issue.key)}" onclick={(e) => followIssueLink(e, e.currentTarget)} class:done={l.issue.status.category === 'done'}>
               <span class="key mono">{l.issue.key}</span>
               <span class="summary">{stripBidi(l.issue.summary)}</span>
               <Lozenge category={l.issue.status.category} dotColor={l.issue.status.color}>{l.issue.status.name}</Lozenge>

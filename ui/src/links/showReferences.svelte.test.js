@@ -244,6 +244,35 @@ it('opens an issue beside the page you read, and leaves other clicks to the brow
   expect(location.pathname + location.search).toBe('/p/r2345678?issue=OXI-4');
   navigate('/', { force: true });
 });
+describe('a link to an issue', () => {
+  beforeEach(() => {
+    history.replaceState(null, '', '/p/r2345678');
+    Object.assign(nav, { route: { name: 'page' }, path: '/p/r2345678', params: { id: 'r2345678' }, query: {} });
+  });
+  afterEach(() => navigate('/', { force: true }));
+  const at = `${location.origin}/issues/OXI-4`;
+  /** Where a click leads; `null` if it is left to the router, which follows the address. */
+  const press = () => {
+    const link = box().querySelector('a.ref-issue');
+    let left = false;
+    addEventListener('click', (e) => ((left = !e.defaultPrevented), e.preventDefault()), { once: true });
+    link.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
+    return left ? null : location.pathname + location.search;
+  };
+  it.each(['OXI-4', at, `See ${at} now`, '[the keys](/issues/OXI-4)', '## Fix OXI-4'])('opens it beside the page: %s', async (source) => {
+    await show(source);
+    expect(press()).toBe('/p/r2345678?issue=OXI-4');
+  });
+  it.each([`${at}#comment-7`, `${at}?tab=history`, '[his answer](/issues/OXI-4#comment-7)', '[then](/issues/OXI-4?tab=history)'])('that says more is followed as written: %s', async (source) => {
+    await show(source);
+    expect(press()).toBeNull();
+    expect(box().querySelector('a').getAttribute('href')).toMatch(/OXI-4(#comment-7|\?tab=history)$/);
+  });
+  it('has no icon, unlike one to a page', async () => {
+    await show('[the keys](/issues/OXI-4) and [the guide](/p/k7m2qx9a)');
+    expect([...box().querySelectorAll('a')].map((a) => a.querySelectorAll('.ref-icon svg').length)).toEqual([0, 1]);
+  });
+});
 
 describe('a file that is not there for the reader', () => {
   const [HERE, GONE] = ['0197f0a2-1111-4abc-8def-0123456789ab', '0197f0a2-2222-4abc-8def-0123456789ab'];
