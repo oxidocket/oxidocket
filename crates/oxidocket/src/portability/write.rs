@@ -38,7 +38,7 @@ use super::{
 use crate::{
     admin::settings::{self, Lock, Settings},
     agile::import::{self as agile_import, AgileData},
-    attachments::{By, Owner, sync_refs},
+    attachments::{Owner, import::refer},
     auth::authz::ProjectRole,
     coord::events::Events,
     crypto::SecretKey,
@@ -711,11 +711,12 @@ impl<'a> Writer<'a> {
             IssueColumns::of(&checked)
                 .insert(self.conn, self.key)
                 .await?;
-            for (_, _, project, issue, _, _) in &checked {
-                let (owner, by) = (Owner::Issue(issue.id), By::Import);
-                sync_refs(self.conn, *project, owner, by, &[], &issue.description).await?;
-            }
-            Ok(())
+            let texts: Vec<_> = (checked.iter())
+                .map(|(_, _, project, issue, _, _)| {
+                    (*project, Owner::Issue(issue.id), issue.description.as_str())
+                })
+                .collect();
+            refer(self.conn, &texts).await
         }
         .await;
         let result = self.settle(inserted, first).await;
@@ -773,10 +774,8 @@ impl<'a> Writer<'a> {
         };
         let inserted: sqlx::Result<()> = async {
             inserted?;
-            for (_, _, c) in &rows {
-                import::comment_refs(self.conn, c.id, c.issue_id, &c.body).await?;
-            }
-            Ok(())
+            let comments: Vec<&ImportedComment> = rows.iter().map(|r| &r.2).collect();
+            import::comment_refs(self.conn, &comments).await
         }
         .await;
         let result = self.settle(inserted, first).await;

@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use super::{MAX_BODY, MAX_TITLE, store, tree, versions};
 use crate::{
-    attachments::{self, By, Owner as Files},
+    attachments::{Owner as Files, import::refer},
     crypto::SecretKey,
     error::ApiResult,
     pi,
@@ -164,13 +164,14 @@ pub async fn insert_versions(
     for ((v, title), body) in current.iter().zip(&page_titles).zip(&page_bodies) {
         keep_words(conn, v.page_id, title, body).await?;
     }
-    for v in versions {
-        let page = v.is_current.then_some(Files::Page(v.page_id));
-        for owner in page.into_iter().chain([Files::PageVersion(v.id)]) {
-            attachments::sync_refs(conn, v.project_id, owner, By::Import, &[], &v.body).await?;
-        }
-    }
-    Ok(())
+    let texts: Vec<_> = (versions.iter())
+        .flat_map(|v| {
+            let page = v.is_current.then_some(Files::Page(v.page_id));
+            let owners = page.into_iter().chain([Files::PageVersion(v.id)]);
+            owners.map(|owner| (v.project_id, owner, v.body.as_str()))
+        })
+        .collect();
+    Ok(refer(conn, &texts).await?)
 }
 
 /// Refuse the import if the texts of a project take too much space.

@@ -4,7 +4,11 @@
 //! content as sealed chunks, which copies in other projects share
 //! ([`super::moves`]). The only module that knows where the bytes are.
 
-use std::{collections::HashMap, ops::Range, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    ops::Range,
+    time::Duration,
+};
 
 use axum::body::Bytes;
 use chrono::{DateTime, Utc};
@@ -397,17 +401,34 @@ pub(super) async fn mark_unused(db: &PgPool) -> sqlx::Result<()> {
     Ok(())
 }
 
-/// Some files that nothing has referred to for [`KEEP_UNUSED`].
+/// Some files that nothing has referred to for [`KEEP_UNUSED`]. This is asked
+/// again and again, so it does not compare all of them with all references (see
+/// docs/ARCHITECTURE.md, Database).
 pub(super) async fn expired(db: &PgPool) -> sqlx::Result<Vec<Uuid>> {
-    sqlx::query_scalar(concat!(
-        "SELECT a.id FROM attachments a
-          WHERE a.state = 'ready' AND a.unused_since < now() - make_interval(secs => $1) AND ",
-        unreferenced!(),
-        " LIMIT 100"
-    ))
+    let mut files: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM attachments
+          WHERE state = 'ready' AND unused_since < now() - make_interval(secs => $1) LIMIT 100",
+    )
     .bind(KEEP_UNUSED.as_secs_f64())
     .fetch_all(db)
-    .await
+    .await?;
+    let used = referred_to(db, &files).await?;
+    files.retain(|f| !used.contains(f));
+    Ok(files)
+}
+
+/// Those of `files` that a text refers to.
+pub(super) async fn referred_to(
+    db: impl PgExecutor<'_>,
+    files: &[Uuid],
+) -> sqlx::Result<HashSet<Uuid>> {
+    let used: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT DISTINCT attachment_id FROM attachment_refs WHERE attachment_id = ANY($1)",
+    )
+    .bind(files)
+    .fetch_all(db)
+    .await?;
+    Ok(used.into_iter().collect())
 }
 
 /// Delete one of the [`expired`] files, unless a text refers to it since:

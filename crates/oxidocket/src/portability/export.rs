@@ -254,8 +254,18 @@ impl From<SettingsRow> for SettingsRecord {
 /// Issues of the exported projects (`$1`).
 const ISSUES_OF: &str = "SELECT id FROM issues WHERE project_id = ANY($1)";
 
-/// Pages of the exported projects (`$1`), in the trash or not.
-const PAGES_OF: &str = "SELECT id FROM pages WHERE project_id = ANY($1)";
+/// An issue of the exported projects. An array, not `IN (SELECT ...)`: right
+/// after an import PostgreSQL could compare each row with every issue (see
+/// docs/ARCHITECTURE.md, Database).
+const AN_ISSUE: &str = "= ANY(ARRAY(SELECT id FROM issues WHERE project_id = ANY($1)))";
+
+/// As [`AN_ISSUE`], for pages, in the trash or not.
+const A_PAGE: &str = "= ANY(ARRAY(SELECT id FROM pages WHERE project_id = ANY($1)))";
+
+/// A link between two of the exported issues. An array is not searched quickly
+/// where no index is used, so the second one is looked up.
+const A_LINK: &str = "source_id = ANY(ARRAY(SELECT id FROM issues WHERE project_id = ANY($1)))
+    AND (SELECT i.project_id FROM issues i WHERE i.id = target_id) = ANY($1)";
 
 /// Files `a` of the exported projects (`$1`): those that a text refers to. Only
 /// the person who uploaded one may know the name and content of any other, and
@@ -273,16 +283,16 @@ fn referenced_users_sql() -> String {
              UNION ALL SELECT user_id FROM project_members WHERE project_id = ANY($1)
              UNION ALL SELECT assignee_id FROM issues WHERE project_id = ANY($1)
              UNION ALL SELECT reporter_id FROM issues WHERE project_id = ANY($1)
-             UNION ALL SELECT author_id FROM comments WHERE issue_id IN ({ISSUES_OF})
+             UNION ALL SELECT author_id FROM comments WHERE issue_id {AN_ISSUE}
              UNION ALL SELECT created_by FROM issue_links
-                        WHERE source_id IN ({ISSUES_OF}) AND target_id IN ({ISSUES_OF})
-             UNION ALL SELECT user_id FROM issue_watchers WHERE issue_id IN ({ISSUES_OF})
-             UNION ALL SELECT actor_id FROM issue_history WHERE issue_id IN ({ISSUES_OF})
+                        WHERE {A_LINK}
+             UNION ALL SELECT user_id FROM issue_watchers WHERE issue_id {AN_ISSUE}
+             UNION ALL SELECT actor_id FROM issue_history WHERE issue_id {AN_ISSUE}
              UNION ALL SELECT uploaded_by FROM attachments a WHERE {EXPORTED_FILES}
              UNION ALL SELECT created_by FROM pages WHERE project_id = ANY($1)
              UNION ALL SELECT updated_by FROM pages WHERE project_id = ANY($1)
              UNION ALL SELECT deleted_by FROM pages WHERE project_id = ANY($1)
-             UNION ALL SELECT author_id FROM page_versions WHERE page_id IN ({PAGES_OF})
+             UNION ALL SELECT author_id FROM page_versions WHERE page_id {A_PAGE}
              UNION ALL SELECT created_by FROM boards WHERE project_id = ANY($1)
              UNION ALL SELECT created_by FROM sprints WHERE project_id = ANY($1)
              UNION ALL SELECT owner_id FROM saved_filters
@@ -592,7 +602,7 @@ async fn entity(
         Entity::PageVersions => {
             let sql = format!(
                 "SELECT id, page_id, version, title, body, author_id, created_at, {}
-                   FROM page_versions WHERE page_id IN ({PAGES_OF}) ORDER BY page_id, version",
+                   FROM page_versions WHERE page_id {A_PAGE} ORDER BY page_id, version",
                 tokens("page_versions", "page_versions.id", &["title", "body"])
             );
             rows(read, sql, ids, out, |r: Tokenised<PageVersionRecord>| {
@@ -630,7 +640,7 @@ async fn entity(
         Entity::Comments => {
             let sql = format!(
                 "SELECT id, issue_id, author_id, body, created_at, updated_at, {} FROM comments
-                  WHERE issue_id IN ({ISSUES_OF}) ORDER BY issue_id, created_at, id",
+                  WHERE issue_id {AN_ISSUE} ORDER BY issue_id, created_at, id",
                 tokens("comments", "comments.id", &["body"])
             );
             rows(read, sql, ids, out, |r: Tokenised<CommentRecord>| {
@@ -644,14 +654,14 @@ async fn entity(
             // Both ends must be exported; the rest are counted as dropped.
             let sql = format!(
                 "SELECT id, source_id, target_id, kind, created_by, created_at FROM issue_links
-                  WHERE source_id IN ({ISSUES_OF}) AND target_id IN ({ISSUES_OF}) ORDER BY id"
+                  WHERE {A_LINK} ORDER BY id"
             );
             rows(read, sql, ids, out, |r: LinkRecord| r).await
         }
         Entity::Watchers => {
             let sql = format!(
                 "SELECT issue_id, user_id, added_at FROM issue_watchers
-                  WHERE issue_id IN ({ISSUES_OF}) ORDER BY issue_id, user_id"
+                  WHERE issue_id {AN_ISSUE} ORDER BY issue_id, user_id"
             );
             rows(read, sql, ids, out, |r: WatcherRecord| r).await
         }
@@ -660,7 +670,7 @@ async fn entity(
             let sql =
                 format!(
                 "SELECT issue_id, actor_id, at, field, old_value, new_value, {} FROM issue_history
-                  WHERE issue_id IN ({ISSUES_OF}) ORDER BY issue_id, at, id",
+                  WHERE issue_id {AN_ISSUE} ORDER BY issue_id, at, id",
                 tokens("issue_history", "issue_history.id", &["old_value", "new_value"])
             );
             rows(read, sql, ids, out, |r: Tokenised<HistoryRecord>| {

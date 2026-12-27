@@ -7,6 +7,7 @@
 mod attachment_support;
 mod common;
 mod log_support;
+mod plan_support;
 mod portability_support;
 mod work_support;
 
@@ -14,14 +15,19 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use attachment_support::{comment, count, done, edit, id, link, page, send, upload, upload_bytes};
 use axum::http::Method;
-use common::{TestApp, TestResponse, TestUser, blocks_touched, own_pool, own_pool_with};
+use common::{TestApp, TestResponse, TestUser, own_pool};
 use log_support::Logs;
 use oxidocket::attachments::{
     self,
     import::{ImportedFile, insert_files},
     moves::MAX_REWRITE,
 };
-use portability_support::run_jobs;
+use plan_support::{
+    SIZES,
+    Statistics::{Emptied, New, Old},
+    assert_in_line, explained_pool, for_each, measure, rows_handled,
+};
+use portability_support::{apply_import, drop_instance, fresh_instance, run_jobs};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -349,126 +355,6 @@ async fn a_restored_version_has_its_files(pool: PgPool) {
 }
 
 // ----------------------------------------------------------- many at a time
-
-/// How many pages, or versions, there are at a time.
-const SIZES: [i32; 3] = [2, 1000, 3000];
-
-/// What PostgreSQL knows about the tables when many rows were just added.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Statistics {
-    /// Nothing about them: they are from before, when the tables were almost
-    /// empty. So it is right after an import, until the autovacuum comes by.
-    Old,
-    /// The same, but the tables were large before: they hardly had a row in many
-    /// blocks. So it is after something else that is as large was deleted.
-    Emptied,
-    New,
-}
-use Statistics::{Emptied, New, Old};
-
-impl Statistics {
-    /// Call it before the rows are added, and again after.
-    async fn gather(self, pool: &PgPool, are_added: bool) {
-        // Only here, not whenever the autovacuum gets to it.
-        let alone = "DO $$ DECLARE t regclass; BEGIN
-            FOR t IN SELECT c.oid FROM pg_class c WHERE relkind = 'r' AND relnamespace = 'public'::regnamespace
-            LOOP EXECUTE format('ALTER TABLE %s SET (autovacuum_enabled = off)', t); END LOOP; END $$";
-        if !are_added {
-            sqlx::raw_sql(alone).execute(pool).await.unwrap();
-        }
-        if !are_added || self == New {
-            let sql = match self {
-                Emptied => "VACUUM (ANALYZE, TRUNCATE off)",
-                Old | New => "VACUUM (ANALYZE)",
-            };
-            sqlx::raw_sql(sql).execute(pool).await.unwrap();
-        }
-    }
-}
-
-/// What the database does for a request, in the triggers too. None of this
-/// depends on what else the computer does.
-#[derive(Debug)]
-struct Work {
-    statements: usize,
-    blocks: i64,
-    /// The most rows that a plan handled.
-    rows: f64,
-}
-
-async fn measure<T>(pool: &PgPool, work: impl Future<Output = T>) -> (Work, T) {
-    let logs = Logs::default();
-    let (blocks, out) = blocks_touched(pool, async {
-        let _guard = logs.capture();
-        work.await
-    })
-    .await;
-    let work = Work {
-        statements: logs.statements(),
-        blocks,
-        rows: rows_handled(&logs.text()),
-    };
-    (work, out)
-}
-
-/// What was done for each of the [`SIZES`] took the same number of statements, fewer
-/// blocks than the limit, and no comparison of every row with every other. Such a
-/// comparison in memory touches no block, so both are looked at. Which plan is
-/// used differs from run to run, and one that is fine can touch three times what
-/// another does: so the limits are for each row, some times more than any of
-/// these takes, and far less than the square of the rows does.
-fn assert_in_line(what: &str, statistics: Statistics, work: &[Work], blocks: impl Fn(i64) -> i64) {
-    assert_eq!(work.len(), SIZES.len());
-    for (one, n) in work.iter().zip(SIZES) {
-        let said = format!("{what} of {n}, {statistics:?} statistics: {work:?}");
-        assert_eq!(one.statements, work[0].statements, "{said}");
-        assert!(one.blocks < blocks(n.into()), "{said}");
-        assert!(one.rows < f64::from(n + 1000) * 100.0, "{said}");
-    }
-}
-
-/// The limit of blocks for something that is done with `n` pages or versions.
-fn for_each(n: i64) -> i64 {
-    (n + 100) * 1000
-}
-
-/// [`own_pool`], with the plans of all but the quickest statements in the log,
-/// those of triggers and foreign keys too. One that compares thousands of rows
-/// with each other takes far longer than this limit on any computer.
-async fn explained_pool(pool: PgPool) -> PgPool {
-    let options = pool.connect_options().as_ref().clone().options([
-        ("session_preload_libraries", "auto_explain"),
-        ("auto_explain.log_min_duration", "5"),
-        ("auto_explain.log_nested_statements", "on"),
-        ("auto_explain.log_analyze", "on"),
-        ("auto_explain.log_timing", "off"),
-        ("auto_explain.log_level", "notice"),
-    ]);
-    own_pool_with(options).await
-}
-
-/// The most rows that the steps of one of the logged plans handled together,
-/// those they threw away included.
-fn rows_handled(plans: &str) -> f64 {
-    let after = |line: &str, what: &str| -> Option<f64> {
-        let rest = line.split_once(what)?.1;
-        let end = rest.find(|c: char| c != '.' && !c.is_ascii_digit());
-        rest[..end.unwrap_or(rest.len())].parse().ok()
-    };
-    let (mut most, mut sum, mut loops) = (0.0_f64, 0.0, 0.0);
-    for line in plans.lines() {
-        if line.starts_with("Query Text: ") {
-            sum = 0.0;
-        } else if let Some(rows) = after(line, "(actual rows=") {
-            loops = after(line, " loops=").unwrap();
-            sum += rows * loops;
-        } else if line.trim_start().starts_with("Rows Removed by") {
-            sum += after(line, ": ").unwrap() * loops;
-        }
-        most = most.max(sum);
-    }
-    most
-}
 
 /// `n` old versions of a page, each with a reference to every one of `files`.
 async fn old_versions(app: &TestApp, page: Uuid, n: i32, files: &[Uuid]) {
@@ -1062,11 +948,11 @@ async fn files_fit(app: &TestApp) -> String {
 
 /// Pages with files go here and there in an order that nobody thought of. A move
 /// never takes a file from a text, and gives it only those that it named and that
-/// something else shows where it goes.
+/// something else shows where it goes. Nor does an import.
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn random_moves_lose_no_file(pool: PgPool) {
     const KEYS: [&str; 3] = ["OLD", "NEW", "OPS"];
-    let app = TestApp::new(pool);
+    let app = TestApp::new(pool.clone());
     let t = team(&app, "OLD").await;
     let mut files = Vec::new();
     let mut tasks = Vec::new();
@@ -1169,6 +1055,49 @@ async fn random_moves_lose_no_file(pool: PgPool) {
         assert_eq!(files_fit(&app).await, "", "{said}");
     }
     assert!(moves > 30, "{moves}");
+
+    // An archive says nothing of this: an import finds it in the texts.
+    let before = shown(&app).await;
+    let root = app.admin("root").await;
+    let archive = export_of(&app, &root, &KEYS).await;
+    let (other, name) = fresh_instance(&pool).await;
+    let importer = other.admin("importer").await;
+    import(&other, &importer, archive, json!({})).await;
+    assert_eq!(files_fit(&other).await, "", "imported");
+    let after = shown(&other).await;
+    for (text, files) in &before {
+        assert!(
+            files.is_subset(&after[text]),
+            "{text}: {files:?}, {after:?}"
+        );
+    }
+    drop_instance(&pool, other, &name).await;
+
+    let archive = export_of(&app, &root, &KEYS[..1]).await;
+    import(&app, &root, archive, json!({ "project_key": "COPY" })).await;
+    assert_eq!(files_fit(&app).await, "", "copied");
+    let refs = async |key: &str| {
+        let of = "attachment_refs r JOIN attachments a ON a.id = r.attachment_id JOIN projects p ON p.id = a.project_id";
+        count(app.db(), &format!("{of} WHERE key = '{key}'")).await
+    };
+    assert!(refs("OLD").await > 10);
+    assert!(refs("COPY").await >= refs("OLD").await);
+}
+
+async fn export_of(app: &TestApp, by: &TestUser, keys: &[&str]) -> Vec<u8> {
+    let path = "/projects/export";
+    let res = send(app, by, Method::POST, path, json!({ "projects": keys })).await;
+    res.assert_status(202);
+    run_jobs(app).await;
+    let url = res.json["download_url"].as_str().unwrap();
+    app.get(url).token(by).send().await.bytes.clone()
+}
+
+async fn import(app: &TestApp, by: &TestUser, archive: Vec<u8>, options: Value) {
+    let plan = portability_support::upload(app, by, "/api/v1/projects/import", archive).await;
+    plan.assert_status(201);
+    let id = plan.json["id"].as_str().unwrap();
+    Box::pin(apply_import(app, by, id, options)).await;
 }
 
 async fn project_key(app: &TestApp, id: Uuid) -> String {

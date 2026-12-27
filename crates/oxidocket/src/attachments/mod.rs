@@ -79,6 +79,11 @@ pub enum Owner {
 }
 
 impl Owner {
+    /// Only pages move to other projects.
+    fn moves(self) -> bool {
+        matches!(self, Self::Page(_) | Self::PageVersion(_))
+    }
+
     fn parts(self) -> (&'static str, Uuid) {
         match self {
             Self::Issue(id) => ("issues", id),
@@ -300,18 +305,14 @@ pub async fn sync_refs(
     before: &[&str],
     text: &str,
 ) -> sqlx::Result<()> {
+    let By::User(writer) = by else {
+        return import::refer(conn, &[(project_id, owner, text)]).await;
+    };
     let wanted: Vec<Uuid> = referenced(&[text]).into_iter().collect();
-    if wanted.is_empty() && by == By::Import {
-        return Ok(());
-    }
     let seen: Vec<Uuid> = referenced(before).into_iter().collect();
-    replace_refs(conn, project_id, owner, by, &wanted, &seen).await?;
-    // Only pages move to other projects.
-    let moves = matches!(owner, Owner::Page(_) | Owner::PageVersion(_));
-    if moves && !(wanted.is_empty() && seen.is_empty()) {
-        // The files of an archive can come after its texts.
-        let all = by == By::Import;
-        moves::note_mentions(conn, owner, &wanted, all).await?;
+    replace_refs(conn, project_id, owner, writer, &wanted, &seen).await?;
+    if owner.moves() && !(wanted.is_empty() && seen.is_empty()) {
+        moves::note_mentions(conn, owner, &wanted).await?;
     }
     Ok(())
 }
@@ -320,7 +321,7 @@ async fn replace_refs(
     conn: &mut PgConnection,
     project_id: Uuid,
     owner: Owner,
-    by: By,
+    writer: Uuid,
     wanted: &[Uuid],
     seen: &[Uuid],
 ) -> sqlx::Result<()> {
@@ -340,24 +341,20 @@ async fn replace_refs(
     .await?;
     let new: Vec<Uuid> = sqlx::query_scalar(concat!(
         "SELECT a.id FROM attachments a
-          WHERE a.id = ANY($1) AND a.id = ANY($7) AND a.project_id = $2 AND a.state = 'ready'
-            AND ($3 OR (a.uploaded_by = $4 AND (a.was_used OR (a.id <> ALL($8) AND NOT EXISTS (
+          WHERE a.id = ANY($1) AND a.id = ANY($6) AND a.project_id = $2 AND a.state = 'ready'
+            AND ((a.uploaded_by = $3 AND (a.was_used OR (a.id <> ALL($7) AND NOT EXISTS (
                      SELECT 1 FROM attachment_mentions m JOIN page_versions v ON v.id = m.owner_id
                       WHERE m.owner_table = 'page_versions' AND m.attachment_id = a.id
-                        AND v.page_id IN (SELECT id FROM pages WHERE id = $6 UNION ALL
-                                          SELECT page_id FROM page_versions WHERE id = $6))))) OR ",
+                        AND v.page_id IN (SELECT id FROM pages WHERE id = $5 UNION ALL
+                                          SELECT page_id FROM page_versions WHERE id = $5))))) OR ",
         // Whoever writes the text reaches this project.
-        live_ref!("$4", "'in_person'"),
+        live_ref!("$3", "'in_person'"),
         ") AND NOT EXISTS (SELECT 1 FROM attachment_refs own WHERE own.attachment_id = a.id
-                              AND own.owner_table = $5 AND own.owner_id = $6)"
+                              AND own.owner_table = $4 AND own.owner_id = $5)"
     ))
     .bind(wanted)
     .bind(project_id)
-    .bind(by == By::Import)
-    .bind(match by {
-        By::User(user) => Some(user),
-        By::Import => None,
-    })
+    .bind(writer)
     .bind(table)
     .bind(id)
     .bind(&locked)

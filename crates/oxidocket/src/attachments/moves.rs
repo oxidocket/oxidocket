@@ -47,19 +47,60 @@ macro_rules! of_texts {
     };
 }
 
-/// Note which of the files that a text names it does not refer to. `all`: also
-/// those that are not there. See [`super::import::forget_missing`].
+/// The versions of `pages`, and the pages themselves.
+pub(super) async fn texts_of(conn: &mut PgConnection, pages: &[Uuid]) -> sqlx::Result<Vec<Uuid>> {
+    let mut texts: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM page_versions WHERE page_id = ANY($1)")
+            .bind(pages)
+            .fetch_all(conn)
+            .await?;
+    texts.extend(pages);
+    Ok(texts)
+}
+
+/// The files that `texts` name but do not refer to.
+pub(super) async fn mentioned_by(
+    conn: &mut PgConnection,
+    texts: &[Uuid],
+) -> sqlx::Result<Vec<Uuid>> {
+    sqlx::query_scalar(concat!(
+        "SELECT DISTINCT attachment_id FROM attachment_mentions WHERE",
+        of_texts!()
+    ))
+    .bind(texts)
+    .fetch_all(conn)
+    .await
+}
+
+/// Forget that `texts` name `files`.
+pub(super) async fn forget_mentions(
+    conn: &mut PgConnection,
+    texts: &[Uuid],
+    files: &[Uuid],
+) -> sqlx::Result<()> {
+    sqlx::query(concat!(
+        "DELETE FROM attachment_mentions WHERE",
+        of_texts!(),
+        "AND attachment_id = ANY($2)"
+    ))
+    .bind(texts)
+    .bind(files)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Note which of the files that a text names it does not refer to.
 pub(super) async fn note_mentions(
     conn: &mut PgConnection,
     owner: Owner,
     named: &[Uuid],
-    all: bool,
 ) -> sqlx::Result<()> {
     let (table, id) = owner.parts();
     sqlx::query(
         "WITH named AS (
              SELECT n.id FROM unnest($3::uuid[]) AS n(id)
-              WHERE ($4 OR EXISTS (SELECT 1 FROM attachments a WHERE a.id = n.id)) AND NOT EXISTS (
+              WHERE EXISTS (SELECT 1 FROM attachments a WHERE a.id = n.id) AND NOT EXISTS (
                  SELECT 1 FROM attachment_refs r
                   WHERE r.attachment_id = n.id AND r.owner_table = $1 AND r.owner_id = $2)),
          gone AS (
@@ -71,7 +112,6 @@ pub(super) async fn note_mentions(
     .bind(table)
     .bind(id)
     .bind(named)
-    .bind(all)
     .execute(conn)
     .await?;
     Ok(())
@@ -95,13 +135,7 @@ pub async fn with_pages(
     pages: &[Uuid],
     quota: u64,
 ) -> ApiResult<Moved> {
-    // The pages and their versions.
-    let mut texts: Vec<Uuid> =
-        sqlx::query_scalar("SELECT id FROM page_versions WHERE page_id = ANY($1)")
-            .bind(pages)
-            .fetch_all(&mut *conn)
-            .await?;
-    texts.extend(pages);
+    let texts = texts_of(conn, pages).await?;
     // Nobody adds one to these texts meanwhile: that needs the project's lock.
     let used: Vec<(Uuid, i64)> = sqlx::query_as(concat!(
         "SELECT attachment_id, count(*) FROM attachment_refs WHERE",
@@ -111,13 +145,7 @@ pub async fn with_pages(
     .bind(&texts)
     .fetch_all(&mut *conn)
     .await?;
-    let mentioned: Vec<Uuid> = sqlx::query_scalar(concat!(
-        "SELECT DISTINCT attachment_id FROM attachment_mentions WHERE",
-        of_texts!()
-    ))
-    .bind(&texts)
-    .fetch_all(&mut *conn)
-    .await?;
+    let mentioned = mentioned_by(conn, &texts).await?;
     let files: Vec<Uuid> = used.iter().map(|(id, _)| *id).collect();
     // By id, and so that nobody can add or remove a reference: what is looked
     // at next stays true.

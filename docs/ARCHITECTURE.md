@@ -272,7 +272,11 @@ docs/                    this file, API and admin guides
   `= ANY($1)`, or `= ANY(ARRAY(SELECT ...))` for ids from another table, not
   `IN (SELECT ...)`. A trigger copies the ids of its transition table to an array
   first (`attachment_refs_delete_owned`), because PostgreSQL does not know its size
-  either. `tests/page_attachments.rs` measures this with old statistics.
+  either. An import is one transaction, which can keep a plan that it made for the
+  first few rows, so it does not run a statement for each text either
+  (`attachments::import::refer`). An array is only quick with an index: to leave
+  out thousands of ids, do that in Rust. `tests/page_attachments.rs` and
+  `tests/portability_plans.rs` measure this with old statistics.
 - Each team owns a migration number range and creates files named
   `NNNN_description.sql` inside it. Never edit a migration after it is merged.
 
