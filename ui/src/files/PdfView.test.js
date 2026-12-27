@@ -267,3 +267,207 @@ it('is quiet when it is scrolled while it goes', async () => {
   listeners.mockRestore();
   expect(errors).not.toHaveBeenCalled();
 });
+
+describe('while someone scrolls', () => {
+  // A page is 580 wide here, and as high as this times its height over its width.
+  const [HEIGHT, GAP] = [725, 12];
+  const topOf = (index) => GAP + index * (HEIGHT + GAP);
+  let scroller, places, sizes;
+  /** Pages that say how large they are only when `meet` lets them. */
+  const showLong = async (props) => {
+    doc.pageCount = 20;
+    sizes = Array.from({ length: 20 }, () => Promise.withResolvers());
+    doc.page = async (index) => ({ ...doc.aPage, size: await sizes[index].promise });
+    vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockReturnValue(50);
+    await show(props);
+    scroller = box.querySelector('[data-pages]');
+    places = [];
+    let top = 0;
+    Object.defineProperty(scroller, 'scrollTop', { get: () => top, set: (to) => places.push((top = to)) });
+    // As a browser does, which moves it without a word to us but the event.
+    scroller.moveTo = async (to) => {
+      top = to;
+      scroller.dispatchEvent(new Event('scroll'));
+      await settle();
+    };
+  };
+  const meet = async (index, height) => {
+    sizes[index].resolve({ width: 800, height });
+    await settle();
+    await settle();
+  };
+
+  // WebKit moves smoothly for a key, and stops where anyone sets the place.
+  it('does not touch the place', async () => {
+    await showLong();
+    for (const to of [40, 200, 900, 1500]) await scroller.moveTo(to);
+    await settle(1000);
+    expect(places).toEqual([]);
+  });
+
+  it('sees that the beginning is reached, also at one bound', async () => {
+    await showLong();
+    await scroller.moveTo(topOf(5));
+    expect(box.querySelector('.entry input').value).toBe('6');
+    await scroller.moveTo(0);
+    expect(box.querySelector('.entry input').value).toBe('1');
+    expect(box.querySelector('.leaf').getAttribute('aria-label')).toBe('Page 1 of 20');
+  });
+
+  it('does not touch it for a page below that has another size', async () => {
+    await showLong();
+    await scroller.moveTo(200);
+    await meet(1, 500);
+    expect(box.querySelectorAll('.leaf')[1].style.height).toBe(`${HEIGHT / 2}px`);
+    await settle(1000);
+    await meet(2, 500);
+    expect(places).toEqual([]);
+  });
+
+  it('waits with a page above that has another size, and then keeps what is in view', async () => {
+    await showLong();
+    await scroller.moveTo(topOf(3) + 100);
+    await meet(2, 2000);
+    expect(places).toEqual([]);
+    await settle(100);
+    await scroller.moveTo(topOf(3) + 200);
+    await settle(100);
+    expect(places).toEqual([]);
+    await settle(100);
+    expect(places).toEqual([topOf(3) + 200 + HEIGHT]);
+    // That was not someone who scrolls.
+    scroller.dispatchEvent(new Event('scroll'));
+    await meet(1, 2000);
+    expect(places).toEqual([topOf(3) + 200 + HEIGHT]);
+  });
+
+  it.each([
+    ['ends sooner', 'Fit to width', { width: 800, height: 100 }],
+    ['is wider', 'Zoom in', { width: 8000, height: 1000 }],
+  ])('waits, too, with a page below when the document %s with it', async (_, zoom, size) => {
+    await showLong();
+    button(zoom).click();
+    await settle();
+    await scroller.moveTo(1e6);
+    const { style } = scroller.querySelector('.pages');
+    const extent = () => [style.width, style.height].join();
+    const before = extent();
+    await scroller.moveTo(Number.parseFloat(style.height) - 700);
+    places = [];
+    sizes[19].resolve(size);
+    await settle();
+    await settle();
+    expect([extent(), places]).toEqual([before, []]);
+    await settle(200);
+    expect(extent()).not.toBe(before);
+    expect(places).toHaveLength(1);
+  });
+
+  it('keeps what is in view at once when nobody does', async () => {
+    await showLong();
+    await scroller.moveTo(topOf(3) + 100);
+    await settle(1000);
+    await meet(2, 2000);
+    expect(places).toEqual([topOf(3) + 100 + HEIGHT]);
+  });
+
+  it('goes to another page at once, with the sizes that were waiting', async () => {
+    await showLong();
+    await scroller.moveTo(topOf(3) + 100);
+    await meet(2, 2000);
+    button('Next page').click();
+    await settle();
+    expect(places).toEqual([topOf(4) - GAP + HEIGHT]);
+    await settle(1000);
+    expect(places).toHaveLength(1);
+  });
+
+  it('does not touch the place when only the height of the view changes', async () => {
+    await showLong();
+    await scroller.moveTo(900);
+    vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(650);
+    resized();
+    await settle(1000);
+    expect(places).toEqual([]);
+  });
+
+  it('gets to the end with End, also when the last pages turn out larger on the way', async () => {
+    await showLong();
+    const press = (key) => scroller.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+    const end = topOf(20) - 700;
+    press('End');
+    await scroller.moveTo(end - 300);
+    await meet(19, 2000);
+    await scroller.moveTo(end);
+    expect(places).toEqual([]);
+    await settle(200);
+    expect(places).toEqual([end + HEIGHT]);
+    // And stays there when one more does.
+    await meet(18, 2000);
+    expect(places).toEqual([end + HEIGHT, end + 2 * HEIGHT]);
+  });
+
+  it('says that this is the last page, and does not go there again', async () => {
+    await showLong();
+    scroller.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true }));
+    await scroller.moveTo(topOf(20) - 1000);
+    for (const index of [17, 18, 19]) await meet(index, 2000);
+    // The end as it was, which is no longer near it.
+    await scroller.moveTo(topOf(17));
+    await settle(200);
+    expect(box.querySelector('.entry input').value).toBe('20');
+    places = [];
+    await scroller.moveTo(900);
+    await settle(1000);
+    expect(places).toEqual([]);
+  });
+
+  it('goes to the page that is asked for after End', async () => {
+    await showLong();
+    scroller.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true }));
+    await scroller.moveTo(900);
+    button('Next page').click();
+    await settle(1000);
+    expect(places).toEqual([topOf(2) - GAP]);
+  });
+
+  it.each([
+    ['another key', () => new KeyboardEvent('keydown', { key: 'PageUp', bubbles: true })],
+    ['the wheel', () => new WheelEvent('wheel', { bubbles: true })],
+    ['the scroll bar', () => new Event('pointerdown', { bubbles: true })],
+  ])('does not go to the end when %s follows End', async (_, event) => {
+    await showLong();
+    scroller.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true }));
+    scroller.dispatchEvent(event());
+    await scroller.moveTo(900);
+    await settle(1000);
+    expect(places).toEqual([]);
+  });
+
+  it('stays at the note under the last page', async () => {
+    await showLong({ cut: true });
+    await scroller.moveTo(topOf(20) - 700 + 50);
+    vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(690);
+    resized();
+    await settle(1000);
+    expect(places).toEqual([]);
+  });
+
+  it('goes where someone asks, also when the browser has moved on without a word', async () => {
+    await showLong();
+    await scroller.moveTo(900);
+    scroller.scrollTop = 950;
+    places = [];
+    button('Fit to width').click();
+    await settle();
+    expect(places).toEqual([900]);
+  });
+
+  it('is over when the document is closed', async () => {
+    await showLong();
+    await scroller.moveTo(900);
+    unmount(app);
+    app = null;
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});

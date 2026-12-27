@@ -1066,6 +1066,10 @@ place. On read, each reference is replaced by its address.
   In the editor, a file has its preview once its upload has arrived. The
   viewer has no paragraphs, lists or tables: they would get the margins of the
   text.
+  Keys and wheels scroll it smoothly, and WebKit ends such a movement when
+  anyone sets the place. So `PdfView.svelte` scrolls only when someone asks for
+  a place, or when what is in view would move; the size of a page that would
+  move it waits until nobody scrolls.
 - **PDFs are drawn by PDF.js** (`files/pdfDocument.js`), which is loaded when a
   preview comes near the view; import it only dynamically. A document is
   untrusted, also one that our converter made:
