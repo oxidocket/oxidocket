@@ -4,13 +4,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // What we let PDF.js do. It cannot draw here, so another stands in for it and
 // writes down how it is used; the browser flows use the real one.
-const pdfjs = vi.hoisted(() => ({ options: null, renders: [], workers: [], annotations: [], text: [], pageCount: 3, silent: [], frames: true, inWorker: true, cleaned: 0 }));
+const pdfjs = vi.hoisted(() => ({ options: null, renders: [], workers: [], annotations: [], text: [], pageCount: 3, silent: [], frames: true, inWorker: true }));
 vi.mock('pdfjs-dist/legacy/build/pdf.min.mjs', () => {
   class RenderingCancelledException extends Error {}
   const viewport = { width: 100, height: 200, scale: 1, convertToViewportPoint: (x, y) => [x, 200 - y] };
   const page = {
     getViewport: () => viewport,
-    cleanup: () => pdfjs.cleaned++,
+    cleanup: vi.fn(),
     getAnnotations: async () => pdfjs.annotations,
     streamTextContent: () => {
       let sent = 0;
@@ -388,60 +388,6 @@ describe('a document that takes too long', () => {
     expect(second.told()).toEqual([expect.objectContaining({ drawing: 2, large: true })]);
     pdfjs.renders.at(-1).task.finish();
     await second.drawing;
-  });
-  it('does not take another page of a document for the one that is drawn', async () => {
-    const all = [];
-    for (let i = 0; i < 2; i++) {
-      await open();
-      all.push({ reader: pdfjs.workers.at(-2), ...(await drawPage()) });
-    }
-    all[0].reader.say({ many: 1 });
-    all[1].reader.say({ many: 0 });
-    await settle();
-    for (const { task, drawing } of all) {
-      expect(task.cancel).not.toHaveBeenCalled();
-      task.finish();
-      await drawing;
-    }
-  });
-  it('lets only one page with many orders have them, of all documents', async () => {
-    const all = [];
-    /** Those whose orders are there or on their way: the render tasks that have not ended. */
-    const having = new Set();
-    for (let i = 0; i < 3; i++) {
-      await open();
-      const [reader, painter] = pdfjs.workers.slice(-2);
-      all.push({ reader, painter, ...(await drawPage()) });
-    }
-    const drawingsOf = ({ painter }) => {
-      for (const { drawing, ended } of painter.asked.splice(0)) {
-        if (drawing) having.add(painter);
-        if (ended) having.delete(painter);
-      }
-    };
-    const done = [];
-    for (let turn = 0; turn < 3; turn++) {
-      // PDF.js says it again whenever the orders are read again.
-      for (let i = 0; i < 3; i++) {
-        all.forEach(drawingsOf);
-        for (const { reader, painter } of all) if (having.has(painter)) reader.say({ many: 0 });
-        await settle();
-      }
-      all.forEach(drawingsOf);
-      expect(having.size).toBe(1);
-      const [painter] = having;
-      const { drawing } = all.find((each) => each.painter === painter);
-      const cleaned = pdfjs.cleaned;
-      pdfjs.renders.at(-1).task.finish();
-      all[turn].task.finish();
-      done.push((await drawing).complete);
-      // PDF.js keeps the orders until it is told.
-      expect(pdfjs.cleaned).toBeGreaterThan(cleaned);
-      await settle();
-    }
-    expect(done).toEqual([true, true, true]);
-    // One was in the way of nobody, and two began twice.
-    expect(pdfjs.renders).toHaveLength(5);
   });
   it('lets costly pages take turns, and counts only the time they work', async () => {
     const { first, second } = await rivals();

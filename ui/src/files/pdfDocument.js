@@ -110,7 +110,6 @@ export async function openPdf(url, { signal, onproblem }) {
   const lacking = new Set();
   reader.addEventListener('message', ({ data }) => {
     if (data?.lacks !== undefined) lacking.add(data.lacks);
-    if (data?.many !== undefined && data.many === current?.index && !current.claim()) current.giveUp(LARGE);
   });
   painter.addEventListener('message', ({ data }) => {
     if (data?.lacks !== undefined && data.lacks === current?.number) current.lacks = true;
@@ -256,13 +255,13 @@ export async function openPdf(url, { signal, onproblem }) {
         draw: (canvasSize, distance, signal) =>
           enqueue(
             distance,
-            (permit, large, claim) => {
+            (permit, large) => {
               const number = ++drawings;
               painter.postMessage({ drawing: number, permit, large, room: ROOM[device()][+large] });
               const drawing = draw(page, canvasSize, signal);
               /** Others have their turn. */
               let resting = false;
-              const mine = (current = { number, index, claim, lacks: false, giveUp: drawing.giveUp, held() {} });
+              const mine = (current = { number, lacks: false, giveUp: drawing.giveUp, held() {} });
               const working = patiently(drawing.done, drawing.stop, PATIENCE, () => resting);
               return {
                 done: patiently(working, drawing.stop, PATIENCE_IN_ALL)
@@ -270,8 +269,6 @@ export async function openPdf(url, { signal, onproblem }) {
                   .finally(() => {
                     current = null;
                     painter.postMessage({ ended: number });
-                    // PDF.js keeps the orders otherwise.
-                    page.cleanup();
                   }),
                 hold: () =>
                   new Promise((resolve) => {

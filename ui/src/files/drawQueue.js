@@ -82,7 +82,7 @@ export function createDrawQueue(atOnce = () => 1) {
   /**
    * @template T
    * @param {() => number} distance from the reader, asked when it matters
-   * @param {(permit: boolean, large: boolean, claim: () => boolean) => Work<T>} draw `claim`: it turns out to be large. True: it can go on
+   * @param {(permit: boolean, large: boolean) => Work<T>} draw
    * @param {AbortSignal} signal before its turn, the job is dropped; `draw` sees to the rest
    * @param {any} [key] the owner
    * @returns {Promise<T>}
@@ -93,10 +93,6 @@ export function createDrawQueue(atOnce = () => 1) {
       let timer;
       /** When it began or went on. */
       let since = 0;
-      const claim = () => {
-        largest ??= job;
-        return largest === job;
-      };
       const drop = () => {
         waiting.delete(job);
         reject(signal.reason);
@@ -144,7 +140,7 @@ export function createDrawQueue(atOnce = () => 1) {
           timer = setInterval(look, permit ? TURN : BRIEF);
           if (job.work) return job.work.go();
           signal.removeEventListener('abort', drop);
-          job.work = draw(permit, job.large, claim);
+          job.work = draw(permit, job.large);
           job.work.done
             .finally(end)
             .then(resolve, (e) => {
