@@ -69,7 +69,13 @@ vi.mock('pdfjs-dist/legacy/build/pdf.min.mjs', () => {
     VerbosityLevel: { ERRORS: 0 },
     GlobalWorkerOptions,
     PDFDataRangeTransport: class {},
-    PDFWorker: { create: ({ port }) => ({ port, destroy: vi.fn() }) },
+    PDFWorker: {
+      create({ port }) {
+        const worker = { port, destroy: vi.fn() };
+        pdfjs.readers.push(worker);
+        return worker;
+      },
+    },
     RenderingCancelledException,
     TextLayer: class {
       static layers = new Set();
@@ -149,7 +155,7 @@ const drawPage = async (signal = leaving.signal, index = 0) => {
 
 beforeEach(() => {
   vi.useFakeTimers();
-  Object.assign(pdfjs, { options: null, renders: [], workers: [], annotations: [], text: [], streams: [], layers: 0, pending: new Set(), asked: 0, pageCount: 3, silent: [], inWorker: true, opening: null, endless: false });
+  Object.assign(pdfjs, { options: null, renders: [], workers: [], annotations: [], text: [], streams: [], layers: 0, pending: new Set(), readers: [], asked: 0, pageCount: 3, silent: [], inWorker: true, opening: null, endless: false });
   Object.assign(file, { close: vi.fn(), waiting: false, arrives: null });
   leaving = new AbortController();
   onproblem = vi.fn();
@@ -714,6 +720,7 @@ describe('leaves nothing behind', () => {
     expect(pdfjs.workers.every((worker) => worker.terminate.mock.calls.length)).toBe(true);
     expect([...listeners]).toEqual([]);
     expect([...pdfjs.pending]).toEqual([]);
+    expect(pdfjs.readers.every((worker) => worker.destroy.mock.calls.length)).toBe(true);
   };
   const words = [[{ str: 'so far' }]];
   const stages = {
