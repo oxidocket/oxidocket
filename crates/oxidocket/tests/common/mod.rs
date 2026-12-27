@@ -131,8 +131,10 @@ const OWN_CONNECTIONS: u32 = 5;
 
 /// The test's database with connections of its own. The pools that
 /// `sqlx::test` hands out share 20 connections in each test binary, so tests
-/// that hold one while they wait for another can wait for each other. Close it
-/// at the end, or the database cannot be deleted.
+/// that hold one while they wait for another can wait for each other. What such
+/// a pool has taken of the 20 goes back only at the end of its test, even if its
+/// connections are closed before. Close your own pool at the end, or the
+/// database cannot be deleted.
 pub async fn own_pool(pool: PgPool) -> PgPool {
     own_pool_with(pool.connect_options().as_ref().clone()).await
 }
