@@ -647,10 +647,12 @@ it('fills a grid of thin strips, which costs little as long as no edge is slante
 describe('the canvases of a page', () => {
   const ask = (data) => page.dispatchEvent(new MessageEvent('message', { data }));
   const said = () => page.postMessage.mock.calls.splice(0).map(([message]) => message);
-  const canvas = (pixels) => new OffscreenCanvas(pixels / 10, 10);
+  /** Each canvas counts as so many pixels at least. */
+  const LEAST = 8192;
+  const canvas = (width) => new OffscreenCanvas(width, LEAST);
 
   it('have room for so many pixels together, and one that has no room is not made', () => {
-    ask({ drawing: 1, room: 1000 });
+    ask({ drawing: 1, room: 1000 * LEAST });
     const first = canvas(600);
     canvas(400).context.fill();
     expect(said()).toEqual([]);
@@ -660,7 +662,11 @@ describe('the canvases of a page', () => {
     expect(said()).toEqual([]);
     const third = canvas(20);
     expect(third.width * third.height).toBe(1);
-    expect([second.width, second.height]).toEqual([59, 10]);
+    third.width = third.height = 50;
+    // A page can go on to ask for thousands. They are all the same one.
+    expect(canvas(20)).toBe(third);
+    expect(third.width * third.height).toBe(1);
+    expect([second.width, second.height]).toEqual([590, LEAST]);
     // It is drawn again, with more room, so there is no need to go on.
     expect(said()).toEqual([{ large: 1 }]);
     canvas(20);
@@ -671,28 +677,44 @@ describe('the canvases of a page', () => {
   });
 
   it('end the page with the note when there is no room left for a large one', () => {
-    ask({ drawing: 2, room: 1000, large: true });
+    ask({ drawing: 2, room: 1000 * LEAST, large: true });
     canvas(1000);
     for (let i = 0; i < 5; i++) canvas(1000);
     expect(said()).toEqual([{ lacks: 2 }]);
   });
 
   it('count when one gets another size, and do not let it', () => {
-    ask({ drawing: 3, room: 1000, large: true });
+    ask({ drawing: 3, room: 1000 * LEAST, large: true });
     const each = new OffscreenCanvas(1, 1);
-    [each.width, each.height] = [50, 10];
+    [each.width, each.height] = [500, LEAST];
     const other = canvas(500);
     // One gives its old pixels back for the new ones.
-    [each.width, other.height] = [50, 10];
+    [each.width, other.height] = [500, LEAST];
     expect(said()).toEqual([]);
-    each.height = 11;
+    each.height = LEAST + 100;
     expect(each.height).toBe(1);
     expect(said()).toEqual([{ lacks: 3 }]);
-    ask({ drawing: 4, room: 1000, large: true });
+    ask({ drawing: 4, room: 1000 * LEAST, large: true });
     const wide = canvas(1000);
-    wide.width = 101;
+    wide.width = 1001;
     expect(wide.width).toBe(1);
     expect(said()).toEqual([{ lacks: 4 }]);
+  });
+
+  it('have a least price: thousands of tiny ones inside each other do not fit', () => {
+    ask({ drawing: 1, room: 1000 * LEAST });
+    const all = Array.from({ length: 1000 }, (_, i) => new OffscreenCanvas(1 + (i % 9), 1));
+    expect(said()).toEqual([]);
+    // An empty one costs nothing.
+    all[0].width = 0;
+    new OffscreenCanvas(3, 3);
+    expect(said()).toEqual([]);
+    const rest = new OffscreenCanvas(1, 1);
+    expect(said()).toEqual([{ large: 1 }]);
+    ask({ ended: 1 });
+    // The context of the old one keeps what was saved in it.
+    expect(new OffscreenCanvas(1, 1)).not.toBe(rest);
+    expect(all.every(({ width }) => width === 0)).toBe(true);
   });
 
   describe('drawn on each other', () => {
@@ -700,6 +722,9 @@ describe('the canvases of a page', () => {
     let read;
     beforeEach(() => {
       read = [];
+      // Drawing is quick, so it waits rarely for other reasons.
+      const { context } = new Plain();
+      for (let i = 0; i < 9000; i++) context.fill();
       vi.spyOn(OffscreenCanvasRenderingContext2D.prototype, 'getImageData').mockImplementation(function () {
         read.push(this.canvas);
       });
@@ -712,7 +737,7 @@ describe('the canvases of a page', () => {
     };
 
     it('are waited for when the browser keeps copies of as many pixels as there is room for', () => {
-      ask({ drawing: 1, room: 1000 });
+      ask({ drawing: 1, room: 1000 * LEAST });
       const [page, group] = [canvas(100), canvas(100)];
       pass(page, 400);
       pass(group, 400);
@@ -727,22 +752,34 @@ describe('the canvases of a page', () => {
       expect(said()).toEqual([]);
     });
 
+    it('are waited for after so many, however small they are', () => {
+      ask({ drawing: 1, room: 1000 * LEAST });
+      const page = canvas(100);
+      for (let i = 0; i < 3003; i++) {
+        const group = new OffscreenCanvas(8, 8);
+        page.context.drawImage(group, 0, 0);
+        group.width = group.height = 0;
+      }
+      expect(read).toEqual([page, page, page]);
+      expect(said()).toEqual([]);
+    });
+
     it('count as copies of a pattern, too, and one that is empty by now is not waited for', () => {
-      ask({ drawing: 1, room: 1000 });
+      ask({ drawing: 1, room: 1000 * LEAST });
       const [page, group] = [canvas(100), canvas(100)];
       pass(group, 400);
       group.width = 0;
       for (let i = 0; i < 2; i++) page.context.createPattern(canvas(10), 'no-repeat');
-      page.context.createPattern({ width: 100, height: 7 }, 'no-repeat');
+      page.context.createPattern({ width: 700, height: LEAST }, 'no-repeat');
       expect(read).toEqual([page]);
     });
 
     it('begin anew with each page, and pictures of the file have no copies', () => {
       for (let i = 1; i < 9; i++) {
-        ask({ drawing: i, room: 1000 });
+        ask({ drawing: i, room: 1000 * LEAST });
         const page = canvas(100);
         pass(page, 800);
-        page.context.drawImage({ width: 9000, height: 1, close() {} }, 0, 0);
+        page.context.drawImage({ width: 300, height: LEAST, close() {} }, 0, 0);
       }
       expect(read).toEqual([]);
     });
@@ -756,47 +793,45 @@ describe('the canvases of a page', () => {
   });
 
   it('are given back when the page ends, also what PDF.js forgets', () => {
-    // It keeps this one, to look at colors.
-    const pixel = new OffscreenCanvas(1, 1);
-    for (const end of [{ ended: 4 }, { drawing: 5, room: 1000 }]) {
-      ask({ drawing: 4, room: 1000 });
+    for (const end of [{ ended: 4 }, { drawing: 5, room: 1000 * LEAST }]) {
+      ask({ drawing: 4, room: 1000 * LEAST });
       const forgotten = [canvas(500), canvas(500)];
       ask(end);
       expect(forgotten.map(({ width }) => width)).toEqual([0, 0]);
-      ask({ drawing: 5, room: 1000 });
+      ask({ drawing: 5, room: 1000 * LEAST });
       canvas(1000);
       expect(said()).toEqual([]);
     }
-    expect(pixel.width).toBe(1);
   });
 
   it('are not made any more when the page has ended, until the next one begins', () => {
-    ask({ drawing: 1, room: 1000 });
+    ask({ drawing: 1, room: 1000 * LEAST });
     ask({ ended: 1 });
     // PDF.js may not know yet.
     const late = canvas(500);
     late.context.fill();
     expect([late.width * late.height, strokes.length]).toEqual([1, 0]);
-    ask({ drawing: 2, room: 1000 });
+    ask({ drawing: 2, room: 1000 * LEAST });
     canvas(500).context.fill();
     expect(strokes).toHaveLength(1);
     expect(said()).toEqual([]);
   });
+
   it('are given back when a page ends that is held', () => {
     const channel = new self.MessageChannel();
     channel.port1.onmessage = vi.fn();
-    ask({ drawing: 6, room: 1000 });
+    ask({ drawing: 6, room: 1000 * LEAST });
     const held = canvas(500);
     ask({ hold: 6 });
     channel.port2.postMessage(null);
-    expect(held.width).toBe(50);
+    expect(held.width).toBe(500);
     ask({ ended: 6 });
     expect(held.width).toBe(0);
     // PDF.js goes on, to find out that it is over.
     expect(channel.port1.onmessage).toHaveBeenCalledOnce();
-    ask({ drawing: 7, room: 1000 });
+    ask({ drawing: 7, room: 1000 * LEAST });
     const next = canvas(500);
     ask({ ended: 6 });
-    expect(next.width).toBe(50);
+    expect(next.width).toBe(500);
   });
 });

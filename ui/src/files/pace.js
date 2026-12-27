@@ -11,7 +11,7 @@
 // Dashes finer than a pixel are drawn as the solid line that they look like.
 // All others are drawn as they are, or left out when there are too many, and
 // the page says so.
-import { emptyCanvases, giveRoom } from './canvases.js';
+import { emptyCanvases, giveRoom, priceOf } from './canvases.js';
 
 const ORDERS = ['stroke', 'fill', 'fillRect', 'fillText', 'strokeText', 'drawImage', 'putImageData', 'clip'];
 /** Milliseconds: a wait is to be shorter than `LONG`, and is worth it from `SHORT` on. */
@@ -100,13 +100,13 @@ function catchUp(context) {
 // the other one is drawn, also when the first is given back or used again. 200
 // masks of 16 megapixels in a row took over 5 GB. Only reading from the canvas
 // that they were drawn on ends that.
-/** Pixels of the copies since the last wait for them, and what they were drawn on. */
+/** The price of the copies since the last wait for them, and what they were drawn on. */
 let copied = 0;
 let mostCopied = Infinity;
 /** @type {Set<OffscreenCanvasRenderingContext2D>} */
 const holding = new Set();
-function copies(context, { width, height }) {
-  copied += width * height;
+function copies(context, canvas) {
+  copied += priceOf(canvas);
   holding.add(context);
   if (copied <= mostCopied) return;
   const all = [...holding];

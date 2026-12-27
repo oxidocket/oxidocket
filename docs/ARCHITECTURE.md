@@ -1087,7 +1087,9 @@ place. On read, each reference is replaced by its address.
     document draws one page at a time, so no page pays for another. A page
     that goes over ends there, with a note and the download link.
     - Reading (`readerBudget.js`): 1,000,000 orders to draw, 32 MB of points
-      in paths, 64 megapixels of images. Many images on a page are made
+      in paths, 64 megapixels of images. A browser takes 1 to 4 KB for an
+      order, and gives that back late, so a page with that many takes 1 to 2 GB
+      in Chromium, and three of them 3 to 5. Many images on a page are made
       smaller, and large ones are unpacked one after the other. PDF.js cannot
       do that, and leaves out one that is too large without a word:
       `ui/vite-pdfjs.js` changes two places for that, and the build fails when
@@ -1168,6 +1170,8 @@ place. On read, each reference is replaced by its address.
     needs 19 with the transparency that we saw in real exports. All canvases
     are given back when a drawing ends, however it ends. 1000 groups inside
     each other passed 8 GB in Chromium before, and take 0.7 GB now.
+    Each canvas counts as 8,192 pixels at least: a tiny one takes 17 KB in
+    Chromium and 58 KB in WebKit. So about 4,000 fit, or 12,000.
   - PDF.js keeps the canvas of each soft mask until the page ends. So a page
     with several masks as large as itself is not complete at a large zoom:
     four are too many at 400%, and 30 at 100%. The real exports that we tried
