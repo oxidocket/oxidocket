@@ -12,8 +12,9 @@
   import PausedNote from '../components/PausedNote.svelte';
   import RichEditor from '../editor/RichEditor.svelte';
   import HeldSave from '../uploads/HeldSave.svelte';
+  import { wentAlong } from '../uploads/uploads.svelte.js';
   import { api } from '../lib/api.js';
-  import { movedFiles, replaceIds } from '../lib/attachments.js';
+  import { fileIds, movedFiles, replaceIds } from '../lib/attachments.js';
   import { STILL_UNSAVED, loadSent } from '../lib/drafts.js';
   import { clearPageDraft, loadPageDraft, newPageKey, savePageDraft } from '../lib/pages/drafts.js';
   import { baseFrom, changedFields, clashes, rebase, savePage } from '../lib/pages/edit.js';
@@ -77,13 +78,19 @@
   $effect(() => {
     if (theirs && !updating && !changed(baseFrom(theirs), draft)) base = baseFrom(theirs);
   });
-  // Moved to another project: its files have other ids there, and nothing else is new in the text.
+  // Moved to another project: its files went along. They keep their ids, but for those that
+  // something else names, too: these were copied, and then nothing else is new in the text.
   // Before the editor hears of the project (its effects run before ours): a file that it
   // does not know there is uploaded again.
   $effect.pre(() => {
+    if (!page) return;
     const ids = theirs && movedFiles(base.body, theirs.body);
-    if (!ids) return;
+    const saved = fileIds(page.body).map((id) => /** @type {[string, string]} */ ([id, id]));
+    // A personal space has no key.
+    const project = page.project.key ?? page.project.id;
     untrack(() => {
+      wentAlong(new Map([...saved, ...(ids ?? [])]), project);
+      if (!ids) return;
       editor?.moveFiles(ids);
       base = { ...base, body: theirs.body };
       body = replaceIds(body, ids);

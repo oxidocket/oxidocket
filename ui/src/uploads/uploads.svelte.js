@@ -317,8 +317,23 @@ export async function replaceFile(id, project, file) {
 /** Text with the ids that the server gave, for use outside of its editor (the clipboard). */
 export const withRealIds = (text, project) => all.filter((u) => u.project === project && u.state === 'done').reduce((t, u) => t.replaceAll(u.id, u.attachment.id), text);
 
-/** What a text may call the files that the server knows by `ids`, and what they are called now. @param {Map<string, string>} ids @returns {[string, string][]} */
-export const uploadedAs = (ids) => all.filter((u) => ids.has(u.attachment?.id)).map((u) => [u.id, ids.get(u.attachment.id)]);
+/**
+ * The files that the saved text of a page names are in `project`: it moved
+ * there, and they went along. So what a text there means by them need not be
+ * uploaded again. @param {Map<string, string>} ids what each is called there, by its id until then
+ */
+export function wentAlong(ids, project) {
+  const now = new Map(all.filter((u) => u.project !== project && ids.has(u.attachment?.id)).map((u) => [u.id, u]));
+  for (const [id, was] of now) {
+    const attachment = { ...was.attachment, id: ids.get(was.attachment.id) };
+    const other = uploadOf(id, project);
+    if (other?.attachment?.id === attachment.id) continue;
+    other?.stop();
+    const upload = new Upload({ id, project, file: was.file, kind: was.kind, like: was });
+    Object.assign(upload, { state: 'done', progress: 1, attachment });
+    all = [...all.filter((u) => u !== other), upload];
+  }
+}
 
 /** The text to save, from the one in an editor. */
 export function cleanText(text, project) {
