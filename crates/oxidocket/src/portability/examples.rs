@@ -5,7 +5,9 @@
 //! name, key and short id is once in its text, so it is also a place.
 //!
 //! What the server still reads differently. Where a text can be read in two ways,
-//! it takes it for code.
+//! it takes it for code. That still fails in a few texts that nobody writes (39 of
+//! 35 million of six lines): a quote or an item with a line like `| - |` in it, an
+//! indented line that goes on without the marks, `===`, and indented code.
 //!
 //! It finds more, so an import rewrites more:
 //! - Keys in the words of a link or an image, though the UI makes no second link
@@ -20,6 +22,8 @@
 //!   right after an address in an emphasis that starts before it
 //!   (`**see https://x.example**OXI-1`): that depends on all of the paragraph.
 //! - A key in an address in `<…>` with a user or a password, which is no link.
+//! - All after a line like `|---|` that is indented by three columns or more
+//!   and has no head of a table above it, and the paragraph above it.
 //! - A paragraph that has both a link definition and a line like `| - |` in it,
 //!   and text indented by four columns or more after that.
 //! - In a quote that goes on without its `>`: indented text after a paragraph

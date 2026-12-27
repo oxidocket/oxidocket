@@ -264,6 +264,12 @@ impl<'a> Cursor<'a> {
         quoted
     }
 
+    /// Whether only a tab is left, or one after a few spaces.
+    fn is_tab(&self) -> bool {
+        let spaces = self.rest.run(' ');
+        spaces <= 3 && &self.rest[spaces..] == "\t"
+    }
+
     pub fn quoted(&self) -> bool {
         self.indent() <= 3 && self.body().starts_with('>')
     }
@@ -472,6 +478,9 @@ struct Reader<'a, 'l> {
     prose: bool,
     /// So many of its lines go up to the last one like the `|---|` of a table.
     ruled: usize,
+    /// An indented `|---|` came that makes no table. What the UI takes for code
+    /// after one is not known here, so all is, and the paragraph above too.
+    lost: bool,
 }
 
 impl<'a, 'l> Reader<'a, 'l> {
@@ -487,6 +496,7 @@ impl<'a, 'l> Reader<'a, 'l> {
             unquoted: false,
             prose: false,
             ruled: 0,
+            lost: false,
         }
     }
 
@@ -581,6 +591,9 @@ impl<'a, 'l> Reader<'a, 'l> {
 
     fn line(&mut self, n: usize, each: Each<'a, '_>) {
         let line = self.all.each[n];
+        if self.lost {
+            return each(Block::Code(line));
+        }
         let mut c = Cursor::new(line.drop_end(['\n', '\r']));
         let in_quote = matches!(self.stack.first(), Some(Container::Quote(_)));
         self.quoted_list = in_quote && self.quoted_list
@@ -627,6 +640,9 @@ impl<'a, 'l> Reader<'a, 'l> {
             }
         } else if self.html.is_some() {
             self.html_line(line, &c, each);
+        } else if self.table && !self.in_item() && c.is_tab() {
+            // The UI takes only spaces for a blank line under a table.
+            self.add(self.row(n, &c));
         } else if c.blank() {
             self.finish(n, each);
             each(Block::Marks(line));
@@ -710,8 +726,9 @@ impl<'a, 'l> Reader<'a, 'l> {
             .last()
             .is_some_and(|above| self.table || starts_table(text, above, &row));
         let line = &text[row.body..row.end];
+        let tab = row.deep && text[row.start..row.body].has('\t');
         let rule =
-            !row.deep && line.has('|') && line.run(['|', ':', '-', ' ', '\n', '\r']) == line.len();
+            !tab && line.has('|') && line.run(['|', ':', '-', ' ', '\n', '\r']) == line.len();
         self.paragraph.push(row);
         if rule {
             self.ruled = self.paragraph.len();
@@ -742,8 +759,14 @@ impl<'a, 'l> Reader<'a, 'l> {
     /// before the two, even if they make no table.
     fn is_above_a_rule(&self, n: usize) -> bool {
         (self.all.each.get(n + 1)).is_some_and(|next| {
-            let next = next.skip([' ', '\t', '>']);
-            (self.ruled > 0 || next.has(['|', ':'])) && is_delimiter_row(next)
+            let mut c = Cursor::new(next.drop_end(['\n', '\r']));
+            for _ in &self.stack {
+                looked(1);
+                c.quote_mark();
+            }
+            c.indent() <= 3
+                && (self.ruled > 0 || c.body().has(['|', ':']))
+                && is_delimiter_row(c.body())
         })
     }
 
@@ -818,6 +841,16 @@ impl<'a, 'l> Reader<'a, 'l> {
         let (rel, body) = (c.indent(), c.body());
         let depth = self.stack.len();
         let empty = self.paragraph.is_empty();
+        if rel == 3 || rel > 3 && !empty {
+            let row = self.row(n, c);
+            if self.is_odd_rule(&row) {
+                let paragraph = std::mem::take(&mut self.paragraph);
+                let from = paragraph.first().map_or(row.start, |first| first.start);
+                each(Block::Code(&self.all.text[from..row.end]));
+                self.lost = true;
+                return;
+            }
+        }
         if rel >= 4 && (self.table || empty && !defined) {
             self.finish(n, each);
             return code_line(line, c, each);
@@ -848,6 +881,17 @@ impl<'a, 'l> Reader<'a, 'l> {
         } else {
             self.add(row);
         }
+    }
+
+    /// Whether `row` is the `|---|` of a table, but the line above is no head
+    /// for it. (A table that is only indented too far is just text to the UI.)
+    fn is_odd_rule(&self, row: &Line) -> bool {
+        let [rule, above] = [Some(row), self.paragraph.last()]
+            .map(|line| line.map_or("", |line| &self.all.text[line.body..line.end]));
+        let head = above.has('|')
+            && !is_delimiter_row(above)
+            && cells(above).count() == cells(rule).count();
+        rule.has(['|', ':']) && is_delimiter_row(rule) && !head
     }
 }
 

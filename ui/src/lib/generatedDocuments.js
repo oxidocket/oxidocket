@@ -195,7 +195,7 @@ const LAST = pad(WIDE, ['see OXI-1']);
 export function everyList(more = 0) {
   const lines = ['', ...pad(WIDE, ['- a', '1. a', 'text', '```'])];
   const few = ['', '- a', '  - a', 'text', '      text', '-    a', '      3. a', '  ```', '> text', '> - a', '>       text', '>   ```', '> ', '| a | b |', '|---|---|', '> | a | b |'];
-  const others = ['', '- a', 'a', '# a', '---', '===', '-', '<div>', '<b>', '[a]: /x', '        10. a', '| - |', '|---|---|', '> - ---', '> \ta', '  2) ~~~', '   -\ta'];
+  const others = ['', '\t', '     -|-', '- a', 'a', '# a', '---', '===', '-', '<div>', '<b>', '[a]: /x', '        10. a', '| - |', '|---|---|', '> - ---', '> \ta', '  2) ~~~', '   -\ta'];
   const repeat = (list, n) => Array.from({ length: n }, () => list);
   return [
     [['- a', '1. a', '  - a', '   10. a', '-', '-    a'], ...repeat(lines, 2 + more), LAST],
