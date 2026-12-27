@@ -9,10 +9,13 @@ use std::{borrow::Cow, cell::Cell, collections::HashMap, ops::Range};
 use super::{
     html::{self, Ends},
     layout::{Fences, Layout, colons, layout},
+    lists::{Container, Item, Quote, Taken},
     look::{Chars, Look, looked},
 };
 use crate::pi::reference;
 
+/// What the address of an issue starts with, before its key (`ui/src/routes.js`).
+pub(crate) const ISSUE_PATH: &str = "/issues/";
 /// What a link to a page starts with, before its short id.
 pub(crate) const PAGE_PATH: &str = "/p/";
 
@@ -170,16 +173,16 @@ fn only_spaces(rest: &str) -> bool {
 /// A position in a line, in columns: tabs advance to the next multiple of
 /// 4 and may be consumed in part (`pending` columns of one remain).
 #[derive(Clone, Copy)]
-struct Cursor<'a> {
-    rest: &'a str,
+pub(super) struct Cursor<'a> {
+    pub rest: &'a str,
     col: usize,
-    pending: usize,
+    pub pending: usize,
     /// In a list: the UI counts the columns of tabs anew after `> `.
-    listed: bool,
+    pub listed: bool,
 }
 
 impl<'a> Cursor<'a> {
-    fn new(line: &'a str) -> Self {
+    pub fn new(line: &'a str) -> Self {
         Self {
             rest: line,
             col: 0,
@@ -189,7 +192,7 @@ impl<'a> Cursor<'a> {
     }
 
     /// Columns of whitespace ahead.
-    fn indent(&self) -> usize {
+    pub fn indent(&self) -> usize {
         let (mut cols, mut col) = (self.pending, self.col + self.pending);
         for c in self.rest.chars() {
             let w = match c {
@@ -205,7 +208,7 @@ impl<'a> Cursor<'a> {
     }
 
     /// Consume `n` columns of whitespace.
-    fn skip_cols(&mut self, mut n: usize) {
+    pub fn skip_cols(&mut self, mut n: usize) {
         let part = n.min(self.pending);
         self.pending -= part;
         self.col += part;
@@ -247,12 +250,51 @@ impl<'a> Cursor<'a> {
         }
     }
 
+    /// Whether a quote goes on or starts here. Its mark is read then.
+    pub fn quote_mark(&mut self) -> bool {
+        let quoted = self.quoted();
+        if quoted {
+            let indent = self.indent();
+            self.skip_cols(indent);
+            if self.listed {
+                self.col = indent;
+            }
+            self.skip_quote_mark();
+        }
+        quoted
+    }
+
+    pub fn quoted(&self) -> bool {
+        self.indent() <= 3 && self.body().starts_with('>')
+    }
+
+    /// The place after the mark of a quote or a list item here, whatever
+    /// follows it.
+    pub fn mark(&self) -> Option<Self> {
+        let body = self.body();
+        let marker = if body.starts_with(['-', '+', '*', '>']) {
+            1
+        } else {
+            let digits = body.run(|c: char| c.is_ascii_digit());
+            if !(1..=9).contains(&digits) || !body[digits..].starts_with(['.', ')']) {
+                return None;
+            }
+            digits + 1
+        };
+        let mut after = *self;
+        after.skip_cols(self.indent());
+        after.skip_bytes(marker);
+        // The UI counts the columns of a tab after it from the text around it.
+        after.col = self.indent() + marker;
+        (self.indent() <= 3).then_some(after)
+    }
+
     /// The text after the whitespace ahead.
-    fn body(&self) -> &'a str {
+    pub fn body(&self) -> &'a str {
         self.rest.skip([' ', '\t'])
     }
 
-    fn blank(&self) -> bool {
+    pub fn blank(&self) -> bool {
         only_spaces(self.rest)
     }
 }
@@ -260,76 +302,34 @@ impl<'a> Cursor<'a> {
 /// Containers in each other beyond this are read as text.
 const MAX_DEPTH: usize = 64;
 
-/// Block containers: a blockquote, or a list item with the column its
-/// content starts at (relative to the container around it).
-#[derive(Clone, Copy)]
-enum Container {
-    Quote,
-    Item(usize),
-}
-
-/// Continue `container` on this line: `> ` for a quote, the item's indent
-/// (or a blank line) for a list item.
-fn continues(c: &mut Cursor<'_>, container: Container) -> bool {
-    match container {
-        Container::Quote => {
-            let mut after = *c;
-            after.skip_cols(c.indent());
-            let quoted = c.indent() <= 3 && after.rest.starts_with('>');
-            if quoted {
-                after.skip_quote_mark();
-                *c = after;
-            }
-            quoted
-        }
-        Container::Item(w) => {
-            c.listed = true;
-            if c.blank() {
-                return true;
-            }
-            if c.indent() < w {
-                return false;
-            }
-            c.skip_cols(w);
-            true
-        }
-    }
-}
-
 /// Whether the line at `c` is an item of a list right in a quote.
 fn starts_list_in_quote(mut c: Cursor<'_>) -> bool {
     let mut quoted = false;
-    while continues(&mut c, Container::Quote) {
+    while c.quote_mark() {
         quoted = true;
     }
-    quoted && matches!(opens(&mut c, false), Some(Container::Item(_)))
+    quoted && matches!(opens(&mut c, false), Some(Mark::Item(_)))
 }
 
-/// Open a container at `c` if the line starts one there. In a paragraph, only
-/// a quote, or an item with text that is numbered 1 or not at all, does.
-fn opens(c: &mut Cursor<'_>, in_paragraph: bool) -> Option<Container> {
+/// What starts a container.
+#[derive(Clone, Copy)]
+pub(super) enum Mark {
+    Quote,
+    /// A list item, with the column its text starts at.
+    Item(usize),
+}
+
+/// Read the mark of a container at `c` if the line starts one there. In a
+/// paragraph, only a quote, or an item with text that is numbered 1 or not at
+/// all, does.
+pub(super) fn opens(c: &mut Cursor<'_>, in_paragraph: bool) -> Option<Mark> {
+    if c.quote_mark() {
+        return Some(Mark::Quote);
+    }
     let ind = c.indent();
-    if ind > 3 {
-        return None;
-    }
-    let mut after = *c;
-    after.skip_cols(ind);
-    if after.rest.starts_with('>') {
-        after.skip_quote_mark();
-        *c = after;
-        return Some(Container::Quote);
-    }
-    let marker = if after.rest.starts_with(['-', '+', '*']) {
-        1
-    } else {
-        let digits = after.rest.run(|c: char| c.is_ascii_digit());
-        if !(1..=9).contains(&digits) || !after.rest[digits..].starts_with(['.', ')']) {
-            return None;
-        }
-        digits + 1
-    };
-    let first = marker == 1 || after.rest[..marker - 1].parse() == Ok(1u32);
-    after.skip_bytes(marker);
+    let mut after = c.mark().filter(|_| !c.quoted())?;
+    let marker = c.body().len() - after.rest.len();
+    let first = marker == 1 || c.body()[..marker - 1].parse() == Ok(1u32);
     if in_paragraph && (!first || after.blank()) {
         return None;
     }
@@ -345,18 +345,19 @@ fn opens(c: &mut Cursor<'_>, in_paragraph: bool) -> Option<Container> {
     after.skip_cols(used.min(space));
     *c = after;
     c.listed = true;
-    Some(Container::Item(ind + marker + used))
+    Some(Mark::Item(ind + marker + used))
 }
 
 /// A fenced code block: its character, length and container depth.
-struct Fence {
-    mark: char,
-    len: usize,
-    depth: usize,
+#[derive(Clone, Copy)]
+pub(super) struct Fence {
+    pub mark: char,
+    pub len: usize,
+    pub depth: usize,
 }
 
 impl Fence {
-    fn closes(&self, rel: usize, body: &str) -> bool {
+    pub fn closes(&self, rel: usize, body: &str) -> bool {
         rel <= 3 && body.run(self.mark) >= self.len && only_spaces(body.skip(self.mark))
     }
 }
@@ -405,7 +406,11 @@ struct Line {
     start: usize,
     body: usize,
     end: usize,
-    /// Four or more columns of space before the text: no `|---|` of a table.
+    /// It is no `|---|` of a table: four or more columns of space come before the
+    /// text, or it is the first line of a quote without the `>`, which the UI
+    /// reads apart from those above.
+    apart: bool,
+    /// Four or more: no head of a table either.
     deep: bool,
 }
 
@@ -447,24 +452,13 @@ struct Html {
     ends: Ends,
 }
 
-/// How a line goes on with the paragraph.
-struct Going {
-    /// Without the marks of all its containers.
-    lazy: bool,
-    /// The indentation that lists in a quote without its mark take off a table
-    /// row.
-    hang: usize,
-    /// It makes the paragraph a heading.
-    underline: bool,
-}
-
 /// What is open while the lines of a text are read. Each line is matched
 /// against the open blockquotes and list items first, as GFM does; what it is,
 /// is then decided inside them.
 #[allow(clippy::struct_excessive_bools)] // each says something of its own
 struct Reader<'a, 'l> {
     all: Lines<'a, 'l>,
-    stack: Vec<Container>,
+    stack: Vec<Container<'a>>,
     fence: Option<Fence>,
     html: Option<Html>,
     paragraph: Vec<Line>,
@@ -472,10 +466,12 @@ struct Reader<'a, 'l> {
     table: bool,
     /// A list has started in the quote that is open around all.
     quoted_list: bool,
-    /// The line above has opened a list item, and nothing more.
-    empty_item: bool,
+    /// This line is the first of a quote without the `>`.
+    unquoted: bool,
     /// There is more in the paragraph than link definitions.
     prose: bool,
+    /// So many of its lines go up to the last one like the `|---|` of a table.
+    ruled: usize,
 }
 
 impl<'a, 'l> Reader<'a, 'l> {
@@ -488,8 +484,9 @@ impl<'a, 'l> Reader<'a, 'l> {
             paragraph: Vec::new(),
             table: false,
             quoted_list: false,
-            empty_item: false,
+            unquoted: false,
             prose: false,
+            ruled: 0,
         }
     }
 
@@ -522,7 +519,7 @@ impl<'a, 'l> Reader<'a, 'l> {
     /// Whether the line `n`, which starts with `::`, is in nothing that is open.
     fn is_top(&self, n: usize) -> bool {
         let mut c = Cursor::new(self.all.each[n]);
-        !self.stack.first().is_some_and(|k| continues(&mut c, *k))
+        !(self.stack.first().copied()).is_some_and(|mut k| k.takes(&mut c) == Some(Taken::Whole))
             && self.fence.as_ref().is_none_or(|f| f.depth > 0)
             && self.html.as_ref().is_none_or(|h| h.depth > 0)
     }
@@ -579,76 +576,46 @@ impl<'a, 'l> Reader<'a, 'l> {
         let dense = n > 0 && self.all.dense[n - 1];
         let paragraph = std::mem::take(&mut self.paragraph);
         paragraph_blocks(self.all.text, &paragraph, dense, each);
-        (self.table, self.prose) = (false, false);
+        (self.table, self.prose, self.ruled) = (false, false, 0);
     }
 
     fn line(&mut self, n: usize, each: Each<'a, '_>) {
         let line = self.all.each[n];
         let mut c = Cursor::new(line.drop_end(['\n', '\r']));
-        self.quoted_list = matches!(self.stack.first(), Some(Container::Quote)) && self.quoted_list
-            || self.fence.is_none() && starts_list_in_quote(c);
+        let in_quote = matches!(self.stack.first(), Some(Container::Quote(_)));
+        self.quoted_list = in_quote && self.quoted_list
+            || !(in_quote && self.fence.is_some()) && starts_list_in_quote(c);
         c.listed = self.quoted_list;
-        let mut matched = 0;
-        while (self.stack.get(matched)).is_some_and(|k| continues(&mut c, *k)) {
-            matched += looked(1);
+        let (kept, taken) = self.takes(n, &mut c, each);
+        let whole = kept == self.stack.len() && taken == Taken::Whole;
+        let mut defined = self.ends_definitions(&c);
+        if defined {
+            self.finish(n, each);
         }
-        if std::mem::take(&mut self.empty_item) && c.blank() && matched == self.stack.len() {
-            self.stack.pop();
-        }
-        if matched == self.stack.len() && self.goes_on(n, &c) {
+        if whole && self.goes_on(n, &c) {
             return self.add(self.row(n, &c));
         }
-        if !self.prose && is_underline(&c) && self.only_defines() {
-            self.finish(n, each);
-        }
-        // A paragraph goes on without the marks of its containers, unless
-        // the line starts something of its own.
+        self.end_containers(n, kept, each);
+        // Then such a line is text.
+        defined &= c.indent() >= 4;
         let open = !self.paragraph.is_empty();
-        let mut lazy = matched < self.stack.len() && open && !c.blank() && !starts_block(c);
-        let underline = matched == self.stack.len()
-            && open
+        let in_quote = matches!(self.stack.last(), Some(Container::Quote(_)));
+        let underline = open
             && !self.table
             && is_underline(&c)
-            && !self.is_a_rule();
-        let quoted = matches!(self.stack.get(matched), Some(Container::Quote));
-        let hang = if lazy && quoted {
-            let width = |k: &Container| match k {
-                Container::Item(width) => *width,
-                Container::Quote => 0,
-            };
-            self.stack[matched..].iter().map(width).sum()
-        } else {
-            0
-        };
-        if lazy && let Some(depth) = self.ends_a_list(matched) {
-            self.finish(n, each);
-            self.stack.truncate(depth);
-            lazy = false;
-        } else if lazy && self.ends_early(matched) {
-            self.finish(n, each);
-            if c.indent() < hang {
-                self.stack.clear();
-            }
-            // Else it is a new paragraph of the list, or code in it.
-            c.skip_cols(hang);
-            lazy = false;
-        } else if !lazy {
-            if matched < self.stack.len() {
+            && !(in_quote && taken == Taken::Lazy)
+            && self.heading_from(&c).is_some();
+        if self.fence.is_none() && self.html.is_none() && !underline {
+            let interrupts = open && !self.table && (self.in_item() || !self.is_above_a_rule(n));
+            while self.stack.len() < MAX_DEPTH
+                && !is_rule(&c)
+                && let Some(mark) = opens(&mut c, interrupts && !self.paragraph.is_empty())
+            {
                 self.finish(n, each);
-                self.stack.truncate(matched);
-                self.fence.take_if(|f| f.depth > matched);
-                self.html.take_if(|h| h.depth > matched);
-            }
-            if self.fence.is_none() && self.html.is_none() && !underline && !is_rule(&c) {
-                let interrupts =
-                    !self.paragraph.is_empty() && !self.table && !self.is_above_a_rule(n);
-                while self.stack.len() < MAX_DEPTH
-                    && let Some(k) = opens(&mut c, interrupts)
-                {
-                    self.finish(n, each);
-                    self.stack.push(k);
-                    self.empty_item = c.blank() && matches!(k, Container::Item(_));
-                }
+                self.stack.push(match mark {
+                    Mark::Quote => Container::Quote(Quote::new(&c)),
+                    Mark::Item(width) => Container::Item(Item::new(width, c)),
+                });
             }
         }
         if let Some(fence) = &self.fence {
@@ -664,12 +631,58 @@ impl<'a, 'l> Reader<'a, 'l> {
             self.finish(n, each);
             each(Block::Marks(line));
         } else {
-            let going = Going {
-                lazy,
-                hang,
-                underline,
+            self.leaf(n, &c, underline, defined, each);
+        }
+    }
+
+    /// How many of the open containers take the line `n`, from the outermost
+    /// on, and how the last of them does.
+    fn takes(&mut self, n: usize, c: &mut Cursor<'a>, each: Each<'a, '_>) -> (usize, Taken) {
+        let (mut kept, mut last) = (0, Taken::Whole);
+        // From this quote on, there are only quotes that have no `>`.
+        let mut without = None;
+        self.unquoted = false;
+        while let Some(container) = self.stack.get_mut(kept) {
+            let quote = match container {
+                Container::Quote(quote) => Some(*quote),
+                Container::Item(_) => None,
             };
-            self.leaf(n, &c, &going, each);
+            let Some(taken) = container.takes(c) else {
+                return (without.unwrap_or(kept), last);
+            };
+            looked(1);
+            let above = quote.filter(|_| taken == Taken::Lazy);
+            without = above.map(|_| without.unwrap_or(kept));
+            self.unquoted = above.is_some_and(Quote::is_marked);
+            kept += 1;
+            last = taken;
+            if above.is_some_and(Quote::ends_in_space)
+                && matches!(self.stack.get(kept), Some(Container::Item(_)))
+            {
+                // The UI makes a blank line of that space.
+                let mut blank = Cursor::new("");
+                let mut stay = kept;
+                while (self.stack.get_mut(stay)).is_some_and(|k| k.takes(&mut blank).is_some()) {
+                    stay += looked(1);
+                }
+                self.finish(n, each);
+                self.end_containers(n, stay, each);
+            }
+        }
+        // Such a line only goes on with a paragraph.
+        if self.unquoted && (self.paragraph.is_empty() || self.table) {
+            kept = without.unwrap_or(kept);
+        }
+        (kept, last)
+    }
+
+    /// The containers after the first `kept` end before the line `n`.
+    fn end_containers(&mut self, n: usize, kept: usize, each: Each<'a, '_>) {
+        if kept < self.stack.len() {
+            self.finish(n, each);
+            self.stack.truncate(kept);
+            self.fence.take_if(|f| f.depth > kept);
+            self.html.take_if(|h| h.depth > kept);
         }
     }
 
@@ -680,8 +693,13 @@ impl<'a, 'l> Reader<'a, 'l> {
             start,
             body: start + line.drop_end(['\n', '\r']).len() - c.body().len(),
             end: start + line.len(),
+            apart: self.unquoted || c.indent() >= 4,
             deep: c.indent() >= 4,
         }
+    }
+
+    fn in_item(&self) -> bool {
+        matches!(self.stack.last(), Some(Container::Item(_)))
     }
 
     /// The paragraph goes on with this line.
@@ -691,7 +709,13 @@ impl<'a, 'l> Reader<'a, 'l> {
             .paragraph
             .last()
             .is_some_and(|above| self.table || starts_table(text, above, &row));
+        let line = &text[row.body..row.end];
+        let rule =
+            !row.deep && line.has('|') && line.run(['|', ':', '-', ' ', '\n', '\r']) == line.len();
         self.paragraph.push(row);
+        if rule {
+            self.ruled = self.paragraph.len();
+        }
     }
 
     /// Whether the line belongs to the one above it, whatever it starts with:
@@ -714,77 +738,45 @@ impl<'a, 'l> Reader<'a, 'l> {
                 .is_some_and(|(_, to)| text[above.body + to..end].blank())
     }
 
-    /// Where a line without the marks after the first `matched` ends a list, if
-    /// it does not go on with the paragraph: how many containers stay. That is
-    /// so if all of the paragraph is four or more columns inside an item, also
-    /// if a list in that is what it belongs to: the UI takes it for code there.
-    fn ends_a_list(&self, matched: usize) -> Option<usize> {
-        let mut stays = self.stack.len();
-        for depth in (matched..self.stack.len()).rev() {
-            let ends = match self.stack[depth] {
-                Container::Item(_) => (self.paragraph.iter().rev()).all(|l| self.is_deep(l, depth)),
-                // What ends in a quote ends the quote.
-                Container::Quote => stays < self.stack.len(),
-            };
-            if ends {
-                stays = depth;
-            }
-        }
-        (stays < self.stack.len()).then_some(stays)
-    }
-
-    /// Whether `line` has the marks of the containers up to that at `depth`, and
-    /// four or more columns of space after them.
-    fn is_deep(&self, line: &Line, depth: usize) -> bool {
-        let mut c = Cursor::new(&self.all.text[line.start..line.end]);
-        c.listed = self.quoted_list;
-        for k in &self.stack[..=depth] {
-            looked(1);
-            if !continues(&mut c, *k) {
-                return false;
-            }
-        }
-        c.indent() >= 4
-    }
-
-    /// Whether the paragraph does not go on without the marks after the first
-    /// `matched`: in a list in a quote, after a line that has its `>` and ends
-    /// with one space. (Two are a line break.)
-    fn ends_early(&self, matched: usize) -> bool {
-        let item = |k: &Container| matches!(k, Container::Item(_));
-        let listed = self.stack[matched..]
-            .windows(2)
-            .any(|k| !item(&k[0]) && item(&k[1]));
-        let text = self.all.text;
-        listed
-            && self.paragraph.last().is_some_and(|l| {
-                let line = text[l.body..l.end].drop_end('\n');
-                let end = line.len() - line.drop_end([' ', '\t']).len();
-                end == 1 && text[l.start..l.body].has('>')
-            })
-    }
-
     /// Whether the `|---|` of a table comes after this line: a paragraph ends
     /// before the two, even if they make no table.
     fn is_above_a_rule(&self, n: usize) -> bool {
         (self.all.each.get(n + 1)).is_some_and(|next| {
             let next = next.skip([' ', '\t', '>']);
-            next.has(['|', ':']) && is_delimiter_row(next)
+            (self.ruled > 0 || next.has(['|', ':'])) && is_delimiter_row(next)
         })
     }
 
-    /// Whether the paragraph is one line like the `|---|` of a table: that is
-    /// no heading.
-    fn is_a_rule(&self) -> bool {
-        let [line] = &self.paragraph[..] else {
+    /// Whether the line at `c` starts something that only a paragraph would keep
+    /// it from, or is indented like code, and all above it are link definitions,
+    /// which are no paragraph.
+    fn ends_definitions(&mut self, c: &Cursor<'_>) -> bool {
+        if self.paragraph.is_empty() || self.prose {
             return false;
-        };
-        let line = &self.all.text[line.body..line.end];
-        line.has('|') && line.run(['|', ':', '-', ' ', '\n', '\r']) == line.len()
+        }
+        let starts = is_underline(c)
+            || c.body().has(['|', ':']) && is_delimiter_row(c.body())
+            || c.indent() <= 3 && html::start(c.body(), true).is_some()
+            || opens(&mut c.clone(), false).is_some()
+            // No code. It can be a title, though.
+            || c.indent() >= 4 && !c.blank() && !c.body().starts_with(['"', '\'', '(']);
+        starts && self.only_defines()
     }
 
-    /// Whether the paragraph is all link definitions: the next line does not
-    /// go on from those.
+    /// From which line of the paragraph on the `===` or `---` at `c` makes a
+    /// heading: no line like a `|---|` can be in that. Outside of lists, the UI
+    /// then ends the paragraph only above the last line, and only for `---`.
+    fn heading_from(&self, c: &Cursor<'_>) -> Option<usize> {
+        let last = self.paragraph.len().checked_sub(1)?;
+        match self.ruled {
+            0 => Some(0),
+            ruled if ruled > last => None,
+            ruled if self.in_item() => Some(ruled),
+            _ => c.body().starts_with('-').then_some(last),
+        }
+    }
+
+    /// Whether the paragraph is all link definitions.
     fn only_defines(&mut self) -> bool {
         let (Some(first), Some(last)) = (self.paragraph.first(), self.paragraph.last()) else {
             return false;
@@ -814,17 +806,19 @@ impl<'a, 'l> Reader<'a, 'l> {
     }
 
     /// A line with something in it, in all its containers.
-    fn leaf(&mut self, n: usize, c: &Cursor<'a>, going: &Going, each: Each<'a, '_>) {
-        let Going {
-            lazy,
-            hang,
-            underline,
-        } = *going;
+    fn leaf(
+        &mut self,
+        n: usize,
+        c: &Cursor<'a>,
+        underline: bool,
+        defined: bool,
+        each: Each<'a, '_>,
+    ) {
         let line = self.all.each[n];
         let (rel, body) = (c.indent(), c.body());
         let depth = self.stack.len();
         let empty = self.paragraph.is_empty();
-        if rel >= 4 && (self.table && rel >= 4 + hang || empty && !lazy) {
+        if rel >= 4 && (self.table || empty && !defined) {
             self.finish(n, each);
             return code_line(line, c, each);
         }
@@ -838,8 +832,14 @@ impl<'a, 'l> Reader<'a, 'l> {
             self.html = Some(Html { depth, ends });
             return self.html_line(line, c, each);
         }
-        let row = self.row(n, c);
+        let mut row = self.row(n, c);
+        row.deep &= !defined;
         if underline || is_rule(c) {
+            if underline && let Some(from) = self.heading_from(c) {
+                let heading = self.paragraph.split_off(from);
+                self.finish(n, each);
+                self.paragraph = heading;
+            }
             self.finish(n, each);
             each(Block::Marks(line));
         } else if rel <= 3 && is_heading(body) {
@@ -858,20 +858,8 @@ fn code_line<'a>(line: &'a str, c: &Cursor<'a>, each: Each<'a, '_>) {
     each(Block::Code(code));
 }
 
-/// Whether a line without the marks of a paragraph's containers starts
-/// something of its own, instead of going on with the paragraph.
-fn starts_block(mut c: Cursor<'_>) -> bool {
-    let (rel, body) = (c.indent(), c.body());
-    rel <= 3
-        && (is_rule(&c)
-            || is_heading(body)
-            || fence_open(body).is_some()
-            || html::start(body, false).is_some()
-            || opens(&mut c, false).is_some())
-}
-
 /// `# Heading`.
-fn is_heading(body: &str) -> bool {
+pub(super) fn is_heading(body: &str) -> bool {
     let level = body.run('#');
     (1..=6).contains(&level) && body[level..].chars().next().is_none_or(char::is_whitespace)
 }
@@ -898,7 +886,7 @@ fn heading<'a>(text: &'a str, line: &Line, dense: bool, each: Each<'a, '_>) {
 }
 
 /// A line between blocks: `---`, `* * *`.
-fn is_rule(c: &Cursor<'_>) -> bool {
+pub(super) fn is_rule(c: &Cursor<'_>) -> bool {
     let body = c.body().drop_end(char::is_whitespace);
     let Some(mark @ ('-' | '*' | '_')) = body.chars().next() else {
         return false;
@@ -909,7 +897,7 @@ fn is_rule(c: &Cursor<'_>) -> bool {
 }
 
 /// `===` or `---` under a paragraph makes it a heading.
-fn is_underline(c: &Cursor<'_>) -> bool {
+pub(super) fn is_underline(c: &Cursor<'_>) -> bool {
     let body = c.body().drop_end(char::is_whitespace);
     let all = |mark: char| !body.is_empty() && body.run(mark) == body.len();
     c.indent() <= 3 && (all('=') || all('-'))
@@ -990,14 +978,16 @@ pub(super) fn unescaped(these: impl Chars) -> impl Fn(char) -> bool {
     }
 }
 
-/// Whether the line `rule`, under `head`, makes a table of the two.
+/// Whether the line `rule`, under `head`, makes a table of the two. The UI reads
+/// a link definition there first.
 fn starts_table(text: &str, head: &Line, rule: &Line) -> bool {
-    let deep = rule.deep;
+    let apart = rule.apart || head.deep;
     let [head, rule] = [head, rule].map(|l| &text[l.body..l.end]);
-    !deep
+    !apart
         && is_delimiter_row(rule)
         && rule.has(['|', ':'])
         && cells(head).count() == cells(rule).count()
+        && reference_definition(head).is_none()
 }
 
 /// `|---|:-:|`
@@ -1114,7 +1104,8 @@ pub(crate) fn inline<'a>(prose: Prose<'a>, mut each: impl FnMut(Piece<'a>)) {
     // Definitions come before the text of a paragraph.
     let mut definitions = paragraph;
     // So many of the open brackets start no image.
-    let mut no_image = 0;
+    // Backticks came that are no code.
+    let (mut no_image, mut alone) = (0, false);
     while i < bytes.len() {
         let line_start = i == 0 || bytes[i - 1] == b'\n';
         let definition = (line_start && definitions)
@@ -1125,7 +1116,7 @@ pub(crate) fn inline<'a>(prose: Prose<'a>, mut each: impl FnMut(Piece<'a>)) {
             .map(|(from, to)| (i + from, i + to, Piece::Target as Kind<'a>))
             .or_else(|| match bytes[i] {
                 b'`' if !dense => ahead
-                    .code_span(i)
+                    .code_span(i, !open.is_empty(), alone)
                     .map(|to| (i, to, Piece::Code as Kind<'a>)),
                 b'<' => autolink(&text[i..]).map(|n| (i, i + n, Piece::Link as Kind<'a>)),
                 b'(' if closed.is_some_and(|(at, _)| at == i) => ahead
@@ -1161,6 +1152,7 @@ pub(crate) fn inline<'a>(prose: Prose<'a>, mut each: impl FnMut(Piece<'a>)) {
             None if bytes[i] == b'`' => {
                 let run = text[i..].run('`');
                 i += run;
+                alone = true;
                 // An image does not have a lone backtick in its words.
                 if run == 1 || bytes.get(i) != Some(&b']') {
                     no_image = open.len();
@@ -1209,6 +1201,8 @@ struct Ahead<'a> {
     bytes: &'a [u8],
     /// Where each run of backticks starts, by its length.
     ticks: HashMap<usize, Vec<usize>>,
+    /// The place after the last backtick.
+    last_tick: usize,
     /// For each `(`, the `)` that balances it.
     parens: HashMap<usize, usize>,
     /// Where whitespace is, and the last `(` still open there.
@@ -1220,13 +1214,14 @@ impl<'a> Ahead<'a> {
         let bytes = text.as_bytes();
         let mut ticks: HashMap<usize, Vec<usize>> = HashMap::new();
         let (mut parens, mut spaces, mut open) = (HashMap::new(), Vec::new(), Vec::new());
-        let mut i = 0;
+        let (mut i, mut last_tick) = (0, 0);
         // Backslashes escape nothing in a code span: its end is found first.
         while i < bytes.len() {
             if bytes[i] == b'`' {
                 let run = text[i..].run('`');
                 ticks.entry(run).or_default().push(i);
                 i += run;
+                last_tick = i;
             } else {
                 i += 1;
             }
@@ -1237,6 +1232,7 @@ impl<'a> Ahead<'a> {
                 text,
                 bytes,
                 ticks,
+                last_tick,
                 parens,
                 spaces,
             };
@@ -1260,18 +1256,29 @@ impl<'a> Ahead<'a> {
             text,
             bytes,
             ticks,
+            last_tick,
             parens,
             spaces,
         }
     }
 
     /// The end of the code span that starts at `i`: a run of backticks up to
-    /// the next run of the same length.
-    fn code_span(&self, i: usize) -> Option<usize> {
+    /// the next run of the same length. If the words of a link (`open`) may end
+    /// in it, the UI pairs two backticks with one, and those after the link anew.
+    /// What is code then is not known here, so all is, up to the last backtick.
+    /// `alone` tells of backticks before `i` that are no code.
+    fn code_span(&self, i: usize, open: bool, alone: bool) -> Option<usize> {
         let run = self.text[i..].run('`');
         let same = self.ticks.get(&run)?;
         let next = same.get(same.partition_point(|at| *at < i + run))?;
-        Some(next + run)
+        let inside = &self.text[i + run..*next];
+        let unsure =
+            run > 1 && inside.starts_with(']') || inside.has(']') && (alone || inside.has('`'));
+        Some(if open && unsure {
+            self.last_tick
+        } else {
+            next + run
+        })
     }
 
     /// The end of a link's `(address "title")` that starts at `i`.

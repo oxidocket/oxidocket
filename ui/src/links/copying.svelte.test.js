@@ -148,7 +148,7 @@ describe('pasted HTML', () => {
     ['what is no address at all', '<a href="http://[x">x</a>', null],
     ['no address', '<a name="x">x</a>', null],
     ['what is no key', '<a data-issue="Pay up">OXI-4</a>', null],
-    ['an address that is another', '<a href="https://x.example" data-page="k7m2qx9a" data-written="/p/k7m2qx9a">x</a>', '<a href="https://x.example">x</a>'],
+    ['an address that is another', '<a href="https://x.example" data-leads="k7m2qx9a" data-written="/p/k7m2qx9a">x</a>', '<a href="https://x.example">x</a>'],
   ])('%s', (_, html, clean) => {
     expect(cleanPasted(`<p>${html}</p>`)).toBe(`<p>${clean ?? html}</p>`);
   });

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
-//! What the texts of pages and tickets mention: pages (`/p/<short id>`, or a
-//! full address) and tickets (`OXI-42`), and the way back.
+//! What the texts of pages and tickets mention: pages (by the short id in their
+//! address) and tickets (`OXI-42`, or the address), and the way back.
 //!
 //! **Writing.** Every save of a page's body, a ticket's description or a
 //! comment calls [`sync`] (an import, [`add`]) with the text as stored, in its
@@ -31,7 +31,7 @@ use crate::{
     work::{
         issues::projects_of,
         links::{LinkedIssue, linked_issues},
-        markdown_refs::{page_on, refs},
+        markdown_refs::{issue_on, page_on, refs},
     },
 };
 
@@ -54,7 +54,8 @@ pub enum Source {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
     /// A page, by its short id. In a row, one of a full address is what
-    /// [`page_on`] makes of it.
+    /// [`page_on`] makes of it, and a ticket by a full address what [`issue_on`]
+    /// does: whether it is one of ours, whoever reads the row finds out.
     Page(String),
     /// A ticket, by the key of its project and its number.
     Issue(String, i64),
@@ -81,7 +82,8 @@ impl Rows {
             Source::Comment(id) => (None, None, Some(id)),
         };
         let found = refs(text);
-        let pages = found.pages.into_iter().map(Target::Page);
+        let addresses = found.pages.into_iter().chain(found.issues_elsewhere);
+        let pages = addresses.map(Target::Page);
         let issues = found.issues.iter().filter_map(|key| {
             let (project, number) = key.rsplit_once('-')?;
             Some(Target::Issue(project.to_owned(), number.parse().ok()?))
@@ -270,13 +272,16 @@ pub async fn backlinks(
         From::Pages => Vec::new(),
         From::PagesAndTickets => visible.tickets,
     };
-    let (pages, key, number) = match target {
+    let (addresses, key, number) = match target {
         Target::Page(id) => {
             let mut ways = vec![id.clone()];
             ways.extend(server.and_then(|server| page_on(server, id)));
             (ways, None, None)
         }
-        Target::Issue(key, number) => (Vec::new(), Some(key), Some(number)),
+        Target::Issue(key, number) => {
+            let way = server.and_then(|server| issue_on(server, key, *number));
+            (Vec::from_iter(way), Some(key), Some(number))
+        }
     };
     let (after_at, after_id) = after.unzip();
     // One arm per index on the target: an OR of both would read more.
@@ -301,7 +306,7 @@ pub async fn backlinks(
           ORDER BY x.updated_at DESC, x.id DESC
           LIMIT $9",
     )
-    .bind(pages)
+    .bind(addresses)
     .bind(key)
     .bind(number)
     .bind([visible.pages.as_slice(), &tickets].concat())

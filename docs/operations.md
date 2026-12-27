@@ -24,7 +24,7 @@ value stops the server at startup with a message that names the variable.
 |----------|---------|-------------|
 | `OXIDOCKET_DATABASE_URL` | **required** | PostgreSQL URL, for example `postgres://user:pass@host:5432/oxidocket?sslmode=require`. Falls back to `DATABASE_URL`. **Secret.** |
 | `OXIDOCKET_LISTEN` | `0.0.0.0:8080` | Address for the UI, the API and the health probes. |
-| `OXIDOCKET_PUBLIC_URL` | `http://localhost:<listen port>` | The external base URL, used for SSO callbacks and links, and to recognize a link to a page here in a text. [Invitations](#inviting-people) and [token expiry emails](#maximum-api-token-lifetime) need one that is not this machine. With an `https://` URL, session cookies are marked `Secure`. **Set this in production.** |
+| `OXIDOCKET_PUBLIC_URL` | `http://localhost:<listen port>` | The external base URL, used for SSO callbacks and links, and to recognize a link to a page or an issue here in a text. [Invitations](#inviting-people) and [token expiry emails](#maximum-api-token-lifetime) need one that is not this machine. With an `https://` URL, session cookies are marked `Secure`. **Set this in production.** |
 | `OXIDOCKET_UI_DIR` | unset (the API only) | Directory of the built web UI. The image sets it to `/usr/share/oxidocket/ui`. |
 | `OXIDOCKET_DB_MAX_CONNECTIONS` | `20` (chart: `10`) | Maximum database connections per pod. See [Scaling](#scaling). |
 | `OXIDOCKET_SESSION_TTL_HOURS` | `336` (14 days) | Lifetime of a browser session. |

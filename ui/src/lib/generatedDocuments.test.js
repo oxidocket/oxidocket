@@ -8,7 +8,7 @@
 //   UPDATE_GENERATED=1 npx vitest run src/lib/generatedDocuments.test.js
 import { readFileSync, writeFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { addresses, besideMarks, generate, generateLists, generateReferences, generateWords, liveReferences, referencesIn, visibleText } from './generatedDocuments.js';
+import { addresses, besideMarks, codeBits, endsInCode, everyList, generate, generateLists, generateReferences, generateWords, howMany, liveReferences, referencesIn, textOf, visibleText } from './generatedDocuments.js';
 import { mentionNames } from './mentions.js';
 
 const FIXTURES = '../crates/oxidocket/tests/fixtures';
@@ -44,6 +44,24 @@ describe('what is a reference in a text, and what is not', () => {
   it('is looked up: everybody who can become a chip', () => {
     for (const markdown of [...cases.map((c) => c.markdown), ...documents]) {
       expect(mentionNames(markdown).map((name) => `@${name}`), markdown).toEqual(expect.arrayContaining(referencesIn(markdown).mentions));
+    }
+  });
+});
+
+describe('where a list ends, in all texts of a few lines', () => {
+  const LISTS = `${FIXTURES}/markdown_lists.json`;
+  it('is as the server is tested with', () => {
+    const all = everyList().map((places) => ({ places, code: Buffer.from(codeBits(places)).toString('base64') }));
+    if (process.env.UPDATE_GENERATED) write(LISTS, all);
+    expect(JSON.parse(readFileSync(LISTS, 'utf8'))).toEqual(all);
+  });
+
+  it('is read as the reading view shows it', () => {
+    for (const places of everyList()) {
+      for (let n = 0; n < howMany(places); n += 97) {
+        const markdown = textOf(places, n);
+        expect(referencesIn(markdown).code.includes('OXI-1'), markdown).toBe(endsInCode(markdown));
+      }
     }
   });
 });

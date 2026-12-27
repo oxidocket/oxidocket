@@ -513,9 +513,16 @@ in pages by one author, one entry per project stands for the others
 `@mentions` and issue keys stay plain Markdown text. What the reading view shows
 as a link is the measure. The UI finds them with `lib/mentions.js` and
 `lib/references.js`, and the server with `portability::references`: notifications,
-"mentioned in" and imports all use that one. A full address (`https://host/p/<id>`) is a
-page of ours if it has the scheme, host and port of `OXIDOCKET_PUBLIC_URL`; it is stored
-with its server and compared when "mentioned in" is read. Both sides share the examples
+"mentioned in" and imports all use that one. An address counts like the thing it
+leads to: `/p/<id>` and the long address of a page by the short id at its end,
+`/issues/<KEY>-<n>` like the key. Its forms are in `pages::paths` and `ISSUE_PATH`, in the UI
+in `lib/pages/paths.js` and `routes.js`. A full address (`https://host/…`) is
+ours if it has the scheme, host and port of `OXIDOCKET_PUBLIC_URL`, and no user or
+password; it is stored with its server and compared when "mentioned in" is read.
+What is code is decided line by line in `portability::text`, and where a list or quote ends
+in `portability::lists`, which is the rule of `marked` written in Rust. After an
+update of `marked`, compare the two and run the tests over all short texts
+(`markdown_lists.json`): nothing that is code may be taken for a reference. Both sides share the examples
 `mentions.json` and `markdown_references.json` in `crates/oxidocket/tests/fixtures`,
 and `markdown_references_generated.json` compares them over generated texts. What
 still differs is listed in `portability/examples.rs`. Titles and summaries are no
@@ -549,7 +556,8 @@ what people see)
 - Every save of a page, a description or a comment calls `text_links::sync` (an
   import, `add`) with the text as stored, never as typed: a key inside an email
   address must not be kept. A new way to write one of these texts must too.
-- A link is stored by what the text says (a short id, or a key and a number), so
+- A link is stored by what the text says (a short id, a key and a number, or a
+  full address of either as `https://host/p/<id>` or `https://host/issues/<key>`), so
   it survives renames and moves and may point at something that does not exist
   yet. At most 500 are kept per text.
 - Lists of links leave out what the reader cannot open and never say so: no

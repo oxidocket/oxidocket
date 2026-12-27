@@ -20,18 +20,20 @@ use uuid::Uuid;
 use super::{
     layout::{file_block, uuid},
     look::Look,
-    text::{Block, Markdown, PAGE_PATH, Piece, entity, inline, target_path, username_char, words},
+    text::{Block, ISSUE_PATH, Markdown, Piece, entity, inline, target_path, username_char, words},
 };
+use crate::pages::paths::short_id_in;
 
 /// Something that a text refers to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Reference<'a> {
     /// A username, without its `@`.
     Mention(&'a str),
-    /// The key of a project and the number of a ticket: `OXI-42`.
-    Issue(&'a str, i64),
-    /// The short id of a page that an address leads to: `/p/<id>`, or a full
-    /// address (`https://host/p/<id>`) with the server that it names.
+    /// The key of a project and the number of a ticket: `OXI-42`, or an address
+    /// that leads to it (`/issues/OXI-42`), a full one with the server it names.
+    Issue(&'a str, i64, Option<&'a Origin>),
+    /// The short id of a page that an address leads to, `/p/<id>` or a long one,
+    /// a full one with the server it names.
     Page(&'a str, Option<&'a Origin>),
     /// A file, by a link or an image, or as `::file[…]{ref=…}`.
     File(Uuid),
@@ -76,12 +78,13 @@ pub(crate) fn references(
                 Piece::Code(_) => return,
                 Piece::Link(link) | Piece::Target(link) => {
                     let address = target_path(link);
-                    if let Some((server, id)) = page_at(address) {
-                        each(
-                            Reference::Page(id, server.as_ref()),
-                            Spot::Text,
-                            place_of(id),
-                        );
+                    if let Some((server, part, number)) = leads_to(address) {
+                        let server = server.as_ref();
+                        let what = match number {
+                            Some(number) => Reference::Issue(part, number, server),
+                            None => Reference::Page(part, server),
+                        };
+                        each(what, Spot::Text, place_of(part));
                     } else if let Some(id) = (address.until(['?', '#']))
                         .strip_prefix("/api/v1/attachments/")
                         .and_then(|rest| rest.strip_suffix("/content"))
@@ -99,10 +102,11 @@ pub(crate) fn references(
     });
 }
 
-/// The page that `address` leads to by its permanent link, and which server a
-/// full address names. As the interface reads it (`ownPath` in
-/// `ui/src/lib/references.js`): one with a user or a password is none.
-fn page_at(address: &str) -> Option<(Option<Origin>, &str)> {
+/// The page or issue that `address` leads to: the server that a full address
+/// names, the short id, or the key of the project and the number. As the
+/// interface reads it (`ownPath` in `ui/src/lib/references.js`): one with a user
+/// or a password is none.
+fn leads_to(address: &str) -> Option<(Option<Origin>, &str, Option<i64>)> {
     let full = !address.starts_with('/');
     let path = if full {
         let host = address[address.to(':')?..].strip_prefix("://")?;
@@ -110,15 +114,23 @@ fn page_at(address: &str) -> Option<(Option<Origin>, &str)> {
     } else {
         address
     };
-    let id = path.until(['?', '#']).strip_prefix(PAGE_PATH)?;
-    let id = id.strip_suffix('/').unwrap_or(id);
+    // The `\` that breaks the line after a bare address is a `/` in it.
+    let path = path.until(['?', '#']).drop_end('\\');
+    let (part, number) = if let Some(key) = path.strip_prefix(ISSUE_PATH) {
+        let key = key.strip_suffix('/').unwrap_or(key);
+        let project = &key[..key.run(|c: char| c.is_ascii_alphanumeric())];
+        let number = key[project.len()..].strip_prefix('-')?;
+        (project, Some(issue_number(project, number)?))
+    } else {
+        (short_id_in(path)?, None)
+    };
     if !full {
-        return Some((None, id));
+        return Some((None, part, number));
     }
     let url = Url::parse(address).ok()?;
     let plain = url.username().is_empty() && url.password().is_none();
     let web = matches!(url.scheme(), "http" | "https");
-    (plain && web).then(|| (Some(url.origin()), id))
+    (plain && web).then(|| (Some(url.origin()), part, number))
 }
 
 /// What a reader sees of a piece of prose.
@@ -233,11 +245,8 @@ fn find(
                 at = end;
                 continue;
             }
-            if is_key(key)
-                && digits.len() <= 18
-                && let Some(number) = digits.parse().ok().filter(|n| *n > 0)
-            {
-                each(Reference::Issue(key, number), at..end);
+            if let Some(number) = issue_number(key, digits) {
+                each(Reference::Issue(key, number, None), at..end);
             }
             at = after;
         } else if c == '_' {
@@ -273,6 +282,12 @@ fn without_emphasis(name: &str, opened: bool, marks: impl Fn(usize) -> (usize, b
     name.len()
 }
 
+/// The number of the issue `key`-`digits`, if there can be one.
+fn issue_number(key: &str, digits: &str) -> Option<i64> {
+    let number = is_key(key) && digits.len() <= 18 && !digits.starts_with('+');
+    digits.parse().ok().filter(|n| number && *n > 0)
+}
+
 /// In capitals: `oxi-4` is a word like any other.
 fn is_key(key: &str) -> bool {
     matches!(key.len(), 2..=10)
@@ -298,13 +313,17 @@ impl Renames {
         self.people.is_empty() && self.projects.is_empty() && self.pages.is_empty()
     }
 
+    fn is_ours(&self, server: Option<&Origin>) -> bool {
+        server.is_none() || server == self.server.as_ref()
+    }
+
     fn of(&self, what: Reference<'_>) -> Option<&str> {
         let new = match what {
             Reference::Mention(name) => self.people.get(&name.to_ascii_lowercase()),
-            Reference::Issue(project, _) => self.projects.get(project),
-            Reference::Page(id, server) => (server.is_none() || server == self.server.as_ref())
-                .then(|| self.pages.get(id))
-                .flatten(),
+            Reference::Issue(project, _, server) => {
+                self.projects.get(project).filter(|_| self.is_ours(server))
+            }
+            Reference::Page(id, server) => self.pages.get(id).filter(|_| self.is_ours(server)),
             Reference::File(_) => None,
         };
         new.map(String::as_str)
@@ -312,11 +331,13 @@ impl Renames {
 }
 
 /// `text` with the new names of people (`@ada`), projects (`OXI-12`) and pages
-/// (`/p/<short id>`, also in a full address of this server). Each reference is
-/// looked up once, as a whole, and what is written is never read again: so
-/// renames that chain (`ada` -> `ada-imported` while `ada-imported` ->
-/// `ada-imported-2`) cannot pass a mention on to someone else. All else stays
-/// letter by letter.
+/// (their short ids), also in the addresses of this server that lead to them. Of
+/// a long one, only the short id at its end is new: the rest is for people.
+///
+/// Each reference is looked up once, as a whole, and what is written is never
+/// read again: so renames that chain (`ada` -> `ada-imported` while
+/// `ada-imported` -> `ada-imported-2`) cannot pass a mention on to someone else.
+/// All else stays letter by letter.
 pub fn rewrite(text: &str, renames: &Renames) -> String {
     if renames.is_empty() {
         return text.to_owned();
@@ -619,6 +640,50 @@ mod tests {
     }
 
     #[test]
+    fn addresses_of_this_server_follow() {
+        let renames = Renames {
+            projects: map(&pairs(&[("OXI", "NEW")])),
+            pages: map(&pairs(&[("k7m2qx9a", "p4x8w2nc")])),
+            server: origin("https://h.example"),
+            ..Renames::default()
+        };
+        let own = "https://h.example";
+        for path in [
+            "/p/k7m2qx9a",
+            "/u/ada/n-k7m2qx9a/?x#y",
+            "/projects/OXI/pages/a/n-k7m2qx9a",
+        ] {
+            let new = path.replace("k7m2qx9a", "p4x8w2nc");
+            for (from, to) in [
+                (format!("[a]({path})"), format!("[a]({new})")),
+                (format!("{own}{path}"), format!("{own}{new}")),
+            ] {
+                assert_eq!(rewrite(&from, &renames), to);
+            }
+        }
+        let text = "[OXI-1 there](/issues/OXI-1#c) <https://h.example/issues/OXI-2>";
+        assert_eq!(rewrite(text, &renames), text.replace("OXI", "NEW"));
+        // `ftp` has a port of its own, and `x:` no server at all.
+        for other in [
+            "https://h.example:8443",
+            "http://h.example",
+            "https://a@h.example",
+            "ftp://h.example",
+            "x://h.example",
+        ] {
+            for path in ["/p/k7m2qx9a", "/u/ada/n-k7m2qx9a", "/issues/OXI-1"] {
+                let text = format!("[a]({other}{path})");
+                assert_eq!(rewrite(&text, &renames), text);
+            }
+        }
+        // Only a web address can be of this server, whatever that says of itself.
+        for (scheme, leads) in [("https", true), ("http", true), ("ftp", false)] {
+            let found = leads_to(&format!("{scheme}://h.example/p/k7m2qx9a")).is_some();
+            assert_eq!(found, leads, "{scheme}");
+        }
+    }
+
+    #[test]
     fn urls_stay_as_written_but_link_text_follows() {
         let txt = pairs(&[("TXT", "NEW")]);
         let ada = pairs(&[("ada", "ada-imported")]);
@@ -654,7 +719,7 @@ mod tests {
             .map(|(n, name)| (name[1..].to_owned(), new(n)))
             .collect();
         // Those on other servers too.
-        let ids = (markdown.split("/p/").skip(1)).filter_map(|rest| rest.get(..8));
+        let ids = (markdown.match_indices("k7m2q")).filter_map(|(at, _)| markdown.get(at..at + 8));
         let pages: HashMap<String, String> = (ids.enumerate())
             .map(|(n, id)| (id.to_owned(), format!("zzzz{:04}", n + 2000)))
             .collect();

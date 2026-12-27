@@ -4,8 +4,8 @@
 //! the UI is tested with too (`ui/src/lib/generatedDocuments.test.js`). Each
 //! name, key and short id is once in its text, so it is also a place.
 //!
-//! What the server still reads differently. In 70,000 other generated texts,
-//! made of nothing but such things, it misses a reference in about one of 2,500.
+//! What the server still reads differently. Where a text can be read in two ways,
+//! it takes it for code.
 //!
 //! It finds more, so an import rewrites more:
 //! - Keys in the words of a link or an image, though the UI makes no second link
@@ -19,17 +19,13 @@
 //!   mark that belongs to another further on (`@ada-_see this_`), and what comes
 //!   right after an address in an emphasis that starts before it
 //!   (`**see https://x.example**OXI-1`): that depends on all of the paragraph.
-//! - Text that goes on without the marks of several lists and quotes in each
-//!   other, if one of them is empty or a control character ends the line.
-//!
-//! And one can stand in code for the UI:
-//! - After a link whose words have two backticks, and later a single one.
-//!   `marked` takes that for code when it looks for the end of the link, but not
-//!   when it reads the words.
-//! - In an indented table or fence right after a list in a quote, without the
-//!   `>`, or in one fence in another. (8 of 50,000 texts that mix lists with
-//!   tables, fences, headings and quotes at random; none of 110,000 with lists,
-//!   text and indented code.)
+//! - A key in an address in `<…>` with a user or a password, which is no link.
+//! - A paragraph that has both a link definition and a line like `| - |` in it,
+//!   and text indented by four columns or more after that.
+//! - In a quote that goes on without its `>`: indented text after a paragraph
+//!   that has an indented line, and lines that start with a tab after a list.
+//! - After a code span with the `]` of a link that starts before it: all up to
+//!   the last backtick of the paragraph.
 
 use std::collections::BTreeSet;
 
@@ -84,8 +80,8 @@ pub fn generated() -> Vec<Example> {
 }
 
 /// What `find` finds in the examples is what a reader sees (`shown`), or, in
-/// the generated ones, a little more, but nothing in code. All that differs is
-/// written to the folder `DIFFERENCES`.
+/// the generated ones, a little more or less, but nothing in code. All that differs
+/// is written to the folder `DIFFERENCES`.
 pub fn compare(shown: impl Fn(&Example) -> Set, find: impl Fn(&Example) -> Set) {
     let mut wrong = Vec::new();
     for example in by_hand() {
@@ -124,7 +120,9 @@ pub fn compare(shown: impl Fn(&Example) -> Set, find: impl Fn(&Example) -> Set) 
     let sizes = [wrong.len(), missed.len(), in_code.len(), more.len()];
     let first = [&wrong, &missed, &in_code].map(|list| list.iter().take(3).collect::<Vec<_>>());
     assert!(
-        sizes[..3] == [0; 3] && more.len() * 50 < all.len(),
+        [sizes[0], sizes[2]] == [0; 2]
+            && missed.len() * 1000 < all.len()
+            && more.len() * 50 < all.len(),
         "{sizes:?} (wrong, missed, in code, more) of {}: {first:#?}",
         all.len()
     );

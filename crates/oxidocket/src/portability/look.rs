@@ -179,6 +179,7 @@ mod tests {
         ];
         for (name, source) in [
             ("text.rs", include_str!("text.rs")),
+            ("lists.rs", include_str!("lists.rs")),
             ("html.rs", include_str!("html.rs")),
             ("layout.rs", include_str!("layout.rs")),
             ("references.rs", include_str!("references.rs")),

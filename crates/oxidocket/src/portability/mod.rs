@@ -34,6 +34,7 @@ pub mod format;
 mod html;
 pub mod jira;
 pub(crate) mod layout;
+mod lists;
 pub(crate) mod look;
 pub mod oql;
 pub mod plan;

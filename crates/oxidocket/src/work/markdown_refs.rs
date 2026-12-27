@@ -12,9 +12,8 @@ use url::Origin;
 use uuid::Uuid;
 
 use crate::portability::{
-    look::Look,
     references::{Reference, Spot, references},
-    text::{Markdown, PAGE_PATH},
+    text::{ISSUE_PATH, Markdown, PAGE_PATH},
 };
 
 /// The references in one text (or several, see [`Refs::add`]).
@@ -23,13 +22,15 @@ pub struct Refs {
     /// From `/api/v1/attachments/<uuid>/content` in links and images, and
     /// from `::file[…]{ref=<uuid>}`.
     pub attachments: BTreeSet<Uuid>,
-    /// From links to `/p/<short_id>`: the short id, and from full addresses
+    /// From links to pages: the short id, and from full addresses
     /// what [`page_on`] makes of it. Which of those are ours is for whoever
     /// reads them: that changes with the address of the server, not the text.
     pub pages: BTreeSet<String>,
     /// Issue keys written in prose or link text (`OXI-42`). Whether the
     /// project and the issue exist is for the caller to find out.
     pub issues: BTreeSet<String>,
+    /// From full addresses of issues: what [`issue_on`] makes of them.
+    pub issues_elsewhere: BTreeSet<String>,
 }
 
 /// The references in `markdown`.
@@ -48,10 +49,14 @@ impl Refs {
     /// Add the references in another text.
     pub fn add(&mut self, markdown: &str) {
         references(&Markdown::read(markdown), |what, spot, _| match what {
-            Reference::Issue(project, number) if spot != Spot::Label => {
+            Reference::Issue(project, number, Some(server)) => {
+                let issue = issue_on(server, project, number);
+                self.issues_elsewhere.extend(issue);
+            }
+            Reference::Issue(project, number, None) if spot != Spot::Label => {
                 self.issues.insert(format!("{project}-{number}"));
             }
-            Reference::Page(id, server) if is_short_id(id) => {
+            Reference::Page(id, server) => {
                 let page = server.map_or_else(|| Some(id.to_owned()), |s| page_on(s, id));
                 self.pages.extend(page);
             }
@@ -66,15 +71,17 @@ impl Refs {
 /// The page `id` of a server, as one word: `https://host/p/<id>`. `None` if the
 /// name of the host is longer than any that exists.
 pub fn page_on(server: &Origin, id: &str) -> Option<String> {
-    let page = format!("{}{PAGE_PATH}{id}", server.ascii_serialization());
-    (page.len() <= 300).then_some(page)
+    on(server, &format!("{PAGE_PATH}{id}"))
 }
 
-/// A page's short id: 8 characters without look-alikes, at least one digit.
-pub fn is_short_id(id: &str) -> bool {
-    id.len() == 8
-        && id.run(|c| matches!(c, '2'..='9' | 'a'..='z') && !matches!(c, 'i' | 'l' | 'o')) == 8
-        && id.has(|c: char| c.is_ascii_digit())
+/// An issue of a server, in the same way: `https://host/issues/OXI-42`.
+pub fn issue_on(server: &Origin, project: &str, number: i64) -> Option<String> {
+    on(server, &format!("{ISSUE_PATH}{project}-{number}"))
+}
+
+fn on(server: &Origin, path: &str) -> Option<String> {
+    let address = server.ascii_serialization() + path;
+    (address.len() <= 300).then_some(address)
 }
 
 #[cfg(test)]
@@ -98,7 +105,7 @@ mod tests {
             let attachments: Vec<String> =
                 found.attachments.iter().map(ToString::to_string).collect();
             assert_eq!(attachments, list("attachments"), "attachments of {name}");
-            let here = found.pages.into_iter().filter(|page| is_short_id(page));
+            let here = found.pages.into_iter().filter(|page| !page.contains(':'));
             assert_eq!(Vec::from_iter(here), list("pages"), "pages of {name}");
             assert_eq!(
                 Vec::from_iter(found.issues),
@@ -135,7 +142,14 @@ mod tests {
 
     #[test]
     fn finds_the_keys_that_the_reading_view_shows() {
-        examples::compare(Example::keys, |example| refs(&example.markdown).issues);
+        examples::compare(Example::keys, |example| {
+            let mut found = refs(&example.markdown);
+            let ours = format!("{}/issues/", examples::SERVER);
+            let there = found.issues_elsewhere.iter();
+            let here = there.filter_map(|issue| issue.strip_prefix(&ours));
+            found.issues.extend(here.map(str::to_owned));
+            found.issues
+        });
     }
 
     #[test]
@@ -219,6 +233,20 @@ mod tests {
             pages(&format!("https://{long}.example/p/k7m2qx9a")).len(),
             0
         );
+    }
+
+    #[test]
+    fn long_addresses_name_the_same_things() {
+        let text = "[a](/projects/OXI/pages/x/caf%C3%A9-k7m2qx9a#b) [b](/u/ada/n-p4x8w2nc/) \
+                    [c](/issues/OXI-007?x) [d](/issues/oxi-8) [e](/issues/OXI-9/x) \
+                    [f](/issues/OXI-+9) [g](/issues/12-9) \
+                    HTTPS://Host.example/u/ada/n-k7m2qx9a https://host.example/issues/OXI-10";
+        let found = refs(text);
+        let pages = ["https://host.example/p/k7m2qx9a", "k7m2qx9a", "p4x8w2nc"];
+        assert_eq!(Vec::from_iter(found.pages), pages);
+        assert_eq!(Vec::from_iter(found.issues), ["OXI-7"]);
+        let there = ["https://host.example/issues/OXI-10"];
+        assert_eq!(Vec::from_iter(found.issues_elsewhere), there);
     }
 
     #[test]

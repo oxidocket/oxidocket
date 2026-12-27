@@ -117,6 +117,12 @@ it('says how to open every link, and opens it', async () => {
   expect(opened.mock.calls.map(([to]) => to)).toEqual(['https://b.example/', 'https://www.c.example/', 'mailto:ada@d.example', 'https://a.example/']);
   opened.mockRestore();
 });
+it('shows what the address of an issue leads to, as readers see it', async () => {
+  const { root } = await mount('http://localhost:3000/issues/OXI-4\n\nSee http://localhost:3000/issues/OXI-5 and [the keys](/issues/OXI-6)');
+  await settle();
+  expect(now(root)).toEqual(['OXI-4 Rotate the keys Done']);
+  expect([...root.querySelectorAll('.ref-issue[title]')].map((a) => a.title.split('\n')[0])).toEqual(['OXI-4', 'OXI-5', 'OXI-6'].map((key) => `${key} Rotate the keys (Done)`));
+});
 it('sees no issue in an address, as readers', async () => {
   const { root } = await mount('https://x.example/OXI-4');
   await settle();
