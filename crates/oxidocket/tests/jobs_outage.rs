@@ -49,12 +49,18 @@ async fn an_outcome_is_recorded_once_the_database_is_back(
         .connect_with(connect.clone())
         .await
         .unwrap();
+    // For what has nothing to do with that second.
+    let patient = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(connect.clone())
+        .await
+        .unwrap();
     let admin = PgPoolOptions::new()
         .max_connections(1)
         .connect_with(connect.database("postgres"))
         .await
         .unwrap();
-    let id = jobs::enqueue(&pool, "test.outage", json!({}), None)
+    let id = jobs::enqueue(&patient, "test.outage", json!({}), None)
         .await
         .unwrap();
     sqlx::query(
@@ -62,10 +68,10 @@ async fn an_outcome_is_recorded_once_the_database_is_back(
                 locked_until = now() + interval '300 seconds' WHERE id = $1",
     )
     .bind(id)
-    .execute(&pool)
+    .execute(&patient)
     .await
     .unwrap();
-    let job = jobs::get(&pool, id).await.unwrap().unwrap();
+    let job = jobs::get(&patient, id).await.unwrap().unwrap();
 
     outage(&admin, &db, true).await;
     let recording = tokio::spawn({
@@ -87,7 +93,7 @@ async fn an_outcome_is_recorded_once_the_database_is_back(
     let (status, locked_by): (String, Option<String>) =
         sqlx::query_as("SELECT status, locked_by FROM jobs WHERE id = $1")
             .bind(id)
-            .fetch_one(&pool)
+            .fetch_one(&patient)
             .await
             .unwrap();
     assert_eq!(

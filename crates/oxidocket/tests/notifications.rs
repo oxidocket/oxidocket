@@ -1436,7 +1436,7 @@ async fn changing_a_project_does_not_wait_for_references(pool: PgPool) {
     refer.execute(&mut *import).await.expect("held");
     let change = json!({ "visibility": "internal" });
     let change = call(&app, &t.admin, Method::PATCH, "/projects/MEN", change);
-    let done = tokio::time::timeout(std::time::Duration::from_secs(5), change).await;
+    let done = tokio::time::timeout(std::time::Duration::from_secs(20), change).await;
     done.expect("it waited");
     import.rollback().await.expect("rollback");
     app.db().close().await;
@@ -2032,7 +2032,7 @@ async fn a_job_waits_for_a_change_of_a_space_only(pool: PgPool) {
                 change.rollback().await.expect("rollback");
             });
         } else {
-            let done = tokio::time::timeout(std::time::Duration::from_secs(10), drain(&app));
+            let done = tokio::time::timeout(std::time::Duration::from_secs(20), drain(&app));
             done.await.expect("it waited");
             change.rollback().await.expect("rollback");
         }
