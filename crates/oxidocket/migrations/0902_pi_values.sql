@@ -41,15 +41,11 @@ COMMENT ON TABLE pi_values IS
 -- Deleting an owner deletes its values, whichever way the row goes (an API
 -- call, a cascade from its project or issue, SQL). One statement-level
 -- trigger per owner table, so a cascade over a million rows is one delete.
--- The name of the table is in a variable: `TG_TABLE_NAME` itself has another
--- collation than the index, which PostgreSQL then cannot use.
 CREATE FUNCTION pi_delete_owned() RETURNS trigger LANGUAGE plpgsql AS $$
-DECLARE
-    owner text := TG_TABLE_NAME;
 BEGIN
     DELETE FROM pi_values v
           USING deleted d
-          WHERE v.owner_table = owner AND v.owner_id = d.id::text;
+          WHERE v.owner_table = TG_TABLE_NAME AND v.owner_id = d.id::text;
     RETURN NULL;
 END
 $$;

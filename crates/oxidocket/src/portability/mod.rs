@@ -310,10 +310,20 @@ impl Drop for Heartbeat {
     }
 }
 
-/// Job failures from bad input or conflicts are permanent (no retries).
+/// Job failures from bad input or conflicts are permanent (no retries). The job
+/// and the log keep the text: it has nothing that the database quotes.
 pub fn job_error(e: ApiError) -> anyhow::Error {
     if !transient(&e) {
-        return Permanent(apply::describe(&e)).into();
+        return Permanent(match &e {
+            // (Nor what a panic was about.)
+            ApiError::Internal(err)
+                if err.is::<sqlx::Error>() || err.is::<tokio::task::JoinError>() =>
+            {
+                apply::internal_words(err)
+            }
+            other => apply::describe(other),
+        })
+        .into();
     }
     match e {
         ApiError::Internal(err) => err,

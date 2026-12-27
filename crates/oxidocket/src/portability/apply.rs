@@ -58,11 +58,17 @@ pub struct ImportJob {
 pub struct ApplyError {
     pub error: ApiError,
     pub at: Option<(At, String)>,
+    /// The plan is not the one that was reviewed. That one did not fail.
+    pub not_tried: bool,
 }
 
 impl From<ApiError> for ApplyError {
     fn from(error: ApiError) -> Self {
-        Self { error, at: None }
+        Self {
+            error,
+            at: None,
+            not_tried: false,
+        }
     }
 }
 
@@ -73,6 +79,13 @@ impl From<sqlx::Error> for ApplyError {
 }
 
 impl ApplyError {
+    fn not_tried(error: ApiError) -> Self {
+        Self {
+            not_tried: true,
+            ..error.into()
+        }
+    }
+
     /// Retrying cannot help: invalid data or a conflict, not an outage.
     pub fn permanent(&self) -> bool {
         !super::transient(&self.error)
@@ -95,6 +108,22 @@ impl ApplyError {
         }
     }
 
+    /// The same without what it quotes, which can name people: for the log and the
+    /// job. The import has the rest, sealed.
+    fn outline(&self) -> String {
+        let place = (self.at.as_ref())
+            .map(|(at, _)| format!("{} line {}: ", at.file(), at.line))
+            .unwrap_or_default();
+        let what = match &self.error {
+            ApiError::Internal(err) => internal_words(err),
+            ApiError::Overloaded | ApiError::SettingsBusy => self.error.to_string(),
+            _ if self.not_tried => self.error.to_string(),
+            ApiError::Validation(_) => "invalid data".to_owned(),
+            _ => "refused".to_owned(),
+        };
+        format!("{place}{what} (the review of the import says more)")
+    }
+
     pub fn failure(&self, job_id: Option<Uuid>) -> Failure {
         Failure {
             at: Utc::now(),
@@ -110,6 +139,29 @@ impl ApplyError {
     }
 }
 
+/// What the database refused, without its message, which can quote a value.
+fn database_words(db: &dyn sqlx::error::DatabaseError) -> String {
+    let what = match db.kind() {
+        sqlx::error::ErrorKind::UniqueViolation => "already exists here",
+        sqlx::error::ErrorKind::ForeignKeyViolation => "refers to a record that does not exist",
+        sqlx::error::ErrorKind::CheckViolation => "breaks a data rule",
+        sqlx::error::ErrorKind::NotNullViolation => "is missing a required value",
+        _ => "was refused by the database",
+    };
+    let detail = db.constraint().map(str::to_owned);
+    let detail = detail.or_else(|| db.code().map(|c| format!("SQLSTATE {c}")));
+    detail.map_or_else(|| what.to_owned(), |d| format!("{what} ({d})"))
+}
+
+/// An unexpected error, without what it can quote.
+pub(super) fn internal_words(err: &anyhow::Error) -> String {
+    match err.downcast_ref::<sqlx::Error>() {
+        Some(sqlx::Error::Database(db)) => database_words(&**db),
+        Some(other) => format!("database unavailable: {other}"),
+        None => "internal error".to_owned(),
+    }
+}
+
 /// Human text for an error (never "validation failed" without the fields).
 pub fn describe(e: &ApiError) -> String {
     match e {
@@ -120,19 +172,7 @@ pub fn describe(e: &ApiError) -> String {
             .join("; "),
         ApiError::Internal(err) => match err.downcast_ref::<sqlx::Error>() {
             Some(sqlx::Error::Database(db)) => {
-                let what = match db.kind() {
-                    sqlx::error::ErrorKind::UniqueViolation => "already exists here",
-                    sqlx::error::ErrorKind::ForeignKeyViolation => {
-                        "refers to a record that does not exist"
-                    }
-                    sqlx::error::ErrorKind::CheckViolation => "breaks a data rule",
-                    sqlx::error::ErrorKind::NotNullViolation => "is missing a required value",
-                    _ => "was refused by the database",
-                };
-                match db.constraint() {
-                    Some(c) => format!("{what} ({c}): {}", clip(db.message())),
-                    None => format!("{what}: {}", clip(db.message())),
-                }
+                format!("{}: {}", database_words(&**db), clip(db.message()))
             }
             Some(other) => format!("database unavailable: {other}"),
             None => format!("{err:#}"),
@@ -174,7 +214,7 @@ pub async fn apply(
     if analysis.manifest.scope.kind == ScopeKind::Instance {
         settings::load(&mut *tx, Lock::Update).await?;
     }
-    let mut upload = Upload::of(&stored);
+    let mut upload = Upload::of(&stored, &state.config.secret_key);
     upload.failure = None;
     let (plan, res) = plan::build(
         &mut tx,
@@ -184,6 +224,11 @@ pub async fn apply(
         options,
     )
     .await?;
+    // First: whoever looks again sees the errors in the review.
+    if let Some(reviewed) = &options.fingerprint {
+        plan.check_reviewed(reviewed)
+            .map_err(ApplyError::not_tried)?;
+    }
     if !plan.errors.is_empty() {
         return Err(ApiError::conflict(format!(
             "the import cannot be applied: {}",
@@ -194,10 +239,6 @@ pub async fn apply(
                 .join("; ")
         ))
         .into());
-    }
-
-    if let Some(reviewed) = &options.fingerprint {
-        plan.check_reviewed(reviewed)?;
     }
     let (tx_records, mut rx) = tokio::sync::mpsc::channel::<InFlight>(64);
     let source = store::ChunkReader::new(
@@ -382,9 +423,10 @@ fn reread_error(format: &FormatError, cause: Option<sqlx::Error>) -> ApiError {
 
 /// Keep a failure on the upload (after the rollback) for the dry run to show.
 pub async fn record_failure(state: &AppState, import_id: Uuid, failure: &Failure) {
+    let stored = failure.sealed(&state.config.secret_key, import_id);
     let saved = sqlx::query("UPDATE portability_archives SET failure = $2 WHERE id = $1")
         .bind(import_id)
-        .bind(serde_json::to_value(failure).unwrap_or_default())
+        .bind(stored.unwrap_or_default())
         .execute(&state.portability_db)
         .await;
     if let Err(e) = saved {
@@ -399,12 +441,13 @@ pub async fn run_job(state: AppState, job: Job) -> anyhow::Result<Value> {
         Ok(result) => Ok(result),
         Err(e) => {
             let mut failure = e.failure(Some(job.id));
-            failure.fingerprint = req.fingerprint.clone();
+            // Else that plan could not be applied when everything is as reviewed again.
+            failure.fingerprint = req.fingerprint.clone().filter(|_| !e.not_tried);
             record_failure(&state, req.import_id, &failure).await;
             if failure.permanent {
-                Err(Permanent(failure.message).into())
+                Err(Permanent(e.outline()).into())
             } else {
-                Err(anyhow::anyhow!(failure.message))
+                Err(anyhow::anyhow!(e.outline()))
             }
         }
     }

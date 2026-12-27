@@ -56,7 +56,7 @@ BEGIN
 END
 $$;
 
--- As in 0902, without the join.
+-- As in 0905, without the join.
 CREATE OR REPLACE FUNCTION pi_delete_owned() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE
     owner text := TG_TABLE_NAME;

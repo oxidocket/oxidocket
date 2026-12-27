@@ -26,6 +26,7 @@ use crate::{
     auth::token_policy,
     crypto::SecretKey,
     error::{ApiError, ApiResult},
+    sealed_json,
     spaces::names,
     users::{self, email, external},
     work::projects::valid_key,
@@ -207,6 +208,31 @@ pub struct Failure {
     /// The plan that failed (see [`Plan::fingerprint`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<String>,
+}
+
+/// What the sealed texts of a stored failure are bound to.
+const FAILURE_DOMAIN: &str = "portability.import.failure";
+
+impl Failure {
+    /// As it is stored with the upload `import`. What it says and the record can name
+    /// people: they are sealed.
+    pub(super) fn sealed(&self, key: &SecretKey, import: Uuid) -> serde_json::Result<Value> {
+        let mut stored = serde_json::to_value(self)?;
+        for (field, text) in [
+            ("message", Some(&self.message)),
+            ("record", self.record.as_ref()),
+        ] {
+            if let Some(text) = text {
+                stored[field] = sealed_json::seal(key, FAILURE_DOMAIN, import, field, text);
+            }
+        }
+        Ok(stored)
+    }
+
+    fn open(key: &SecretKey, import: Uuid, mut stored: Value) -> Option<Self> {
+        sealed_json::open_all(key, FAILURE_DOMAIN, Some(import), &mut stored);
+        serde_json::from_value(stored).ok()
+    }
 }
 
 /// The dry-run result.
@@ -420,17 +446,14 @@ pub struct Upload {
 }
 
 impl Upload {
-    pub fn of(stored: &super::store::StoredArchive) -> Self {
+    pub fn of(stored: &super::store::StoredArchive, key: &SecretKey) -> Self {
         Self {
             id: stored.id,
             source: stored.source.clone(),
             expires_at: stored.expires_at,
             job_id: stored.apply_job_id,
             applied_at: stored.applied_at,
-            failure: stored
-                .failure
-                .clone()
-                .and_then(|f| serde_json::from_value(f).ok()),
+            failure: (stored.failure.clone()).and_then(|f| Failure::open(key, stored.id, f)),
         }
     }
 }
@@ -499,14 +522,22 @@ pub async fn build(
 
     let failure = upload.failure;
     let hash = |purpose: &str, text: &str| kept_hash(key, upload.id, purpose, text);
-    let fingerprint = fingerprint(
-        hash,
+    let decisions = decisions(
         options,
         &projects,
         &spaces,
         &users,
-        &settings_changes,
-        &res.providers,
+        &res,
+        [&errors, &warnings],
+    );
+    // The settings apart: a refusal says whether it was them that changed.
+    let fingerprint = format!(
+        "{}-{}",
+        hash(
+            "portability.plan.settings.v1",
+            &serde_json::json!(settings_changes).to_string()
+        ),
+        hash("portability.plan.decisions.v1", &decisions.to_string())
     );
     let blocked_by_failure = failure.as_ref().is_some_and(|f| {
         f.permanent && f.fingerprint.as_deref() == Some(fingerprint.as_str()) && !options.retry
@@ -1160,41 +1191,40 @@ fn plan_details(
     }
 }
 
-/// The plan's fingerprint: a hash of the settings it would change, and one of
-/// its other decisions, which name the owners of spaces. A failure and the job
-/// keep it.
-fn fingerprint(
-    hash: impl Fn(&str, &str) -> String,
+/// What the plan's fingerprint covers besides the settings: everything that the
+/// review shows and that can change here, also what it says in words, such as that a
+/// space gets another name. It names people, so only its keyed hash is kept.
+fn decisions(
     options: &ImportOptions,
     projects: &[ProjectPlan],
     spaces: &[SpacePlan],
     users: &[UserPlan],
-    settings: &serde_json::Map<String, serde_json::Value>,
-    providers: &HashSet<Uuid>,
-) -> String {
+    res: &Resolution,
+    findings: [&[Finding]; 2],
+) -> Value {
     // An account whose id is taken here gets another one in each plan.
     let known = |u: &UserPlan| match u.action {
         UserAction::Match | UserAction::NeedsReview => Some(u.local_id),
         _ => Some(u.local_id).filter(|id| *id == u.archive_id),
     };
-    let decisions = serde_json::json!({
+    // How many tokens are over the maximum changes by itself, as they expire.
+    let said = |f: &Finding| {
+        let message = (f.code != "tokens_over_maximum").then(|| f.message.clone());
+        (f.code.clone(), message)
+    };
+    let findings = findings.map(|all| all.iter().map(said).collect::<Vec<_>>());
+    serde_json::json!({
         "project_key": options.project_key,
         "project_keys": options.project_keys,
         "projects_here": projects.iter().map(|p| (&p.key, &p.new_name, &p.new_color)).collect::<Vec<_>>(),
         "user_mapping": options.user_mapping,
         "projects": projects.iter().map(|p| (&p.key, p.ids_preserved)).collect::<Vec<_>>(),
         "spaces": spaces.iter().map(|s| (&s.owner, s.imported)).collect::<Vec<_>>(),
-        "users": users.iter().map(|u| (u.archive_id, u.action, known(u))).collect::<Vec<_>>(),
-        "providers": providers.iter().collect::<BTreeSet<_>>(),
-    });
-    format!(
-        "{}-{}",
-        hash(
-            "portability.plan.settings.v1",
-            &serde_json::json!(settings).to_string()
-        ),
-        hash("portability.plan.decisions.v1", &decisions.to_string())
-    )
+        "users": users.iter().map(|u| (u.archive_id, u.action, known(u), &u.matched_by, &u.local_username)).collect::<Vec<_>>(),
+        "providers": res.providers.iter().collect::<BTreeSet<_>>(),
+        "strangers": res.strangers.iter().collect::<BTreeSet<_>>(),
+        "findings": findings,
+    })
 }
 
 /// The space for attachments. A restored instance gets back what it had, also
