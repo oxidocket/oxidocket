@@ -639,6 +639,21 @@ mod tests {
         }
     }
 
+    /// Here the UI shows a key, but the reader is careful: a fence or HTML came
+    /// in some container or before the rule, or an item of a list follows.
+    #[test]
+    fn after_an_odd_table_rule_the_reader_is_careful() {
+        for text in [
+            ">    |---|---|\n> <!--\n\nOXI-1",
+            "- a\n     |---|---|\n\t<!--\n\nOXI-1",
+            "a ~~~\n   |---|---|\n\nOXI-1",
+            "   |---|---|\n\n- OXI-1",
+        ] {
+            let new = rekey_references(text, &pairs(&[("OXI", "NEW")]));
+            assert_eq!(new, text);
+        }
+    }
+
     #[test]
     fn addresses_of_this_server_follow() {
         let renames = Renames {
