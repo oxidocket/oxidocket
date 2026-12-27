@@ -11,7 +11,7 @@
   import PersonChoice from './PersonChoice.svelte';
   import ColorSwatches from '../components/ColorSwatches.svelte';
   import { formatCount, formatDateTime } from '../lib/format.js';
-  import { copyName, countRows, decisions, emailWarnings, groupErrors, groupWarnings, idsText, matchedByText, plainMessage, settingsRows, spacesText, userSummary } from '../lib/portability/plan.js';
+  import { copyName, countRows, decisions, emailWarnings, groupErrors, groupWarnings, idsText, matchedByText, ownerFix, plainMessage, settingsRows, spacesText, userSummary } from '../lib/portability/plan.js';
 
   /**
    * @type {{ plan: any, base?: any, choices: { keys: Record<string,string>, mapping: Record<string,string> },
@@ -29,7 +29,8 @@
   const warns = $derived(groupWarnings([...emailWarnings(todo.matched), ...(plan.warnings ?? [])]));
   const settings = $derived(settingsRows(plan.settings_changes));
   const people = $derived(userSummary(plan.users));
-  const spaces = $derived(spacesText(plan.spaces));
+  // One that comes by itself, or not at all: the problems say so.
+  const spaces = $derived(plan.scope === 'space' && plan.errors?.length ? '' : spacesText(plan.spaces));
   const errorCount = $derived(plan.errors?.length ?? 0);
 
   let keyTimer = 0;
@@ -137,9 +138,15 @@
     </section>
   {/if}
 
-  {#if todo.people.length || todo.matched.length}
+  {#if todo.owner || todo.people.length || todo.matched.length}
     <section aria-labelledby="pr-people">
       <h5 id="pr-people">People</h5>
+      {#if todo.owner}
+        {@const person = todo.owner}
+        <h6>Owner of the space</h6>
+        {#if !person.isFixed}<p class="hint">Whoever you choose gets the space and can read everything in it.</p>{/if}
+        <PersonChoice {person} value={choices.mapping[person.archiveId] ?? ''} account={choices.accounts?.[person.archiveId]} onchange={(v, a) => setMapping(person.archiveId, v, a)} />
+      {/if}
       {#if todo.people.length}
         <h6>To decide on</h6>
         <div class="people-list">
@@ -187,12 +194,13 @@
           <h6 class="mono">{g.file ?? 'General'}</h6>
           <ul class="findings">
             {#each g.items as f, i (i)}
+              {@const fix = f.fix === 'key' ? 'Choose a new key under Projects above.' : f.fix === 'mapping' ? 'Decide under People above.' : ownerFix(f.code, todo.owner)}
               <li class="finding error">
                 <Icon name="alert" size={14} />
                 <div>
                   <p>{plainMessage(f.message)}</p>
                   {#if f.where}<p class="where">{f.where}</p>{/if}
-                  {#if f.fix === 'key'}<p class="fix">Choose a new key under Projects above.</p>{:else if f.fix === 'mapping'}<p class="fix">Decide under People above.</p>{/if}
+                  {#if fix}<p class="fix">{fix}</p>{/if}
                 </div>
               </li>
             {/each}

@@ -169,6 +169,11 @@ export function userSummary(users = []) {
  * account here (each can be overridden). Which section a person is in comes
  * from `base` (the plan as uploaded), so it does not move while choices are
  * dry-run; their details come from `plan` (the latest dry run).
+ *
+ * `owner`: whose the space is that comes by itself (`scope` "space"), apart
+ * from the others, because this choice decides who gets it. It is made also
+ * when the importer would create an account (`isNew`), but not when their own
+ * account is here (`isFixed`): then the server gives it to nobody else.
  */
 export function decisions(plan, mapping = {}, { base = plan } = {}) {
   const errors = plan.errors ?? [];
@@ -180,11 +185,18 @@ export function decisions(plan, mapping = {}, { base = plan } = {}) {
   const baseUsers = new Map((base.users ?? []).map((u) => [u.archive_id, u]));
   const people = [];
   const matched = [];
-  for (const u of plan.users ?? []) {
+  let owner = null;
+  const users = plan.users ?? [];
+  const lone = ownerIn(base);
+  // An account that was chosen can be gone since: then the server leaves its person out.
+  const gone = lone && !users.some((u) => u.archive_id === lone.archive_id) ? [lone] : [];
+  for (const u of [...users, ...gone]) {
     const b = baseUsers.get(u.archive_id) ?? u;
+    const isOwner = u.archive_id === lone?.archive_id;
+    const isNew = b.action.startsWith('create');
     const isMatched = b.action === 'match' && !baseFlags.has(b.username);
     const flag = nowFlags.get(u.username);
-    if (!isMatched && !baseFlags.has(b.username) && !flag && !mapping[u.archive_id]) continue;
+    if (!isOwner && !isMatched && !baseFlags.has(b.username) && !flag && !mapping[u.archive_id]) continue;
     const email = u.email ?? null;
     const localEmail = b.local_email ?? null;
     const person = {
@@ -192,7 +204,7 @@ export function decisions(plan, mapping = {}, { base = plan } = {}) {
       username: u.username,
       name: u.display_name,
       email,
-      reason: flag?.code ?? (isMatched ? 'matched' : 'chosen'),
+      reason: flag?.code ?? (isMatched ? 'matched' : isOwner && isNew ? 'new' : 'chosen'),
       // The server's sentence, without its "users.ndjson (name): " prefix.
       message: (flag?.message ?? '').replace(/^users\.ndjson \([^)]*\): /, ''),
       localId: b.local_id,
@@ -200,8 +212,12 @@ export function decisions(plan, mapping = {}, { base = plan } = {}) {
       localEmail,
       matchedBy: b.matched_by ?? null,
       emailDiffers: !!(email && localEmail && email.toLowerCase() !== localEmail.toLowerCase()),
+      isNew,
+      isOwner,
+      isFixed: isOwner && b.matched_by === 'id',
     };
-    (isMatched ? matched : people).push(person);
+    if (isOwner) owner = person;
+    else (isMatched ? matched : people).push(person);
   }
   return {
     keys: (plan.projects ?? []).map((p) => {
@@ -210,7 +226,29 @@ export function decisions(plan, mapping = {}, { base = plan } = {}) {
     }),
     people,
     matched,
+    owner,
   };
+}
+
+/** The person in the archive whose space comes by itself. */
+const ownerIn = (plan) => (plan?.scope === 'space' && plan.users?.find((u) => u.username === plan.spaces?.[0]?.owner)) || null;
+
+/** What to do in the review when the space cannot go to `owner` (of `decisions`); `''`: nothing there. */
+export function ownerFix(code, owner) {
+  if (!owner) return '';
+  if (code === 'space_owner_differs') return 'Decide under People above.';
+  if (code !== 'space_owner_has_one') return '';
+  return owner.isFixed ? 'Nobody can have two, and this one can only go back to its owner.' : 'Nobody can have two. Under People above, choose another account or a new one.';
+}
+
+/** The account here that got the space that came by itself, or null. `accounts`: those picked in the review. */
+export function spaceOwner(plan, result, accounts = {}) {
+  const u = result?.spaces ? ownerIn(plan) : null;
+  const id = u && result.user_map?.[u.archive_id];
+  if (!id) return null;
+  const created = result.users_created?.find((c) => c.id === id);
+  const username = created?.username ?? accounts[u.archive_id]?.username ?? (u.local_id === id ? u.local_username : '');
+  return { id, username, isNew: !!created };
 }
 
 const MATCHED_BY = { id: 'account id', external_id: 'sign-on identity', email: 'email', username: 'username', override: 'your choice' };
@@ -238,15 +276,18 @@ const sentence = (t) => {
   return /[.!?]$/.test(c) ? c : `${c}.`;
 };
 
-/** A server finding in plain words: what to do in the review, not which API option to send. */
-export function plainMessage(text = '') {
+/**
+ * A server finding in plain words: what to do in the review, not which API option to send.
+ * `done`: after the import, when nothing can be decided there any more.
+ */
+export function plainMessage(text = '', { done = false } = {}) {
   return sentence(
     plainText(text)
       .replace(/^users\.ndjson \([^)]*\): /, '')
       .replace(/[:;] (confirm with|map this user explicitly with) user_mapping \([^)]*\)/, ': choose whether this is the same person')
-      .replace(/Map the owner to "create" with user_mapping/, 'Under People, create an account for the owner')
-      .replace(/, or map its owner to an existing account with user_mapping$/, ', or choose an existing account for its owner under People')
-      .replace(/; check it, or map this user with user_mapping$/, '. Check it under People')
+      .replace(/Map the owner to "create" with user_mapping(, or let)?/, (_, or) => (done && or ? 'Let' : `Under People, create an account for the owner${or ?? ''}`))
+      .replace(/, or map its owner to an existing account with user_mapping$/, done ? '' : ', or choose an existing account for its owner under People')
+      .replace(/; check it, or map this user with user_mapping$/, done ? '' : '. Check it under People')
       .replace(/ \(option [^)]*\)/g, '')
       .replace(/ \(or pass "retry": true\)/, ''),
   );

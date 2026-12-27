@@ -365,7 +365,9 @@ space from an older one into it. It opens, and brings back the pages and the peo
 time, also people who were removed since. OxiDocket cannot detect that.
 
 From **the archive that an owner made**, the space goes to the account that the owner is
-matched to. If the owner's own account is here, it can go only to that one. It arrives
+matched to. If the owner's own account is here, it can go only to that one. If no account is
+recognized as theirs, it goes to a new inactive one, unless you choose another before the
+import: under **People** in the review, or with `user_mapping`. It arrives
 private and shared with nobody, whatever the archive says, because nothing proves who
 wrote such a file. The owner can share it again under **Sharing and settings** in the
 space. The result of the import says so, too. Upload it like a project archive, to

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { describe, expect, it } from 'vitest';
-import { applyState, checkedKey, countRows, decisions, emailWarnings, freshChoices, sniffMismatch, idsText, plainMessage, plainText, uploadErrorText, groupErrors, groupWarnings, locate, optionsFor, resultRows, settingsRows, spacesText, userSummary } from './plan.js';
+import { applyState, checkedKey, countRows, decisions, emailWarnings, freshChoices, groupErrors, groupWarnings, idsText, locate, optionsFor, ownerFix, plainMessage, plainText, resultRows, settingsRows, sniffMismatch, spaceOwner, spacesText, uploadErrorText, userSummary } from './plan.js';
 
 const finding = (code, extra = {}) => ({ code, message: `${code} message`, ...extra });
 
@@ -41,6 +41,14 @@ describe('plan review', () => {
       'The personal space of ada is left out: its owner has another one here. Under People, create an account for the owner, or let its owner export the space on the old instance, or on a new one restored from this archive. An administrator then has to import that file here, and can read it.',
     );
     expect(plainMessage('it goes to a new account: activate it, or map its owner to an existing account with user_mapping')).toBe('It goes to a new account: activate it, or choose an existing account for its owner under People.');
+  });
+
+  it('says after the import only what can still be done', () => {
+    const done = (text) => plainMessage(text, { done: true });
+    expect(done('it goes to a new account that nobody can sign on to yet: activate it, or map its owner to an existing account with user_mapping')).toBe('It goes to a new account that nobody can sign on to yet: activate it.');
+    expect(done('its owner has another one here. Map the owner to "create" with user_mapping, or let its owner export the space on the old instance')).toBe('Its owner has another one here. Let its owner export the space on the old instance.');
+    expect(done('users.ndjson (kim): matched to the account kim by username only: there is no email to confirm it is the same person; check it, or map this user with user_mapping')).toBe('Matched to the account kim by username only: there is no email to confirm it is the same person.');
+    expect(done('the archived settings open sign-up')).toBe('The archived settings open sign-up.');
   });
 
   it('says where a finding is: file, line, record, field', () => {
@@ -147,10 +155,11 @@ it('shows the settings diff in words, nested settings one field at a time', () =
     expect(decisions(plan)).toEqual({
       keys: [{ archiveKey: 'OXI', key: 'OXI', error: 'OXI is taken here: choose a new key for the copy.' }, { archiveKey: 'OPS', key: 'OPS', error: null }],
       people: [
-        { archiveId: 'a1', username: 'root', name: 'Root', email: null, reason: 'matches_admin', message: 'matches_admin message', localId: 'l1', localUsername: 'root', localEmail: null, matchedBy: 'username', emailDiffers: false },
-        { archiveId: 'a2', username: 'kim', name: 'Kim', email: null, reason: 'needs_review', message: 'needs_review message', localId: 'l2', localUsername: 'kim', localEmail: null, matchedBy: null, emailDiffers: false },
+        { archiveId: 'a1', username: 'root', name: 'Root', email: null, reason: 'matches_admin', message: 'matches_admin message', localId: 'l1', localUsername: 'root', localEmail: null, matchedBy: 'username', emailDiffers: false, isNew: false, isOwner: false, isFixed: false },
+        { archiveId: 'a2', username: 'kim', name: 'Kim', email: null, reason: 'needs_review', message: 'needs_review message', localId: 'l2', localUsername: 'kim', localEmail: null, matchedBy: null, emailDiffers: false, isNew: false, isOwner: false, isFixed: false },
       ],
-      matched: [{ archiveId: 'a3', username: 'ann', name: 'Ann', email: null, reason: 'matched', message: '', localId: 'l3', localUsername: 'ann', localEmail: null, matchedBy: 'id', emailDiffers: false }],
+      matched: [{ archiveId: 'a3', username: 'ann', name: 'Ann', email: null, reason: 'matched', message: '', localId: 'l3', localUsername: 'ann', localEmail: null, matchedBy: 'id', emailDiffers: false, isNew: false, isOwner: false, isFixed: false }],
+      owner: null,
     });
   });
 
@@ -222,6 +231,54 @@ describe('upload errors', () => {
     expect(uploadErrorText(e(503, null, 'The server is busy. Wait a minute, then upload the file again.'), 'project')).toBe('The server is busy. Wait a minute, then upload the file again.');
     expect(uploadErrorText({ status: 0, message: 'Network error' }, 'project')).toBe('Network error');
     expect(uploadErrorText({ status: 401, message: 'authentication required' }, 'project')).toBe('Your session expired. Sign on again, then upload the file again.');
+  });
+});
+
+describe('the owner of a space that comes by itself', () => {
+  const person = (name, more = {}) => ({ archive_id: `a-${name}`, username: name, display_name: name, email: null, action: 'create_placeholder', matched_by: null, local_id: `a-${name}`, local_username: name, local_email: null, ...more });
+  const match = (how, more = {}) => ({ action: 'match', matched_by: how, local_id: 'l1', local_username: 'ada.here', ...more });
+  const planOf = (owner, more = {}) => ({ scope: 'space', projects: [], spaces: [{ owner: 'ada', imported: true }], users: [person('bob'), person('ada', owner)], errors: [], ...more });
+
+  it('can be chosen when they would get a new account, unlike the others', () => {
+    const d = decisions(planOf());
+    expect(d.owner).toMatchObject({ archiveId: 'a-ada', reason: 'new', isNew: true, isFixed: false, isOwner: true });
+    expect([d.people, d.matched]).toEqual([[], []]);
+  });
+  it('stays there, once, whatever is chosen', () => {
+    for (const [before, now] of [[{}, match('override')], [match('email'), {}], [match('email', { action: 'needs_review' }), match('override')]]) {
+      const d = decisions(planOf(now), { 'a-ada': 'x' }, { base: planOf(before) });
+      expect(d.owner.archiveId).toBe('a-ada');
+      expect([d.people, d.matched]).toEqual([[], []]);
+    }
+    // The account that was chosen is gone: the server leaves its person out.
+    expect(decisions({ ...planOf(), users: [person('bob')] }, { 'a-ada': 'x' }, { base: planOf() }).owner.archiveId).toBe('a-ada');
+  });
+  it('can be nobody else when their own account is here', () => {
+    expect(decisions(planOf(match('id'))).owner).toMatchObject({ reason: 'matched', isNew: false, isFixed: true });
+  });
+  it('is a question for no other archive', () => {
+    for (const scope of ['instance', 'project']) {
+      const d = decisions(planOf({}, { scope }));
+      expect([d.owner, d.people, d.matched]).toEqual([null, [], []]);
+    }
+    expect(decisions(planOf({}, { spaces: [{ owner: null, imported: false }] })).owner).toBeNull();
+  });
+  it('decides what helps when the space cannot come', () => {
+    const [free, fixed] = [{ isFixed: false }, { isFixed: true }];
+    expect(ownerFix('space_owner_differs', free)).toBe('Decide under People above.');
+    expect(ownerFix('space_owner_has_one', free)).toBe('Nobody can have two. Under People above, choose another account or a new one.');
+    expect(ownerFix('space_owner_has_one', fixed)).toBe('Nobody can have two, and this one can only go back to its owner.');
+    expect(ownerFix('personal_spaces_off', free)).toBe('');
+    expect(ownerFix('space_owner_has_one', null)).toBe('');
+  });
+  it('is known after the import, also when the page was loaded again', () => {
+    const result = (id, more = {}) => ({ spaces: 1, user_map: { 'a-ada': id, 'a-bob': 'b' }, users_created: [], ...more });
+    expect(spaceOwner(planOf(), result('n', { users_created: [{ id: 'n', username: 'ada-imported' }] }))).toEqual({ id: 'n', username: 'ada-imported', isNew: true });
+    expect(spaceOwner(planOf(), result('g'), { 'a-ada': { username: 'grace' } })).toEqual({ id: 'g', username: 'grace', isNew: false });
+    expect(spaceOwner(planOf(match('email')), result('l1'))).toEqual({ id: 'l1', username: 'ada.here', isNew: false });
+    expect(spaceOwner(planOf(), result('g'))).toEqual({ id: 'g', username: '', isNew: false });
+    expect(spaceOwner(planOf({}, { scope: 'instance' }), result('g'))).toBeNull();
+    expect(spaceOwner(null, result('g'))).toBeNull();
   });
 });
 

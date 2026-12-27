@@ -31,3 +31,41 @@ it('takes the account that was picked before', () => {
   radios()[2].click();
   expect(onchange).toHaveBeenCalledExactlyOnceWith('o', account);
 });
+
+const options = () => [...document.querySelectorAll('.opt')].map((o) => o.textContent.trim());
+const text = () => document.body.textContent.replace(/\s+/g, ' ');
+const owner = { ...person, isOwner: true, isNew: true, reason: 'new', localId: 'n' };
+
+it('says what happens to a space without a choice, and offers no account that is not there', () => {
+  const onchange = show({ person: owner });
+  expect(options()).toEqual(['Create an inactive placeholder for them', 'Another account']);
+  expect(checked()).toEqual([true, false]);
+  expect(text()).toContain('No account here was recognized as theirs');
+  expect(text()).toContain('nobody can sign on to until an administrator activates it and sets a password');
+  expect(onchange).not.toHaveBeenCalled();
+});
+it('goes back to no choice', () => {
+  const onchange = show({ person: owner, value: 'o', account: { id: 'o', username: 'other', display_name: 'Other' } });
+  expect(checked()).toEqual([false, true]);
+  expect(text()).not.toContain('nobody can sign on to');
+  radios()[0].click();
+  expect(onchange).toHaveBeenCalledExactlyOnceWith('');
+});
+it('offers nothing where the space can only go back', () => {
+  show({ person: { ...owner, isNew: false, isFixed: true, reason: 'matched' } });
+  expect(radios()).toEqual([]);
+  expect(document.querySelector('[type=search]')).toBeNull();
+  expect(text()).toContain('The space goes back to grace, the account it was exported from.');
+});
+it('asks for an administrator all the same', () => {
+  const onchange = show({ person: { ...owner, isNew: false, isFixed: true, reason: 'matches_admin' } });
+  expect(options()).toEqual(['Use the existing account grace']);
+  expect(checked()).toEqual([false]);
+  expect(text()).toContain('The space would go to that administrator');
+  radios()[0].click();
+  expect(onchange).toHaveBeenCalledExactlyOnceWith('n');
+});
+it('says that only of the owner of a space', () => {
+  show({ value: 'create' });
+  expect(text()).not.toContain('The space');
+});
