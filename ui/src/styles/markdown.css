@@ -313,7 +313,7 @@
   line-height: 1.45;
   text-align: center;
 }
-.markdown .md-file :is(a, .gone) {
+.markdown .md-file > :is(a, .gone) {
   display: flex;
   align-items: center;
   gap: var(--space-3);
@@ -348,6 +348,10 @@
   background: var(--surface-3);
   color: var(--text-muted);
 }
+/* It has no size, so the name stands in the middle. */
+.markdown .md-file :is(.gone, :has(> .gone-note)) .md-file-name::after {
+  display: none;
+}
 /* What stands for an image that is not shown. */
 .markdown .image-chip {
   display: inline-block;
@@ -365,10 +369,10 @@
   min-height: 96px;
   text-align: center;
 }
-.markdown .md-file a:hover {
+.markdown .md-file > a:hover {
   border-color: var(--border-strong);
 }
-.markdown .md-file-type {
+.md-file-type {
   flex: none;
   display: grid;
   place-items: center;
@@ -383,8 +387,39 @@
   font-weight: var(--weight-bold);
 }
 .markdown .md-file-name {
+  flex: 1;
   min-width: 0;
   font-weight: var(--weight-medium);
+  line-height: 1.35;
+}
+/* Below the name; its line is there before we know the size. */
+.markdown .md-file-size,
+.markdown .md-file-name:not(:has(.md-file-size))::after {
+  content: '\a0';
+  display: block;
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-regular);
+}
+.markdown .md-file > a[href]::after {
+  content: '';
+  flex: none;
+  width: 18px;
+  height: 18px;
+  margin-right: var(--space-1);
+  background: var(--text-muted);
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 4v11M7 10.5l5 5 5-5M4.5 19.5h15'/%3E%3C/svg%3E") center / contain no-repeat;
+}
+/* Its preview stands in its place, but not on paper. */
+@media screen {
+  .markdown .md-shown > :is(a, .md-file-card) {
+    display: none;
+  }
+}
+@media print {
+  .markdown .md-file {
+    break-inside: avoid;
+  }
 }
 /* Side by side while each has room, else one under the other. */
 .markdown .md-columns {

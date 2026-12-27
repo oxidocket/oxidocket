@@ -913,7 +913,19 @@ async fn an_import_is_refused_when_a_name_was_taken_since_the_review(pool: PgPoo
     assert_eq!(third["last_failure"]["message"], CHANGED, "{third}");
     assert_eq!(third["applied_at"], Value::Null);
     assert_eq!(name_of(&third), "oxi_member-imported-2");
+
+    // So is a new error. The plan did not fail: it can be applied without the error.
     options["fingerprint"] = third["fingerprint"].clone();
+    ask(&b, &importer, id, &options).await.assert_status(202);
+    work_support::create_project(&b, &importer, "OXI").await;
+    run_jobs(&b).await;
+    let fourth = review(&b, &importer, id, &options).await;
+    assert_eq!(codes(&fourth, "errors"), ["key_taken"]);
+    assert_eq!(fourth["last_failure"]["message"], CHANGED, "{fourth}");
+    sqlx::query("UPDATE projects SET key = 'OTHER' WHERE key = 'OXI'")
+        .execute(b.db())
+        .await
+        .unwrap();
     apply_import(&b, &importer, id, options).await;
     drop_instance(&pool, b, &db_b).await;
 }

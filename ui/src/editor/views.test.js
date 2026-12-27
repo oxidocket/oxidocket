@@ -3,12 +3,14 @@
 
 import { TextSelection } from '@milkdown/prose/state';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+vi.mock('../files/fileViews.svelte.js', () => ({ showFile: vi.fn(() => ({ destroy: vi.fn() })) }));
 import { fakeLayout } from './testing.js';
 vi.mock('../lib/api.js', async (original) => ({ ...(await original()), api: { get: vi.fn() } }));
 
 const { api } = await import('../lib/api.js');
 const { forgetPerson } = await import('../lib/forget.js');
 const { fileLost, noteFiles } = await import('../state/references.svelte.js');
+const { showFile } = await import('../files/fileViews.svelte.js');
 const { mountRich } = await import('./rich.js');
 
 let rich;
@@ -53,6 +55,53 @@ it('a table scrolls in a box of its own, and stays a table', async () => {
   rich.insertText('x');
   expect(root.querySelector('table')).toBe(table);
   expect(rich.getMarkdown()).toContain('2x');
+});
+
+describe('the preview of a file', () => {
+  const [HERE, SAVED] = ['0197f0a2-0000-4abc-8def-000000000001', '0197f0a2-0000-4abc-8def-000000000002'];
+  const FILE = `::file[a.pdf]{ref=${HERE} view=preview}`;
+  let tell;
+  let upload;
+  const files = { get: () => upload, now: (address) => address, watch: (listener) => ((tell = listener), () => {}), onalt: () => {} };
+  const ids = () => showFile.mock.calls.map(([, { id, preview }]) => [id, preview]);
+  beforeEach(() => {
+    showFile.mockClear();
+    upload = null;
+  });
+
+  it('is there for a file that the server has', async () => {
+    const root = await start(FILE, files);
+    expect(ids()).toEqual([[HERE, true]]);
+    expect(showFile.mock.calls[0][0]).toBe(root.querySelector('.md-file'));
+  });
+  it('goes by the id that the file has since the page moved', async () => {
+    await start(FILE, { ...files, now: (address) => address.replace(HERE, SAVED) });
+    expect(ids()).toEqual([[SAVED, true]]);
+  });
+  it('comes when the upload has arrived, and goes when it starts over', async () => {
+    upload = { id: HERE, state: 'running', progress: 0.5, isUnderWay: true };
+    await start(FILE, files);
+    expect(ids()).toEqual([]);
+    Object.assign(upload, { state: 'done', attachment: { id: SAVED } });
+    tell(upload);
+    expect(ids()).toEqual([[SAVED, true]]);
+    const [{ value: shown }] = showFile.mock.results;
+    Object.assign(upload, { state: 'waiting', attachment: null });
+    tell(upload);
+    expect(shown.destroy).toHaveBeenCalledOnce();
+    expect(ids()).toHaveLength(1);
+  });
+  it('goes with the file, and comes back with it', async () => {
+    const root = await start(FILE, { ...files, now: (address) => address.replace(HERE, SAVED) });
+    const settle = () => new Promise((done) => setTimeout(done, 80));
+    fileLost(SAVED);
+    await settle();
+    expect(showFile.mock.results[0].value.destroy).toHaveBeenCalledOnce();
+    expect(root.querySelector('.md-file').textContent.match(/Not available/g)).toHaveLength(1);
+    noteFiles({ attachments: [{ id: SAVED, available: true }] });
+    await settle();
+    expect(ids()).toEqual([[SAVED, true], [SAVED, true]]);
+  });
 });
 
 describe('a file that is not there', () => {

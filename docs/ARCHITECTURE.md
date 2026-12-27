@@ -949,7 +949,8 @@ place. On read, each reference is replaced by its address.
   and status. In headings and table cells a key or an address has nothing beside it, as they
   are linked and sorted by it. Quotes and copies
   (`links/copying.js`) are what was written, and pasting (`editor/pastedHtml.js`) takes out
-  what chips show, so nothing of it is ever saved.
+  what chips show and what is added to files (`ADDED_TO_FILES`), so nothing of it is ever
+  saved.
 - A click on a link in an editor puts the caret there (`lib/router.js`). ⌘/Ctrl+click and
   “Open in a new tab” in the link panel follow it, and the tooltip says so.
 - Text that goes to other readers names them first: `openCreateIssue({ from })` lets the
@@ -1055,6 +1056,199 @@ place. On read, each reference is replaced by its address.
   refers to with `work::markdown_refs`. Both share the test vectors in
   `crates/oxidocket/tests/fixtures/markdown_blocks.json`, and
   `markdown_generated.json` compares them over generated documents.
+- **Files in a text** live in `ui/src/files/`. `lib/markdown.js` writes a
+  plain link for each file; `fileViews.svelte.js` adds the size and the
+  preview to it, in the reading view and in the editor. Whatever fails, that
+  link stays, with a short message. Only `preview.js` knows the preview
+  endpoints. After `revoked` it asks once, and never subscribes to that file
+  again; while a preview is still being made it asks every few seconds. A
+  document someone reads stays open when the text around it is drawn again.
+  In the editor, a file has its preview once its upload has arrived. The
+  viewer has no paragraphs, lists or tables: they would get the margins of the
+  text.
+- **PDFs are drawn by PDF.js** (`files/pdfDocument.js`), which is loaded when a
+  preview comes near the view; import it only dynamically. A document is
+  untrusted, also one that our converter made:
+  - The CSP stays as it is: no WebAssembly, no eval, a worker from our own
+    address. PDF.js has JavaScript versions of its decoders. `ui/vite-pdfjs.js`
+    copies them, its fonts, its character maps and all their licenses next to
+    our own files.
+  - Scripts, forms and XFA are off. Do not use PDF.js's own viewer, which
+    brings them back. Links go through `safeHref`, only to `http(s)` and
+    `mailto`, and only when the reader clicks them.
+  - Each document has two workers of its own: one reads it, one draws it
+    (`pdfReader.worker.js`, `pdfPainter.worker.js`). A page can take minutes to
+    draw, however small the file is, so nothing is ever drawn in the page
+    itself. A browser that cannot draw in a worker shows the card.
+  - A page may work for 30 seconds, not counting the turns of others, and for
+    two minutes in all. Then it is shown as far as it is drawn, with a
+    note. The limit counts real time and is also checked for each message from
+    the workers, because a document can keep timers from running
+    (`patience.js`). A worker that does not answer after that is ended.
+  - The worker waits for the browser to finish drawing before it goes on
+    (`pace.js`). Without that, WebKit can freeze the page for 15 seconds.
+  - At most two pages are drawn at once in all documents, and one on a phone.
+    Only one of them may be costly (`drawQueue.js`): two slow each other and
+    the whole tab down much more than twice. The other one gives up its place
+    when it turns out to be costly, and is drawn again later, so a plain page
+    does not wait until all costly ones are done.
+  - Costly pages take turns of half a second, and the document that has worked
+    least is next, with the page nearest to the reader. So a page waits for each
+    other document about as long as it works itself, however many pages that
+    has. A document that comes later starts level with the least of the others.
+    One whose turn is over keeps what it has drawn: `pace.js` holds the message
+    that PDF.js sends itself between two portions. PDF.js ends a portion only
+    after eleven orders, so `ui/vite-pdfjs.js` has it look at the clock after
+    each. A single order of the document can hold thousands, such as the tile
+    of a pattern, and nobody else gets a turn meanwhile: what it still wants to
+    draw after 3 seconds is left out (PDF.js may go on building its paths). A held page keeps its canvas (64 MB at
+    most, 16 on a phone). A document draws one page at a time, so there are
+    never more than three of them, and one on a phone.
+    At most four documents are open, two on a phone; those out of view make
+    room (`openDocuments.js`). At most 8 pages of a document exist at a time
+    and at most 1000 are shown.
+  - Each page has budgets of its own, counted where the costs arise, and a
+    document draws one page at a time. A page that goes over ends there, with
+    a note and the download link.
+    - Reading (`readerBudget.js`): 500,000 orders to draw (the largest real
+      map we had needs 208,000), 32 MB of points in paths, 64 megapixels of
+      images. The pages of a document that exist at the same time share twice
+      that, from the moment a page is read until it is gone, since a browser
+      keeps the orders of what is drawn: 1 to 4 KB for each, and it gives them
+      back late. The page in view always has all that one page may have: if the
+      others have it, they give way, the farthest first, and are drawn anew
+      with what is left. One that finds too little left ends there, too, and
+      is drawn again when it becomes the page in view.
+      The limit is for the pages that are there, not for memory that the
+      browser has yet to free. Someone who pages on quickly through a file of
+      200 pages of 497,000 orders gets Chromium over 6 GB (we stopped there,
+      so we do not know the maximum) and WebKit to 5.5 to 6. With garbage
+      collection forced, Chromium stays at 3.0 to 3.2 GB (4.2 for a moment),
+      and at 1.9 to 2.4 at rest; WebKit is at 0.7 GB once it has settled,
+      also after ten jumps, and at 0.5 with a file of eight large maps. A file
+      with twelve such pages takes 3 to 3.5 GB when it is opened, 4.7 to 4.9
+      for a moment after a jump in Chromium, and over 6 in both when someone
+      zooms to and fro in it.
+      Nothing may wait for an answer of PDF.js with `Promise.race` against a
+      promise that lives as long as the document: WebKit then keeps every page
+      that was ever read. `broken.js` is for that.
+      What a document begins, it also ends: PDF.js keeps the text or the page
+      that it is reading, and with it the whole viewer, until the stream ends,
+      also when its workers are gone. `begin` in `pdfDocument.js` gives each
+      drawing and each text a signal that ends it when its page is left or the
+      document is closed. A page that is cut short ends its stream for both
+      sides (`cutShort` in `readerBudget.js`). PDF.js waits for the answers of
+      its worker, also when that worker has ended, and WebKit then keeps the
+      viewer. So PDF.js talks to the reader through a port of ours
+      (`answers.js`), which answers all that is still open when the document is
+      closed. The worker cannot be that port: in WebKit it hears nothing after
+      its end. Of 20 viewers that were left while "Full screen" was drawn, 1
+      stays in WebKit (it was all 20), and of 30 closed early none does.
+      A file of 200 pages that are cut
+      short stays at 0.6 GB in WebKit and 2.2 to 2.5 in Chromium (it was 4.6
+      after seven jumps, and over 6 after four), with collection forced.
+      Each document has its own limits: three files with pages of 490,000
+      orders, open at once, take more than 6 GB.
+      Many images on a page are made smaller, and large ones are unpacked one
+      after the other. PDF.js cannot do that, and leaves out one that is too
+      large without a word: `ui/vite-pdfjs.js` changes two places for that,
+      and the build fails when one of its places is gone.
+    - Drawing (`pace.js`): each order has a price, the microseconds that it
+      takes WebKit. One order may cost 250 ms, since nothing can interrupt it,
+      and all dashed lines of a page 5 seconds. What does not fit is left out.
+      A page without the permit may cost 100 ms. The worker waits for the
+      browser at the latest when 250 ms are owed, and sooner on a slow computer.
+      After a wait of more than 40 ms, it rests for an eighth of that time: to show a
+      frame, the tab needs many short turns, and between orders that follow
+      each other closely it gets only one. Only dashes finer than a pixel of
+      the screen are drawn as something else: a solid line, lighter by what the
+      gaps leave free. The prices were measured in WebKit on a Mac, on a canvas
+      of 1130 by 1460 pixels, with one input large and the others small:
+
+      | Input | Price in `pace.js` | Example | Priced | Measured |
+      | --- | --- | --- | --- | --- |
+      | corners of a stroke | 0.25 µs each | 100,000 | 31 ms | 31 ms |
+      | lines across the page | 4.5 µs each | 25,000 | 134 ms | 130 ms |
+      | the same, curved | 2.6 times | 13,000 | 159 ms | 163 ms |
+      | the same, wide | once more per 300 pixels | 100 points | 203 ms | 183 ms |
+      | corners of an area | 0.08 µs each | 100,000 boxes | 101 ms | 42 ms |
+      | edges of an area or a clip | 0.0425 µs times their number squared | 1,240 | 65 ms | 66 ms |
+      | the same, curved | 1.7 times as many | 650 curves | 52 ms | 55 ms |
+      | the same of an area, along a side of the page | 30 µs each, but as much as any other where slanted ones cross it | 7,911 | 237 ms | 132 ms |
+      | a clip with more corners than a box | 0.0008 µs per pixel of the page | 20 curves | 1.4 ms | 1.1 ms |
+      | dashes on lines | 0.75 µs each, once more per 100 pixels of width | 280,000 | 212 ms | 205 ms |
+      | dashes on curves | 8 times | 27,000 | 161 ms | 166 ms |
+      | lengths in the pattern | half as many dashes for each period; none above 1,000 | 1,000 | 212 ms | 125 ms |
+      | tiles of a pattern | 0.07 µs each | 410,000 | 29 ms | 34 ms |
+      | pixels of an image | 0.0008 µs each | 16 megapixels | 13 ms | 15 ms |
+
+      On a larger canvas, lines and edges that cross it cost more, in
+      proportion to its diagonal: 2.2 to 2.8 times as much was measured on 16.8
+      megapixels, and 3.2 times is charged. Each clip is charged 50 µs more
+      than was measured for one, because 100,000 of them inside each other in
+      two documents stopped the frames for 1.4 seconds.
+
+      Letters, single lines and boxes, gradients, groups and blending took
+      less than 0.1 ms each, a group with transparency 1 ms, and a soft mask
+      0.3 ms, so they have no price. A plain document beside one, two or three
+      documents with 20 to 100 of the most expensive orders: no frame took
+      longer than 0.9 seconds, also zoomed in, and its first page was there
+      after 3.2 seconds at most. Not measured: other computers, Safari itself.
+      To measure again, add up how long `getImageData` takes in `catchUp`.
+    - Any number in a PDF can be zero, negative, enormous or infinite, and a
+      browser may count up to it. So each is brought into a range in which the
+      picture stays the same (where a dashed line begins, the length of a
+      dash), or is left out with the note (letters 10,000 times larger than
+      their font), and what cannot be compared with a limit is over it. When
+      you let another number through to the canvas, try 0, 1e38 and infinity in
+      WebKit first.
+    - Text (`pdfDocument.js`): 200,000 characters in 20,000 pieces, laid out in
+      portions. What is beyond cannot be selected or found by the search.
+  - Not everything can be counted cheaply. What a gradient, a pattern or a
+    blend costs depends on the browser and its graphics processor. For these
+    there is only the time limit, and waiting for the browser after some
+    orders. A page of large meshes shows only a note after 30 seconds. One
+    such order that takes seconds can still stop the page for that long.
+    Unpacking one very large image takes several hundred megabytes.
+  - Memory, measured in WebKit on a Mac: a page with 40 images of 16 megapixels
+    takes 2 to 3 GB for a moment, and the worst file we know (40 images of 100
+    megapixels, 500 KB in all) 4 GB. After 30 seconds it is 0.1 and 1.4 GB. We
+    did not try that on a computer with 8 GB. WebKit does not say how much
+    memory there is. Chromium does, but a smaller limit would leave out large
+    scans that work today, so there is none. Four costly pages at the largest
+    zoom, three of them held, take 2.1 GB in WebKit and 1.5 GB in Chromium for
+    the whole browser, and one takes 1.2 GB in WebKit. That does not grow while
+    they wait.
+  - Canvases: PDF.js makes one more for each group, mask, pattern and scaled
+    image, inside of each other as deep as a file says. `canvases.js` counts
+    the pixels of all that are open in a worker, the page included. A page has
+    room for 34 megapixels (a phone: 8). One that needs more is drawn again
+    with room for 101 (34), and only one such page at a time in the tab, also
+    while it is held. What does not fit there is not made, and the page says
+    that it is not complete. A page of 16.8 megapixels at the largest zoom
+    needs 19 with the transparency that we saw in real exports. All canvases
+    are given back when a drawing ends, however it ends. 1000 groups inside
+    each other passed 8 GB in Chromium before, and take 0.7 GB now.
+    Each canvas counts as 8,192 pixels at least: a tiny one takes 17 KB in
+    Chromium and 58 KB in WebKit. So about 4,000 fit, or 12,000.
+  - PDF.js keeps the canvas of each soft mask until the page ends. So a page
+    with several masks as large as itself is not complete at a large zoom:
+    four are too many at 400%, and 30 at 100%. The real exports that we tried
+    are complete. To give them back sooner, PDF.js would have to count who uses them.
+  - WebKit copies a canvas that is drawn on another one, and keeps the copy
+    until that other one is drawn, even when the first is given back or used
+    again. A pause does not help, only reading from the canvas below. The
+    painter does that when the copies have more pixels than the page has room
+    for. One mask of 16 megapixels, painted 200 times, passed 6 GB before.
+  - The budgets read messages of PDF.js that are no public interface.
+    `readerBudget.test.js` runs the real PDF.js and fails when they change.
+    Each limit has a test that fails without it.
+  - A converted preview can lack things that the file shows, such as charts.
+    The server knows (`incomplete`), and the viewer says so above the pages.
+  - The file is loaded in parts (`Range`), through `lib/api.js`.
+  - A new version of PDF.js needs a look at its changes, and the PDFs with JPEG
+    2000, PostScript functions and fonts that are not embedded in a real
+    browser: the unit tests cannot draw.
 - **Tables in the reading view** can be sorted and filtered by every reader
   (`ui/src/tables/`). The controls are built after sanitizing, by our code
   only, and loaded for texts that have a table. Rows that are filtered out

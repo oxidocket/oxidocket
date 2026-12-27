@@ -2,6 +2,7 @@
 
 import { defineConfig } from 'vite';
 import { svelte } from '@sveltejs/vite-plugin-svelte';
+import { pdfjsFiles, pdfjsTurns } from './vite-pdfjs.js';
 
 // Dev: `npm run dev` proxies the API to a local `oxidocket serve`
 // (OXIDOCKET_API, default http://localhost:8080). Prod: `npm run build`
@@ -9,13 +10,16 @@ import { svelte } from '@sveltejs/vite-plugin-svelte';
 const api = process.env.OXIDOCKET_API ?? 'http://localhost:8080';
 
 export default defineConfig({
-  plugins: [svelte()],
+  plugins: [svelte(), pdfjsFiles(), pdfjsTurns()],
   server: {
     port: Number(process.env.UI_PORT ?? 5173),
     proxy: { '/api': { target: api, changeOrigin: false } },
   },
   build: { outDir: 'dist', sourcemap: true },
-  test: { environment: 'node' },
+  worker: { format: 'es', plugins: () => [pdfjsTurns()] },
+  // Bundled ahead for development, it would not be changed.
+  optimizeDeps: { exclude: ['pdfjs-dist'] },
+  test: { environment: 'node', server: { deps: { inline: [/pdfjs-dist/] } } },
   // Tests use Svelte's browser build (as the app does), so runes and effects
   // behave as in the browser and component tests (`// @vitest-environment
   // jsdom`) can mount; the server build never runs effects.

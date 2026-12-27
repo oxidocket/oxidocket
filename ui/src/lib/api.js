@@ -198,10 +198,10 @@ async function doFetch(path, init) {
  * @param {string} method
  * @param {string} path  path under /api/v1, with query string
  * @param {any} [body]
- * @param {{ signal?: AbortSignal, headers?: Record<string,string>, auth?: boolean, full?: boolean, blob?: boolean, anyone?: boolean }} [opts]
+ * @param {{ signal?: AbortSignal, headers?: Record<string,string>, auth?: boolean, full?: boolean, blob?: boolean, bytes?: boolean, anyone?: boolean }} [opts]
  *   `auth: false` marks calls where a 401 is an expected answer (login).
  *   `anyone: true` marks what is the same for everyone (see `sender`).
- *   `blob: true` resolves to the content of a file, as a Blob.
+ *   `blob: true` resolves to the content of a file, as a Blob; `bytes: true` as an ArrayBuffer.
  *   `full: true` resolves to `{ data, etag, headers }` instead of the body
  *   (`{ data: null, notModified: true, etag }` for a 304).
  */
@@ -234,7 +234,7 @@ async function request(method, path, body, opts = {}) {
   const res = await from.keep(doFetch(path, buildInit(method, body, undefined, { signal: from.signal(method, opts.signal), headers })));
   // A conditional read (`If-None-Match`) whose answer hasn't changed.
   if (res.status === 304 && opts.full) return { data: null, notModified: true, etag: res.headers.get('etag'), headers: res.headers };
-  const data = await from.keep(opts.blob && res.ok ? res.blob() : readBody(res));
+  const data = await from.keep(res.ok && opts.blob ? res.blob() : res.ok && opts.bytes ? res.arrayBuffer() : readBody(res));
   if (!res.ok) throw failure(res.status, data, res.headers, opts);
   if (!opts.blob) answered?.(data);
   return opts.full ? { data, etag: res.headers.get('etag'), headers: res.headers } : data;

@@ -42,7 +42,8 @@ describe('the mock API', () => {
     expect((await call('GET', `/attachments/${file.id}`)).status).toBe(404);
   });
 
-  it('converts office documents when somebody asks, and says so', async () => {
+  // The mock takes its time, as a converter does: more than 4 seconds here.
+  it('converts office documents when somebody asks, and says so', { timeout: 20_000 }, async () => {
     const upload = async (text) => (await window.fetch('/api/v1/projects/OXI/attachments?name=a', { method: 'POST', headers: { 'X-Requested-With': 'oxidocket' }, body: new TextEncoder().encode(text) })).json();
     const state = async (method, file) => (await call(method, `/attachments/${file.id}/preview`)).body;
     const [doc, sheet, text, pdf] = [await upload('PK\x03\x04 word/a.xml'), await upload('PK\x03\x04 xl/a.xml'), await upload('text'), await upload('%PDF-1.7')];

@@ -9,9 +9,10 @@
 import '../styles/editor.css';
 import { $view } from '@milkdown/utils';
 import { NodeSelection } from '@milkdown/prose/state';
-import { fileIdIn } from '../lib/attachments.js';
+import { contentUrl, fileIdIn } from '../lib/attachments.js';
 import { extensionOf, visibleName } from '../lib/fileNames.js';
 import { imagePolicy } from '../lib/markdown.js';
+import { showFile } from '../files/fileViews.svelte.js';
 import { goneImage, goneNote } from '../lib/referenceChips.js';
 import { orderInWords } from '../lib/tableSort.js';
 import { isGone, watchFile } from '../state/references.svelte.js';
@@ -76,7 +77,7 @@ function uploadState(upload) {
 
 /** A node view that is drawn again when its attributes change and otherwise left alone, but for what `refresh` does. */
 const block = (draw) => (node, view, getPos) => {
-  const { dom, contentDOM, refresh, destroy } = draw(node, view, getPos);
+  const { dom, contentDOM, refresh, ...own } = draw(node, view, getPos);
   refresh?.(node);
   dom.dataset.block = node.type.name;
   return {
@@ -85,7 +86,7 @@ const block = (draw) => (node, view, getPos) => {
     update: (next) => sameMarkup(node, next) && ((node = next), refresh?.(next), true),
     ignoreMutation: (m) => m.type !== 'selection' && !contentDOM?.contains(m.target),
     stopEvent: (e) => !!e.target.closest?.('.upload button, .no-alt'),
-    destroy,
+    ...own,
   };
 };
 
@@ -106,6 +107,8 @@ export function showCell(view) {
  * @typedef {{ get: (id: string|null) => any, now: (address: string) => string, watch: (listener: (upload: any) => void) => () => void, onalt: () => void }} Files the uploads of this text
  */
 export function nodeViews({ remoteImages, node, files }) {
+  /** The id of a file since its page moved. */
+  const idNow = (id) => fileIdIn(files?.now(contentUrl(id)) ?? contentUrl(id));
   /** Fill `box` with `show(upload, gone)` and the state of the upload, now and whenever that changes. `gone`: the file is not there for you. */
   function follow(box, id, show) {
     let shown;
@@ -113,7 +116,7 @@ export function nodeViews({ remoteImages, node, files }) {
     const draw = () => {
       const upload = files?.get(id) ?? null;
       const isBusy = !!upload && upload.state !== 'done';
-      const gone = !upload && isGone(id);
+      const gone = !upload && isGone(idNow(id));
       if (upload === shown?.upload && upload?.file === shown?.file && isBusy === !!drawn && gone === shown?.gone) return drawn?.refresh();
       shown = { upload, file: upload?.file, gone };
       drawn = isBusy ? uploadState(upload) : null;
@@ -124,7 +127,7 @@ export function nodeViews({ remoteImages, node, files }) {
     if (!id) return;
     const stop = files?.watch((upload) => upload.id === id && draw());
     // The server knows nothing of what is on its way from here.
-    const forget = shown.upload ? null : watchFile(id, draw);
+    const forget = shown.upload ? null : watchFile(idNow(id), draw);
     return () => (stop?.(), forget?.());
   }
   /** Fill `box` with a picture; without words for those who cannot see it, it asks for them. */
@@ -163,8 +166,22 @@ export function nodeViews({ remoteImages, node, files }) {
       dom.contentEditable = 'false';
       const card = el('div', 'md-file-card');
       dom.append(card);
-      const destroy = follow(card, attrs.ref, (_, gone) => [el('span', 'md-file-type', extensionOf(attrs.label)), el('span', 'md-file-name', visibleName(attrs.label)), ...(gone ? [goneNote()] : [])]);
-      return { dom, destroy };
+      // Its size and preview, once the server has it.
+      let shown = null;
+      const stop = follow(card, attrs.ref, (upload, gone) => {
+        shown?.destroy();
+        const id = upload ? upload.state === 'done' && upload.attachment.id : !gone && idNow(attrs.ref);
+        shown = id ? showFile(dom, { card, id, label: attrs.label, preview: attrs.view === 'preview' }) : null;
+        return [el('span', 'md-file-type', extensionOf(attrs.label)), el('span', 'md-file-name', visibleName(attrs.label)), ...(gone ? [goneNote()] : [])];
+      });
+      // What happens in the viewer, selecting its text too, is not editing.
+      const inViewer = (target) => dom !== target && !card.contains(target);
+      return {
+        dom,
+        destroy: () => (stop?.(), shown?.destroy()),
+        stopEvent: (e) => (inViewer(e.target) ? !/^drag|^drop/.test(e.type) : !!e.target.closest?.('.upload button')),
+        ignoreMutation: (m) => m.type !== 'selection' || inViewer(m.target),
+      };
     }),
     // Scrolls by itself: the page never goes sideways for a wide table.
     table: block(() => {

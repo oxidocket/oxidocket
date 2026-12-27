@@ -3,7 +3,7 @@
 <script>
   // The only place untrusted Markdown becomes HTML: renderMarkdown sanitises
   // it (lib/markdown.js). Never render issue text with {@html} anywhere else.
-  import { untrack } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import '../styles/markdown.css';
   import { renderMarkdown } from '../lib/markdown.js';
   import { session } from '../state/session.svelte.js';
@@ -13,7 +13,7 @@
 
   /** `project` (key): resolve @mentions of people who can see it into chips.
    * `references`: show what page links and issue keys lead to.
-   * `still`: its tables are only shown, without a way to sort or filter them.
+   * `still`: its files are only cards, and its tables are only shown, without a way to sort or filter them.
    * @type {{ source: string|null|undefined, empty?: string, compact?: boolean, project?: string, references?: boolean, still?: boolean }} */
   let { source, empty = '', compact = false, project = '', references = true, still = false } = $props();
   const names = $derived(project ? mentionNames(source) : []);
@@ -26,8 +26,17 @@
     }),
   );
 
-  // What sorts and filters tables is loaded for a text that has one. Without it they are tables.
+  // What shows files is loaded for a text that has one. Without it they are links.
   /** @type {HTMLElement} */ let box = $state();
+  /** @type {Promise<{ update: (box: HTMLElement|null) => void, destroy: () => void }>|null} */ let files = null;
+  $effect(() => {
+    const here = box ?? null;
+    if (still || !(html.includes('class="md-file ') || files)) return;
+    files ??= import('../files/fileViews.svelte.js').then((m) => m.fileViews());
+    files.then((views) => views.update(here), (e) => console.warn('Files are shown as links only', e));
+  });
+  onDestroy(() => files?.then((views) => views.destroy(), () => {}));
+  // What sorts and filters tables is loaded for a text that has one. Without it they are tables.
   let TableReader = $state.raw(null);
   let reader = $state();
   const hasTables = $derived(!still && html.includes('<table'));

@@ -293,8 +293,9 @@ describe('a file that is not there for the reader', () => {
       return value;
     });
     it.each([['click', {}], ['click', { metaKey: true }], ['auxclick', { button: 1 }]])('after access ended: says so instead of opening anything (%s %o)', async (type, more) => {
-      answers(Object.assign(new ApiError(404, { type: 'not_found', status: 404 })));
+      answers({ size_bytes: 1 });
       await show(`::file[plan.pdf]{ref=${HERE}}`);
+      answers(new ApiError(404, { type: 'not_found', status: 404 }));
       expect(await press(type, more)).toBe(true);
       expect(opened).not.toHaveBeenCalled();
       expect(saved).toEqual([]);

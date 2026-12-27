@@ -4,12 +4,13 @@
 // line, and where it ends. Chips count as what was written, not as the title
 // and status they show (lib/referenceChips.js).
 import { escapeText, linkTo } from '../lib/asMarkdown.js';
+import { ADDED_TO_FILES } from '../lib/attachments.js';
 import { asWritten } from '../lib/referenceChips.js';
 import { pageInHref } from '../lib/references.js';
 
 const BLOCKS = new Set(['ADDRESS', 'ASIDE', 'BLOCKQUOTE', 'DD', 'DIV', 'DL', 'DT', 'FIGCAPTION', 'FIGURE', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'HR', 'LI', 'OL', 'P', 'PRE', 'SECTION', 'TABLE', 'TBODY', 'THEAD', 'TR', 'UL']);
-/** Not part of the text: icons, the kind of a file, and what links a heading to itself. */
-const isExtra = (el) => ['svg', 'BUTTON', 'SELECT', 'INPUT'].includes(el.nodeName) || el.matches('a.anchor, .md-file-type');
+/** Not part of the text: icons, the kind, size and preview of a file, and what links a heading to itself. */
+const isExtra = (el) => ['svg', 'BUTTON', 'SELECT', 'INPUT'].includes(el.nodeName) || el.matches(`a.anchor, ${ADDED_TO_FILES}`);
 /** @template {ParentNode} T @param {T} copy @returns {T} */
 export function withoutExtras(copy) {
   for (const el of copy.querySelectorAll('*')) if (isExtra(el)) el.remove();
