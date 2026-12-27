@@ -7,8 +7,12 @@
   import TopBar from './TopBar.svelte';
   import CommandPalette from './CommandPalette.svelte';
   import ShortcutsHelp from './ShortcutsHelp.svelte';
-  import CreateIssueDialog from '../issues/CreateIssueDialog.svelte';
   import ReauthDialog from './ReauthDialog.svelte';
+  import { canCreateIssues } from '../lib/projects.js';
+  import { takeStrayKeys } from '../lib/strayKeys.js';
+  import { issueUi } from '../state/issueUi.svelte.js';
+  import { projects } from '../state/projects.svelte.js';
+  import { toast } from '../state/toasts.svelte.js';
   import { ui } from '../state/ui.svelte.js';
 
   /** @type {{ children: import('svelte').Snippet }} */
@@ -41,6 +45,29 @@
     }
   });
 
+  // The dialog for a new issue brings the editor with it, so it comes after the
+  // screen, for those who may create one, or at once when someone asks for it.
+  const SOON = 2000;
+  let CreateIssueDialog = $state.raw(null);
+  const loadCreate = async () => (CreateIssueDialog ??= (await import('../issues/CreateIssueDialog.svelte')).default);
+  const mayCreate = $derived(projects.items.some(canCreateIssues));
+  $effect(() => {
+    if (CreateIssueDialog || !mayCreate) return;
+    const timer = setTimeout(() => loadCreate().catch(() => {}), SOON);
+    return () => clearTimeout(timer);
+  });
+  $effect(() => {
+    if (CreateIssueDialog || !issueUi.create) return;
+    // What is typed ahead means no shortcuts.
+    const end = takeStrayKeys();
+    loadCreate()
+      .catch(() => {
+        issueUi.create = null;
+        toast.error('The dialog for a new issue failed to load. Reload the page to get the latest version.');
+      })
+      .finally(end);
+  });
+
   function onKeydown(e) {
     if (e.key === 'Escape' && mobile && ui.mobileNavOpen) {
       e.preventDefault();
@@ -70,7 +97,7 @@
 </div>
 <CommandPalette />
 <ShortcutsHelp />
-<CreateIssueDialog />
+{#if CreateIssueDialog}<CreateIssueDialog />{/if}
 <ReauthDialog />
 
 <style>
