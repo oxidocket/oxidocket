@@ -174,6 +174,51 @@ describe('while it is open', () => {
     expect(api.get).not.toHaveBeenCalled();
     expect(correctAddress).toHaveBeenLastCalledWith(PATH);
   });
+  describe('an answer to a save of mine that comes late', () => {
+    const mine = page({ version: 2, body: 'mine' });
+    const theirs = page({ version: 3, body: 'theirs' });
+    const held = () => {
+      let give;
+      api.get.mockImplementationOnce(() => new Promise((r) => (give = r)));
+      return (p) => (give(p), new Promise((r) => setTimeout(r)));
+    };
+    it('does not replace a newer page that is shown', async () => {
+      answer = theirs;
+      await event('page.updated', { page_id: 'p', version: 3, fields: ['body'] });
+      open.adopt(mine);
+      expect(open.page).toMatchObject({ version: 3, body: 'theirs' });
+    });
+    it('nor stops one that is on its way', async () => {
+      const give = held();
+      event('page.updated', { page_id: 'p', version: 3, fields: ['body'] });
+      open.adopt(mine);
+      expect(open.page.body).toBe('mine');
+      await give(theirs);
+      expect(open.page).toMatchObject({ version: 3, body: 'theirs' });
+    });
+    it('is not replaced by what was asked for before it', async () => {
+      const give = held();
+      event('page.moved', { page_id: 'p' });
+      open.adopt(mine);
+      await give(page());
+      expect(open.page.body).toBe('mine');
+    });
+    it('does not take back a move, which keeps the version', async () => {
+      const there = '/projects/OXI/pages/install-k7m2qx9a';
+      answer = page({ version: 2, body: 'mine', path: there, ancestors: [] });
+      await event('page.moved', { page_id: 'p' });
+      open.adopt(mine);
+      expect(open.page).toMatchObject({ version: 2, path: there, ancestors: [] });
+      // The way back is a move as well, and has the same version.
+      answer = mine;
+      await event('page.moved', { page_id: 'p' });
+      expect(open.page.path).toBe(PATH);
+    });
+    it('another page takes its place whatever its version', async () => {
+      open.adopt(page({ id: 'q', version: 1, title: 'New' }));
+      expect(open.page.title).toBe('New');
+    });
+  });
   it('takes a page the screen just saved', () => {
     open.adopt(page({ version: 5, path: '/projects/OXI/pages/guides/setup-k7m2qx9a', title: 'pay\u202Efolder' }));
     expect(open.page).toMatchObject({ version: 5, title: 'payfolder' });

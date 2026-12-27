@@ -234,6 +234,46 @@ describe('renaming', () => {
   });
 });
 
+describe('a change that is refused takes back only itself', () => {
+  /** The write waits; meanwhile `b` is renamed by someone else, then the write is refused. The server answers with what it has. */
+  async function refused(run, method, meanwhile) {
+    let refuse;
+    api[method].mockImplementationOnce(() => new Promise((_, no) => (refuse = no)));
+    const done = run();
+    await vi.waitFor(() => expect(refuse).toBeTruthy());
+    event('page.updated', { page_id: 'b', version: 2, title: 'Beta', slug: 'beta', fields: ['title', 'slug'] });
+    pages.b = { ...node('b', null, '20', 'Beta'), version: 2 };
+    await vi.waitFor(() => expect(store.tree.byId.get('b').title).toBe('Beta'));
+    meanwhile?.();
+    // What is asked for after it has no answer yet: this is what the tree does by itself.
+    api.get.mockImplementation(() => new Promise(() => {}));
+    refuse(new ApiError(403, { status: 403 }));
+    expect(await done).toBe(false);
+  }
+  it('moving to trash', async () => {
+    await refused(() => store.trash('a'), 'delete');
+    expect(shape()).toBe('A .A1 Beta');
+    expect(api.get).toHaveBeenLastCalledWith(`/projects/${store.ref}/pages`);
+  });
+  it('moving', async () => {
+    await refused(() => store.move('a1', { parent: null, index: 2 }), 'post');
+    expect(shape()).toBe('A .A1 Beta');
+  });
+  it('a move by someone else stays', async () => {
+    await refused(() => store.move('a1', { parent: null, index: 2 }), 'post', () => event('page.moved', { page_id: 'a1', parent_id: 'b', rank: '5', fields: ['rank'] }));
+    expect(store.tree.byId.get('a1').parent_id).toBe('b');
+  });
+  it('renaming', async () => {
+    pages.a = { ...node('a', null, '10'), version: 1 };
+    await refused(() => store.rename('a', 'Mine'), 'patch');
+    expect(shape()).toBe('A .A1 Beta');
+  });
+  it('a name that someone else gave stays', async () => {
+    pages.b = { ...node('b', null, '20'), version: 1 };
+    await refused(() => store.rename('b', 'Mine'), 'patch');
+    expect(shape()).toBe('A .A1 Beta');
+  });
+});
 describe('the trash', () => {
   it('takes a page with all below it, and gives it back', async () => {
     api.delete.mockResolvedValue(null);

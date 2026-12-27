@@ -934,7 +934,8 @@ place. On read, each reference is replaced by its address.
   `location.hash`: a link leads there each time, but Back and new content do not.
 - Nobody loses text, on pages and on issues alike. Drafts are kept per tab
   (`lib/drafts.js`). `guardUnsaved` asks before leaving, `signOut` before
-  signing out; a session that ends by itself does not ask. When an editor has
+  signing out; a session that ends by itself does not ask, and keeps the drafts
+  in the tab for the same person (`parkDrafts`). When an editor has
   to close (access, trash, move, switched off), `KeptDraft.svelte` shows what
   was written, to read and copy. What is typed during a save stays unsaved in
   the open editor. A new place for long text follows the same rules: the editor

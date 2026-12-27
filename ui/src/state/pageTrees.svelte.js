@@ -133,6 +133,16 @@ class PageTree {
   reveal(id) {
     if (this.tree.byId.has(id)) this.#open(expandTo(this.tree, this.expanded, id));
   }
+  /**
+   * What we showed was refused: take back `mine`, where it still stands. Others
+   * may have changed the page meanwhile, and of two changes in a row the first
+   * may be refused, so the server has the last word.
+   */
+  #takeBack(id, mine, before) {
+    const now = this.tree.byId.get(id);
+    if (now && Object.keys(mine).every((k) => now[k] === mine[k])) this.#patch(id, before);
+    this.load({ force: true });
+  }
   expandAll() {
     this.#open(new Set([...this.tree.below.keys()].filter((id) => id !== null)));
   }
@@ -208,11 +218,13 @@ class PageTree {
     const before = this.tree.byId.get(id);
     const body = asMove(this.tree, id, place);
     this.#show(applyMove(this.nodes, this.tree, id, place));
+    const at = ({ parent_id, rank }) => ({ parent_id, rank });
+    const mine = at(this.tree.byId.get(id));
     try {
       await this.#write(() => api.post(`/pages/${id}/move`, body));
       this.#settle();
     } catch (e) {
-      this.#patch(id, { parent_id: before.parent_id, rank: before.rank });
+      this.#takeBack(id, mine, at(before));
       throw e;
     }
   }
@@ -258,7 +270,8 @@ class PageTree {
 
   async #retitle(id, title, version) {
     const before = this.tree.byId.get(id)?.title;
-    this.#patch(id, { title: stripBidi(title) });
+    const mine = { title: stripBidi(title) };
+    this.#patch(id, mine);
     try {
       // The tree does not say which version a page has.
       const at = version ?? (await api.get(`/pages/${id}`)).version;
@@ -266,7 +279,7 @@ class PageTree {
       this.#patch(id, { title: stripBidi(page.title), slug: page.slug });
       return page;
     } catch (e) {
-      this.#patch(id, { title: before });
+      this.#takeBack(id, mine, { title: before });
       throw e;
     }
   }
@@ -288,12 +301,14 @@ class PageTree {
   async trash(id, known = 'The page') {
     const title = this.tree.byId.get(id)?.title ?? known;
     const gone = subtreeOf(this.tree, id);
-    const before = this.nodes;
-    this.#show(before.filter((n) => !gone.has(n.id)));
+    const taken = this.nodes.filter((n) => gone.has(n.id));
+    this.#show(this.nodes.filter((n) => !gone.has(n.id)));
     try {
       await api.delete(`/pages/${id}`);
     } catch (e) {
-      this.#show(before);
+      // What changed in the others meanwhile stays; what changed in these, the server knows.
+      this.#show([...this.nodes, ...taken.filter((n) => !this.tree.byId.has(n.id))]);
+      this.load({ force: true });
       failToast(`${title} wasn't moved to trash`, e, () => this.trash(id));
       return false;
     }

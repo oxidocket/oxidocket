@@ -18,6 +18,7 @@ const { navigate } = await import('../state/nav.svelte.js');
 const { answerConfirm, confirmState } = await import('../state/confirm.svelte.js');
 const { pageUi } = await import('./actions.svelte.js');
 const { pageTree } = await import('../state/pageTrees.svelte.js');
+const { session } = await import('../state/session.svelte.js');
 const { toasts } = await import('../state/toasts.svelte.js');
 const { default: PageEditor } = await import('./PageEditor.svelte');
 
@@ -93,7 +94,7 @@ describe('saving', () => {
     api.post.mockResolvedValue(page());
     retitle('Install');
     cmdEnter();
-    await vi.waitFor(() => expect(api.post).toHaveBeenCalledWith(`/projects/${home.ref}/pages`, { title: 'Install', body: '', parent_id: null }));
+    await vi.waitFor(() => expect(api.post).toHaveBeenCalledWith(`/projects/${home.ref}/pages`, { title: 'Install', body: '', parent_id: null }, expect.anything()));
   });
 });
 
@@ -159,6 +160,66 @@ function slow(call) {
   call.mockImplementationOnce((_, body) => new Promise((ok, no) => (answer = { with: (p) => ok(p), refuse: no, body })));
   return { asked: () => vi.waitFor(() => answer ?? Promise.reject(new Error('not asked'))) };
 }
+describe('a new page whose answer got lost', () => {
+  const lost = () => new ApiError(502, { status: 502 });
+  const mine = () => page({ id: 'made', title: 'Notes', body: '', created_by: { id: 'me' }, created_at: new Date().toISOString() });
+  let tree;
+  let there;
+  beforeEach(() => {
+    Object.assign(session, { user: { id: 'me' } });
+    [tree, there] = [[], {}];
+    api.get.mockImplementation(async (path) => (path.endsWith('/pages') ? tree : there[path.split('/').pop()]));
+  });
+  const has = (p, updated_at = p.created_at) => (tree.push({ id: p.id, title: p.title, updated_at, rank: '1', parent_id: null }), (there[p.id] = p));
+  async function fail(e) {
+    start();
+    retitle('Notes');
+    api.post.mockRejectedValueOnce(e);
+    cmdEnter();
+    await vi.waitFor(() => expect(toasts.items).toHaveLength(1));
+  }
+  const retry = () => (toasts.items[0].action?.run ?? cmdEnter)();
+
+  it('is found when it is there, not created twice', async () => {
+    await fail(lost());
+    expect(toasts.items[0].message).toContain('may or may not be there');
+    has(mine());
+    retry();
+    await vi.waitFor(() => expect(navigate).toHaveBeenCalledWith(mine().path, expect.anything()));
+    expect(api.post).toHaveBeenCalledTimes(1);
+  });
+  it.each([
+    ['nothing is there', () => {}],
+    ['one of someone else is', () => has({ ...mine(), created_by: grace })],
+    ['one with another text is', () => has({ ...mine(), body: 'Other' })],
+    ['an older one is', () => has({ ...mine(), created_at: '2026-01-01T00:00:00Z' }, new Date().toISOString())],
+  ])('is created again when %s', async (_, arrange) => {
+    await fail(lost());
+    arrange();
+    api.post.mockResolvedValueOnce(mine());
+    retry();
+    await vi.waitFor(() => expect(navigate).toHaveBeenCalledWith(mine().path, expect.anything()));
+    expect(api.post).toHaveBeenCalledTimes(2);
+  });
+  it('is known after a reload, too', async () => {
+    await fail(lost());
+    stop();
+    has(mine());
+    start();
+    cmdEnter();
+    await vi.waitFor(() => expect(navigate).toHaveBeenCalledWith(mine().path, expect.anything()));
+    expect(api.post).toHaveBeenCalledTimes(1);
+  });
+  it('a refusal is an answer: nobody looks for it', async () => {
+    await fail(new ApiError(422, { status: 422, detail: 'too deep' }));
+    expect(toasts.items[0].message).toContain("The page wasn't created");
+    has(mine());
+    api.post.mockResolvedValueOnce(mine());
+    cmdEnter();
+    await vi.waitFor(() => expect(api.post).toHaveBeenCalledTimes(2));
+  });
+});
+
 describe('writing on while it is being saved', () => {
   it('stays, with what is newer still unsaved, and saves that next', async () => {
     edit();

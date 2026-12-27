@@ -71,7 +71,7 @@ it('is signed out here even when the server does not answer', async () => {
   expect(await signOut('/login')).toBe(true);
   expect(session.status).toBe('anon');
 });
-it('a session that ended does not ask', () => {
+it('a session that ended does not ask, and nobody has drafts then', () => {
   saveDraft('OXI-1', 'comment', 'half a thought');
   endSession();
   expect(confirmState.request).toBeNull();

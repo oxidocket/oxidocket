@@ -73,9 +73,10 @@ describe('focus', () => {
     expect(document.activeElement).toBe(field);
   });
 
-  it('goes to the page when a notice is dismissed', () => {
+  it('goes to the page when a notice is dismissed', async () => {
     const ondismiss = vi.fn();
     component = mount(InstanceBanner, { target: document.body, props: { banner: { severity: 'warning', message: 'Hi' }, ondismiss, dismissLabel: 'Dismiss' } });
+    await vi.waitFor(() => (flushSync(), expect(document.querySelector('.banner')).not.toBeNull()));
     press('Dismiss');
     expect(ondismiss).toHaveBeenCalledOnce();
     expect(document.activeElement.id).toBe('main');
