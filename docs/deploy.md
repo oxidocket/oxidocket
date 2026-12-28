@@ -326,7 +326,7 @@ ruby deploy/scripts/pin_images.rb --check
 `validate` downloads the Kubernetes schemas once and keeps them in
 `target/kube-schemas`. Delete that folder to download them again.
 
-CI (`.github/workflows/ci.yml`) runs the quality gate against PostgreSQL. It
+CI (`.github/workflows/ci.yml`) runs the quality gate, divided over three jobs. It
 also runs the dependency age gate, builds the image with Podman, smoke-tests
 it with a read-only filesystem, no capabilities and a random UID, and
 validates the chart. Images are pushed to GHCR from `main` and from `v*`
