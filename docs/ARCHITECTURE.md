@@ -654,7 +654,10 @@ edited once merged. `ruby scripts/spdx.rb --fix` adds missing headers.
 
 **Quality gate**: `ruby scripts/check.rb` checks license headers, runs fmt,
 clippy `-D warnings` (pedantic), Rust tests, UI tests and build, and the
-dependency age gate. It must pass before every commit.
+dependency age gate. It must pass before every commit. CI runs it in parts side by
+side: two jobs with half of the server tests each, and one with everything else.
+New files in `tests/` are divided by themselves. For more parts, change the list in
+`.github/workflows/ci.yml`; `scripts/check_test.rb` checks that none is missing.
 
 
 ## What a request can keep in memory

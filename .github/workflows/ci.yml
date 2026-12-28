@@ -22,8 +22,6 @@ env:
   CARGO_TERM_COLOR: always
   RUST_TOOLCHAIN: "1.100"
   NODE_VERSION: "24"
-  # sqlx::test creates a throwaway database per test with this role.
-  DATABASE_URL: postgres://oxidocket:oxidocket@localhost:5432/oxidocket
 
 jobs:
   age-gate:
@@ -37,20 +35,18 @@ jobs:
       - run: ruby scripts/age_gate.rb
 
   check:
-    name: Quality gate (scripts/check.rb)
+    name: Quality gate (${{ matrix.name }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    services:
-      postgres:
-        image: docker.io/library/postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
-        env:
-          POSTGRES_USER: oxidocket
-          POSTGRES_PASSWORD: oxidocket
-          POSTGRES_DB: oxidocket
-        ports: ["5432:5432"]
-        options: >-
-          --health-cmd "pg_isready -U oxidocket"
-          --health-interval 2s --health-timeout 3s --health-retries 30
+    timeout-minutes: 30
+    # Together the parts run every step of scripts/check.rb once, except the age
+    # gate and the chart, which have jobs of their own.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: server tests 1/2, part: "--server-tests 1/2", builds: tests}
+          - {name: server tests 2/2, part: "--server-tests 2/2", builds: tests}
+          - {name: everything else, part: "--without-server-tests", builds: clippy}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -59,8 +55,12 @@ jobs:
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy,rustfmt
           rustup default "$RUST_TOOLCHAIN"
+      # Clippy and the tests keep different files of the same crates.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.builds }}
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: matrix.builds == 'clippy'
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
@@ -74,12 +74,20 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             pkg-config libssl-dev libxml2-dev libxmlsec1-dev libclang-dev clang
-      - run: ruby scripts/check.rb
+      # A PostgreSQL for this job alone. It does not wait for the disk.
+      - name: Test database
+        if: matrix.builds == 'tests'
+        run: |
+          ruby scripts/test_db.rb up
+          echo "DATABASE_URL=$(ruby scripts/test_db.rb url)" >> "$GITHUB_ENV"
+      - run: ruby scripts/check.rb ${{ matrix.part }}
 
   container:
     name: Container image (podman build + smoke test)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    env:
+      DATABASE_URL: postgres://oxidocket:oxidocket@localhost:5432/oxidocket
     services:
       postgres:
         image: docker.io/library/postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
