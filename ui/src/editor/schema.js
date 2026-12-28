@@ -4,7 +4,7 @@
 // with a few replaced, plus the layout blocks. Everything untrusted (link
 // targets, image sources, pasted HTML) passes the rules of lib/markdown.js here.
 import { codeBlockSchema, hardbreakSchema, headingAttr, headingSchema, htmlAttr, htmlSchema, imageSchema, linkSchema, schema as commonmarkSchema } from '@milkdown/preset-commonmark';
-import { footnoteDefinitionSchema, footnoteReferenceSchema, schema as gfmSchema, tableSchema } from '@milkdown/preset-gfm';
+import { footnoteDefinitionSchema, footnoteReferenceSchema, schema as gfmSchema, tableCellSchema, tableHeaderSchema, tableSchema } from '@milkdown/preset-gfm';
 import { Fragment } from '@milkdown/prose/model';
 import { $markSchema, $node, $nodeSchema } from '@milkdown/utils';
 import { layoutAttrs } from '../lib/layoutBlocks.js';
@@ -74,6 +74,17 @@ const heading = headingSchema.extendSchema((prev) => (ctx) => ({
   ...prev(ctx),
   toDOM: (node) => [`h${node.attrs.level}`, ctx.get(headingAttr.key)(node), 0],
   parseDOM: [1, 2, 3, 4, 5, 6].map((level) => ({ tag: `h${level}`, attrs: { level } })),
+}));
+
+// Milkdown drops the spans of pasted cells. `wholeRows` (expressible.js) needs
+// them: it limits them, and marks a row that it adds with `rowspan="0"`.
+const span = (dom, name) => Number(dom.getAttribute(name) ?? 1);
+const cells = [tableCellSchema, tableHeaderSchema].map((schema) => schema.extendSchema((prev) => (ctx) => {
+  const base = prev(ctx);
+  return {
+    ...base,
+    parseDOM: base.parseDOM.map((rule) => ({ ...rule, getAttrs: (dom) => ({ ...rule.getAttrs(dom), colspan: span(dom, 'colspan'), rowspan: span(dom, 'rowspan') }) })),
+  };
 }));
 
 // Keep what follows the language on a code fence (```js title=x).
@@ -292,5 +303,5 @@ export const viewedNode = (name) => ({ image, table: tableSchema, ...layout })[n
 export const nodesAndMarks = [
   ...without(commonmarkSchema, htmlAttr, htmlSchema),
   ...without(gfmSchema, footnoteDefinitionSchema, footnoteReferenceSchema),
-  ...[doc, heading, codeBlock, hardbreak, link, image, rawHtml, escapedAt, ...Object.values(layout)].flat(),
+  ...[doc, heading, codeBlock, hardbreak, link, image, rawHtml, escapedAt, ...cells, ...Object.values(layout)].flat(),
 ];
