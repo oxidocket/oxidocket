@@ -436,12 +436,7 @@ async fn ticket_content_is_hidden_everywhere_and_comes_back(pool: PgPool) {
             who.username
         );
     }
-    let unread = |res: TestResponse| res.json["unread"].as_i64();
-    let count = "/api/v1/notifications/unread-count";
-    assert_eq!(
-        unread(app.get(count).token(&w.t.member).send().await),
-        Some(0)
-    );
+    assert_eq!(app.unread(&w.t.member).await, 0);
     // Marking all read does not touch what is hidden.
     app.post("/api/v1/notifications/read")
         .token(&w.t.member)
@@ -466,10 +461,7 @@ async fn ticket_content_is_hidden_everywhere_and_comes_back(pool: PgPool) {
         leaks(&after).iter().map(|(p, _)| p).collect::<Vec<_>>(),
         leaks(&before).iter().map(|(p, _)| p).collect::<Vec<_>>()
     );
-    assert_eq!(
-        unread(app.get(count).token(&w.t.member).send().await),
-        Some(1)
-    );
+    assert_eq!(app.unread(&w.t.member).await, 1);
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
@@ -636,9 +628,7 @@ async fn a_live_badge_leaves_out_hidden_notifications(pool: PgPool) {
     run_jobs(&app).await;
     let (kind, event) = stream.next().await;
     assert_eq!(kind, "notification.created");
-    let badge = app.get("/api/v1/notifications/unread-count");
-    let badge = badge.token(&w.t.member).send().await.json;
-    assert_eq!(badge["unread"], 1, "{event}");
+    assert_eq!(app.unread(&w.t.member).await, 1, "{event}");
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]

@@ -322,10 +322,7 @@ async fn notifications_about_spaces_need_the_grant(pool: PgPool) {
     };
     let mut streams = [follow(&ada).await, follow(&full).await];
     let mut limited = follow(&plain).await;
-    let unread = async |by: &TestUser| {
-        let res = get(&app, by, "/notifications/unread-count").await;
-        res.json["unread"].as_i64().unwrap()
-    };
+    let unread = async |by: &TestUser| app.unread(by).await;
     assert_eq!((unread(&ada).await, unread(&full).await), (2, 2));
     assert_eq!(unread(&plain).await, 0);
 

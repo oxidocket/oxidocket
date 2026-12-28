@@ -56,6 +56,7 @@
   const projectKey = $derived(meta.key);
   const projectId = $derived(project?.id ?? null);
   const ticketsOn = $derived(meta.ticketsOn);
+  const isUnsure = $derived(meta.isUnsure);
   const me = $derived(session.user?.id ?? null);
 
   let snap = $state.raw({ items: [], status: 'loading', error: null, loadingMore: false, hasMore: false, highlights: new Map(), outOfFilter: new Set() });
@@ -102,7 +103,7 @@
   // Build the list for the current filters. It loads at once, in parallel
   // with the project details; a resync later refreshes it in place.
   $effect(() => {
-    if (!ticketsOn) return;
+    if (!ticketsOn || isUnsure) return;
     const f = JSON.parse(filterKey);
     const l = createIssueList({
       api,

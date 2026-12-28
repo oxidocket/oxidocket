@@ -1,12 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 
 // @vitest-environment jsdom
-// What comes after the first screen: the dialog for a new issue, with the
-// editor, and the Markdown of an announcement.
+// What does not wait for the code that comes after the first screen, and what does.
 import { createRawSnippet, flushSync, mount, unmount } from 'svelte';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { modelModals } from '../components/__fixtures__/modal.js';
-import { fakeLayout } from '../editor/testing.js';
 vi.mock('../lib/api.js', async (original) => ({ ...(await original()), api: { get: vi.fn(async () => []), list: vi.fn(async () => []), post: vi.fn(), put: vi.fn() } }));
 vi.mock('../state/live.svelte.js', () => ({ live: { subscribe: () => () => {} }, liveState: { status: 'live' } }));
 
@@ -20,7 +18,6 @@ const { default: AppShell } = await import('./AppShell.svelte');
 let app;
 beforeEach(() => {
   modelModals();
-  fakeLayout();
   window.matchMedia ??= () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
   Object.assign(session, { status: 'authed', user: { id: 'u1', username: 'ada', display_name: 'Ada' } });
   Object.assign(projects, { status: 'ready', items: [{ id: 'p', key: 'OXI', name: 'Oxi', my_role: 'member', is_archived: false, tickets_enabled: true }] });
@@ -30,18 +27,14 @@ afterEach(async () => {
   document.body.replaceChildren();
 });
 
-it('the dialog for a new issue opens when it is asked for before it is loaded', async () => {
+it('the dialog for a new issue takes the first letters at once, before the editor is loaded', () => {
   app = mount(AppShell, { target: document.body, props: { children: createRawSnippet(() => ({ render: () => '<p>Screen</p>' })) } });
   flushSync();
-  const shortcut = vi.fn();
-  addEventListener('keydown', shortcut);
   openCreateIssue({ summary: 'Written before' });
   flushSync();
-  // Letters typed ahead are no shortcuts.
-  document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'g', bubbles: true, cancelable: true }));
-  expect(shortcut).not.toHaveBeenCalled();
-  removeEventListener('keydown', shortcut);
-  await vi.waitFor(() => (flushSync(), expect(document.querySelector('dialog[open] input')?.value).toBe('Written before')), { timeout: 5000 });
+  const field = /** @type {HTMLInputElement} */ (document.activeElement);
+  expect(field.closest('dialog[open]')).not.toBeNull();
+  expect(field.value).toBe('Written before');
 });
 
 it('an announcement shows its Markdown, and follows it', async () => {

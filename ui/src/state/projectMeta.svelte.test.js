@@ -10,7 +10,7 @@ const { api, ApiError } = await import('../lib/api.js');
 const { live } = await import('./live.svelte.js');
 const { projectMeta } = await import('./projectMeta.svelte.js');
 const { session } = await import('./session.svelte.js');
-const { projects } = await import('./projects.svelte.js');
+const { loadProjects, projects } = await import('./projects.svelte.js');
 
 let server;
 let asked;
@@ -40,6 +40,26 @@ describe('a project without tickets', () => {
     await meta.load();
     await meta.loadBoards();
     expect(meta).toMatchObject({ status: 'ready', ticketsOn: false, statuses: [], types: [], boards: [] });
+  });
+
+  it.each([
+    ['the project list', (list, own) => (list(), own())],
+    ['the project', (list, own) => (own(), list())],
+  ])('is not asked for them while nobody knows, and %s says so first', async (_, answer) => {
+    server.project.tickets_enabled = false;
+    const [list, own] = [Promise.withResolvers(), Promise.withResolvers()];
+    projects.status = 'idle';
+    api.list.mockImplementation(() => list.promise);
+    const get = api.get.getMockImplementation();
+    api.get.mockImplementation((path) => (path.split('/')[3] ? get(path) : own.promise));
+    const listing = loadProjects();
+    const meta = projectMeta(server.key);
+    const done = Promise.all([meta.load(), meta.loadBoards()]);
+    expect(meta.isUnsure).toBe(true);
+    answer(() => list.resolve([listed()]), () => own.resolve(listed()));
+    await Promise.all([done, listing]);
+    expect(asked).toEqual(['members']);
+    expect(meta).toMatchObject({ isUnsure: false, ticketsOn: false, boards: [] });
   });
 
   it('is not asked for them when the project list already says so', async () => {

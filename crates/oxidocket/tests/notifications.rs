@@ -39,16 +39,7 @@ fn reasons(n: &Value) -> Vec<String> {
 }
 
 async fn unread(app: &TestApp, user: &TestUser) -> i64 {
-    // The first count looks at every project once, for 2 seconds at most.
-    let ask = async || {
-        app.get("/api/v1/notifications/unread-count")
-            .token(user)
-            .send()
-            .await
-    };
-    let res = common::until_answered(ask).await;
-    res.assert_status(200);
-    res.json["unread"].as_i64().expect("test helper")
+    app.unread(user).await
 }
 
 async fn comment(app: &TestApp, user: &TestUser, key: &str, body: &str) -> Value {

@@ -19,6 +19,21 @@ const fontLicenses = {
   },
 };
 
+// A file for each shared component is slow to load: a browser asks for few at
+// a time over HTTP/1.1. So the first screen comes in few files: what every
+// screen needs, small parts that many share, and all it takes to read and write
+// a text. The first group that wants a module gets it, with what it imports.
+const chunks = [
+  { name: 'main', tags: ['$initial'] },
+  {
+    name: 'parts',
+    minShareCount: 2,
+    test: /\/src\/(components\/(AreaSwitches|Badge|ColorSwatches|DialogError|DocsLink|EmptyState|Lozenge|PausedNote|Select|Tabs|Textarea)\.|issues\/TypeIcon\.|routes\/projects\/(AreaSwitches|TicketsOff)\.|lib\/(colors|home|text|total)\.|uploads\/bytes\.|state\/arrival\.|spaces\/words\.)/,
+  },
+  { name: 'texts', test: /\/src\/issues\/IssueDetail\.svelte/ },
+  { name: 'texts', test: /\/src\//, minShareCount: 4 },
+].map((group, i, { length }) => ({ ...group, priority: length - i }));
+
 export default defineConfig({
   plugins: [svelte(), pdfjsFiles(), pdfjsTurns(), fontLicenses],
   server: {
@@ -26,7 +41,7 @@ export default defineConfig({
     proxy: { '/api': { target: api, changeOrigin: false } },
   },
   // Most of what is bundled asks for its license to come along.
-  build: { outDir: 'dist', sourcemap: true, license: { fileName: 'licenses.md' } },
+  build: { outDir: 'dist', sourcemap: true, license: { fileName: 'licenses.md' }, rolldownOptions: { output: { codeSplitting: { groups: chunks } } } },
   worker: { format: 'es', plugins: () => [pdfjsTurns()] },
   // Bundled ahead for development, it would not be changed.
   optimizeDeps: { exclude: ['pdfjs-dist'] },

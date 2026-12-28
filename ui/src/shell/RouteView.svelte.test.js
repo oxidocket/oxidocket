@@ -86,3 +86,23 @@ it('stays where someone went while the heading was on its way', async () => {
   await new Promise((done) => setTimeout(done, 20));
   expect(document.activeElement).toBe(main().querySelector('button'));
 });
+it('goes back without a connection to a screen that is loaded', async () => {
+  const online = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false);
+  await go('/far', { heading: 'Far' }, 'far', { route: { name: 'far', load: () => Promise.reject(new TypeError('Failed to fetch')) } });
+  await go('/b', { heading: 'B' });
+  expect(main().querySelector('h1').textContent).toBe('B');
+  expect(main().querySelector('[role=alert]')).toBeNull();
+  online.mockRestore();
+});
+it('says that there is no connection, and shows the screen once there is', async () => {
+  const online = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false);
+  const load = vi.fn().mockRejectedValueOnce(new TypeError('Failed to fetch')).mockResolvedValue({ default: Screen });
+  await go('/far', { heading: 'Far' }, 'far', { route: { name: 'far', load } });
+  expect(main().querySelector('[role=alert]').textContent).toContain('no connection');
+  expect(main().querySelector('h1').textContent).toBe('A');
+  online.mockRestore();
+  dispatchEvent(new Event('online'));
+  flushSync();
+  await vi.waitFor(() => (flushSync(), expect(main().querySelector('h1').textContent).toBe('Far')));
+  expect(main().querySelector('[role=alert]')).toBeNull();
+});

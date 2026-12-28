@@ -1395,9 +1395,7 @@ async fn a_space_is_not_taken_over_unnoticed(pool: PgPool) {
             ("space_opened", "root1", &why),
         ]
     );
-    let unread = async |who: &TestUser| {
-        get(&app, who, "/notifications/unread-count").await.json["unread"].clone()
-    };
+    let unread = async |who: &TestUser| app.unread(who).await;
     assert_eq!(unread(&ada).await, 3);
     // So was the second owner, by the master key, which is nobody.
     let told: Option<Uuid> = sqlx::query_scalar(
@@ -1493,8 +1491,7 @@ async fn every_kind_of_notification_in_one_inbox(pool: PgPool) {
             ("space_reassigned", [false, false, true]),
         ]
     );
-    let unread = get(&app, &ada, "/notifications/unread-count").await;
-    assert_eq!(unread.json["unread"], 4);
+    assert_eq!(app.unread(&ada).await, 4);
     let read = post(&app, &ada, "/notifications/read", json!({ "all": true })).await;
     assert_eq!(read.json["unread"], 0);
 }

@@ -187,6 +187,20 @@ impl TestApp {
         &self.state.db
     }
 
+    /// What the badge of `user` shows. The server counts for 2 seconds at most,
+    /// which a busy computer can exceed however little there is to count.
+    pub async fn unread(&self, user: &TestUser) -> i64 {
+        let ask = async || {
+            self.get("/api/v1/notifications/unread-count")
+                .token(user)
+                .send()
+                .await
+        };
+        let res = until_answered(ask).await;
+        res.assert_status(200);
+        res.json["unread"].as_i64().expect("a number")
+    }
+
     /// Wait until a statement of this test's database waits for a lock.
     pub async fn someone_waits_for_a_lock(&self) {
         self.waiting_for_a_lock(1).await;

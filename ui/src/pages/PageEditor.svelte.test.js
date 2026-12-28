@@ -23,7 +23,7 @@ const { toasts } = await import('../state/toasts.svelte.js');
 const { default: PageEditor } = await import('./PageEditor.svelte');
 
 const grace = { id: 'g', username: 'grace', display_name: 'Grace Hopper' };
-const page = (more = {}) => ({ id: 'x', short_id: 'x2345678', version: 1, title: 'Install', body: 'Old text', path: '/projects/E/pages/install-x2345678', updated_by: grace, ...more });
+const page = (more = {}) => ({ id: 'x', short_id: 'x2345678', version: 1, title: 'Install', body: 'Old text', project: { id: 'e', key: 'E' }, space: null, path: '/projects/E/pages/install-x2345678', updated_by: grace, ...more });
 let component;
 let home;
 let opened;

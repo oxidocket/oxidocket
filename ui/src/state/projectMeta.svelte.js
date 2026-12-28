@@ -63,6 +63,10 @@ class ProjectMeta {
   get ticketsOn() {
     return hasTickets(this.project ?? projects.items.find((p) => p.key === this.key));
   }
+  /** Whether `ticketsOn` may change in a moment: the project list is on its way, and it is asked for before any screen is there. */
+  get isUnsure() {
+    return !this.project && projects.status === 'loading' && !projects.items.some((p) => p.key === this.key);
+  }
   /** Whether the project has pages; unknown counts as yes, as with tickets. */
   get pagesOn() {
     return hasPages(this.project ?? projects.items.find((p) => p.key === this.key));
@@ -100,7 +104,13 @@ class ProjectMeta {
     if (this.status !== 'ready' && !quiet) this.status = 'loading';
     const k = encodeURIComponent(this.key);
     const tickets = () => orNothing(Promise.all([api.get(`/projects/${k}/workflow`), api.get(`/projects/${k}/issue-types`)]));
-    this.#loading = Promise.all([api.get(`/projects/${k}`), api.get(`/projects/${k}/members`), this.ticketsOn ? tickets() : null])
+    const own = api.get(`/projects/${k}`);
+    // Whichever says first whether there are any.
+    const early = async () => {
+      const known = this.isUnsure ? await Promise.race([own, loadProjects()]) : null;
+      return (known ? hasTickets(known) : this.ticketsOn) ? tickets() : null;
+    };
+    this.#loading = Promise.all([own, api.get(`/projects/${k}/members`), early()])
       .then(async ([project, members, early]) => {
         const [workflow, types] = (hasTickets(project) && (early ?? (await tickets()))) || [NO_WORKFLOW, []];
         // Switched on or off since: what we know of the boards is out of date.
@@ -167,8 +177,9 @@ class ProjectMeta {
   /** Load the project's boards (concurrent calls share one request); none while its tickets are off. */
   loadBoards({ force = false } = {}) {
     if (this.boards && !(force && this.ticketsOn)) return Promise.resolve(this.boards);
-    if (!this.ticketsOn) return Promise.resolve((this.boards = []));
-    this.#boardsLoading ??= orNothing(api.get(`/projects/${encodeURIComponent(this.key)}/boards`))
+    if (!this.isUnsure && !this.ticketsOn) return Promise.resolve((this.boards = []));
+    const boards = () => orNothing(api.get(`/projects/${encodeURIComponent(this.key)}/boards`));
+    this.#boardsLoading ??= (this.isUnsure ? loadProjects().then(() => (this.ticketsOn ? boards() : null)) : boards())
       .then((b) => (this.boards = b ?? []))
       .finally(() => (this.#boardsLoading = null));
     return this.#boardsLoading;

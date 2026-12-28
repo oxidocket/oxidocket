@@ -33,7 +33,7 @@
   import { askAbout, bringHere, strangersIn } from '../uploads/strangers.svelte.js';
   import HeldSave from '../uploads/HeldSave.svelte';
   import UploadList from '../uploads/UploadList.svelte';
-  import { cleanText, follow, take, takeKnown, uploadOf, uploadedAs, uploadsIn, watchUploads, withRealIds } from '../uploads/uploads.svelte.js';
+  import { cleanText, follow, take, takeKnown, uploadOf, uploadsIn, watchUploads, withRealIds } from '../uploads/uploads.svelte.js';
   import BlockBar from './BlockBar.svelte';
   import FieldPanel from './FieldPanel.svelte';
   import LinkPanel from './LinkPanel.svelte';
@@ -167,7 +167,7 @@
   /** The page moved, and its files have other ids now. What is being written, the caret and the undo steps stay. @param {Map<string, string>} ids */
   export function moveFiles(ids) {
     flush();
-    const next = new Map([...ids, ...uploadedAs(ids)]);
+    const next = new Map(ids);
     for (const [id, now] of moved) next.set(id, ids.get(now) ?? now);
     for (const id of ids.values()) known.add(id);
     moved = next;
