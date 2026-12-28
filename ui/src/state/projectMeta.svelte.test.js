@@ -62,6 +62,22 @@ describe('a project without tickets', () => {
     expect(meta).toMatchObject({ isUnsure: false, ticketsOn: false, boards: [] });
   });
 
+  it.each([
+    [false, [], []],
+    [true, ['boards'], [{ id: 'b' }]],
+  ])('waits with the boards until the project list says whether there are any (%s)', async (on, requests, boards) => {
+    server.project.tickets_enabled = on;
+    const list = Promise.withResolvers();
+    projects.status = 'idle';
+    api.list.mockImplementation(() => list.promise);
+    loadProjects();
+    const loading = projectMeta(server.key).loadBoards();
+    expect(asked).toEqual([]);
+    list.resolve([listed()]);
+    expect(await loading).toEqual(boards);
+    expect(asked).toEqual(requests);
+  });
+
   it('is not asked for them when the project list already says so', async () => {
     server.project.tickets_enabled = false;
     projects.items = [listed()];
