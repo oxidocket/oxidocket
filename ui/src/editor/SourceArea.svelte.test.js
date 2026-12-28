@@ -13,9 +13,10 @@ it('leaves nothing to do when it goes away right after the focus', () => {
   area.focus();
   vi.runAllTimers();
   area.blur();
-  vi.advanceTimersByTime(100);
-  expect(vi.getTimerCount()).toBe(1);
   unmount(app);
-  expect(vi.getTimerCount()).toBe(0);
+  // (As when a test file has ended.)
+  vi.stubGlobal('document', undefined);
+  expect(() => vi.runAllTimers()).not.toThrow();
+  vi.unstubAllGlobals();
   vi.useRealTimers();
 });

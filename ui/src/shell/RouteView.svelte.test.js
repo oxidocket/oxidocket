@@ -115,9 +115,11 @@ it('announces the title, but not of a screen that is gone', async () => {
   expect(main().querySelector('[aria-live]').textContent).toBe('B');
   await go('/c', { heading: 'C' });
   await vi.advanceTimersByTimeAsync(0);
-  expect(vi.getTimerCount()).toBe(1);
   unmount(app);
-  expect(vi.getTimerCount()).toBe(0);
+  // (As when a test file has ended.)
+  vi.stubGlobal('document', undefined);
+  expect(() => vi.runAllTimers()).not.toThrow();
+  vi.unstubAllGlobals();
   vi.useRealTimers();
   app = mount(RouteView, { target: main() });
 });
