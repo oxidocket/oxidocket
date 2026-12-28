@@ -4,7 +4,7 @@
   // Loads the current route's chunk and keeps the previous screen (with its
   // own params) visible until the next one is ready. A slim progress bar
   // appears only for slow loads.
-  import { tick } from 'svelte';
+  import { onDestroy, tick } from 'svelte';
   import { nav } from '../state/nav.svelte.js';
   import { toast } from '../state/toasts.svelte.js';
   import { arriveAtHeading } from '../lib/a11y.js';
@@ -22,6 +22,8 @@
   // own, and announce its title. Query-only changes (filters, ?new=1) keep
   // focus where it is.
   let announcement = $state('');
+  let announcing;
+  onDestroy(() => clearTimeout(announcing));
   let lastPath = null;
   /** `had`: what had the focus before the new screen. */
   async function arrive(path, isPublic, had) {
@@ -34,7 +36,8 @@
     const isTaken = has !== had && main?.contains(has);
     if (!isPublic && !isTaken && !document.querySelector('dialog[open]')) arriveAtHeading(main);
     // Let App update document.title first, then announce it.
-    setTimeout(() => (announcement = document.title), 50);
+    clearTimeout(announcing);
+    announcing = setTimeout(() => (announcement = document.title), 50);
   }
 
   $effect(() => {

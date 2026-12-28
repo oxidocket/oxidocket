@@ -2,7 +2,7 @@
 
 <script>
   // Markdown as text: the editor's source mode.
-  import { tick, untrack } from 'svelte';
+  import { onDestroy, tick, untrack } from 'svelte';
   import { fenceTracker } from '../lib/codeFences.js';
   import { succeed, typeChanges, typeInto } from '../lib/typeInto.js';
   import { filesAsText } from './fileText.js';
@@ -18,6 +18,8 @@
 
   /** @type {HTMLTextAreaElement} */ let area = $state();
   let composing = false;
+  let leaving;
+  onDestroy(() => clearTimeout(leaving));
 
   // svelte-ignore state_referenced_locally (an id does not change)
   const suggest = new Suggest({
@@ -201,7 +203,7 @@
   {onpaste}
   onkeyup={() => check('caret')}
   onscroll={placeList}
-  onblur={() => setTimeout(() => document.activeElement !== area && suggest.close(), 150)}
+  onblur={() => (leaving = setTimeout(() => document.activeElement !== area && suggest.close(), 150))}
   oncompositionstart={() => (composing = true)}
   oncompositionend={() => (composing = false)}
   role="combobox"

@@ -106,3 +106,18 @@ it('says that there is no connection, and shows the screen once there is', async
   await vi.waitFor(() => (flushSync(), expect(main().querySelector('h1').textContent).toBe('Far')));
   expect(main().querySelector('[role=alert]')).toBeNull();
 });
+it('announces the title, but not of a screen that is gone', async () => {
+  vi.useFakeTimers();
+  document.title = 'B';
+  await go('/b', { heading: 'B' });
+  vi.advanceTimersByTime(50);
+  flushSync();
+  expect(main().querySelector('[aria-live]').textContent).toBe('B');
+  await go('/c', { heading: 'C' });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(vi.getTimerCount()).toBe(1);
+  unmount(app);
+  expect(vi.getTimerCount()).toBe(0);
+  vi.useRealTimers();
+  app = mount(RouteView, { target: main() });
+});
