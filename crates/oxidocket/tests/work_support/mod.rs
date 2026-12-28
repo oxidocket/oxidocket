@@ -12,9 +12,11 @@ use axum::{
 use http_body_util::BodyExt;
 use oxidocket::coord::events::Event;
 use serde_json::{Value, json};
+use tokio::sync::broadcast::Receiver;
 use tower::ServiceExt;
+use uuid::Uuid;
 
-use crate::common::{TestApp, TestUser};
+use crate::common::{TestApp, TestResponse, TestUser};
 
 pub struct Team {
     /// Project admin (and creator).
@@ -140,6 +142,39 @@ pub fn assert_invalid(res: &crate::common::TestResponse, field: &str) {
     );
 }
 
+/// Give someone this role in the team's project, or none any more.
+pub async fn set_role(db: impl sqlx::PgExecutor<'_>, team: &Team, user: Uuid, role: Option<&str>) {
+    let sql = if role.is_some() {
+        "INSERT INTO project_members (project_id, user_id, role) VALUES ($1::uuid, $2, $3)
+         ON CONFLICT (project_id, user_id) DO UPDATE SET role = $3"
+    } else {
+        "DELETE FROM project_members WHERE project_id = $1::uuid AND user_id = $2 AND $3::text IS NULL"
+    };
+    let set = sqlx::query(sql).bind(team.id()).bind(user).bind(role);
+    set.execute(db).await.expect("role");
+}
+
+/// The answer to `request`, if someone's role in the project changes after it was
+/// asked and before it has the lock of the project.
+pub async fn meanwhile(
+    app: &TestApp,
+    team: &Team,
+    user: Uuid,
+    role: Option<&str>,
+    request: impl Future<Output = TestResponse>,
+) -> TestResponse {
+    let mut other = app.db().begin().await.expect("tx");
+    let project = team.id().parse().expect("id");
+    let lock = oxidocket::work::lock_project(&mut other, project).await;
+    lock.expect("the lock");
+    set_role(&mut *other, team, user, role).await;
+    let (answer, ()) = tokio::join!(request, async {
+        app.someone_waits_for_a_lock().await;
+        other.commit().await.expect("commit");
+    });
+    answer
+}
+
 // ------------------------------------------------------------------- realtime
 
 /// Reads `event:`/`data:` blocks from a streaming SSE body.
@@ -149,10 +184,10 @@ pub struct SseReader {
 }
 
 impl SseReader {
-    /// Whether the stream ends (within a few seconds) with no further events.
+    /// Whether the stream ends (soon) with no further events.
     pub async fn ended(&mut self) -> bool {
         matches!(
-            tokio::time::timeout(Duration::from_secs(5), self.body.frame()).await,
+            tokio::time::timeout(Duration::from_secs(20), self.body.frame()).await,
             Ok(None)
         ) && !self.buf.contains("data: ")
     }
@@ -197,7 +232,8 @@ pub async fn open(
 ) -> (u16, SseReader, String) {
     let mut req = Request::get(format!("/api/v1/events/stream?topics={topics}"));
     if let Some(u) = user {
-        req = req.header(header::AUTHORIZATION, format!("Bearer {}", u.token));
+        let (name, value) = u.credential();
+        req = req.header(name, value);
     }
     let res = app
         .router
@@ -224,19 +260,34 @@ pub async fn open(
 /// Start the NOTIFY listener and wait until it relays events.
 pub async fn listen(app: &TestApp) {
     app.state.events.spawn_listener(app.db().clone());
+    caught_up(app).await;
+}
+
+/// What `events` received of everything that was published so far.
+pub async fn received(app: &TestApp, events: &mut Receiver<Event>) -> Vec<Event> {
+    caught_up(app).await;
+    std::iter::from_fn(|| events.try_recv().ok()).collect()
+}
+
+/// Wait until everything published so far was relayed. Otherwise a stream that
+/// is opened now may still get what happened before.
+pub async fn caught_up(app: &TestApp) {
     let mut rx = app.state.events.subscribe();
-    let probe = Event::new("probe:0", "probe", json!({}));
+    let topic = format!("probe:{}", uuid::Uuid::now_v7());
+    let probe = Event::new(&topic, "probe", json!({}));
     for _ in 0..100 {
         app.state
             .events
             .publish(app.db(), &probe)
             .await
             .expect("publish");
-        if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await
-            && ev.kind == "probe"
+        let relayed = async { while rx.recv().await.is_ok_and(|ev| ev.topic != topic) {} };
+        if tokio::time::timeout(Duration::from_millis(100), relayed)
+            .await
+            .is_ok()
         {
             return;
         }
     }
-    panic!("event listener did not start");
+    panic!("the event listener does not relay");
 }

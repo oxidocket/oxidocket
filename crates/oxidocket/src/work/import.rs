@@ -27,10 +27,12 @@ use super::{
     statuses::{StatusCategory, Transition},
 };
 use crate::{
+    attachments,
     auth::authz::ProjectRole,
     crypto::SecretKey,
     error::{ApiError, ApiResult},
     pi::{self, Owner},
+    text_links::{self, Source},
 };
 
 /// Map a unique violation to a clear conflict naming what already exists.
@@ -44,6 +46,7 @@ fn exists(what: String) -> impl FnOnce(sqlx::Error) -> ApiError {
 // ----------------------------------------------------------------- projects
 
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)] // the project's switches
 pub struct ImportedProject {
     pub id: Uuid,
     pub key: String,
@@ -55,6 +58,8 @@ pub struct ImportedProject {
     pub icon: Option<String>,
     pub is_archived: bool,
     pub transitions_restricted: bool,
+    pub tickets_enabled: bool,
+    pub pages_enabled: bool,
     pub created_by: Option<Uuid>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -73,6 +78,9 @@ impl ImportedProject {
             );
         }
         errors.text("name", &self.name, 1, 80);
+        if !(self.tickets_enabled || self.pages_enabled) {
+            errors.add("pages_enabled", "issues and pages cannot both be off");
+        }
         projects::check_common(
             &mut errors,
             Some(&self.description),
@@ -100,8 +108,9 @@ pub async fn insert_project(
     .await?;
     sqlx::query(
         "INSERT INTO projects (id, key, name, description, lead_id, visibility, color, icon,
-                               is_archived, transitions_restricted, created_by, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+                               is_archived, transitions_restricted, created_by, created_at, updated_at,
+                               tickets_enabled, pages_enabled)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
     )
     .bind(p.id)
     .bind(&p.key)
@@ -116,6 +125,8 @@ pub async fn insert_project(
     .bind(p.created_by)
     .bind(p.created_at)
     .bind(p.updated_at)
+    .bind(p.tickets_enabled)
+    .bind(p.pages_enabled)
     .execute(&mut *conn)
     .await
     .map_err(exists(format!("project {} or id {}", p.key, p.id)))?;
@@ -294,7 +305,7 @@ impl ImportedIssue {
         if self.number < 1 {
             errors.add("number", "must be positive");
         }
-        let summary = errors.text("summary", &self.summary, 1, 255);
+        let summary = errors.title("summary", &self.summary, 255);
         issues::check_description(&mut errors, &self.description);
         let labels = issues::normalize_labels(&mut errors, "labels", &self.labels);
         issues::check_estimate(&mut errors, self.estimate);
@@ -337,6 +348,7 @@ pub async fn insert_issue(
     issues::insert_record(
         conn,
         key,
+        attachments::By::Import,
         &IssueRecord {
             id: issue.id,
             project_id,
@@ -462,7 +474,31 @@ pub async fn insert_comment(
     .execute(&mut *conn)
     .await
     .map_err(exists(format!("comment {}", c.id)))?;
+    text_links::add(conn, [(Source::Comment(c.id), body.as_str())]).await?;
+    comment_refs(conn, &[&c]).await?;
     Ok(())
+}
+
+/// Record the attachments that imported comments refer to.
+pub async fn comment_refs(
+    conn: &mut PgConnection,
+    comments: &[&ImportedComment],
+) -> sqlx::Result<()> {
+    let with: Vec<_> = (comments.iter())
+        .filter(|c| attachments::mentioned(&c.body))
+        .collect();
+    if with.is_empty() {
+        return Ok(());
+    }
+    let issues: Vec<Uuid> = with.iter().map(|c| c.issue_id).collect();
+    let projects = issues::projects_of(conn, &issues).await?;
+    let texts: Vec<_> = (with.iter())
+        .filter_map(|c| {
+            let project = *projects.get(&c.issue_id)?;
+            Some((project, attachments::Owner::Comment(c.id), c.body.as_str()))
+        })
+        .collect();
+    attachments::import::refer(conn, &texts).await
 }
 
 /// One field change, as recorded by `history::record_changes`.

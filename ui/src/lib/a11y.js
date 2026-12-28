@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 // Accessibility helpers for client-side navigation and dialogs.
+import { tick } from 'svelte';
 
 const FIELD = 'input:not([type="hidden"]):not([disabled]), select:not([disabled]), textarea:not([disabled]), [contenteditable="true"]';
 // Fields you type into (not choices like radios and checkboxes).
@@ -69,8 +70,27 @@ export function focusPageHeading(root) {
   return target;
 }
 
+/** The same on a new screen: when its heading comes later, it gets the focus then, unless someone went on. */
+export function arriveAtHeading(root) {
+  if (focusPageHeading(root) !== root || !root) return;
+  const late = new MutationObserver(() => {
+    const isWaiting = document.activeElement === root;
+    if (isWaiting && !root.querySelector('h1')) return;
+    late.disconnect();
+    if (isWaiting) focusPageHeading(root);
+  });
+  late.observe(root, { childList: true, subtree: true });
+}
+
 /** The page below the shell: gets focus when what had it is gone for good. */
 export const pageMain = () => document.getElementById('main');
+
+/** Once what had the focus is gone with the part of the page it was in: focus `find()`, unless someone went on. @param {() => HTMLElement | null | undefined} find */
+export async function goBackTo(find) {
+  await tick();
+  // Safari gives a button that is clicked no focus: it falls to the page.
+  if ([document.body, pageMain()].includes(document.activeElement)) find()?.focus({ preventScroll: true });
+}
 
 /**
  * Give focus back to `el`, or to the page when it is gone or in a part that is

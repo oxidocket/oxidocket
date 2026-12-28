@@ -16,6 +16,10 @@ use utoipa::ToSchema;
 
 pub type ApiResult<T> = Result<T, ApiError>;
 
+/// The most messages about one field in an answer. A list can have thousands of
+/// wrong values, and an answer about each would take more memory than the request.
+pub const MAX_MESSAGES: usize = 20;
+
 #[derive(Debug, thiserror::Error)]
 pub enum ApiError {
     #[error("authentication required")]
@@ -24,6 +28,10 @@ pub enum ApiError {
     Forbidden(String),
     #[error("{0} not found")]
     NotFound(String),
+    /// A 404 with its own problem `type` (e.g. `tickets_disabled`). It says
+    /// that something exists: only for callers who may know.
+    #[error("{1}")]
+    NotFoundOf(&'static str, String),
     #[error("{0}")]
     Conflict(String),
     /// A 409 with its own problem `type` (e.g. `wip_check_unavailable`).
@@ -42,11 +50,22 @@ pub enum ApiError {
     /// out) before using anything but the change step.
     #[error("you must change your password before continuing")]
     PasswordChangeRequired,
+    /// A body over the limit.
+    #[error("{0}")]
+    TooLarge(String),
+    #[error("the resource has no such bytes")]
+    RangeNotSatisfiable,
     #[error("too many requests")]
     RateLimited,
     /// The server is temporarily out of capacity (e.g. DB pool exhausted).
     #[error("the server is busy; retry shortly")]
     Overloaded,
+    /// The same, with what to do.
+    #[error("{0}")]
+    OverloadedWith(&'static str),
+    /// The same to a client, but it can take as long as an import.
+    #[error("the settings are being changed or restored; try again in a few minutes")]
+    SettingsBusy,
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
 }
@@ -73,14 +92,18 @@ impl ApiError {
         match self {
             Self::Unauthenticated => StatusCode::UNAUTHORIZED,
             Self::Forbidden(_) | Self::PasswordChangeRequired => StatusCode::FORBIDDEN,
-            Self::NotFound(_) => StatusCode::NOT_FOUND,
+            Self::NotFound(_) | Self::NotFoundOf(..) => StatusCode::NOT_FOUND,
             Self::Conflict(_) | Self::ConflictOf(..) | Self::IdentityChanged => {
                 StatusCode::CONFLICT
             }
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::Validation(_) => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::RangeNotSatisfiable => StatusCode::RANGE_NOT_SATISFIABLE,
             Self::RateLimited => StatusCode::TOO_MANY_REQUESTS,
-            Self::Overloaded => StatusCode::SERVICE_UNAVAILABLE,
+            Self::Overloaded | Self::OverloadedWith(_) | Self::SettingsBusy => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -91,13 +114,15 @@ impl ApiError {
             Self::Forbidden(_) => "forbidden",
             Self::NotFound(_) => "not_found",
             Self::Conflict(_) => "conflict",
-            Self::ConflictOf(kind, _) => kind,
+            Self::ConflictOf(kind, _) | Self::NotFoundOf(kind, _) => kind,
             Self::IdentityChanged => "identity_changed",
             Self::PasswordChangeRequired => "password_change_required",
             Self::BadRequest(_) => "bad_request",
             Self::Validation(_) => "validation_failed",
+            Self::TooLarge(_) => "payload_too_large",
+            Self::RangeNotSatisfiable => "range_not_satisfiable",
             Self::RateLimited => "rate_limited",
-            Self::Overloaded => "overloaded",
+            Self::Overloaded | Self::OverloadedWith(_) | Self::SettingsBusy => "overloaded",
             Self::Internal(_) => "internal",
         }
     }
@@ -118,11 +143,37 @@ pub struct Problem {
     pub errors: Option<BTreeMap<String, Vec<String>>>,
 }
 
+/// A [`Problem`], or one with more members, as `application/problem+json`.
+pub fn problem_response(status: StatusCode, body: &impl Serialize) -> Response {
+    let mut res = (status, Json(body)).into_response();
+    res.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/problem+json"),
+    );
+    res
+}
+
+impl Problem {
+    /// The problem of a stale edit, whose response also has what is stored now.
+    pub fn stale(detail: &str) -> Self {
+        Self {
+            kind: "conflict".to_owned(),
+            title: "Conflict".to_owned(),
+            status: StatusCode::CONFLICT.as_u16(),
+            detail: Some(detail.to_owned()),
+            errors: None,
+        }
+    }
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let status = self.status();
         let code = self.code();
-        let overloaded = matches!(self, Self::Overloaded);
+        let overloaded = matches!(
+            self,
+            Self::Overloaded | Self::OverloadedWith(_) | Self::SettingsBusy
+        );
         if let Self::Internal(err) = &self {
             tracing::error!(error = ?err, "internal error");
         }
@@ -135,7 +186,10 @@ impl IntoResponse for ApiError {
             other => Some(other.to_string()),
         };
         let errors = match self {
-            Self::Validation(map) => Some(map),
+            Self::Validation(mut map) => {
+                map.values_mut().for_each(|m| m.truncate(MAX_MESSAGES));
+                Some(map)
+            }
             _ => None,
         };
         let body = Problem {
@@ -145,11 +199,7 @@ impl IntoResponse for ApiError {
             detail,
             errors,
         };
-        let mut res = (status, Json(body)).into_response();
-        res.headers_mut().insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/problem+json"),
-        );
+        let mut res = problem_response(status, &body);
         if overloaded {
             res.headers_mut()
                 .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
@@ -239,12 +289,7 @@ pub async fn problem_json_errors(
         },
         errors: None,
     };
-    let mut res = (status, Json(body)).into_response();
-    res.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/problem+json"),
-    );
-    res
+    problem_response(status, &body)
 }
 
 #[cfg(test)]

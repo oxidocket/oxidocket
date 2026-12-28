@@ -12,6 +12,7 @@ use axum::{
     Json,
     extract::{Path, State},
     http::StatusCode,
+    response::{IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
@@ -25,6 +26,7 @@ use crate::{
     },
     auth::{AuthUser, authz::ProjectRole},
     error::{ApiError, ApiResult, Problem},
+    pages::access as page_access,
     search::{
         error::{OqlProblem, SearchError, SearchResult},
         filters::{self, FilterPatch, NewFilter, SavedFilter, Scope},
@@ -35,12 +37,13 @@ use crate::{
             OqlError,
             compile::{self, Ctx},
         },
-        quick::{self, QuickResults},
-        recent,
+        pages::{self, PageHit},
+        quick::{self, Kind, QuickResults},
+        recent::{self, Recent, Viewed},
         suggest::{self, Suggestions},
     },
     state::AppState,
-    work::{access, issues::Issue},
+    work::access,
 };
 
 /// The context a query for `user` is compiled in, with the directory of
@@ -81,19 +84,30 @@ async fn run(
     oql: String,
     page: PageParams,
     description: bool,
-) -> SearchResult<Json<SearchPage>> {
+) -> SearchResult<Response> {
     let ctx = ctx(state, user, &oql).await?;
+    let long = if description {
+        Some(state.answers.list(user).await)
+    } else {
+        None
+    };
+    let descriptions = long.as_ref().map(|(_, max_texts)| *max_texts);
     let db = state.db.clone();
-    let page = guard::run(&state.db, user.id, Class::Search, async move {
-        let req = Request {
-            oql: &oql,
-            page: &page,
-            include_description: description,
-        };
-        issues::search(&db, &ctx, &req).await
+    let page = state
+        .turns
+        .run(user.id, Class::Search, async move {
+            let req = Request {
+                oql: &oql,
+                page: &page,
+                descriptions,
+            };
+            issues::search(&db, &ctx, &req).await
+        })
+        .await?;
+    Ok(match long {
+        Some((room, _)) => room.answer(&page),
+        None => Json(page).into_response(),
     })
-    .await?;
-    Ok(Json(page))
 }
 
 #[derive(Debug, Default, Deserialize, ToSchema)]
@@ -102,7 +116,8 @@ struct SearchRequest {
     /// The OQL query; empty matches every issue you can see.
     #[serde(default)]
     oql: String,
-    /// Page size, 1..=200 (default 50).
+    /// Page size at most, 1..=200 (default 50). With long descriptions a page
+    /// ends earlier: there is more until `next_cursor` is null.
     limit: Option<u32>,
     /// `next_cursor` of the previous page (same query).
     cursor: Option<String>,
@@ -125,7 +140,7 @@ async fn search_issues(
     State(state): State<AppState>,
     user: AuthUser,
     JsonBody(body): JsonBody<SearchRequest>,
-) -> SearchResult<Json<SearchPage>> {
+) -> SearchResult<Response> {
     let description = include_description(body.include.iter().map(String::as_str))?;
     let page = PageParams {
         limit: body.limit,
@@ -160,7 +175,7 @@ async fn search_issues_get(
     user: AuthUser,
     QueryParams(q): QueryParams<SearchQuery>,
     QueryParams(page): QueryParams<PageParams>,
-) -> SearchResult<Json<SearchPage>> {
+) -> SearchResult<Response> {
     let description = include_description(q.include.as_deref().unwrap_or_default().split(','))?;
     run(&state, &user, q.oql, page, description).await
 }
@@ -224,14 +239,16 @@ async fn unknown_names(
     refs: Vec<compile::NameRef>,
 ) -> SearchResult<Vec<OqlError>> {
     let db = state.db.clone();
-    guard::run(&state.db, user, Class::Interactive, async move {
-        let mut tx = guard::timed(&db).await?;
-        let scope = guard::scope(&mut tx, user).await?;
-        let found = names::unknown(&mut tx, &scope.projects, &refs).await?;
-        tx.commit().await?;
-        Ok(found)
-    })
-    .await
+    state
+        .turns
+        .run(user, Class::Interactive, async move {
+            let mut tx = guard::timed(&db).await?;
+            let scope = guard::scope(&mut tx, user).await?;
+            let found = names::unknown(&mut tx, &scope, &refs).await?;
+            tx.commit().await?;
+            Ok(found)
+        })
+        .await
 }
 
 #[derive(Debug, Deserialize, IntoParams)]
@@ -263,10 +280,12 @@ async fn suggest_oql(
     }
     let cursor = q.cursor_pos.unwrap_or(usize::MAX);
     let (shared, user_id) = (state.clone(), user.id);
-    let found = guard::run(&state.db, user.id, Class::Interactive, async move {
-        Ok(suggest::suggest(&shared.db, shared.people(), user_id, &q.oql, cursor).await?)
-    })
-    .await?;
+    let found = state
+        .turns
+        .run(user.id, Class::Interactive, async move {
+            Ok(suggest::suggest(&shared.db, shared.people(), user_id, &q.oql, cursor).await?)
+        })
+        .await?;
     Ok(Json(found))
 }
 
@@ -278,9 +297,31 @@ struct QuickQuery {
     q: String,
     /// Results per group, 1..=50 (default 10).
     limit: Option<u32>,
+    /// Comma-separated groups to look for: `issues`, `projects`, `pages`
+    /// (default: `issues,projects`).
+    kinds: Option<String>,
 }
 
-/// Quick search for the command palette: issues and projects, best first.
+fn kinds(list: Option<&str>) -> ApiResult<Vec<Kind>> {
+    let Some(list) = list else {
+        return Ok(Kind::DEFAULT.to_vec());
+    };
+    list.split(',')
+        .map(|k| match k.trim() {
+            "issues" => Ok(Kind::Issues),
+            "projects" => Ok(Kind::Projects),
+            "pages" => Ok(Kind::Pages),
+            _ => Err(ApiError::invalid(
+                "kinds",
+                "each must be issues, projects or pages",
+            )),
+        })
+        .collect()
+}
+
+/// Quick search for the command palette: issues, projects and, if asked for in
+/// `kinds`, pages, best first. An email address is found by typing all of it.
+/// The text of a page is searched for words that begin like yours.
 #[utoipa::path(
     get, path = "/search", tag = "search", operation_id = "quickSearch",
     params(QuickQuery),
@@ -299,12 +340,89 @@ async fn quick_search(
         return Err(ApiError::invalid("q", "must not contain NUL characters").into());
     }
     let limit = q.limit.unwrap_or(10).clamp(1, 50);
-    let (db, user_id, key) = (state.db.clone(), user.id, state.config.secret_key.clone());
-    let found = guard::run(&state.db, user.id, Class::Interactive, async move {
-        Ok(quick::search(&db, &key, user_id, &q.q, limit).await?)
-    })
-    .await?;
+    let kinds = kinds(q.kinds.as_deref())?;
+    let (db, viewer, key) = (
+        state.db.clone(),
+        user.viewer(),
+        state.config.secret_key.clone(),
+    );
+    let found = state
+        .turns
+        .run(user.id, Class::Interactive, async move {
+            Ok(quick::search(&db, &key, viewer, &q.q, &kinds, limit).await?)
+        })
+        .await?;
     Ok(Json(found))
+}
+
+#[derive(Debug, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+struct PageQuery {
+    /// Words, 3 to 200 characters in all, or the short id of a page.
+    #[serde(default)]
+    q: String,
+    /// Only in this project (key or id) or personal space (id, `~<name>`, or
+    /// `~me` for your own).
+    project: Option<String>,
+    /// Results, 1..=50 (default 10).
+    limit: Option<u32>,
+}
+
+/// The pages a search found.
+#[derive(Debug, Serialize, ToSchema)]
+struct PageResults {
+    /// Best first.
+    items: Vec<PageHit>,
+    /// Looking through the texts took too long: `items` has only the pages
+    /// found by their title or id.
+    incomplete: bool,
+}
+
+/// Search pages, and nothing else. Finds pages whose title or text has words
+/// that begin like each of yours.
+#[utoipa::path(
+    get, path = "/search/pages", tag = "search", operation_id = "searchPages",
+    params(PageQuery),
+    responses(
+        (status = 200, body = PageResults), (status = 401, body = Problem), (status = 404, body = Problem),
+        (status = 422, body = Problem),
+        (status = 429, body = Problem, description = "Too many of your searches at once; see Retry-After")
+    )
+)]
+async fn search_pages(
+    State(state): State<AppState>,
+    user: AuthUser,
+    QueryParams(query): QueryParams<PageQuery>,
+) -> SearchResult<Json<PageResults>> {
+    let q = pages::check_query(&query.q)?;
+    let limit = query.limit.unwrap_or(10).clamp(1, 50);
+    let shared = state.clone();
+    let found = state
+        .turns
+        .run(user.id, Class::Search, async move {
+            let secret = &shared.config.secret_key;
+            let mut tx = guard::timed(&shared.db).await?;
+            let only = match &query.project {
+                Some(ident) => {
+                    let min = ProjectRole::Viewer;
+                    Some(
+                        page_access::project(&mut tx, secret, &user, ident, min)
+                            .await?
+                            .id,
+                    )
+                }
+                None => None,
+            };
+            let scope = guard::page_scope(&mut tx, user.viewer(), only).await?;
+            let found = pages::search(&mut tx, secret, user.id, scope, &q, limit).await?;
+            tx.commit().await?;
+            Ok(found)
+        })
+        .await?;
+    Ok(Json(PageResults {
+        items: found.hits,
+        incomplete: found.incomplete,
+    }))
 }
 
 // ------------------------------------------------------------------ filters
@@ -517,7 +635,7 @@ async fn filter_issues(
     Path(id): Path<String>,
     QueryParams(q): QueryParams<FilterIssuesQuery>,
     QueryParams(page): QueryParams<PageParams>,
-) -> SearchResult<Json<SearchPage>> {
+) -> SearchResult<Response> {
     let filter = filters::get(
         &mut *state.db.acquire().await?,
         &state.config.secret_key,
@@ -542,46 +660,38 @@ async fn filter_issues(
 #[serde(deny_unknown_fields)]
 struct RecentView {
     /// The issue viewed: key (`OXI-12`) or id.
-    issue: String,
-}
-
-#[derive(Debug, Serialize, ToSchema)]
-struct RecentIssues {
-    /// Most recent first; only issues you can still see.
-    items: Vec<Issue>,
+    issue: Option<String>,
+    /// Or the page viewed: id or short id.
+    page: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 struct RecentQuery {
-    /// How many, 1..=20 (default 10).
+    /// How many of each, 1..=20 (default 10).
     limit: Option<u32>,
 }
 
-/// Issues you viewed recently (kept per user, on the server).
+/// Issues and pages you viewed recently (kept per user, on the server).
 #[utoipa::path(
     get, path = "/search/recent", tag = "search", operation_id = "recentIssues",
     params(RecentQuery),
-    responses((status = 200, body = RecentIssues), (status = 401, body = Problem))
+    responses((status = 200, body = Recent), (status = 401, body = Problem))
 )]
 async fn recent_issues(
     State(state): State<AppState>,
     user: AuthUser,
     QueryParams(q): QueryParams<RecentQuery>,
-) -> ApiResult<Json<RecentIssues>> {
+) -> ApiResult<Json<Recent>> {
     let limit = q.limit.unwrap_or(10).clamp(1, 20);
-    Ok(Json(RecentIssues {
-        items: recent::list(
-            &state.db,
-            &state.config.secret_key,
-            user.id,
-            i64::from(limit),
-        )
-        .await?,
-    }))
+    let key = &state.config.secret_key;
+    Ok(Json(
+        recent::list(&state.db, key, user.viewer(), i64::from(limit)).await?,
+    ))
 }
 
-/// Record that you viewed an issue (the issue screens do this as you open one).
+/// Record that you viewed an issue or a page (the screens do this as you open
+/// one). Give either `issue` or `page`.
 #[utoipa::path(
     post, path = "/search/recent", tag = "search", operation_id = "recordRecentIssue",
     request_body = RecentView,
@@ -592,8 +702,19 @@ async fn record_recent_issue(
     user: AuthUser,
     JsonBody(body): JsonBody<RecentView>,
 ) -> ApiResult<StatusCode> {
-    let issue = access::issue(&state.db, &user, &body.issue, ProjectRole::Viewer).await?;
-    recent::record(&state.db, user.id, issue.id).await?;
+    let viewed = match (&body.issue, &body.page) {
+        (Some(issue), None) => {
+            let issue = access::issue(&state.db, &user, issue, ProjectRole::Viewer).await?;
+            Viewed::Issue(issue.id)
+        }
+        (None, Some(page)) => {
+            let mut conn = state.db.acquire().await?;
+            let page = page_access::page(&mut conn, &user, page, ProjectRole::Viewer).await?;
+            Viewed::Page(page.id)
+        }
+        _ => return Err(ApiError::invalid("issue", "give either issue or page")),
+    };
+    recent::record(&state.db, user.id, viewed).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -627,10 +748,12 @@ async fn search_facets(
     }
     let ctx = ctx(&state, &user, &q.oql).await?;
     let db = state.db.clone();
-    let facets = guard::run(&state.db, user.id, Class::Search, async move {
-        issues::status_facets(&db, &ctx, &q.oql).await
-    })
-    .await?;
+    let facets = state
+        .turns
+        .run(user.id, Class::Search, async move {
+            issues::status_facets(&db, &ctx, &q.oql).await
+        })
+        .await?;
     Ok(Json(facets))
 }
 
@@ -642,6 +765,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(validate))
         .routes(routes!(suggest_oql))
         .routes(routes!(quick_search))
+        .routes(routes!(search_pages))
         .routes(routes!(list_filters, create_filter))
         .routes(routes!(get_filter, update_filter, delete_filter))
         .routes(routes!(star_filter, unstar_filter))

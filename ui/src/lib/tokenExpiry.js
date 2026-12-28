@@ -31,18 +31,6 @@ export function expiresIn(token, now = Date.now()) {
   return `in ${days} ${days === 1 ? 'day' : 'days'}`;
 }
 
-/**
- * How far the server's clock is ahead of this computer's (negative: behind),
- * from the `Date` header of a response `asked` for and `received` at these
- * times. The header has whole seconds and was written somewhere in between,
- * so this is the smallest difference that explains it. The server judges
- * expiries by its own clock, so ours are counted from it.
- */
-export function clockOffset(date, asked, received) {
-  const server = Date.parse(date ?? '');
-  return Number.isNaN(server) ? 0 : Math.min(Math.max(0, server - received), server + 1000 - asked);
-}
-
 // ---- a new token
 
 const NEVER = { value: 'never', label: 'Never' };

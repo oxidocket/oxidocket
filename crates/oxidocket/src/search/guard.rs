@@ -12,7 +12,9 @@
 //!   (default half the connection pool, at least 2) run at once on the
 //!   pod, so logins and every other endpoint always find a connection.
 //!   Board scopes have a separate share of half that, so busy boards never
-//!   make searches queue (together: three quarters of the pool).
+//!   make searches queue (together: three quarters of the pool). Bulk updates
+//!   and changes of the order have as much, one for each project, and wait up
+//!   to 5 seconds.
 //! * **Slots last as long as the query**: the work runs in its own task that
 //!   holds the slots, so a client that disconnects early does not free its
 //!   slot while its statement is still running.
@@ -33,13 +35,22 @@
 //!   cannot change the plan, and the statements are prepared apart from
 //!   unrestricted callers' ([`SCOPED_MARKER`]), so no cached plan is shared.
 //!
+//! A project whose tickets are off is left out of the results like a hidden
+//! one, but does not by itself make a caller restricted: its content is out
+//! of the way, not secret from the people who can see the project.
+//!
+//! Personal spaces are not projects to a search of tickets: they have none, so
+//! they are neither found nor counted, and a private one makes nobody
+//! restricted. A search of pages counts them ([`page_scope`]), so one private
+//! space makes everyone else restricted there.
+//!
 //! What remains observable is the number of issues in hidden projects
 //! (rows are still visited and discarded by project), not their content.
 
 use std::{
     collections::HashMap,
     future::Future,
-    sync::{Arc, LazyLock, Mutex, OnceLock},
+    sync::{Arc, LazyLock, Mutex},
     time::Duration,
 };
 
@@ -48,7 +59,10 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
 use super::error::SearchResult;
-use crate::error::{ApiError, ApiResult};
+use crate::{
+    auth::Viewer,
+    error::{ApiError, ApiResult},
+};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Settings {
@@ -81,6 +95,9 @@ pub fn settings() -> Settings {
 /// How long a request waits for a per-user or global slot before 429.
 const USER_WAIT: Duration = Duration::from_millis(250);
 const GLOBAL_WAIT: Duration = Duration::from_millis(1_500);
+/// The same for a change of many issues, which takes longer. Waiting holds no
+/// connection.
+const BULK_WAIT: Duration = Duration::from_secs(5);
 
 /// Which allowance a request uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -91,6 +108,8 @@ pub enum Class {
     Interactive,
     /// Evaluating a board's OQL scope (agile boards).
     Board,
+    /// Changing many issues or their order ([`Turns::acquire_project`]).
+    Bulk,
 }
 
 /// The global cap for a pool of `pool` connections: half of it by default.
@@ -101,30 +120,25 @@ pub fn global_cap(pool: u32, configured: Option<usize>) -> usize {
     configured.unwrap_or_else(|| usize::try_from(pool / 2).unwrap_or(2).max(2))
 }
 
-static GLOBAL: OnceLock<Arc<Semaphore>> = OnceLock::new();
-/// Board scopes have their own share (half the global cap, on top of it),
-/// so busy boards never make other people's searches queue.
-static BOARDS: OnceLock<Arc<Semaphore>> = OnceLock::new();
-type Slots = HashMap<(Uuid, Class), Arc<Semaphore>>;
-static USERS: LazyLock<Mutex<Slots>> = LazyLock::new(Mutex::default);
-
-fn user_semaphore(user: Uuid, class: Class, per_user: usize) -> Arc<Semaphore> {
-    let mut map = USERS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if map.len() > 10_000 {
-        // Forget idle users (nobody else holds their semaphore).
-        map.retain(|_, s| Arc::strong_count(s) > 1);
-    }
-    map.entry((user, class))
-        .or_insert_with(|| Arc::new(Semaphore::new(per_user)))
-        .clone()
+/// Who may search, or change many issues, now. Each pod has its own
+/// ([`AppState::turns`](crate::state::AppState::turns)).
+#[derive(Debug)]
+pub struct Turns {
+    global: Arc<Semaphore>,
+    /// Board scopes have their own share (half the global cap, on top of it),
+    /// so busy boards never make other people's searches queue.
+    boards: Arc<Semaphore>,
+    /// As have changes of many issues.
+    pub bulk: Arc<Semaphore>,
+    /// Those of each person, and of each project.
+    each: Mutex<HashMap<(Uuid, Class), Arc<Semaphore>>>,
 }
 
 /// The slots a running search holds; released when dropped.
 #[derive(Debug)]
 pub struct Permit {
     _user: OwnedSemaphorePermit,
+    _project: Option<OwnedSemaphorePermit>,
     _global: OwnedSemaphorePermit,
 }
 
@@ -135,39 +149,82 @@ async fn wait(sem: Arc<Semaphore>, patience: Duration) -> ApiResult<OwnedSemapho
     }
 }
 
-/// Take a user slot of `class` and a global slot, waiting briefly.
-pub async fn acquire(db: &PgPool, user: Uuid, class: Class) -> ApiResult<Permit> {
-    let s = settings();
-    let cap = global_cap(db.options().get_max_connections(), s.global);
-    let global = match class {
-        Class::Board => BOARDS.get_or_init(|| Arc::new(Semaphore::new((cap / 2).max(1)))),
-        Class::Search | Class::Interactive => GLOBAL.get_or_init(|| Arc::new(Semaphore::new(cap))),
+impl Turns {
+    /// For a pool of so many connections.
+    pub fn new(pool: u32) -> Self {
+        let cap = global_cap(pool, settings().global);
+        let share = || Arc::new(Semaphore::new((cap / 2).max(1)));
+        Self {
+            global: Arc::new(Semaphore::new(cap)),
+            boards: share(),
+            bulk: share(),
+            each: Mutex::default(),
+        }
     }
-    .clone();
-    let user = wait(user_semaphore(user, class, s.per_user), USER_WAIT).await?;
-    let global = wait(global, GLOBAL_WAIT).await?;
-    Ok(Permit {
-        _user: user,
-        _global: global,
-    })
-}
 
-/// Run `work` holding the caller's slots until it has finished, even if the
-/// client goes away first (its statement keeps running until done or
-/// timed out, and must keep counting against the limits).
-pub async fn run<T, F>(db: &PgPool, user: Uuid, class: Class, work: F) -> SearchResult<T>
-where
-    T: Send + 'static,
-    F: Future<Output = SearchResult<T>> + Send + 'static,
-{
-    let permit = acquire(db, user, class).await?;
-    let task = tokio::spawn(async move {
-        let result = work.await;
-        drop(permit);
-        result
-    });
-    task.await
-        .map_err(|e| ApiError::Internal(anyhow::anyhow!("search task failed: {e}")))?
+    /// The slots of a person, or of a project.
+    fn slots(&self, of: Uuid, class: Class, many: usize) -> Arc<Semaphore> {
+        let mut map = self
+            .each
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map.len() > 10_000 {
+            // Forget idle users (nobody else holds their semaphore).
+            map.retain(|_, s| Arc::strong_count(s) > 1);
+        }
+        map.entry((of, class))
+            .or_insert_with(|| Arc::new(Semaphore::new(many)))
+            .clone()
+    }
+
+    /// Take a user slot of `class` and a global slot, waiting briefly.
+    pub async fn acquire(&self, user: Uuid, class: Class) -> ApiResult<Permit> {
+        let global = match class {
+            Class::Board => &self.boards,
+            Class::Search | Class::Interactive | Class::Bulk => &self.global,
+        };
+        let user = wait(self.slots(user, class, settings().per_user), USER_WAIT).await?;
+        let global = wait(global.clone(), GLOBAL_WAIT).await?;
+        Ok(Permit {
+            _user: user,
+            _project: None,
+            _global: global,
+        })
+    }
+
+    /// Before a change of many issues of a project, or of their order: these wait for
+    /// each other, and this lets them do so without a connection. Take it before
+    /// the transaction, through [`Slot::after`](crate::connections::Slot::after): those who
+    /// wait do not keep others from changing something either.
+    pub async fn acquire_project(&self, user: Uuid, project: Uuid) -> ApiResult<Permit> {
+        let user = self.slots(user, Class::Bulk, settings().per_user);
+        let user = wait(user, BULK_WAIT).await?;
+        let project = wait(self.slots(project, Class::Bulk, 1), BULK_WAIT).await?;
+        let global = wait(self.bulk.clone(), BULK_WAIT).await?;
+        Ok(Permit {
+            _user: user,
+            _project: Some(project),
+            _global: global,
+        })
+    }
+
+    /// Run `work` holding the caller's slots until it has finished, even if the
+    /// client goes away first (its statement keeps running until done or
+    /// timed out, and must keep counting against the limits).
+    pub async fn run<T, F>(&self, user: Uuid, class: Class, work: F) -> SearchResult<T>
+    where
+        T: Send + 'static,
+        F: Future<Output = SearchResult<T>> + Send + 'static,
+    {
+        let permit = self.acquire(user, class).await?;
+        let task = tokio::spawn(async move {
+            let result = work.await;
+            drop(permit);
+            result
+        });
+        task.await
+            .map_err(|e| ApiError::Internal(anyhow::anyhow!("search task failed: {e}")))?
+    }
 }
 
 /// A transaction whose statements are cancelled after the search timeout.
@@ -206,7 +263,12 @@ pub const SCOPED_MARKER: &str = "/* oxidocket:scoped */ ";
 /// The caller's visible projects and how their statements must run.
 #[derive(Debug, Clone)]
 pub struct Scope {
+    /// Projects whose tickets ([`page_scope`]: whose pages) the caller can
+    /// see: all that the search may read.
     pub projects: Vec<Uuid>,
+    /// Every project the caller can see, also those without tickets: for
+    /// finding projects themselves.
+    pub all_projects: Vec<Uuid>,
     /// The caller cannot see every project.
     pub restricted: bool,
 }
@@ -221,6 +283,7 @@ impl Scope {
         }
     }
 
+    /// Nothing to search.
     pub fn is_empty(&self) -> bool {
         self.projects.is_empty()
     }
@@ -230,27 +293,100 @@ impl Scope {
 /// nothing about hidden projects' content can influence the work (see the
 /// module docs). Run every later statement through [`Scope::sql`].
 pub async fn scope(conn: &mut PgConnection, user: Uuid) -> ApiResult<Scope> {
-    let (projects, all): (Vec<Uuid>, i64) = sqlx::query_as(
-        "SELECT COALESCE(array_agg(p.id) FILTER (WHERE project_role_of($1, p.id) IS NOT NULL), '{}'),
+    let (projects, all_projects, all): (Vec<Uuid>, Vec<Uuid>, i64) = sqlx::query_as(
+        "SELECT COALESCE(array_agg(p.id) FILTER (WHERE ticket_role_of($1, p.id) IS NOT NULL), '{}'),
+                COALESCE(array_agg(p.id) FILTER (WHERE project_role_of($1, p.id, 'none') IS NOT NULL), '{}'),
                 count(*)
-           FROM projects p",
+           FROM projects p WHERE p.kind = 'team'",
     )
     .bind(user)
     .fetch_one(&mut *conn)
     .await?;
-    let restricted = i64::try_from(projects.len()).unwrap_or(i64::MAX) < all;
+    let restricted = i64::try_from(all_projects.len()).unwrap_or(i64::MAX) < all;
     if restricted {
-        sqlx::query(
-            "SELECT set_config('enable_bitmapscan', 'off', true),
-                    set_config('plan_cache_mode', 'force_generic_plan', true)",
-        )
-        .execute(&mut *conn)
-        .await?;
+        restrict(conn).await?;
     }
     Ok(Scope {
         projects,
+        all_projects,
         restricted,
     })
+}
+
+/// From here on in this transaction, hidden content cannot influence the plans
+/// (see the module docs).
+async fn restrict(conn: &mut PgConnection) -> sqlx::Result<()> {
+    sqlx::query(
+        "SELECT set_config('enable_bitmapscan', 'off', true),
+                set_config('plan_cache_mode', 'force_generic_plan', true)",
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// What a person can read, by area.
+#[derive(Debug, Clone)]
+pub struct Readable {
+    /// Projects whose tickets they can see.
+    pub tickets: Vec<Uuid>,
+    /// Projects and personal spaces whose pages they can see.
+    pub pages: Vec<Uuid>,
+    /// Some project or space is hidden from them.
+    pub restricted: bool,
+}
+
+/// The projects and personal spaces whose content `viewer` can read.
+pub async fn readable(conn: &mut PgConnection, viewer: Viewer) -> sqlx::Result<Readable> {
+    let (tickets, pages, restricted) = sqlx::query_as(
+        "WITH team AS (
+             SELECT id, tickets_enabled, pages_enabled, project_role_of($1, id, $2) IS NOT NULL AS seen
+               FROM projects WHERE kind = 'team'),
+              spaces AS MATERIALIZED (SELECT id FROM spaces_seen_by($1, $2) AS id)
+         SELECT ARRAY(SELECT id FROM team WHERE seen AND tickets_enabled),
+                ARRAY(SELECT id FROM team WHERE seen AND pages_enabled UNION ALL SELECT id FROM spaces),
+                EXISTS (SELECT 1 FROM team WHERE NOT seen)
+                OR (SELECT count(*) FROM spaces) < (SELECT count(*) FROM projects WHERE kind = 'personal')",
+    )
+    .bind(viewer.user_id)
+    .bind(viewer.reach)
+    .fetch_one(conn)
+    .await?;
+    Ok(Readable {
+        tickets,
+        pages,
+        restricted,
+    })
+}
+
+/// As [`scope`], for a search of pages: `projects` are those whose pages the
+/// caller can see, personal spaces included. `only` narrows it to one of them.
+/// After the tickets, if both are searched: it can only add restrictions.
+pub async fn page_scope(
+    conn: &mut PgConnection,
+    viewer: Viewer,
+    only: Option<Uuid>,
+) -> ApiResult<Scope> {
+    let mut readable = readable(conn, viewer).await?;
+    if readable.restricted {
+        restrict(conn).await?;
+    }
+    if let Some(only) = only {
+        readable.pages.retain(|id| *id == only);
+    }
+    Ok(Scope {
+        all_projects: Vec::new(),
+        projects: readable.pages,
+        restricted: readable.restricted,
+    })
+}
+
+/// Whether a statement was cancelled because it took too long.
+pub fn is_timeout(e: &sqlx::Error) -> bool {
+    let code = e
+        .as_database_error()
+        .and_then(sqlx::error::DatabaseError::code);
+    code.as_deref() == Some("57014")
 }
 
 /// Database errors of a search: a cancelled (too slow) statement or a value
@@ -280,7 +416,8 @@ mod tests {
     #[tokio::test]
     async fn per_user_slots_are_per_class_and_wait_briefly() {
         let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
-        let sem = |u, c| user_semaphore(u, c, 2);
+        let turns = Turns::new(20);
+        let sem = |u, c| turns.slots(u, c, 2);
         let first = wait(sem(a, Class::Search), USER_WAIT).await.expect("1");
         let _second = wait(sem(a, Class::Search), USER_WAIT).await.expect("2");
         assert!(matches!(
@@ -294,30 +431,31 @@ mod tests {
         let _other = wait(sem(b, Class::Search), USER_WAIT).await.expect("b");
         // A slot freed while waiting is taken.
         let waiter = tokio::spawn(wait(sem(a, Class::Search), USER_WAIT));
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::task::yield_now().await;
         drop(first);
         assert!(waiter.await.expect("join").is_ok());
     }
 
     #[tokio::test]
     async fn slots_are_held_until_the_work_ends_even_if_the_caller_goes_away() {
-        let db = PgPool::connect_lazy("postgres://unused@localhost/unused").expect("lazy pool");
+        let turns = Arc::new(Turns::new(20));
         let user = Uuid::now_v7();
         let (started, started_rx) = tokio::sync::oneshot::channel::<()>();
         let (finish, finish_rx) = tokio::sync::oneshot::channel::<()>();
-        let db2 = db.clone();
+        let of_pod = turns.clone();
         let request = tokio::spawn(async move {
-            run(&db2, user, Class::Search, async move {
-                let _ = started.send(());
-                let _ = finish_rx.await;
-                Ok(())
-            })
-            .await
+            of_pod
+                .run(user, Class::Search, async move {
+                    let _ = started.send(());
+                    let _ = finish_rx.await;
+                    Ok(())
+                })
+                .await
         });
         started_rx.await.expect("work started");
         request.abort(); // the client disconnects
         tokio::time::sleep(Duration::from_millis(20)).await;
-        let sem = user_semaphore(user, Class::Search, settings().per_user);
+        let sem = turns.slots(user, Class::Search, settings().per_user);
         assert_eq!(
             sem.available_permits(),
             settings().per_user - 1,

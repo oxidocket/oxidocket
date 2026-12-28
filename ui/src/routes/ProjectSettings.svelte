@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: MPL-2.0 -->
 
 <script>
-  import { tick } from 'svelte';
+  import { tick, untrack } from 'svelte';
   // Project settings for project admins: details, members, statuses, the
   // workflow (allowed moves), issue types, and archiving.
   import Button from '../components/Button.svelte';
@@ -12,6 +12,7 @@
   import Skeleton from '../components/Skeleton.svelte';
   import Textarea from '../components/Textarea.svelte';
   import Dialog from '../components/Dialog.svelte';
+  import Files from '../issues/settings/Files.svelte';
   import Members from '../issues/settings/Members.svelte';
   import PausedNote from '../components/PausedNote.svelte';
   import { writesPaused } from '../state/instance.svelte.js';
@@ -19,12 +20,16 @@
   import Types from '../issues/settings/Types.svelte';
   import Workflow from '../issues/settings/Workflow.svelte';
   import { api, ApiError } from '../lib/api.js';
-  import { MISSING_PROJECT, VISIBILITY } from '../lib/projects.js';
+  import { MISSING_PROJECT, VISIBILITY, hasTickets } from '../lib/projects.js';
+  import AreaSwitches from './projects/AreaSwitches.svelte';
+  import TicketsOff from './projects/TicketsOff.svelte';
+  import { showParts } from '../state/arrival.svelte.js';
   import { nav, page } from '../state/nav.svelte.js';
   import { projectMeta } from '../state/projectMeta.svelte.js';
   import { loadProjects } from '../state/projects.svelte.js';
   import { errorText, failToast } from '../state/issues.svelte.js';
-  import { toast } from '../state/toasts.svelte.js';
+  import { guardUnsaved } from '../state/leaveGuard.js';
+  import { saved, toast } from '../state/toasts.svelte.js';
   import ExportPanel from '../portability/ExportPanel.svelte';
   import { session } from '../state/session.svelte.js';
 
@@ -34,17 +39,21 @@
   const TABS = [
     { id: 'general', label: 'Details', icon: 'projects' },
     { id: 'members', label: 'Members', icon: 'users' },
-    { id: 'statuses', label: 'Statuses', icon: 'layers' },
-    { id: 'workflow', label: 'Workflow', icon: 'arrow-right' },
-    { id: 'types', label: 'Issue types', icon: 'ticket' },
+    { id: 'files', label: 'Files', icon: 'paperclip' },
+    { id: 'statuses', label: 'Statuses', icon: 'layers', tickets: true },
+    { id: 'workflow', label: 'Workflow', icon: 'arrow-right', tickets: true },
+    { id: 'types', label: 'Issue types', icon: 'ticket', tickets: true },
   ];
   const meta = $derived(projectMeta(params.key));
   const tab = $derived(TABS.some((t) => t.id === params.tab) ? params.tab : 'general');
+  const shownTabs = $derived(TABS.filter((t) => meta.ticketsOn || !t.tickets));
   const base = $derived(`/projects/${encodeURIComponent(meta.key)}`);
 
   let form = $state({ name: '', description: '', visibility: 'private' });
   let errors = $state({});
   let saving = $state(false);
+  let areas = $state({ tickets: true, pages: true });
+  let areaErrors = $state({});
   let confirmArchive = $state(false);
   let archiving = $state(false);
 
@@ -57,19 +66,8 @@
     if (meta.project) page.title = meta.project.name;
     page.missing = meta.status === 'missing';
   });
-  // From the palette (#export) or the Projects list (#archive): bring that
-  // part into view once it renders, and take focus to its heading (after the
-  // route has focused the page heading). Once per link, not on reloads.
-  let shownHash = '';
-  $effect(() => {
-    if (!meta.project || !location.hash || shownHash === location.hash) return;
-    shownHash = location.hash;
-    setTimeout(() => {
-      const part = document.getElementById(location.hash.slice(1));
-      part?.scrollIntoView({ block: 'start' });
-      part?.querySelector('h2')?.focus({ preventScroll: true });
-    }, 60);
-  });
+  // From the palette (#export) or the Projects list (#archive).
+  showParts(() => !!meta.project);
   // On narrow screens the tabs scroll sideways: keep the current one in view.
   /** @type {HTMLElement} */ let tabsNav = $state();
   // (Only the strip scrolls, never the page.)
@@ -88,18 +86,67 @@
       else if (c.left < s.left) strip.scrollLeft -= s.left - c.left + pad;
     });
   });
-  // Fill the form whenever the project (re)loads.
+  // Fill the form when the project (re)loads: a switch below or someone else
+  // can cause that, so a field that was edited here keeps its text.
+  let loaded = { id: '' };
   $effect(() => {
     const p = meta.project;
-    if (p) form = { name: p.name, description: p.description ?? '', visibility: p.visibility };
+    if (!p) return;
+    const now = { name: p.name, description: p.description ?? '', visibility: p.visibility };
+    untrack(() => {
+      for (const field of Object.keys(now)) {
+        if (loaded.id !== p.id || form[field] === loaded[field]) form[field] = now[field];
+      }
+    });
+    loaded = { id: p.id, ...now };
   });
+
+  // Leaving with unsaved edits asks first.
+  $effect(() =>
+    guardUnsaved('Your changes to this project are not saved yet.', (href) => {
+      // Its other tabs keep the form.
+      if (href && new URL(href, 'http://x').pathname.startsWith(`${base}/settings`)) return false;
+      return !!meta.project && loaded.id === meta.project.id && Object.keys(form).some((field) => form[field] !== loaded[field]);
+    }),
+  );
+
+  $effect(() => {
+    const p = meta.project;
+    if (p) areas = { tickets: hasTickets(p), pages: p.pages_enabled !== false };
+  });
+
+  /** A switch takes effect at once, and goes back when the server refuses. */
+  async function saveAreas(patch) {
+    areaErrors = {};
+    const [[field, on]] = Object.entries(patch);
+    const [path, shown] = [base, meta];
+    const set = async (value) => {
+      await api.patch(path, { [field]: value });
+      await shown.reloadProject();
+    };
+    try {
+      await set(on);
+      saved(field === 'tickets_enabled' ? 'Issues' : 'Pages', {
+        verb: on ? 'turned on' : 'turned off',
+        detail: on ? '' : 'Nothing was deleted.',
+        undo: () => set(!on),
+      });
+    } catch (err) {
+      areas = { tickets: meta.ticketsOn, pages: meta.project?.pages_enabled !== false };
+      if (err instanceof ApiError && err.status === 422) areaErrors = err.fieldErrors;
+      else failToast('', err);
+    }
+  }
 
   async function save(e) {
     e.preventDefault();
     saving = true;
     errors = {};
     try {
-      meta.project = await api.patch(base, { name: form.name.trim(), description: form.description, visibility: form.visibility });
+      const p = await api.patch(base, { name: form.name.trim(), description: form.description, visibility: form.visibility });
+      // Nothing is unsaved now: show what the server kept.
+      loaded = { id: '' };
+      meta.project = p;
       loadProjects({ force: true });
       toast.success('Saved');
     } catch (err) {
@@ -137,24 +184,24 @@
   {:else if !meta.isAdmin}
     <div class="panel">
       <EmptyState level={1} icon="lock" title="Only project admins can change settings">
-        Ask an admin of {meta.project.name} to change members, statuses, the workflow or issue types.
+        Ask an admin of {meta.project.name} to change {meta.ticketsOn ? 'members, statuses, the workflow or issue types' : 'its details or members'}.
         {#snippet actions()}<Button href="/projects/{encodeURIComponent(meta.key)}">Back to {meta.project.name}</Button>{/snippet}
       </EmptyState>
     </div>
     <!-- Anyone in the project may see the workflow: why a move is refused. -->
-    <div class="readonly"><Workflow {meta} readonly /></div>
+    {#if meta.ticketsOn}<div class="readonly"><Workflow {meta} readonly /></div>{/if}
   {:else}
     <header class="page-header">
       <div>
         <h1 tabindex="-1">Settings</h1>
-        <p>How <a href="/projects/{encodeURIComponent(meta.key)}">{meta.project.name}</a> works: who's in it, the steps issues go through and the kinds of work it tracks.</p>
+        <p>How <a href="/projects/{encodeURIComponent(meta.key)}">{meta.project.name}</a> works: who's in it{meta.ticketsOn ? ', the steps issues go through and the kinds of work it tracks' : ' and what it holds'}.</p>
       </div>
     </header>
 
     <div class="layout">
       <nav aria-label="Project settings sections" bind:this={tabsNav}>
         <ul role="list">
-          {#each TABS as t (t.id)}
+          {#each shownTabs as t (t.id)}
             <li>
               <a href="/projects/{encodeURIComponent(meta.key)}/settings/{t.id}" aria-current={tab === t.id ? 'page' : undefined}>
                 <Icon name={t.icon} size={16} />{t.label}
@@ -170,7 +217,7 @@
         {#if tab === 'general'}
           <section class="panel card" aria-labelledby="gen-h">
             <h2 id="gen-h">Details</h2>
-            <p class="lede">The key {meta.project.key} prefixes every issue number and can't be changed.</p>
+            <p class="lede">The key {meta.project.key} {meta.ticketsOn ? "prefixes every issue number and can't" : "can't"} be changed.</p>
             <form class="form" onsubmit={save} novalidate>
               <Input label="Name" bind:value={form.name} error={errors.name} maxlength={80} disabled={meta.project.is_archived} />
               <Textarea label="Description" bind:value={form.description} error={errors.description} optional rows={3} disabled={meta.project.is_archived} />
@@ -185,9 +232,15 @@
             </form>
           </section>
 
+          <section class="panel card" aria-labelledby="areas-h" id="areas">
+            <h2 id="areas-h" tabindex="-1">Issues and pages</h2>
+            <p class="lede">Turn off what this project doesn't need. It is hidden from everyone, kept as it is, and comes back when you turn it on again.</p>
+            <AreaSwitches bind:tickets={areas.tickets} bind:pages={areas.pages} errors={areaErrors} legend="What this project holds" hideLegend disabled={meta.project.is_archived} onchange={saveAreas} />
+          </section>
+
           <section class="panel card" aria-labelledby="export-h" id="export">
             <h2 id="export-h" tabindex="-1">Export</h2>
-            <p class="lede">Download everything in {meta.project.key} as an archive: issues, comments, history, boards and sprints, and the people they mention. It is an open format you can read with standard tools or import into another OxiDocket.</p>
+            <p class="lede">Download everything in {meta.project.key} as an archive, also what is turned off: issues, comments, history, boards and sprints, pages with all their versions, the files in them, and the people they mention. It is an open format you can read with standard tools or import into another OxiDocket.</p>
             <ExportPanel
               storageKey="project-{meta.project.id}"
               options={session.user?.is_admin ? [{ id: 'include_emails', label: 'Include email addresses', hint: 'Helps match people to existing accounts when importing elsewhere.', sensitive: true }] : []}
@@ -207,6 +260,10 @@
           </section>
         {:else if tab === 'members'}
           <Members {meta} />
+        {:else if tab === 'files'}
+          <Files {meta} />
+        {:else if !meta.ticketsOn}
+          <div class="panel"><TicketsOff projectKey={meta.key} name={meta.project.name} isAdmin level={2} /></div>
         {:else if tab === 'statuses'}
           <Statuses {meta} />
         {:else if tab === 'workflow'}
@@ -299,6 +356,10 @@
   .actions {
     display: flex;
     justify-content: flex-end;
+  }
+  /* Linked to by hash: clear of the top bar. */
+  section[id] {
+    scroll-margin-top: calc(var(--topbar-height) + var(--space-4));
   }
   .danger-zone {
     border-color: color-mix(in srgb, var(--danger) 35%, var(--border));

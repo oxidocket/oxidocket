@@ -11,11 +11,15 @@ use uuid::Uuid;
 
 use super::{FieldErrors, publish_issue, watchers};
 use crate::{
+    api::pagination::Read,
+    attachments::{self, listed::HasText},
     audit,
     coord::events::Events,
     crypto::SecretKey,
     error::{ApiError, ApiResult},
+    notifications::{Subject, before_delete},
     pi::{self, Owner},
+    text_links::{self, Source},
     users::{self, UserRef},
 };
 
@@ -31,6 +35,12 @@ pub struct Comment {
     pub edited: bool,
 }
 
+impl HasText for Comment {
+    fn text(&self) -> &str {
+        &self.body
+    }
+}
+
 #[derive(sqlx::FromRow)]
 struct Row {
     id: Uuid,
@@ -42,6 +52,9 @@ struct Row {
     body: String,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
+    /// In lists only.
+    #[sqlx(default)]
+    found: i64,
 }
 
 impl Row {
@@ -94,27 +107,36 @@ macro_rules! select {
     };
 }
 
-/// Comments in time order after the `(created_at, id)` cursor, `limit + 1` rows.
+/// Comments in time order after the `(created_at, id)` cursor, at most `limit` and
+/// `max_texts` bytes.
 pub async fn list(
     conn: &mut PgConnection,
     key: &SecretKey,
     issue_id: Uuid,
     after: Option<(DateTime<Utc>, Uuid)>,
     limit: u32,
-) -> ApiResult<Vec<Comment>> {
+    max_texts: i64,
+) -> ApiResult<Read<Comment>> {
     let (at, id) = after.unzip();
-    let rows: Vec<Row> = sqlx::query_as(select!(
-        "AND ($2::timestamptz IS NULL OR (c.created_at, c.id) > ($2, $3))
-         ORDER BY c.created_at, c.id LIMIT $4"
+    let rows: Vec<Row> = sqlx::query_as(crate::first_rows!(
+        order: "x.created_at, x.id",
+        bytes: "octet_length(x.body)",
+        limit: "$4",
+        max: "$5",
+        rows: select!(
+            "AND ($2::timestamptz IS NULL OR (c.created_at, c.id) > ($2, $3))
+             ORDER BY c.created_at, c.id LIMIT $4"
+        )
     ))
     .bind(issue_id)
     .bind(at)
     .bind(id)
     .bind(i64::from(limit) + 1)
+    .bind(max_texts)
     .fetch_all(&mut *conn)
     .await?;
-    let mut comments: Vec<Comment> = rows.into_iter().map(|r| r.into_comment(key)).collect();
-    interpolate(conn, key, &mut comments).await?;
+    let mut comments = Read::new(rows, |r| r.found).map(|r| r.into_comment(key));
+    interpolate(conn, key, &mut comments.rows).await?;
     Ok(comments)
 }
 
@@ -144,6 +166,22 @@ pub struct CommentBody {
     pub body: String,
 }
 
+/// Record the attachments a comment refers to.
+async fn sync_refs(
+    conn: &mut PgConnection,
+    project_id: Uuid,
+    id: Uuid,
+    author: Uuid,
+    before: Option<&str>,
+    body: &str,
+) -> sqlx::Result<()> {
+    let (owner, by) = (
+        attachments::Owner::Comment(id),
+        attachments::By::User(author),
+    );
+    attachments::sync_refs(conn, project_id, owner, by, before.as_slice(), body).await
+}
+
 fn validate(body: &str) -> ApiResult<String> {
     let mut errors = FieldErrors::default();
     let body = errors.text("body", body, 1, 50_000);
@@ -161,6 +199,14 @@ pub async fn create(
     body: &str,
 ) -> ApiResult<Comment> {
     let body = validate(body)?;
+    // The ticket before the files of the comment: see the lock order.
+    let touched = sqlx::query("UPDATE issues SET updated_at = now() WHERE id = $1")
+        .bind(issue_id)
+        .execute(&mut *conn)
+        .await?;
+    if touched.rows_affected() == 0 {
+        return Err(ApiError::not_found("issue"));
+    }
     let id = Uuid::now_v7();
     let stored = pi::tokenise(
         conn,
@@ -178,10 +224,8 @@ pub async fn create(
         .bind(&stored)
         .execute(&mut *conn)
         .await?;
-    sqlx::query("UPDATE issues SET updated_at = now() WHERE id = $1")
-        .bind(issue_id)
-        .execute(&mut *conn)
-        .await?;
+    text_links::add(conn, [(Source::Comment(id), stored.as_str())]).await?;
+    sync_refs(conn, project_id, id, actor, None, &body).await?;
     watchers::add_silently(conn, issue_id, actor).await?;
     let comment = get(&mut *conn, key, issue_id, id).await?;
     crate::notifications::comment_written(
@@ -288,6 +332,8 @@ pub async fn update(
     .bind(&stored)
     .execute(&mut *conn)
     .await?;
+    text_links::sync(conn, Source::Comment(id), &stored).await?;
+    sync_refs(conn, project_id, id, actor, Some(&before), &body).await?;
     crate::notifications::comment_written(
         conn,
         key,
@@ -328,6 +374,7 @@ pub async fn delete(
         "comment.moderate_delete",
     )
     .await?;
+    before_delete(conn, Subject::Comment, &[id]).await?;
     sqlx::query("DELETE FROM comments WHERE issue_id = $1 AND id = $2")
         .bind(issue_id)
         .bind(id)

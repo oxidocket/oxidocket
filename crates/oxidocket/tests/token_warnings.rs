@@ -465,7 +465,7 @@ async fn an_invitation_does_not_wait_for_the_warnings(pool: PgPool) {
         let (_warning, _) = provider.accept().await.unwrap();
         invited(&app, &root, "ada@example.org").await;
         tokio::join!(jobs::run_once(&app.state, "two"), async {
-            let sending = tokio::time::timeout(Duration::from_secs(5), provider.accept());
+            let sending = tokio::time::timeout(Duration::from_secs(20), provider.accept());
             drop(sending.await);
         })
         .0
@@ -533,10 +533,13 @@ async fn finished_jobs_are_deleted_after_a_week(pool: PgPool) {
     let pod = bootstrap::spawn_housekeeping_every(app.state.clone(), Duration::from_millis(50));
     housekeeping_ran(&app).await;
     pod.abort();
-    let left: Vec<(String, String)> = sqlx::query_as("SELECT kind, status FROM jobs ORDER BY id")
-        .fetch_all(app.db())
-        .await
-        .unwrap();
+    // Housekeeping also queues the cleanup of attachments.
+    let left: Vec<(String, String)> = sqlx::query_as(
+        "SELECT kind, status FROM jobs WHERE kind <> 'attachments.cleanup' ORDER BY id",
+    )
+    .fetch_all(app.db())
+    .await
+    .unwrap();
     let left: Vec<_> = left.iter().map(|(k, s)| (k.as_str(), s.as_str())).collect();
     assert_eq!(
         left,

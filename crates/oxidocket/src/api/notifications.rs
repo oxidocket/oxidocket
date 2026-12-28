@@ -2,7 +2,8 @@
 
 //! Your notifications inbox, its settings, and who can be `@mentioned` in a
 //! project. Live updates arrive on your `user:<id>` SSE topic
-//! (`notification.created`, `notifications.read`).
+//! (`notification.created`, `notifications.read`). They say that something
+//! changed; ask for the unread count to know the number.
 
 use axum::{
     Json,
@@ -50,7 +51,7 @@ async fn list_notifications(
     let rows = notifications::list(
         &mut *state.db.acquire().await?,
         &state.config.secret_key,
-        user.id,
+        user.viewer(),
         filter.unread,
         after,
         page.limit(),
@@ -63,6 +64,7 @@ async fn list_notifications(
 
 #[derive(Debug, Serialize, ToSchema)]
 struct UnreadNotificationCount {
+    /// At most 1000.
     unread: i64,
 }
 
@@ -76,7 +78,7 @@ async fn unread_count(
     user: AuthUser,
 ) -> ApiResult<Json<UnreadNotificationCount>> {
     Ok(Json(UnreadNotificationCount {
-        unread: notifications::unread_count(&state.db, user.id).await?,
+        unread: notifications::unread_count(&mut *state.db.acquire().await?, user.viewer()).await?,
     }))
 }
 
@@ -94,7 +96,9 @@ struct MarkNotificationsRead {
 struct MarkedRead {
     /// How many changed from unread to read.
     marked: u64,
-    unread: i64,
+    /// How many are unread now, at most 1000. `null` if counting them took too
+    /// long; they are marked in any case.
+    unread: Option<i64>,
 }
 
 /// Mark notifications read: `{"ids": [...]}` or `{"all": true}`.
@@ -114,10 +118,21 @@ async fn mark_read(
         (Some(_), false) => return Err(ApiError::invalid("ids", "give 1-500 ids")),
         _ => return Err(ApiError::invalid("ids", "give either ids or all: true")),
     };
-    let mut tx = state.db.begin().await?;
-    let marked = notifications::mark_read(&mut tx, &state.events, user.id, ids.as_deref()).await?;
-    let unread = notifications::unread_count(&mut *tx, user.id).await?;
-    tx.commit().await?;
+    let marked = if let Some(ids) = ids {
+        let mut tx = state.db.begin().await?;
+        let marked = notifications::mark_read(&mut tx, &state.events, user.viewer(), &ids).await?;
+        tx.commit().await?;
+        marked
+    } else {
+        notifications::mark_all_read(&state.db, &state.events, user.viewer()).await?
+    };
+    // They are marked already, whether or not this works.
+    let unread =
+        match notifications::unread_count(&mut *state.db.acquire().await?, user.viewer()).await {
+            Ok(unread) => Some(unread),
+            Err(ApiError::Overloaded) => None,
+            Err(e) => return Err(e),
+        };
     Ok(Json(MarkedRead { marked, unread }))
 }
 
@@ -166,10 +181,11 @@ struct MentionQuery {
     limit: Option<u32>,
 }
 
-/// People who can be `@mentioned` in a project: those who can see it.
+/// People who can be `@mentioned` in a project or a personal space: those who
+/// can see it. In a private space of someone else, only its owner and you.
 #[utoipa::path(
     get, path = "/projects/{key}/mentionable", tag = "notifications", operation_id = "listMentionable",
-    params(("key" = String, Path, description = "Project key or id"), MentionQuery),
+    params(("key" = String, Path, description = access::PROJECT_OR_SPACE), MentionQuery),
     responses((status = 200, body = Vec<UserRef>), (status = 404, body = Problem), (status = 422, body = Problem))
 )]
 async fn mentionable(
@@ -178,7 +194,7 @@ async fn mentionable(
     Path(key): Path<String>,
     QueryParams(q): QueryParams<MentionQuery>,
 ) -> ApiResult<Json<Vec<UserRef>>> {
-    let p = access::project(&state.db, &user, &key, ProjectRole::Viewer).await?;
+    let p = access::project_or_space(&state.db, &user, &key, ProjectRole::Viewer).await?;
     let usernames: Option<Vec<String>> = q.usernames.as_deref().map(|u| {
         u.split(',')
             .map(str::trim)
@@ -191,8 +207,15 @@ async fn mentionable(
         .as_ref()
         .map_or(limit, |u| u32::try_from(u.len()).unwrap_or(limit).max(1));
     Ok(Json(
-        notifications::mentionable(&state, p.id, q.q.as_deref(), usernames.as_deref(), limit)
-            .await?,
+        notifications::mentionable(
+            &state,
+            user.id,
+            p.id,
+            q.q.as_deref(),
+            usernames.as_deref(),
+            limit,
+        )
+        .await?,
     ))
 }
 

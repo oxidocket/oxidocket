@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { api, ApiError, onUnauthorized, onBeforeWrite, onIdentityChanged, onMaintenance, retryPhrase, setDisplayedUser, setInstanceName, itemsOf } from './api.js';
+import { serverNow } from './clock.js';
+import { api, ApiError, onAnswer, onUnauthorized, onBeforeWrite, onIdentityChanged, onMaintenance, retryPhrase, setDisplayedUser, setInstanceName, itemsOf } from './api.js';
 
 function respond(status, body, type = 'application/json') {
   const text = body === undefined ? '' : typeof body === 'string' ? body : JSON.stringify(body);
@@ -19,6 +20,29 @@ afterEach(() => {
   onBeforeWrite(null);
   setDisplayedUser(null);
   onIdentityChanged(null);
+});
+
+it('learns the time of the server from every answer', async () => {
+  const at = async (server) => {
+    fetchMock.mockResolvedValue(new Response('{}', { headers: { 'content-type': 'application/json', date: new Date(server).toUTCString() } }));
+    await api.get('/me');
+    return Math.abs(serverNow() - server);
+  };
+  expect(await at(Date.now() - 45 * 60_000)).toBeLessThan(3000);
+  expect(await at(Date.now())).toBeLessThan(3000);
+});
+
+it('hands every successful answer on, and no error or file', async () => {
+  const heard = vi.fn();
+  onAnswer(heard);
+  fetchMock.mockImplementation(async () => respond(200, { id: 'p' }));
+  await api.get('/pages/p');
+  await api.patch('/pages/p', {});
+  await api.get('/attachments/a/content', { blob: true });
+  fetchMock.mockImplementation(async () => respond(404, { type: 'not_found' }));
+  await api.get('/pages/q').catch(() => {});
+  expect(heard.mock.calls).toEqual([[{ id: 'p' }], [{ id: 'p' }]]);
+  onAnswer(null);
 });
 
 describe('displayed user', () => {
@@ -278,6 +302,13 @@ describe('retryPhrase', () => {
 });
 
 describe('response headers and ETags', () => {
+  it('returns the bytes with { bytes: true }, and still understands an error', async () => {
+    fetchMock.mockResolvedValueOnce(new Response(new Uint8Array([0, 255, 128])));
+    expect([...new Uint8Array(await api.get('/attachments/a/content', { bytes: true }))]).toEqual([0, 255, 128]);
+    fetchMock.mockResolvedValue(new Response('{"title":"Gone"}', { status: 404, headers: { 'content-type': 'application/problem+json' } }));
+    await expect(api.get('/attachments/a/content', { bytes: true })).rejects.toMatchObject({ status: 404, message: 'Gone' });
+  });
+
   it('returns data plus the ETag with { full: true }', async () => {
     fetchMock.mockResolvedValue(new Response('{"version":3}', { status: 200, headers: { 'content-type': 'application/json', etag: '"3"' } }));
     const r = await api.get('/admin/settings', { full: true });
@@ -364,6 +395,20 @@ describe('upload', () => {
     x.respond(201, { id: 'imp-1', ready: true });
     expect(await done).toEqual({ id: 'imp-1', ready: true });
     expect(progress).toEqual([0.25]);
+  });
+
+  it('sends a file with headers of its own, and nothing once it is canceled', async () => {
+    const { FakeXhr, sent } = fakeXhr();
+    vi.stubGlobal('XMLHttpRequest', FakeXhr);
+    const file = new Blob(['x']);
+    const done = api.upload('/projects/OXI/attachments', file, { headers: { 'Content-Disposition': 'attachment' } });
+    await settle();
+    expect(sent[0].body).toBe(file);
+    expect(sent[0].headers).toMatchObject({ 'Content-Disposition': 'attachment', 'X-Requested-With': 'oxidocket' });
+    sent[0].respond(201, {});
+    await done;
+    await expect(api.upload('/x', file, { signal: AbortSignal.abort() })).rejects.toThrow('canceled');
+    expect(sent).toHaveLength(1);
   });
 
   it('maps refusals to ApiError like other requests (field errors, 401)', async () => {

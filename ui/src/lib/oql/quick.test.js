@@ -67,6 +67,18 @@ describe('palette order', () => {
     for (const q of ['login', 'gettext bug', 'OXI-4', '']) expect(looksLikeEndpoint(q), q).toBe(false);
   });
 
+  it('puts pages after issues and projects, and marks what was typed', () => {
+    const openPage = vi.fn();
+    const page = { id: 'g1', title: 'Log\u202Eins', path: '/x', ancestors: [] };
+    const sections = quickSections({ ...results, pages: [{ page, matched: 'title', snippet: null }] }, 'login', { actions: { ...actions, openPage }, place: () => 'Operations' });
+    expect(sections.map((s) => s.group)).toEqual(['Matching issues', 'Matching projects', 'Matching pages', 'Search everywhere']);
+    const [hit] = sections[2].items;
+    expect(hit).toMatchObject({ command: { id: 'quick-page-g1', title: 'Logins', subtitle: 'Operations', icon: 'page', snippet: [] }, indices: [0, 1, 2, 3, 4] });
+    hit.command.run();
+    expect(openPage).toHaveBeenCalledWith('/x');
+    expect(sections[0].items[0].indices).toEqual([0, 1, 2, 3, 4]);
+  });
+
   it('leaves out projects the palette already lists', () => {
     const sections = quickSections(results, 'login', { actions, known: new Set(['p1']) });
     expect(sections.map((s) => s.group)).toEqual(['Matching issues', 'Search everywhere']);

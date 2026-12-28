@@ -2,7 +2,7 @@
 
 // The signed-in user and their preferences.
 import { api, ApiError, onBeforeWrite, onIdentityChanged, onUnauthorized, setDisplayedUser } from '../lib/api.js';
-import { setDraftOwner } from '../lib/drafts.js';
+import { parkDrafts, setDraftOwner } from '../lib/drafts.js';
 import { forgetTitles } from '../lib/tabTitle.js';
 import { forgetExports, localStore } from '../lib/portability/jobs.js';
 import { createSessionSync, noteSignedInUser } from '../lib/sessionSync.js';
@@ -79,11 +79,27 @@ export function loadSession() {
   return sessionLoad;
 }
 
+const endOnServer = () => api.post('/auth/logout', undefined, { auth: false });
+
+/** A sign-on on its way: signing out waits for it, or it would arrive after that. */
+let signingOn = null;
 /** Send what makes the server sign this browser on, then become that user. */
-async function signOnWith(path, body) {
-  await api.post(path, body, { auth: false });
-  adopt(await api.get('/me', { auth: false }));
-  sync?.announce('signin', session.user.id);
+function signOnWith(path, body) {
+  const mine = (async () => {
+    await api.post(path, body, { auth: false });
+    let me;
+    try {
+      me = await api.get('/me', { auth: false });
+    } catch (e) {
+      // The page goes on showing nobody signed on, so nobody may be.
+      await endOnServer().catch(() => {});
+      throw e;
+    }
+    adopt(me);
+    sync?.announce('signin', session.user.id);
+  })().finally(() => signingOn === mine && (signingOn = null));
+  signingOn = mine;
+  return mine;
 }
 
 /**
@@ -113,18 +129,27 @@ export function passwordChanged() {
 }
 
 export async function logout() {
+  await signingOn?.catch(() => {});
   try {
-    await api.post('/auth/logout', undefined, { auth: false });
+    await endOnServer();
   } finally {
     forgetExports(localStore(), session.user?.id);
-    session.status = 'anon';
-    session.user = null;
-    session.prefs = {};
+    // Someone else may sign on next in this tab: drafts go.
     setDraftOwner(null);
-    setDisplayedUser(null);
-    forgetTitles();
+    leave();
     sync?.announce('signout');
   }
+}
+
+/** Nobody is signed on here now. */
+function leave() {
+  session.status = 'anon';
+  session.user = null;
+  session.prefs = {};
+  setDisplayedUser(null);
+  forgetTitles();
+  // What was on its way for them gets no answer (`sender` in lib/api.js).
+  sessionLoad = saving = verifying = signingOn = null;
 }
 
 // PUT replaces the whole object, so saves are serialised: one request in
@@ -176,16 +201,14 @@ onUnauthorized(() => {
   session.expired = true;
 });
 
-/** Leave the expired session for the sign-on page (another account or SSO). */
+/**
+ * Leave the expired session for the sign-on page (another account or SSO).
+ * Whoever signs on there as the same person finds their drafts again.
+ */
 export function endSession() {
-  session.status = 'anon';
-  session.user = null;
-  session.prefs = {};
+  parkDrafts();
+  leave();
   session.expired = true;
-  // Someone else may sign in next in this tab: drafts go.
-  setDraftOwner(null);
-  setDisplayedUser(null);
-  forgetTitles();
 }
 
 /**

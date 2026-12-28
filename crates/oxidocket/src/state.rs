@@ -19,6 +19,10 @@ pub struct AppState {
     pub events: Events,
     pub jobs: Arc<JobRegistry>,
     pub metrics: Arc<crate::metrics::Metrics>,
+    /// Memory for large answers, of this pod.
+    pub answers: crate::answers::Rooms,
+    /// Who may search, or change many issues, now, on this pod.
+    pub turns: Arc<crate::search::guard::Turns>,
     pub shutdown: crate::coord::shutdown::Shutdown,
     /// Per-pod administration state: the instance-settings cache and more.
     pub instance: Arc<crate::admin::settings::Instance>,
@@ -53,6 +57,7 @@ impl AppState {
             &config.secret_key,
             &directory,
         );
+        let connections = db.options().get_max_connections();
         Self {
             portability_db: crate::portability::job_pool(&db),
             db,
@@ -62,6 +67,8 @@ impl AppState {
             events,
             jobs: Arc::new(crate::app::job_registry()),
             metrics: Arc::default(),
+            answers: crate::answers::Rooms::default(),
+            turns: Arc::new(crate::search::guard::Turns::new(connections)),
             shutdown: crate::coord::shutdown::Shutdown::default(),
             #[cfg(feature = "testing")]
             email_stub: Arc::default(),

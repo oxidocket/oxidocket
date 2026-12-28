@@ -28,6 +28,9 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(25);
 /// The largest REST response a tool will read.
 const MAX_RESPONSE: usize = 4 * 1024 * 1024;
 
+/// The longest address that a request can have is a little more.
+const MAX_URI: usize = 60_000;
+
 /// A tool failure, shown to the agent as an MCP tool error (`isError`).
 #[derive(Debug)]
 pub struct ToolError {
@@ -91,22 +94,12 @@ fn tool_field(rest_field: &str) -> &str {
         "assignee_id" => "assignee",
         "type_id" => "type",
         "status_id" => "status",
+        "parent_id" => "parent",
+        "before_id" => "before",
+        "after_id" => "after",
+        "q" => "query",
         other => other,
     }
-}
-
-/// Percent-encode one path segment (RFC 3986 unreserved characters pass).
-fn encode_segment(value: &str) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::with_capacity(value.len());
-    for b in value.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
-            out.push(char::from(b));
-        } else {
-            let _ = write!(out, "%{b:02X}");
-        }
-    }
-    out
 }
 
 /// Fill the `{placeholders}` of a route template from `params`. `None` if a
@@ -118,7 +111,7 @@ fn fill(template: &str, params: &[(&str, &str)]) -> Option<String> {
         if !path.contains(&slot) {
             return None;
         }
-        path = path.replace(&slot, &encode_segment(value));
+        path = path.replace(&slot, &crate::percent::encode_segment(value));
     }
     (!path.contains('{')).then_some(path)
 }
@@ -163,6 +156,9 @@ impl Api<'_> {
                 q.append_pair(k, v);
             }
             uri = format!("{uri}?{}", q.finish());
+        }
+        if uri.len() > MAX_URI {
+            return Err(ToolError::new("the arguments are too long"));
         }
         let mut req = Request::builder()
             .method(route.method.clone())

@@ -1,7 +1,6 @@
 <!-- SPDX-License-Identifier: MPL-2.0 -->
 
 <script>
-  import { MISSING_PROJECT } from '../lib/projects.js';
   // A project's home: its issues, filterable and sortable through the URL,
   // editable in place, live over SSE. Opening an issue shows it in a side
   // panel (`?issue=KEY-1`) so you keep your place in the list.
@@ -34,6 +33,9 @@
   import { projectMeta } from '../state/projectMeta.svelte.js';
   import { registerCommands } from '../state/registry.svelte.js';
   import { session } from '../state/session.svelte.js';
+  import NoProject from './projects/NoProject.svelte';
+  import TicketsOff from './projects/TicketsOff.svelte';
+  import { pagesHref } from '../lib/pages/paths.js';
   import { tooltip } from '../lib/tooltip.js';
   import { boardCommands, boardHref, lastBoard } from '../boards/links.js';
 
@@ -45,12 +47,16 @@
   const filters = $derived(parseFilters(nav.query));
   // Only real filter changes rebuild the list (opening an issue changes the URL too).
   const filterKey = $derived(JSON.stringify(filters));
+  /** Whether the side panel is there. */
+  let panelOpen = $state(false);
   const openKey = $derived(nav.query.issue ? String(nav.query.issue).toUpperCase() : null);
 
   // Primitives: the list is rebuilt only when these change, never because the
   // project or member data reloaded (live edits, reconnects).
   const projectKey = $derived(meta.key);
   const projectId = $derived(project?.id ?? null);
+  const ticketsOn = $derived(meta.ticketsOn);
+  const isUnsure = $derived(meta.isUnsure);
   const me = $derived(session.user?.id ?? null);
 
   let snap = $state.raw({ items: [], status: 'loading', error: null, loadingMore: false, hasMore: false, highlights: new Map(), outOfFilter: new Set() });
@@ -71,12 +77,17 @@
 
   // A deep link to an issue: ask for it first, before everything else on
   // the page (the panel joins this request).
-  if (nav.query.issue) issueStore.refresh(String(nav.query.issue).toUpperCase()).catch(() => {});
+  if (nav.query.issue && untrack(() => meta.ticketsOn)) issueStore.refresh(String(nav.query.issue).toUpperCase()).catch(() => {});
 
   $effect(() => {
     meta.load();
   });
   $effect(() => meta.follow());
+  // Without tickets, a project opens on its pages. An open issue stays until
+  // it is closed: there may be unsaved text in it.
+  $effect(() => {
+    if (meta.status === 'ready' && !ticketsOn && meta.pagesOn && !panelOpen) navigate(pagesHref({ project: projectKey }), { replace: true });
+  });
   // The project's boards: the Boards button and "Go to board …" in the palette.
   $effect(() => {
     if (meta.status === 'ready') meta.loadBoards().catch(() => {});
@@ -92,6 +103,7 @@
   // Build the list for the current filters. It loads at once, in parallel
   // with the project details; a resync later refreshes it in place.
   $effect(() => {
+    if (!ticketsOn || isUnsure) return;
     const f = JSON.parse(filterKey);
     const l = createIssueList({
       api,
@@ -162,6 +174,7 @@
   // List shortcuts. Field shortcuts act on the active row; the open issue's
   // panel registers the same ids afterwards and takes over while it's open.
   $effect(() => {
+    if (!ticketsOn) return;
     const group = 'Issue list';
     // With a selection, field shortcuts change every selected issue.
     const onRow = (field) => () => (selected.size && meta.canEdit ? bulkBar?.show(field) : openKey ? null : table?.editActive(field));
@@ -206,8 +219,8 @@
   const liveLabel = $derived({ live: 'Live: changes appear as they happen', connecting: 'Connecting for live updates…', reconnecting: 'Reconnecting… changes will catch up', revoked: 'Live updates stopped', idle: 'Live updates off' }[liveState.status]);
 </script>
 
-<div class="project-root" class:with-panel={!!openKey}>
-<div class="page page--wide project-page" class:with-panel={!!openKey}>
+<div class="project-root" class:with-panel={panelOpen}>
+<div class="page page--wide project-page" class:with-panel={panelOpen}>
   <div class="visually-hidden" aria-live="polite" aria-atomic="true">{announce}</div>
 
   {#if meta.status === 'loading' || meta.status === 'idle'}
@@ -217,19 +230,7 @@
     </div>
     <Skeleton lines={8} />
   {:else if meta.status === 'missing'}
-    <div class="panel">
-      {#if hadAccess}
-        <EmptyState level={1} icon="lock" title="You no longer have access to this project">
-          You were removed from {params.key}, or it became private. Ask a project admin if you still need it.
-          {#snippet actions()}<Button href="/projects">See your projects</Button>{/snippet}
-        </EmptyState>
-      {:else}
-      <EmptyState level={1} icon="search" title="No project called {params.key}">
-        {MISSING_PROJECT}
-        {#snippet actions()}<Button href="/projects">See all projects</Button>{/snippet}
-      </EmptyState>
-      {/if}
-    </div>
+    <div class="panel"><NoProject projectKey={params.key} had={hadAccess} onretry={meta.recheck} /></div>
   {:else if meta.status === 'error'}
     <div class="panel">
       <EmptyState level={1} icon="alert" title="This project didn’t load">
@@ -251,22 +252,28 @@
         {#if writesPaused()}
           <PausedNote />
         {:else if !meta.canEdit}
-          <p class="readonly-note"><Icon name="eye" size={14} />{project.is_archived ? 'Archived: issues here are read-only.' : 'You can view this project but not change it. Ask an admin to make you a member.'}</p>
+          <p class="readonly-note"><Icon name="eye" size={14} />{project.is_archived ? 'Archived: everything here is read-only.' : 'You can view this project but not change it. Ask an admin to make you a member.'}</p>
         {/if}
       </div>
       <div class="actions">
-        {#if meta.boards?.length || meta.isAdmin}
+        {#if ticketsOn && (meta.boards?.length || meta.isAdmin)}
           <Button variant="secondary" icon="board" href={boardHref(project.key, meta.boards?.some((b) => b.id === lastBoard(project.key)) ? lastBoard(project.key) : undefined)} {@attach tooltip('Open board', { shortcut: 'G B' })}>Boards</Button>
+        {/if}
+        {#if meta.pagesOn}
+          <Button variant="secondary" icon="page" href={pagesHref({ project: project.key })} {@attach tooltip('Open pages', { shortcut: 'G D' })}>Pages</Button>
         {/if}
         {#if meta.isAdmin}
           <IconButton icon="settings" label="Project settings" variant="secondary" onclick={() => navigate(`/projects/${encodeURIComponent(project.key)}/settings`)} />
         {/if}
-        {#if meta.canEdit}
+        {#if ticketsOn && meta.canEdit}
           <Button variant="primary" icon="plus" onclick={() => openCreateIssue({ projectKey: project.key })} {@attach tooltip('Create issue', { shortcut: 'C' })}>Create issue</Button>
         {/if}
       </div>
     </header>
 
+    {#if !ticketsOn}
+    <div class="panel"><TicketsOff projectKey={project.key} name={project.name} isAdmin={meta.isAdmin} level={2} /></div>
+    {:else}
     <FilterBar bind:this={filterBar} {filters} {meta} onchange={setFilters} />
 
     <div class="meta-row">
@@ -327,15 +334,14 @@
         label="Issues in {project.name}"
       />
     {/if}
+    {/if}
   {/if}
 </div>
 
 <!-- The panel loads its issue alongside the project details, not after them. -->
-{#if openKey && meta.status !== 'missing' && meta.status !== 'error'}
-  <IssuePanel issueKey={openKey} onclose={closePanel} />
-{/if}
+<IssuePanel issueKey={openKey} onclose={closePanel} available={ticketsOn && meta.status !== 'missing' && meta.status !== 'error'} bind:open={panelOpen} />
 
-{#if selectedKeys.length && meta.canEdit}
+{#if selectedKeys.length && ticketsOn && meta.canEdit}
   <BulkBar bind:this={bulkBar} keys={selectedKeys} {meta} onclear={() => (selected = new Set())} />
 {/if}
 </div>
@@ -389,6 +395,9 @@
     display: flex;
     align-items: center;
     gap: var(--space-2);
+  }
+  .actions :global(.icon-btn) {
+    flex: none;
   }
   .live {
     width: 8px;
@@ -452,6 +461,15 @@
     }
     .actions {
       width: 100%;
+    }
+  }
+  /* All four in one row on a phone, if they fit. */
+  @media (max-width: 420px) {
+    .actions {
+      flex-wrap: wrap;
+    }
+    .actions :global(.btn) {
+      padding-inline: var(--space-2);
     }
   }
 </style>

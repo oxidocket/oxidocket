@@ -17,7 +17,7 @@
   import { apiParams, filtersHref, isFiltered, parseFilters } from './lib/filters.js';
   import { fetchPage } from './lib/adminApi.js';
   import { createPager, infinite, poll } from './lib/pager.svelte.js';
-  import { canCancel, canRetry, jobKind, jobState, JOB_FILTERS, JOB_STATUSES, progressPercent, STATUS_META } from './lib/jobs.js';
+  import { canCancel, canRetry, jobKind, jobOrigin, jobState, JOB_FILTERS, JOB_STATUSES, progressPercent, STATUS_META } from './lib/jobs.js';
   import { formatCount, formatDuration } from './lib/text.js';
 
   /** @type {{ query: Record<string,string> }} */
@@ -171,9 +171,7 @@
           <tr class:selected={openId === j.id}>
             <td class="kind">
               <a class="adm-rowlink" href={href(filters, { job: j.id })}>{jobKind(j)}</a>
-              <span class="adm-sub">
-                {j.creator ? `by ${j.creator.display_name || j.creator.username}` : 'System'}{j.attempts > 1 || j.status === 'failed' ? `, attempt ${j.attempts} of ${j.max_attempts}` : ''}
-              </span>
+              <span class="adm-sub">{jobOrigin(j)}</span>
             </td>
             <td>
               <Lozenge tone={st.tone}>{st.label}</Lozenge>

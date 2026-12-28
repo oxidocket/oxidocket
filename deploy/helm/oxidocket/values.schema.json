@@ -316,6 +316,17 @@
         "image": {"$ref": "#/definitions/pinnedImage"},
         "resources": {"$ref": "#/definitions/resources"}
       }
+    },
+    "converter": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "url": {"type": "string", "pattern": "^(https?://[^@?#\\s]+)?$"},
+        "replicas": {"type": "integer", "minimum": 1, "maximum": 16},
+        "image": {"$ref": "#/definitions/pinnedImage"},
+        "resources": {"$ref": "#/definitions/resources"}
+      }
     }
   }
 }

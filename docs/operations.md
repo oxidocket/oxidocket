@@ -24,11 +24,11 @@ value stops the server at startup with a message that names the variable.
 |----------|---------|-------------|
 | `OXIDOCKET_DATABASE_URL` | **required** | PostgreSQL URL, for example `postgres://user:pass@host:5432/oxidocket?sslmode=require`. Falls back to `DATABASE_URL`. **Secret.** |
 | `OXIDOCKET_LISTEN` | `0.0.0.0:8080` | Address for the UI, the API and the health probes. |
-| `OXIDOCKET_PUBLIC_URL` | `http://localhost:<listen port>` | The external base URL, used for SSO callbacks and links. [Invitations](#inviting-people) and [token expiry emails](#maximum-api-token-lifetime) need one that is not this machine. With an `https://` URL, session cookies are marked `Secure`. **Set this in production.** |
+| `OXIDOCKET_PUBLIC_URL` | `http://localhost:<listen port>` | The external base URL, used for SSO callbacks and links, and to recognize a link to a page or an issue here in a text. [Invitations](#inviting-people) and [token expiry emails](#maximum-api-token-lifetime) need one that is not this machine. With an `https://` URL, session cookies are marked `Secure`. **Set this in production.** |
 | `OXIDOCKET_UI_DIR` | unset (the API only) | Directory of the built web UI. The image sets it to `/usr/share/oxidocket/ui`. |
 | `OXIDOCKET_DB_MAX_CONNECTIONS` | `20` (chart: `10`) | Maximum database connections per pod. See [Scaling](#scaling). |
 | `OXIDOCKET_SESSION_TTL_HOURS` | `336` (14 days) | Lifetime of a browser session. |
-| `OXIDOCKET_WORKERS` | `4` | Concurrent background jobs per pod. |
+| `OXIDOCKET_WORKERS` | `4` | Concurrent background jobs per pod. The jobs of one kind that one person caused take at most half of them. |
 | `OXIDOCKET_LOG_FORMAT` | `json` | `json` (structured logs, one object per line) or `pretty`. |
 | `OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD` | unset | If set and the database has **no users**, creates an `admin` account with this password at startup. Remove it once you have signed on. Alternatively use `oxidocket create-admin`; see [The first administrator](#the-first-administrator). **Secret.** |
 | `OXIDOCKET_ADMIN_API_KEY_HASH` | unset | Turns on the master admin API key: the SHA-256 of the key, as 64 lowercase hexadecimal characters. Never set it to the key itself. See [The master admin API key](#the-master-admin-api-key). Chart: `secrets.adminApiKeyHash`. |
@@ -39,6 +39,8 @@ value stops the server at startup with a message that names the variable.
 | `OXIDOCKET_LOGIN_MAX_PER_ACCOUNT` | `100` | Failed sign-ons per account from all addresses together. At this ceiling the account is **locked** until the window passes; see [Locked-out accounts](#locked-out-accounts). Add it through `extraEnv` in the chart. |
 | `OXIDOCKET_LOGIN_WINDOW_MINUTES` | `15` | The sliding window for all sign-on limits. Chart: `config.loginWindowMinutes`. |
 | `OXIDOCKET_REDIS_URL` | unset | Optional Redis URL. It is accepted and validated, but the current release coordinates entirely through PostgreSQL, so Redis is not needed. **Secret.** |
+| `OXIDOCKET_CONVERTER_URL` | unset (no previews) | The address of a Gotenberg service that turns office documents into PDF, for example `http://converter:3000`. `http://` or `https://`, without credentials, query or fragment. See [Office previews](#office-previews). Chart: `converter.enabled` or `converter.url`. |
+| `OXIDOCKET_CONVERTER_PARALLEL` | `1` | How many documents the converter gets at once from all pods together, 1 to 16. Not more than it has instances. Each server sends 2 at most. Chart: `converter.replicas`. |
 | `OXIDOCKET_METRICS_LISTEN` | unset (off) | `host:port` for the separate Prometheus listener, or `off`. The container image sets `0.0.0.0:9090`. |
 | `OXIDOCKET_METRICS_TOKEN` | unset | If set, a scrape must send `Authorization: Bearer <token>`. **Secret.** |
 | `OXIDOCKET_DOCS_URL` | unset (no doc links) | Base URL of the documentation for the release you run, for example your own docs site or a release-tagged copy. Published in `GET /api/v1/meta` as `docs_url` (normalized to end in `/`); the UI joins relative doc paths such as the health checks' `operations.md#upgrading` onto it. Must be `http(s)://`. |
@@ -49,14 +51,15 @@ value stops the server at startup with a message that names the variable.
 | `OXIDOCKET_SEARCH_CONCURRENCY` | `2` | Full searches one user may run at once per pod, from 1 to 64. Interactive lookups (quick search, autocomplete) get the same number again. |
 | `OXIDOCKET_SEARCH_GLOBAL_CONCURRENCY` | half of the pod's connection pool, at least 2 | Searches all users together may run at once per pod, from 1 to 1,024. Board queries get a separate share of half this number. |
 | `OXIDOCKET_PORTABILITY_JOBS` | `1` | Exports and imports that may run at once per pod. Each adds its own memory and up to 3 connections of the jobs' own pool, outside `OXIDOCKET_DB_MAX_CONNECTIONS`. See [Scaling](#scaling). |
-| `OXIDOCKET_IMPORT_MAX_BYTES` | 100 MiB | Largest archive upload, in bytes. Larger uploads get 413. |
-| `OXIDOCKET_IMPORT_MAX_UNCOMPRESSED_BYTES` | 1 GiB | The most an archive may expand to, in bytes. |
-| `OXIDOCKET_IMPORT_MAX_RATIO` | `200` | The most an archive over 16 MiB may expand, relative to its compressed size. |
+| `OXIDOCKET_IMPORT_MAX_BYTES` | 100 MiB | Largest archive upload, in bytes. Larger uploads get 413. If `OXIDOCKET_EXPORT_MAX_BYTES` is more, that is the limit, so an instance can always take back what it exported. |
+| `OXIDOCKET_IMPORT_MAX_UNCOMPRESSED_BYTES` | 64 GiB | The most an archive may expand to, in bytes. Files count with 4/3 of their size, and those in personal spaces with 16/9. |
+| `OXIDOCKET_IMPORT_MAX_RECORDS` | 20,000,000 | The most records in an archive, without history and the bytes of files. The check remembers a little of each, about 100 to 200 bytes. |
+| `OXIDOCKET_IMPORT_MAX_RATIO` | `200` | The most an archive over 16 MiB may expand, relative to its compressed size. Versions of pages, files and personal spaces do not count. |
 | `OXIDOCKET_JIRA_MAX_BYTES` | 32 MiB | Largest Jira export, in bytes. It is converted in memory, which takes several times its size. |
 | `OXIDOCKET_JIRA_CONVERSIONS` | `1` | Jira files converted at once per pod. Further uploads wait. |
-| `OXIDOCKET_EXPORT_MAX_BYTES` | 2 GiB | Largest export archive (compressed), in bytes. A larger export fails with a clear message. |
+| `OXIDOCKET_EXPORT_MAX_BYTES` | 16 GiB | Largest export archive (compressed), in bytes. A larger export fails with a clear message. |
 | `OXIDOCKET_EXPORT_RETENTION_HOURS` | `24` | How long finished exports and pending uploads are kept. |
-| `OXIDOCKET_UPLOAD_TIMEOUT_SECS` | `900` | Time allowed for an upload request. Other requests keep 60 seconds. |
+| `OXIDOCKET_UPLOAD_TIMEOUT_SECS` | `900` | Time allowed for an upload request. An archive gets another second for every 2 MiB. Other requests keep 60 seconds. |
 | `RUST_LOG` | `info,oxidocket=debug,sqlx=warn,tower_http=info` | Log filter ([syntax](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html)). In the chart this is `config.logLevel`. |
 
 The startup log line prints the effective configuration with secrets redacted.
@@ -245,6 +248,8 @@ listener, set `OXIDOCKET_METRICS_LISTEN=off` (chart: `metrics.enabled=false`).
 | `oxidocket_db_up` | gauge | | 0 if the scrape could not query PostgreSQL. |
 | `oxidocket_jobs` | gauge | `status` = `queued`/`running` | Covers the whole cluster, so every pod reports the same value. Aggregate with `max`, not `sum`. |
 | `oxidocket_jobs_oldest_queued_age_seconds` | gauge | | Age of the oldest runnable job across the cluster. Aggregate with `max`. |
+| `oxidocket_document_conversions_total` | counter | `outcome` | Office documents that this pod sent to the converter: `ready`, `unreadable`, `timeout`, `out_of_memory`, `result_too_large`, `unavailable` (no answer), `broken` (tried again), `interrupted` (the pod stopped) or `not_allowed` (switched off meanwhile). |
+| `oxidocket_document_conversion_duration_seconds` | histogram | | Time of one conversion. |
 | `oxidocket_build_info` | info | `version` | |
 
 Example queries and alerts:
@@ -256,6 +261,8 @@ histogram_quantile(0.95, sum by (le, route) (rate(oxidocket_http_request_duratio
 sum(rate(oxidocket_http_requests_total{status=~"5.."}[5m])) / sum(rate(oxidocket_http_requests_total[5m]))
 # job backlog is stuck (alert at > 600 for 10m)
 max(oxidocket_jobs_oldest_queued_age_seconds)
+# the converter does not answer
+sum(rate(oxidocket_document_conversions_total{outcome="unavailable"}[10m])) > 0
 # pool saturation per pod (alert at > 0.9)
 oxidocket_db_pool_connections{state="active"} / oxidocket_db_pool_max_connections
 ```
@@ -304,7 +311,9 @@ Guidance:
   requests. The default request is `100m`; size requests from the real load
   you observe, because the HPA computes utilization from them.
 - **Memory**: an idle pod used about 3 MiB in local testing; usage grows with
-  concurrent requests and large jobs. The 512 MiB limit leaves room for one
+  concurrent requests and large jobs. 50 people at work took 40 MiB, and an
+  import of 6,000 pages 77. The limit of 768 MiB is for people who try to use
+  up the memory: with 512 MiB they can get a pod killed. It leaves room for one
   large export or import at a time per pod (`OXIDOCKET_PORTABILITY_JOBS=1`).
   Add about 150 MiB of limit per extra job slot; the measurements are in
   [data-ownership.md](data-ownership.md#sizing-and-limits). Adjust the limit
@@ -316,11 +325,53 @@ Guidance:
   `shared_buffers`. Add read replicas only once a future release supports
   them.
 
+### Large requests
+
+A request to the API can have 2 MiB, one that writes a page or goes to `/mcp` 3 MiB, and its
+JSON at most 20,000 values (400 otherwise). Archives are not held in memory and have [limits of
+their own](#configuration-reference). An answer about wrong values has at most 20 messages for
+one field.
+
+So that large requests cannot use up the memory of a pod, each pod holds at most 48 MiB of
+them at once, and 16 MiB for one person. The first 64 KiB of each request do not count, so
+ordinary requests, signing on and health checks always pass. Whoever is over the limit
+gets `503` with `Retry-After` at once. A request that counts must arrive within 20 seconds, or
+it gets `408`. The limits are per pod and cannot be configured.
+
+Long answers are limited as well. A list ends early at 512 KiB of texts, with a `next_cursor` for the
+rest. The long answers that a pod builds or sends at once take at most 36 MiB, and 12 MiB for one
+person; answers to changes that the client has not read yet take at most 24 MiB more, and 10 MiB for one
+person. Whoever is over the limit waits for up to 2 seconds (agents: 10). Then a list comes in
+shorter pages, and a single text over 64 KiB gets `503` with `Retry-After`, as does a list that
+begins with a very long one. A slow client gets its whole answer, but one that takes nothing of
+it for a minute is disconnected. So is one that reads for longer than a minute while there is no
+room for the answers of others.
+
+Each pod also limits what is not finished: 256 requests at once (64 for one person, of which 8 always
+pass and do not count), changes on three quarters of its database connections (a quarter of those for
+one person), 2 archives that are uploaded (1 for one person), 20 files that are uploaded (4 for one
+person), and 4,096 live-update streams (32 for one person). A request counts from when all of it has
+arrived until the client has read its answer; 64 more can be on their way, on the same terms.
+Over a limit it gets `503` with `Retry-After` (a file that is uploaded `429`, and the UI tries again), and
+nothing was changed. Files that are opened are sent in small pieces that take turns, those who have
+the least first. If a pod has nothing left for someone, it disconnects a client that takes more than 5
+seconds for a piece (64 KiB if it is slow); it can go on with `Range`. Health checks, signing on
+and the files of the UI do not count. Limit the number of connections and the size of request
+headers in your Ingress.
+
+Someone who is not signed on can send at most 64 KiB (`413` otherwise). The one exception is a
+SAML response from your identity provider, which can have 256 KiB. Ordinary ones are far
+smaller than 64 KiB and always pass. Those over 64 KiB, for example with many hundreds of
+groups, share 16 MiB per pod. Anyone can send such requests, so under
+an attack these sign-ons can get `503`. To avoid that, let the provider send only the groups
+that OxiDocket needs.
+
 ## Backup and restore
 
 Your data lives entirely in PostgreSQL. Back up the database together with
 `OXIDOCKET_SECRET_KEY`: without the key, the encrypted data cannot be read
-(see [The secret key](#the-secret-key)). Use two complementary kinds of
+(see [The secret key](#the-secret-key)). This is also true for the personal spaces
+in an [application export](#2-application-export-portability). Use two complementary kinds of
 backup.
 
 ### 1. Database backups (disaster recovery)
@@ -376,6 +427,17 @@ documented **export archive**, through the API. See
 project to another team, or to keep a readable copy outside PostgreSQL. It does
 not replace `pg_dump`, because it leaves out sessions, jobs and the audit log.
 
+**Keep `OXIDOCKET_SECRET_KEY` with an instance export, too.** Personal spaces are in it,
+but sealed with this key, because administrators may not read them. An instance with
+another key imports everything else and leaves the spaces out. If the server and its key
+are lost, nobody can open them any more. The dry run of an import says how many spaces are
+left out and why, before anything is written.
+
+**Before you move to an instance with another key,** ask everyone who has a personal
+space (`GET /admin/spaces` lists them) to export it while the old instance still runs.
+OxiDocket does not tell the owners whose spaces are left out. See
+[What a backup shows](personal-spaces.md#what-a-backup-shows).
+
 ## Personal data at rest
 
 Personally identifying information is encrypted **by the application** before
@@ -392,8 +454,10 @@ usernames, display names and avatar URLs (`users.username_ct`,
 (`email_settings.from_address_ct`, `from_name_ct`, `reply_to_ct`), the addresses of
 invitations (`invitations.email_ct`), the personal values in audit payloads and
 import results, and the staged export and import archives. Email addresses that
-people write into free text (descriptions, comments, history, filter queries,
+people write into free text (descriptions, comments, history, pages, filter queries,
 token names) are sealed too, see [Free text and erasure](#free-text-and-erasure).
+[Attached files](#attachments), their names and their [previews](#office-previews)
+are sealed whole.
 `src/pii.rs` classifies every text,
 jsonb, bytea and text-array column, and a test fails when a column is added
 without a class.
@@ -472,7 +536,7 @@ generates one if you leave it empty.
 ### Free text and erasure
 
 Email addresses written into summaries, descriptions, comments, issue history,
-project descriptions, sprint goals, saved filters, board scopes and token names
+pages and their versions, project descriptions, sprint goals, saved filters, board scopes and token names
 are found when the text is saved, sealed in the `pi_values` table, and replaced
 in the text by an opaque reference; reading interpolates them back, so nothing
 changes for users. The database holds no readable address (a database dump shows
@@ -490,8 +554,12 @@ known gaps are in [ARCHITECTURE.md](ARCHITECTURE.md#personal-data-in-free-text-d
   ```json
   {"kind":"email","count":3,"exact":2,"aliases":1,"owners":[{"owner_table":"issues",
     "owner_id":"...","owner_column":"description","project_key":"OXI",
-    "issue_key":"OXI-12","match":"exact"}, ...],"invitations":1}
+    "issue_key":"OXI-12","match":"exact"}, ...],"invitations":1,
+    "personal_spaces_included":true,"attachments_not_searched":12}
   ```
+
+  `"personal_spaces_included": false` means that you used an API token that [does not include
+  personal spaces](personal-spaces.md#api-tokens-of-administrators), so there may be more.
 
   ```sh
   oxi -s -X POST "$OXI/admin/pi/erase" \
@@ -499,8 +567,12 @@ known gaps are in [ARCHITECTURE.md](ARCHITECTURE.md#personal-data-in-free-text-d
   ```
 
   ```json
-  {"kind":"email","erased":2,"exact":2,"aliases":0,"aliases_kept":1,"invitations":1}
+  {"kind":"email","erased":2,"exact":2,"aliases":0,"aliases_kept":1,"invitations":1,
+    "personal_spaces_erased":true,"personal_spaces_counted":true,"attachments_not_searched":12}
   ```
+
+  `erase` always covers personal spaces. With a token that does not include them, the numbers
+  leave out what was in them, and `personal_spaces_counted` is `false`.
 
   `match` is `exact` where the text holds the address and `alias` where it holds
   something that reads as it with a word glued to it (`ada@example.com.Thanks`,
@@ -509,15 +581,30 @@ known gaps are in [ARCHITECTURE.md](ARCHITECTURE.md#personal-data-in-free-text-d
   aliases (it reports how many in `aliases_kept`); review them in `find`, and
   erase again with `"include_aliases": true` when they are the same person.
 
-  Erasing deletes the stored values (the address is gone for good: backups
-  taken before the call still hold it, as with any erasure), and every text that
-  mentioned it reads `[removed]`. The [invitations](#inviting-people) sent to the
+  Erasing deletes the stored values (the address is gone from these texts for
+  good: backups taken before the call still hold it, as with any erasure), and
+  every text that mentioned it reads `[removed]`. The [invitations](#inviting-people) sent to the
   address are deleted too, in any state (`invitations` is their number), and a
   link that is still open stops working. Erasing is idempotent and matches the address in
   any case. The audit log records that a lookup or an erasure happened, its
   kind and count, never the address. A lookup lists at most 500 places (and
   the total). It does not touch the account of a user with that address, also
   one created with an invitation: deactivate or delete the user separately.
+- **Pages** are named in `find` by their `page_short_id`, so open `/p/<short id>`.
+  A page in someone's personal space is
+  [counted, but not shown](personal-spaces.md#for-administrators).
+- **Attachments are not covered.** Neither the names nor the contents of
+  [attached files](#attachments) are searched or erased;
+  `attachments_not_searched` says how many there are. To remove an address from
+  them, ask the person which files it is in, or look through the issues that
+  `find` lists, and delete those files: `DELETE /api/v1/attachments/<id>`, with
+  the id from the link in the text. That deletes the name, the content and its
+  [preview](#office-previews). A page that was moved to another project may have
+  a copy there, with a name of its own, which keeps the content: delete it too. The audit entry
+  `page.move_in` in that project says in `files_copied` how many there were.
+  Files that no text refers to go by themselves after 30 days; a project
+  administrator can delete them sooner (see [Attachments](#attachments)). As
+  with texts, earlier backups still hold them.
 - **Archives** carry the text as written (users own their data); an archive
   made before an erasure still contains the address.
 - **Cost.** Reading a page of issues or comments costs one extra query to
@@ -643,7 +730,8 @@ known gaps are in [ARCHITECTURE.md](ARCHITECTURE.md#personal-data-in-free-text-d
   after two full 60-second rescans. A rename updates one entry, so the
   directory is not rebuilt; the full rescan is the only time two copies exist.
 - **Logs** never contain names, addresses or user agents at info level or above
-  (request logs show `/users/:username` instead of the name).
+  (request logs show `/users/:username`, `/spaces/:name`, `/projects/:name` and
+  `/u/:path` instead).
 
 ## Upgrading
 
@@ -704,7 +792,9 @@ and take effect on every pod within seconds, without a redeploy: instance
 name and logo, the default theme, an announcement banner (Markdown,
 severity, optional expiry), the signup policy (`off`, `open`, or
 `domains` with an allow-list), the default project visibility, a session
-lifetime, a [maximum API token lifetime](#maximum-api-token-lifetime) and
+lifetime, a [maximum API token lifetime](#maximum-api-token-lifetime), whether
+people can have a [personal space](#personal-spaces), the
+[attachment limits](#attachments), [office previews](#office-previews) and
 maintenance mode. `GET /instance` is public and gives the sign-on
 page the name, logo, banner, signup availability and maintenance state. Every
 settings change is written to the audit log with a before/after diff. Two
@@ -731,6 +821,10 @@ accounts as an administrator or [invite people](#inviting-people). `domains` mod
 here: addresses are not verified, so anyone can type an allowed address and
 probe usernames the same way.
 
+Usernames and the names of [personal spaces](#personal-spaces) share one
+namespace, so the same answer can mean that a space has the name, or had it in
+the last 90 days. It does not say which.
+
 **Maintenance mode** makes API writes by anyone but an administrator fail
 with `503` and a `Retry-After` header (from `expected_end_at`, else 5
 minutes); the problem `detail` is your message followed by "Try again in
@@ -741,6 +835,17 @@ about N minutes." Reads keep working. These writes stay open for everyone:
   and out, so an administrator can always get in to switch it off);
 - `PUT /api/v1/me/preferences` (personal UI preferences such as the theme).
 
+**What administrators see in the audit log.** The log covers every project,
+also those an administrator is not a member of and those whose issues or pages
+are turned off. An entry names what it is about: a project by its name and key,
+an issue by its key, and a board, sprint, status, issue type or saved filter by
+its name. Entries about deleted issues keep the summary (with email addresses
+removed). Turning issues off hides them in the project, but not here. A page is
+only named by its short id: its title, address and text are never in the log.
+Entries about a [personal space](personal-spaces.md#for-administrators) say whose it was
+and nothing about its pages is recorded. An API token sees them only [if it includes personal
+spaces](personal-spaces.md#api-tokens-of-administrators).
+
 **Consoles**: `/admin/audit` (filters, keyset pages) and
 `/admin/audit/export?format=ndjson|csv` for compliance exports; `/admin/jobs`
 with retry, cancel and `/admin/jobs/stats`; `/admin/sessions` and
@@ -749,9 +854,223 @@ with retry, cancel and `/admin/jobs/stats`; `/admin/sessions` and
 **Health checks**: `GET /admin/system/health-checks` runs named checks (HTTPS
 public URL, secret key, proxy hops, number of administrators, bootstrap
 password, master admin API key, stuck or failed jobs, migrations, maintenance
-mode, signup policy, email)
+mode, signup policy, email, office previews)
 and returns `ok`, `warn` or `fail` with a hint for each. `GET /admin/system`
 shows the version, uptime, database, migrations, counts and job queue.
+
+### Personal spaces
+
+The setting `personal_spaces_enabled` (on by default) lets everyone keep a private space
+for pages. [Personal spaces](personal-spaces.md) says what administrators can and cannot
+see, how to give the space of someone who left to another person, and what the audit log
+and the search for email addresses show about them.
+
+### Attachments
+
+People can attach files to issues, comments and pages. Two instance settings
+limit them:
+
+| Setting | Default | Range | Limits |
+|---------|---------|-------|--------|
+| `max_attachment_mib` | `25` | 1 to 1024 | One file, in MiB |
+| `max_project_attachments_mib` | `5120` (5 GiB) | 1 to 1048576 (1 TiB) | All files of one project or personal space, in MiB |
+
+A lower limit deletes nothing: it only refuses new files. The first limit cannot
+be more than the second. Each person can send 4 files at a time. An
+upload is refused with 409 `unused_quota_exceeded` if the person's files in the
+project that no text has ever used would then take more than 10 times
+`max_attachment_mib`. It only refuses new uploads and
+deletes nothing.
+
+- **Storage.** The files are encrypted with
+  [the secret key](#the-secret-key) and stored in PostgreSQL. So the database
+  and its backups grow with them, and encrypted content does not compress. An
+  [application export](#2-application-export-portability) contains the files that
+  a text uses.
+- **Cleanup.** A file that no text has referred to for 30 days is deleted. A
+  job (`attachments.cleanup`) looks for them every hour. Every version of a page
+  counts as a text, also while the page is in the trash or the pages of the
+  project are turned off. So a file goes 30 days after the last version that
+  shows it is gone. The history of an issue does not count: a picture that was
+  removed from a description is gone from its history after 30 days. Uploads that never
+  finished are removed within minutes after `OXIDOCKET_UPLOAD_TIMEOUT_SECS`.
+- **Unused files**, which no text refers to now, can be read only by the person
+  who uploaded them. People find and delete their own in their settings, under
+  Files; project administrators see everyone's, and the space in use, in the
+  project settings. `GET /api/v1/projects/<KEY>/attachments/unused` lists the
+  size, uploader and date of your own, and for project administrators of
+  everyone's. Delete one with
+  `DELETE /api/v1/attachments/<id>?unused_only=true`: if a text uses the file by
+  then, the answer is 409 `attachment_in_use` and the file stays. A link to such
+  a file counts only when the person who uploaded it writes the link. If someone
+  else wrote it there first, the uploader uploads the file again and uses the new
+  link. A file that a text used before counts again as soon as its uploader
+  saves a text with it. OxiDocket cannot tell in two cases that someone else
+  wrote a link: when the uploader creates a new issue, comment or page from text
+  that has it, and when they save an old copy of an issue or comment after the
+  link was removed there. Both make the file readable, so look at links in text
+  that you take over.
+- **Hidden files.** Turning issues or pages off hides the files that only they
+  use, and keeps them. They count in the space of the project. To delete one,
+  turn the area on first. Files that only pages in the trash use can be read by
+  the members of the project.
+- **Moving pages.** A page that moves to another project takes its files along.
+  One that something in the old project still uses is copied. The copy counts
+  in full in the other project, but takes no more space in the database. The
+  move is refused with 409 `attachment_quota_exceeded` if the files do not fit
+  there, and with 409 `move_too_large` if the copied files are used in too much
+  text (32 MiB, old versions included). Then put the pages that share files under
+  one page and move that one: files that only the moved pages use are not copied.
+  It does not help to remove a file from a page that stays, because its old
+  versions still use it. Issues and comments have no old versions, so there it
+  does.
+- **Ingress.** Your proxy must accept bodies as large as the largest file, and
+  should pass them on without buffering. The ingress-nginx annotations are in
+  [data-ownership.md](data-ownership.md); `proxy-body-size` has to be at least
+  `max_attachment_mib`.
+- **Places in photos.** The editor takes the place where a photo was taken out of
+  the file before it uploads it, unless the person keeps it. If the photo has
+  Content Credentials (a signed record of its origin), they are removed with the
+  place. It finds the usual fields for a place and those of some camera makers,
+  not every note that a camera may keep. It does not check videos. The server
+  changes nothing: a photo that a program sends to the API is stored with all
+  that is in it.
+- **Scanning.** OxiDocket does not scan files for malware. It finds the type of
+  a file from its content and lets browsers show only images; anything else is
+  a download.
+
+### Office previews
+
+OxiDocket can show text documents, presentations and spreadsheets as PDF
+(Word, PowerPoint, Excel and OpenDocument files). It does not read them itself:
+a separate service, [Gotenberg](https://gotenberg.dev) with LibreOffice,
+converts them. **It is off by default.** Without it everything else works, and
+people download such files. PDF files need no converter.
+
+**Read this first.** The converter opens files that anyone with an account may
+have written, in a large program with a long history of security holes. Take it
+for hostile:
+
+- Give it no way out. The Compose file and the chart do that. In the chart it
+  needs `networkPolicy.enabled` and a network plugin that enforces policies.
+  Test that: from the converter's pod, no address may answer.
+- Keep `unsafe_previews_enabled` off unless you trust everyone who can attach
+  files. [GHSA-84jm-m229-j23p](https://github.com/gotenberg/gotenberg/security/advisories/GHSA-84jm-m229-j23p)
+  lets a crafted Excel file run code in the converter. On 2026-12-25 every
+  release had this hole, and no fixed image existed.
+- What remains with the switch off: LibreOffice still reads text documents and
+  presentations from everyone who can attach files. OxiDocket takes them apart
+  first and sends a new file (see below), so none of them can
+  bring a spreadsheet, an embedded file or a macro along. That does not help
+  against a hole in how LibreOffice reads texts, slides or pictures.
+- What an attacker could get there: the documents converted after theirs, and a
+  way to send false PDFs. There are no credentials, no names of files or people
+  and no database access in the converter. In Compose it can reach the ports of
+  OxiDocket itself, because they share a network; in the chart it cannot.
+
+**Set it up.**
+
+| Where | How |
+|-------|-----|
+| Compose | `OXIDOCKET_CONVERTER_URL=http://converter:3000 podman compose -f deploy/compose.yaml --profile converter up -d` |
+| Chart | `converter.enabled=true`. `converter.replicas` pods convert up to as many documents at once. |
+| Your own Gotenberg | `OXIDOCKET_CONVERTER_URL` (chart: `converter.url`). Take the environment of `converter` in `deploy/compose.yaml`, and isolate it. `LIBREOFFICE_MAX_QUEUE_SIZE` must be `1`: a document that waits in the converter uses up its 60 s there and then fails for good, although another one was slow. |
+
+The address comes only from the environment, so an administrator of the
+application cannot point it at something else in your network. OxiDocket follows
+no redirects and uses no proxy to reach it.
+
+Two instance settings switch it at runtime:
+
+| Setting | Default | Meaning |
+|---------|---------|---------|
+| `office_previews_enabled` | `true` | Previews at all, if there is a converter |
+| `unsafe_previews_enabled` | `false` | Also what OxiDocket cannot make safe first: spreadsheets (`.xlsx`, `.ods`, `.xls`) and the other old formats (`.doc`, `.ppt`, `.rtf`). They are sent as they are. |
+
+While a switch is off, previews that exist are not shown either. The health
+check `converter` says whether the converter answers, and warns while
+`unsafe_previews_enabled` is on.
+
+**What the converter gets.** LibreOffice decides by the content how to read a
+file, whatever its name. So OxiDocket does not search for dangerous files. It makes a new Word, PowerPoint
+or OpenDocument file from the parts that it knows, with the switch on or off:
+
+- **Kept:** text, styles, tables, headers, notes, slides with their masters,
+  drawings, charts with the numbers stored in them, SmartArt, formulas in Office
+  files, and pictures (PNG, JPEG, GIF, WebP, TIFF, BMP, EMF, WMF).
+- **Shown as the picture that the document has of them:** embedded files,
+  and charts and formulas in OpenDocument files. If a document has no such
+  picture, readers see nothing there.
+- **Left out:** the embedded files themselves, workbooks behind charts, macros,
+  controls and OpenDocument form fields, chart types that are newer than Office
+  2013 (such as funnels), embedded fonts (another font takes their place), sound
+  and video, SVG and PDF pictures (programs store a PNG next to them, which is
+  shown), the targets of links (the text stays), comments and speaker notes of
+  slides, and everything that OxiDocket does not know.
+- **Fields that load another file** show the result that is stored in the
+  document. In Office files their instructions stay, but nothing that they name
+  is in the new file. LibreOffice opened none of them in our tests, and the
+  converter has no way out.
+
+A document whose main part is not what it should be, that has a DTD or another
+encoding than UTF-8, or that names the same attribute twice is not sent. Nor is
+one that is too much work: what is read of it and what is written may be 256 MiB
+unpacked, together.
+
+If something is missing that readers would have seen, such as a chart without a
+stored picture, a form field or a control, the preview says so (`incomplete` in
+the API). It does not say so for fonts, sound, links and comments.
+
+EMF, WMF and SVM pictures are drawings that LibreOffice has to run, and its
+readers for them have had holes before. They are kept, because many documents
+show equations, embedded tables and charts only in this way: 51 of the 796
+documents that we tested with have one.
+
+**What happens.** The first person who looks at a file starts its conversion;
+an upload does not. Files wait in a queue, and people take turns, so many files
+of one person do not hold up the others. The PDF is encrypted and stored like
+the file, can be read by exactly those who can read the file, and is deleted
+with it. Copies of a file share it. It takes space in the database but does not
+count in the quota of the project. A preview that nobody opened for 30 days is
+deleted, and made again when somebody asks.
+
+| Limit | Value |
+|-------|-------|
+| File | 25 MiB |
+| Result | 32 MiB, and the first 200 pages. The page says if there are more. |
+| Time | 20 s to make the new file, and 60 s in the converter |
+| At once | `OXIDOCKET_CONVERTER_PARALLEL` for all servers together, and 2 for each server, because it holds the file, the new file and the PDF in memory. With more than 2, run more servers. |
+| Memory | 1280 MiB for the container: 700 MB for LibreOffice and 512 MiB for its files |
+
+A document that is damaged, protected by a password, too slow or too large fails
+once and for all. If the converter breaks, OxiDocket tries 3 times. If the server
+itself is killed while it has a document, it tries once more. After a second time
+nothing happens for a day: then the next person who looks starts it a last time,
+and a third time is final. An ordinary restart does not count. If the converter
+does not answer, the next person who looks a minute later starts it again. What
+failed for good is forgotten after 30 days, and can be tried again then.
+
+**What it takes.** Measured with the image and limits of the Compose file on 2
+CPUs of an ARM laptop, from the request to the finished preview. Memory is the
+peak of the container without its files.
+
+| Files | Time | Memory |
+|-------|------|--------|
+| Word and OpenDocument text, 0.1 to 2.9 MB, 2 to 54 pages | 0.5 to 1.4 s | 105 to 196 MiB |
+| PowerPoint and OpenDocument presentations, 0.2 to 2.2 MB, 1 to 28 pages | 0.5 to 3.0 s | 109 to 387 MiB |
+| Excel and OpenDocument spreadsheets, 0.2 to 2.6 MB, 3 to 66 pages | 0.4 to 3.3 s | 107 to 198 MiB |
+| A spreadsheet with 300,000 rows (first 200 pages) | 5.6 s | 193 MiB |
+| A text of 3,000 pages | given up after 60 s | 207 MiB |
+| A file of 0.7 MB that unpacks to 700 MB | refused after 2.6 s | 512 MiB of files |
+
+**The version.** The image is `gotenberg:9.16.0-libreoffice`, the variant
+without Chromium, pinned by digest. It was the newest release on 2026-12-25 and
+has the fixes for all other published advisories. Older ones have more known
+holes, among them
+[GHSA-3v3v-7mvv-p8cw](https://github.com/gotenberg/gotenberg/security/advisories/GHSA-3v3v-7mvv-p8cw)
+(before 9.11.1), with which a document could reach internal services. Follow the
+[advisories](https://github.com/gotenberg/gotenberg/security/advisories) and
+update when a release brings LibreOffice 26.8.4.1 or later.
 
 ### Maximum API token lifetime
 
@@ -793,10 +1112,11 @@ log. If you chose `keep`, you can decide again later: send
 maximum shows how many tokens are still over it.
 
 **Restoring an instance archive** also restores its maximum, and keeps the tokens
-that exist here. The import plan warns how many are over it. From the moment the
-import restores the settings until it ends, creating a token or changing its
-expiry answers `503` (`overloaded`, with `Retry-After`) after about a second: try
-again when the import is done. Everything else about tokens keeps working.
+that exist here. The import plan warns how many are over it. From the start of the
+import until it ends, creating a token, changing its expiry and changing the
+instance settings answer `503` (`overloaded`, with `Retry-After`) after about a
+second: try again when the import is done. Everything else about tokens keeps
+working.
 
 **Emails before tokens expire.** With or without a maximum, people get an email about their
 tokens that expire within 7 days: one message for all of them, once for
@@ -1110,6 +1430,14 @@ user's password changes have their own limit and are never blocked by
 anonymous failures. If the only administrator is locked out and has no open
 session, wait for the window to pass, or as a last resort clear the lockout
 in the database: `DELETE FROM login_attempts WHERE key = 'user:<user id>';`.
+
+Checking a password takes about 19 MiB of memory, so each pod checks at most 3 at a time for
+people who sign on, sign up or accept an invitation, and 1 for those who are signed on. The
+others wait. Whoever waits for 10 seconds gets `503` with `Retry-After`, and that does not count
+as a failed attempt. The turns are fair: at most 2 passwords from a client IP address (IPv6: /64),
+and 1 of them for the same account, are in the queue at a time, whether they are right or wrong, so
+nobody can fill it alone. An attack from very many addresses can still make it long. If all clients
+seem to have one address, because `OXIDOCKET_TRUSTED_PROXY_HOPS` is not set, they share those 2.
 
 ### Temporary passwords
 

@@ -646,6 +646,8 @@ fn form(saml_response: &str, relay: &str) -> String {
 }
 
 async fn post_acs(app: &TestApp, s: &Saml, b: &Browser, saml_response: &str) -> TestResponse {
+    // Ordinary responses take no place among the large bodies.
+    assert!(form(saml_response, &b.relay).len() < oxidocket::bodies::SMALL / 2);
     // A cross-site POST: the browser sends no SameSite=Lax cookie here.
     app.post(&format!("/api/v1/auth/saml/{}/acs", s.id))
         .body(
@@ -1384,6 +1386,99 @@ async fn concurrent_first_logins_resolve_to_one_user(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(n, 1);
+}
+
+/// The first login commits at any moment of the second one: that finds the
+/// account, and does not take its address for that of somebody else.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_first_login_that_commits_meanwhile_is_no_conflict(pool: PgPool) {
+    let app = TestApp::new(common::own_pool(pool).await);
+    let root = app.admin("root").await;
+    let s = saml_provider(&app, &root, default_mapping()).await;
+    let provider = oxidocket::sso::get_provider(app.db(), s.id)
+        .await
+        .unwrap()
+        .unwrap();
+    for n in 0..300_u64 {
+        let ident = oxidocket::sso::ExternalIdentity {
+            subject: format!("erin{n}"),
+            username: Some(format!("erin{n}")),
+            email: Some(format!("erin{n}@example.org")),
+            ..Default::default()
+        };
+        let key = &app.state.config.secret_key;
+        let mut tx1 = app.db().begin().await.unwrap();
+        let mut tx2 = app.db().begin().await.unwrap();
+        let first = oxidocket::sso::provision::resolve_user(&mut tx1, key, &provider, &ident)
+            .await
+            .unwrap();
+        let (second, ()) = tokio::join!(
+            oxidocket::sso::provision::resolve_user(&mut tx2, key, &provider, &ident),
+            async {
+                tokio::time::sleep(std::time::Duration::from_micros(n % 30 * 100)).await;
+                tx1.commit().await.unwrap();
+            }
+        );
+        tx2.commit().await.unwrap();
+        assert_eq!(second.unwrap().unwrap(), first.unwrap(), "round {n}");
+    }
+}
+
+/// Someone calls their space like the person who signs on for the first time,
+/// before that and at the same moment: the account gets another username.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_first_login_finds_its_name_taken_by_a_space(pool: PgPool) {
+    let app = TestApp::new(common::own_pool(pool).await);
+    let root = app.admin("root").await;
+    let s = saml_provider(&app, &root, default_mapping()).await;
+    let provider = oxidocket::sso::get_provider(app.db(), s.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let key = app.state.config.secret_key.clone();
+    let sign_on = async |name: &str| {
+        let ident = oxidocket::sso::ExternalIdentity {
+            subject: name.into(),
+            username: Some(name.into()),
+            ..Default::default()
+        };
+        let mut tx = app.db().begin().await.unwrap();
+        let id = oxidocket::sso::provision::resolve_user(&mut tx, &key, &provider, &ident)
+            .await
+            .unwrap()
+            .unwrap();
+        tx.commit().await.unwrap();
+        oxidocket::users::get(app.db(), &key, id)
+            .await
+            .unwrap()
+            .username
+    };
+    let space = json!({ "name": "erin" });
+    app.post("/api/v1/me/space")
+        .token(&root)
+        .json(space)
+        .send()
+        .await
+        .assert_status(201);
+    assert_eq!(sign_on("erin").await, "erin-2");
+
+    let zed = app.user("zed").await;
+    let mut tx = app.db().begin().await.unwrap();
+    let mut writer = oxidocket::spaces::Writer {
+        conn: &mut tx,
+        events: &app.state.events,
+        secret: &key,
+    };
+    let new = serde_json::from_value(json!({ "name": "finn" })).unwrap();
+    oxidocket::spaces::store::create(&mut writer, oxidocket::auth::Viewer::in_person(zed.id), new)
+        .await
+        .unwrap();
+    let commit = async {
+        app.someone_waits_for_a_lock().await;
+        tx.commit().await.unwrap();
+    };
+    let (name, ()) = tokio::join!(sign_on("finn"), commit);
+    assert_eq!(name, "finn-2");
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]

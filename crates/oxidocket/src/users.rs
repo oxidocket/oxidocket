@@ -31,7 +31,10 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::{
-    auth::{AuthUser, password},
+    auth::{
+        AuthUser,
+        password::{self, By},
+    },
     crypto::SecretKey,
     error::{ApiError, ApiResult},
 };
@@ -672,7 +675,8 @@ pub fn canonical_email(email: &str) -> String {
 pub fn map_unique_violation(err: sqlx::Error) -> ApiError {
     if let sqlx::Error::Database(db) = &err {
         match db.constraint() {
-            Some("users_username_bidx_key" | "users_username_key") => {
+            // The second: a personal space has the name, or it is held.
+            Some("users_username_bidx_key" | "space_names_taken") => {
                 return ApiError::invalid("username", "is already taken");
             }
             Some("users_email_bidx_key") => {
@@ -697,11 +701,11 @@ pub struct PasswordChoice {
 
 /// Hash the supplied password, or generate a strong one when `None`.
 /// Validation of a supplied password is the caller's job (`password_errors`).
-pub async fn choose_password(supplied: Option<String>) -> ApiResult<PasswordChoice> {
+pub async fn choose_password(by: By<'_>, supplied: Option<String>) -> ApiResult<PasswordChoice> {
     let generated = supplied.is_none().then(generate_password);
     let plain = supplied.or_else(|| generated.clone()).unwrap_or_default();
     Ok(PasswordChoice {
-        hash: password::hash(plain).await?,
+        hash: password::hash(by, plain).await?,
         generated,
     })
 }

@@ -21,7 +21,11 @@ use axum::{
 };
 use http_body_util::BodyExt;
 use oxidocket::{
-    auth::{self, token},
+    auth::{
+        self,
+        password::{self, By},
+        token,
+    },
     config::Config,
     state::AppState,
     users::{self, email, external, name},
@@ -50,6 +54,44 @@ pub fn fill_path(path: &str) -> String {
     out
 }
 
+/// Rows of `tables` that this session read so far, to test that a query uses
+/// an index. The count can include earlier transactions: compare two of them.
+pub async fn rows_read(conn: &mut sqlx::PgConnection, tables: &[&str]) -> i64 {
+    sqlx::query_scalar(
+        "SELECT sum(seq_tup_read + COALESCE(idx_tup_fetch, 0))::bigint
+           FROM pg_stat_xact_user_tables WHERE relname = ANY($1)",
+    )
+    .bind(tables)
+    .fetch_one(conn)
+    .await
+    .expect("statistics are readable")
+}
+
+/// How many blocks of the test's database `work` touches, whichever
+/// connections of its [`own_pool`] it uses, and whatever triggers and foreign
+/// keys do. Unlike the time, this does not depend on what else runs.
+pub async fn blocks_touched<T>(pool: &PgPool, work: impl Future<Output = T>) -> (i64, T) {
+    let so_far = async || -> i64 {
+        // A connection reports what it did when it gets to it: ask all of them.
+        let all = (0..OWN_CONNECTIONS).map(|_| pool.acquire());
+        for conn in futures_util::future::join_all(all).await {
+            sqlx::query("SELECT pg_stat_force_next_flush()")
+                .execute(&mut *conn.expect("a connection"))
+                .await
+                .expect("reported");
+        }
+        sqlx::query_scalar(
+            "SELECT blks_hit + blks_read FROM pg_stat_database WHERE datname = current_database()",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("statistics are readable")
+    };
+    let before = so_far().await;
+    let out = work.await;
+    (so_far().await - before, out)
+}
+
 pub struct TestApp {
     pub state: AppState,
     pub router: Router,
@@ -63,6 +105,17 @@ pub struct TestUser {
     pub token: String,
 }
 
+/// The hash of the password of every test user, made once: they are slow, and
+/// wait for each other.
+pub async fn password_hash() -> &'static str {
+    static HASH: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
+    let make = || async {
+        let hash = password::hash(By::SERVER, "password123!".into());
+        hash.await.expect("hash")
+    };
+    HASH.get_or_init(make).await
+}
+
 /// An app whose operator set the hash of the returned key.
 pub fn app_with_key(pool: PgPool) -> (TestApp, String) {
     let key = token::generate(token::API_TOKEN_PREFIX);
@@ -74,17 +127,40 @@ pub fn app_with_key(pool: PgPool) -> (TestApp, String) {
     (TestApp::with_config(pool, config), key)
 }
 
+const OWN_CONNECTIONS: u32 = 5;
+
 /// The test's database with connections of its own. The pools that
 /// `sqlx::test` hands out share 20 connections in each test binary, so tests
-/// that hold one while they wait for another can wait for each other. Close it
-/// at the end, or the database cannot be deleted.
+/// that hold one while they wait for another can wait for each other. What such
+/// a pool has taken of the 20 goes back only at the end of its test, even if its
+/// connections are closed before. Close your own pool at the end, or the
+/// database cannot be deleted.
 pub async fn own_pool(pool: PgPool) -> PgPool {
-    let options = pool.connect_options().as_ref().clone();
+    own_pool_with(pool.connect_options().as_ref().clone()).await
+}
+
+pub async fn own_pool_with(options: sqlx::postgres::PgConnectOptions) -> PgPool {
     sqlx::postgres::PgPoolOptions::new()
-        .max_connections(5)
+        .max_connections(OWN_CONNECTIONS)
         .connect_with(options)
         .await
         .expect("a pool")
+}
+
+/// `ask` again while the server is too busy (429, 503), as people are told to.
+/// On a busy computer that can take a while, but not without end.
+pub async fn until_answered(ask: impl AsyncFn() -> TestResponse) -> TestResponse {
+    let answered = async {
+        loop {
+            let res = ask().await;
+            if !matches!(res.status.as_u16(), 429 | 503) {
+                return res;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    };
+    let answered = tokio::time::timeout(std::time::Duration::from_mins(3), answered).await;
+    answered.expect("the server stays too busy")
 }
 
 impl TestApp {
@@ -109,6 +185,20 @@ impl TestApp {
 
     pub fn db(&self) -> &PgPool {
         &self.state.db
+    }
+
+    /// What the badge of `user` shows. The server counts for 2 seconds at most,
+    /// which a busy computer can exceed however little there is to count.
+    pub async fn unread(&self, user: &TestUser) -> i64 {
+        let ask = async || {
+            self.get("/api/v1/notifications/unread-count")
+                .token(user)
+                .send()
+                .await
+        };
+        let res = until_answered(ask).await;
+        res.assert_status(200);
+        res.json["unread"].as_i64().expect("a number")
     }
 
     /// Wait until a statement of this test's database waits for a lock.
@@ -243,7 +333,8 @@ impl TestApp {
             .email
     }
 
-    /// Insert an active local user (password `password123!`) with an API token.
+    /// Insert an active local user (password `password123!`) with an API token
+    /// that reaches all that its owner does, personal spaces included.
     pub async fn user(&self, username: &str) -> TestUser {
         self.create_user(username, false, &[]).await
     }
@@ -259,9 +350,7 @@ impl TestApp {
 
     async fn create_user(&self, username: &str, is_admin: bool, scopes: &[&str]) -> TestUser {
         let id = Uuid::now_v7();
-        let hash = auth::password::hash("password123!".into())
-            .await
-            .expect("hash");
+        let hash = password_hash().await;
         let stored = email::seal(
             &self.state.config.secret_key,
             id,
@@ -293,8 +382,8 @@ impl TestApp {
         let raw = token::generate(token::API_TOKEN_PREFIX);
         let scopes: Vec<String> = scopes.iter().map(|s| (*s).to_owned()).collect();
         sqlx::query(
-            "INSERT INTO api_tokens (id, user_id, name, token_hash, token_prefix, scopes)
-             VALUES ($1, $2, 'test', $3, $4, $5)",
+            "INSERT INTO api_tokens (id, user_id, name, token_hash, token_prefix, scopes, mcp_grants)
+             VALUES ($1, $2, 'test', $3, $4, $5, '{spaces.include}')",
         )
         .bind(Uuid::now_v7())
         .bind(id)
@@ -352,6 +441,16 @@ impl TestApp {
         cookie.value().to_owned()
     }
 
+    /// The user as they are signed on in a browser: what they do as `.token(..)`
+    /// is by a session.
+    pub async fn in_person(&self, user: &TestUser) -> TestUser {
+        TestUser {
+            id: user.id,
+            username: user.username.clone(),
+            token: format!("{SESSION}{}", self.session(user).await),
+        }
+    }
+
     pub fn get(&self, path: &str) -> RequestBuilder<'_> {
         self.request(Method::GET, path)
     }
@@ -377,6 +476,19 @@ impl TestApp {
     }
 }
 
+/// Marks the `token` of a user who is signed on.
+const SESSION: &str = "session ";
+
+impl TestUser {
+    /// The header that a request of theirs carries.
+    pub fn credential(&self) -> (header::HeaderName, String) {
+        match self.token.strip_prefix(SESSION) {
+            Some(cookie) => (header::COOKIE, format!("{}={cookie}", auth::SESSION_COOKIE)),
+            None => (header::AUTHORIZATION, format!("Bearer {}", self.token)),
+        }
+    }
+}
+
 pub struct RequestBuilder<'a> {
     app: &'a TestApp,
     builder: axum::http::request::Builder,
@@ -384,10 +496,14 @@ pub struct RequestBuilder<'a> {
 }
 
 impl RequestBuilder<'_> {
+    /// As the user: by their API token, or by a session if they are
+    /// [`TestApp::in_person`].
     pub fn token(mut self, user: &TestUser) -> Self {
-        self.builder = self
-            .builder
-            .header(header::AUTHORIZATION, format!("Bearer {}", user.token));
+        let (name, value) = user.credential();
+        if name == header::COOKIE {
+            self = self.header(auth::CSRF_HEADER, auth::CSRF_VALUE);
+        }
+        self.builder = self.builder.header(name, value);
         self
     }
 
@@ -429,15 +545,15 @@ impl RequestBuilder<'_> {
         self
     }
 
-    pub async fn send(self) -> TestResponse {
+    /// The answer as it comes, with its body not read yet.
+    pub async fn response(self) -> axum::response::Response {
         let req = self.builder.body(self.body).expect("request");
-        let res = self
-            .app
-            .router
-            .clone()
-            .oneshot(req)
-            .await
-            .expect("infallible");
+        let answered = self.app.router.clone().oneshot(req).await;
+        answered.expect("infallible")
+    }
+
+    pub async fn send(self) -> TestResponse {
+        let res = self.response().await;
         let status = res.status();
         let headers = res.headers().clone();
         let bytes = res

@@ -7,6 +7,8 @@
   import Icon from '../components/Icon.svelte';
   import { api, ApiError } from '../lib/api.js';
   import { isSafeUrl } from '../lib/format.js';
+  import { safeRedirect } from '../lib/router.js';
+  import { nav } from '../state/nav.svelte.js';
   import { login, session } from '../state/session.svelte.js';
   import InstanceBanner from '../components/InstanceBanner.svelte';
   import SsoError from '../components/SsoError.svelte';
@@ -38,6 +40,8 @@
   });
 
   const redirects = $derived(providers.filter((p) => (p.kind === 'oidc' || p.kind === 'saml') && isSafeUrl(p.login_url, { allowHttp: true })));
+  /** Back to the page someone was on. */
+  const andBack = (url) => `${url}${url.includes('?') ? '&' : '?'}return_to=${encodeURIComponent(safeRedirect(nav.query.next))}`;
   const ldap = $derived(providers.filter((p) => p.kind === 'ldap'));
   const hasLocal = $derived(!providers.length || providers.some((p) => p.kind === 'local'));
   const methods = $derived([...(hasLocal ? [{ id: 'local', name: providers.find((p) => p.kind === 'local')?.name ?? 'Password sign-on' }] : []), ...ldap.map((p) => ({ id: p.id, name: p.name }))]);
@@ -102,7 +106,7 @@
     {#if redirects.length}
       <div class="sso">
         {#each redirects as p (p.id)}
-          <Button href={p.login_url} size="lg" block icon={p.kind === 'saml' ? 'shield' : 'globe'} data-native>Continue with {p.name}</Button>
+          <Button href={andBack(p.login_url)} size="lg" block icon={p.kind === 'saml' ? 'shield' : 'globe'} data-native>Continue with {p.name}</Button>
         {/each}
       </div>
       {#if showForm}<div class="divider"><span>or</span></div>{/if}

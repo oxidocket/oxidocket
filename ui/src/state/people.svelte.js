@@ -3,6 +3,7 @@
 // Active users, for assignee and member pickers (`GET /users?is_active=true`,
 // which any signed-in user may list). Loaded once per session, on demand.
 import { api } from '../lib/api.js';
+import { onForget } from '../lib/forget.js';
 import { toast } from './toasts.svelte.js';
 import { confirmAction } from './confirm.svelte.js';
 import { errorText, failToast } from './issues.svelte.js';
@@ -12,7 +13,8 @@ export const people = $state({ /** @type {any[]} */ users: [], loaded: false });
 let inflight = null;
 export function loadPeople() {
   if (people.loaded) return Promise.resolve(people.users);
-  inflight ??= api
+  if (inflight) return inflight;
+  inflight = api
     .get('/users?is_active=true&limit=200')
     .then((page) => {
       people.users = page.items ?? page;
@@ -23,6 +25,10 @@ export function loadPeople() {
     .finally(() => (inflight = null));
   return inflight;
 }
+onForget(() => {
+  inflight = null;
+  Object.assign(people, { users: [], loaded: false });
+});
 
 /**
  * Assignee options: the project's members and admins first (only they can be

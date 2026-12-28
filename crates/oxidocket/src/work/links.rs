@@ -4,6 +4,8 @@
 //! by. Stored once, directed (`relates` once per pair); presented from the
 //! point of view of the issue being viewed.
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -135,7 +137,7 @@ macro_rules! select {
                JOIN projects op ON op.id = o.project_id
                JOIN statuses s ON s.id = o.status_id
               WHERE (l.source_id = $1 OR l.target_id = $1)
-                AND project_role_of($2, op.id) IS NOT NULL ",
+                AND ticket_role_of($2, op.id) IS NOT NULL ",
             $rest
         )
     };
@@ -191,6 +193,60 @@ async fn get(
     interpolate(conn, key, &mut link).await?;
     let [link] = link;
     Ok(link)
+}
+
+/// An issue as a link shows it.
+#[derive(sqlx::FromRow)]
+struct IssueRow {
+    id: Uuid,
+    key: String,
+    summary: String,
+    status_id: Uuid,
+    status_name: String,
+    status_category: StatusCategory,
+    status_color: String,
+}
+
+/// These issues as a link shows them, by id. Access is the caller's to check.
+pub async fn linked_issues(
+    conn: &mut PgConnection,
+    key: &SecretKey,
+    ids: &[Uuid],
+) -> ApiResult<HashMap<Uuid, LinkedIssue>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<IssueRow> = sqlx::query_as(
+        "SELECT i.id, p.key || '-' || i.number AS key, i.summary, s.id AS status_id,
+                s.name AS status_name, s.category AS status_category, s.color AS status_color
+           FROM issues i
+           JOIN projects p ON p.id = i.project_id
+           JOIN statuses s ON s.id = i.status_id
+          WHERE i.id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut issues: Vec<LinkedIssue> = rows
+        .into_iter()
+        .map(|r| LinkedIssue {
+            id: r.id,
+            key: r.key,
+            summary: r.summary,
+            status: StatusRef {
+                id: r.status_id,
+                name: r.status_name,
+                category: r.status_category,
+                color: r.status_color,
+            },
+        })
+        .collect();
+    let mut batch = crate::pi::Batch::new();
+    for i in &mut issues {
+        batch.text(super::issues::text_owner(i.id, "summary"), &mut i.summary);
+    }
+    batch.resolve(conn, key).await?;
+    Ok(issues.into_iter().map(|i| (i.id, i)).collect())
 }
 
 /// One side of a link: (issue id, project id, key).

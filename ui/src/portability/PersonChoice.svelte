@@ -3,7 +3,9 @@
 <script>
   // Decide who a person in the archive becomes here: the account the
   // importer found, a new inactive placeholder, or another account. For a
-  // person the importer matched (reason "matched"), no choice means that match.
+  // person the importer matched (reason "matched"), no choice means that match,
+  // and for one it did not find (`isNew`) a placeholder. The owner of a space
+  // whose own account is here (`isFixed`) can be nobody else.
   import { tick } from 'svelte';
   import Avatar from '../components/Avatar.svelte';
   import Icon from '../components/Icon.svelte';
@@ -12,7 +14,7 @@
 
   /**
    * @type {{ person: { archiveId: string, username: string, name: string, email: string|null, reason: string, message: string,
-   *                    localId: string, localUsername: string, localEmail: string|null, matchedBy: string|null, emailDiffers: boolean },
+   *                    localId: string, localUsername: string, localEmail: string|null, matchedBy: string|null, emailDiffers: boolean, isNew?: boolean, isOwner?: boolean, isFixed?: boolean },
    *          value: string, account?: { id: string, username: string, display_name: string } | null,
    *          onchange: (v: string, account?: any) => void, compact?: boolean }}
    * `account`: the account picked as "another account" earlier (kept with the choices, so no lookup).
@@ -21,7 +23,7 @@
 
   const name = $derived(`map-${person.archiveId}`);
   const matched = $derived(person.reason === 'matched');
-  const current = $derived(value || (matched ? person.localId : ''));
+  const current = $derived(value || (matched ? person.localId : person.isNew ? 'create' : ''));
   const mode = $derived(current === '' ? '' : current === 'create' ? 'create' : current === person.localId ? 'match' : 'other');
   // Choosing the importer's own match needs no option.
   const useMatch = () => onchange(matched ? '' : person.localId);
@@ -54,18 +56,22 @@
 
   const why = $derived(
     person.reason === 'matches_admin'
-      ? `Matched by ${matchedByText(person.matchedBy)} to the administrator account ${person.localUsername}. Their issues and comments would be attributed to that administrator: choose whether this is the same person.`
+      ? `Matched by ${matchedByText(person.matchedBy)} to the administrator account ${person.localUsername}. ${person.isOwner ? 'The space would go' : 'Their issues and comments would be attributed'} to that administrator: choose whether this is the same person.`
       : person.reason === 'needs_review'
         ? person.emailDiffers
           ? `Matched to ${person.localUsername}, but the email addresses differ: choose whether this is the same person.`
           : `An account named ${person.localUsername} exists here but signs on differently, so they are not linked automatically: choose whether this is the same person.`
         : person.reason === 'chosen'
           ? 'Your choice for this person:'
-          : matched
-            ? person.emailDiffers
-              ? `Matched by ${matchedByText(person.matchedBy)} to ${person.localUsername}, but the email addresses differ: choose whether this is the same person.`
-              : `Matched by ${matchedByText(person.matchedBy)} to ${person.localUsername}.`
-            : plainMessage(person.message),
+          : person.reason === 'new'
+            ? 'No account here was recognized as theirs. If they have one, choose it.'
+            : matched && person.isFixed
+              ? `The space goes back to ${person.localUsername}, the account it was exported from.`
+              : matched
+                ? person.emailDiffers
+                  ? `Matched by ${matchedByText(person.matchedBy)} to ${person.localUsername}, but the email addresses differ: choose whether this is the same person.`
+                  : `Matched by ${matchedByText(person.matchedBy)} to ${person.localUsername}.`
+                : plainMessage(person.message),
   );
 </script>
 
@@ -77,26 +83,33 @@
   {#if !compact}
     <p class="why">{why}</p>
     {#if person.email || person.localEmail}
-      <p class="emails">In the archive: {person.email ?? 'no email'} · {person.localUsername} here: {person.localEmail ?? 'no email'}</p>
+      <p class="emails">In the archive: {person.email ?? 'no email'}{person.isNew ? '' : ` · ${person.localUsername} here: ${person.localEmail ?? 'no email'}`}</p>
     {/if}
   {/if}
-  <label class="opt"><input type="radio" {name} checked={mode === 'match'} onchange={useMatch} />{matched ? 'Keep the match:' : 'Use the existing account'} <strong>{person.localUsername}</strong></label>
-  <label class="opt"><input type="radio" {name} checked={mode === 'create'} onchange={() => onchange('create')} />Create an inactive placeholder for them</label>
-  <label class="opt"><input bind:this={otherRadio} type="radio" {name} checked={mode === 'other'} onchange={(e) => (picked ? onchange(picked.id, picked) : ((e.currentTarget.checked = false), searchInput?.focus()))} />Another account{#if picked && mode === 'other'}: <strong>{picked.display_name || picked.username}</strong>{/if}</label>
-  <div class="search">
-    <input bind:this={searchInput} type="search" placeholder="Find an account…" aria-label="Find another account for {person.name}" bind:value={query} oninput={search} />
-    {#if results.length}
-      <ul aria-label="Matching accounts">
-        {#each results as u (u.id)}
-          <li>
-            <button type="button" onclick={() => pick(u)}>
-              <Avatar user={u} size={20} decorative />{u.display_name || u.username} <span class="mono muted">{u.username}</span>{#if u.is_admin}<span class="tag">admin</span>{/if}
-            </button>
-          </li>
-        {/each}
-      </ul>
+  {#if !person.isNew && !(person.isFixed && matched)}
+    <label class="opt"><input type="radio" {name} checked={mode === 'match'} onchange={useMatch} />{matched ? 'Keep the match:' : 'Use the existing account'} <strong>{person.localUsername}</strong></label>
+  {/if}
+  {#if !person.isFixed}
+    <label class="opt"><input type="radio" {name} checked={mode === 'create'} onchange={() => onchange(person.isNew ? '' : 'create')} />Create an inactive placeholder for them</label>
+    {#if person.isOwner && mode === 'create'}
+      <p class="then">The space goes to a new account that nobody can sign on to until an administrator activates it and sets a password. It can be given to someone else only after the account has been inactive for 7 days.</p>
     {/if}
-  </div>
+    <label class="opt"><input bind:this={otherRadio} type="radio" {name} checked={mode === 'other'} onclick={(e) => picked || (e.preventDefault(), searchInput?.focus())} onchange={() => onchange(picked.id, picked)} />Another account{#if picked && mode === 'other'}: <strong>{picked.display_name || picked.username}</strong>{/if}</label>
+    <div class="search">
+      <input bind:this={searchInput} type="search" placeholder="Find an account…" aria-label="Find another account for {person.name}" bind:value={query} oninput={search} />
+      {#if results.length}
+        <ul aria-label="Matching accounts">
+          {#each results as u (u.id)}
+            <li>
+              <button type="button" onclick={() => pick(u)}>
+                <Avatar user={u} size={20} decorative />{u.display_name || u.username} <span class="mono muted">{u.username}</span>{#if u.is_admin}<span class="tag">admin</span>{/if}
+              </button>
+            </li>
+          {/each}
+        </ul>
+      {/if}
+    </div>
+  {/if}
 </fieldset>
 
 <style>
@@ -118,6 +131,11 @@
   .muted {
     color: var(--text-muted);
     font-size: var(--text-xs);
+  }
+  .then {
+    margin: 0 0 var(--space-1) var(--space-6);
+    font-size: var(--text-sm);
+    color: var(--text-muted);
   }
   .emails {
     margin: 0 0 var(--space-1);

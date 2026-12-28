@@ -1,30 +1,65 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! Resolve projects and issues from path identifiers and check the caller's
-//! role through `auth::authz`. Anything the caller cannot see is a 404, with
-//! the same message whether or not it exists.
+//! role. Anything the caller cannot see is a 404, with the same message
+//! whether or not it exists.
+//!
+//! This is also the one place that hides a project's tickets while they are
+//! off: here for a single resource, and in the SQL function `ticket_role_of`
+//! for queries over many projects.
 
-use sqlx::PgPool;
+use serde::Serialize;
+use sqlx::{PgConnection, PgPool, Postgres, Transaction};
+use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::{
-    auth::{
-        AuthUser,
-        authz::{self, ProjectRole},
-    },
+    auth::{AuthUser, Viewer, authz::ProjectRole},
+    crypto::SecretKey,
     error::{ApiError, ApiResult},
+    spaces,
+    users::name::username_index,
 };
 
+/// `personal`: a space of one person's pages (see `crate::spaces`), which is a
+/// project only for its pages and the people it is shared with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema, sqlx::Type)]
+#[serde(rename_all = "snake_case")]
+#[sqlx(type_name = "text", rename_all = "snake_case")]
+pub enum ProjectKind {
+    Team,
+    Personal,
+}
+
 /// A project the caller may access, with their effective role.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, sqlx::FromRow)]
 pub struct ProjectAccess {
     pub id: Uuid,
+    pub kind: ProjectKind,
+    /// Empty for a personal space, whose key is internal.
     pub key: String,
     pub is_archived: bool,
+    pub tickets_enabled: bool,
+    pub pages_enabled: bool,
     pub role: ProjectRole,
 }
 
 impl ProjectAccess {
+    /// 403 unless the role is at least `min`. In a personal space, where a role
+    /// is not what people know of, it says what is the matter: 409
+    /// `personal_spaces_off` tells its owner, who can only read it then.
+    pub async fn require(&self, conn: &mut PgConnection, min: ProjectRole) -> ApiResult<()> {
+        if self.kind == ProjectKind::Team || self.role >= min {
+            return self.role.require(min);
+        }
+        spaces::ensure_on(conn).await?;
+        Err(ApiError::forbidden(if min == ProjectRole::Admin {
+            "only the owner of this personal space can do this"
+        } else {
+            "you can only read this personal space"
+        }))
+    }
+
     /// Changes to an archived project's content are rejected until unarchived.
     pub fn ensure_active(&self) -> ApiResult<()> {
         if self.is_archived {
@@ -33,6 +68,19 @@ impl ProjectAccess {
             ))
         } else {
             Ok(())
+        }
+    }
+
+    /// 404 `tickets_disabled` while the project's tickets are off. Only for
+    /// someone who can see the project, as this value proves.
+    pub fn ensure_tickets(&self) -> ApiResult<()> {
+        if self.tickets_enabled {
+            Ok(())
+        } else {
+            Err(ApiError::NotFoundOf(
+                "tickets_disabled",
+                "issues are turned off in this project".into(),
+            ))
         }
     }
 }
@@ -45,52 +93,182 @@ pub struct IssueAccess {
     pub project: ProjectAccess,
 }
 
-#[derive(sqlx::FromRow)]
-struct ProjectRow {
-    id: Uuid,
-    key: String,
-    is_archived: bool,
+/// SQL: the columns of [`ProjectAccess`], from `projects p`, for the user `$1`
+/// who reaches `$2` (a [`Viewer`]).
+macro_rules! project_access_columns {
+    () => {
+        "p.id, p.kind, CASE p.kind WHEN 'team' THEN p.key ELSE '' END AS key,
+         p.is_archived, p.tickets_enabled, p.pages_enabled,
+         project_role_of($1, p.id, $2) AS role"
+    };
+}
+pub(crate) use project_access_columns;
+
+/// A project with the role of the viewer `$1`, `$2`, if they can see it.
+macro_rules! select {
+    ($where:literal) => {
+        concat!(
+            "SELECT * FROM (SELECT ",
+            project_access_columns!(),
+            " FROM projects p WHERE ",
+            $where,
+            ") p WHERE role IS NOT NULL"
+        )
+    };
+}
+
+/// The project with this key (case-insensitive) or UUID, or `None` if the
+/// user cannot see it. Says nothing about its areas. A personal space is found
+/// by its UUID only; for all but pages and sharing use [`project`].
+pub async fn find_project(
+    db: impl sqlx::PgExecutor<'_>,
+    viewer: Viewer,
+    ident: &str,
+) -> ApiResult<Option<ProjectAccess>> {
+    Ok(match Uuid::try_parse(ident) {
+        Ok(id) => {
+            sqlx::query_as(select!("p.id = $3"))
+                .bind(viewer.user_id)
+                .bind(viewer.reach)
+                .bind(id)
+                .fetch_optional(db)
+                .await?
+        }
+        Err(_) => {
+            sqlx::query_as(select!("p.key = $3 AND p.kind = 'team'"))
+                .bind(viewer.user_id)
+                .bind(viewer.reach)
+                .bind(ident.to_ascii_uppercase())
+                .fetch_optional(db)
+                .await?
+        }
+    })
+}
+
+/// The personal space with this name (any case), or `None` if the user cannot
+/// see it. One query either way, so the time it takes does not tell a hidden
+/// space from none.
+pub async fn find_space(
+    db: impl sqlx::PgExecutor<'_>,
+    secret: &SecretKey,
+    viewer: Viewer,
+    name: &str,
+) -> ApiResult<Option<ProjectAccess>> {
+    Ok(sqlx::query_as(select!(
+        "p.id = (SELECT project_id FROM space_names WHERE name_bidx = $3)"
+    ))
+    .bind(viewer.user_id)
+    .bind(viewer.reach)
+    .bind(username_index(secret, name).as_slice())
+    .fetch_optional(db)
+    .await?)
+}
+
+/// The personal space of a user, if they have one.
+pub async fn find_own_space(
+    db: impl sqlx::PgExecutor<'_>,
+    viewer: Viewer,
+) -> ApiResult<Option<ProjectAccess>> {
+    Ok(sqlx::query_as(select!("p.owner_id = $1"))
+        .bind(viewer.user_id)
+        .bind(viewer.reach)
+        .fetch_optional(db)
+        .await?)
 }
 
 /// Look up a project by key (case-insensitive) or UUID and require `min`.
+/// For the project itself (settings, exports); its tickets are behind
+/// [`ticket_project`]. A personal space is none, also for its owner.
 pub async fn project(
     db: &PgPool,
     user: &AuthUser,
     ident: &str,
     min: ProjectRole,
 ) -> ApiResult<ProjectAccess> {
-    let row: Option<ProjectRow> = match Uuid::try_parse(ident) {
-        Ok(id) => {
-            sqlx::query_as("SELECT id, key, is_archived FROM projects WHERE id = $1")
-                .bind(id)
-                .fetch_optional(db)
-                .await?
-        }
-        Err(_) => {
-            sqlx::query_as("SELECT id, key, is_archived FROM projects WHERE key = $1")
-                .bind(ident.to_ascii_uppercase())
-                .fetch_optional(db)
-                .await?
-        }
-    };
-    let row = row.ok_or_else(|| ApiError::not_found("project"))?;
-    let role = authz::require_project_role(db, user, row.id, min).await?;
-    Ok(ProjectAccess {
-        id: row.id,
-        key: row.key,
-        is_archived: row.is_archived,
-        role,
-    })
+    let mut conn = db.acquire().await?;
+    find(&mut conn, user, ident, min, |p| p.kind == ProjectKind::Team).await
 }
 
-/// Same as [`project`] for writes to project content: also rejects archived projects.
+/// The API's words for an `ident` of [`project_or_space`].
+pub const PROJECT_OR_SPACE: &str = "Project key or id, or the id of a personal space";
+
+/// Same as [`project`], or a personal space: for the people in it.
+pub async fn project_or_space(
+    db: &PgPool,
+    user: &AuthUser,
+    ident: &str,
+    min: ProjectRole,
+) -> ApiResult<ProjectAccess> {
+    find(&mut *db.acquire().await?, user, ident, min, |_| true).await
+}
+
+async fn find(
+    conn: &mut PgConnection,
+    user: &AuthUser,
+    ident: &str,
+    min: ProjectRole,
+    wanted: impl Fn(&ProjectAccess) -> bool,
+) -> ApiResult<ProjectAccess> {
+    let p = find_project(&mut *conn, user.viewer(), ident)
+        .await?
+        .filter(wanted)
+        .ok_or_else(|| ApiError::not_found("project"))?;
+    p.require(conn, min).await?;
+    Ok(p)
+}
+
+/// Same as [`project_or_space`], to change it: a transaction that holds the
+/// project's lock, and access as it is under that lock (someone may just have
+/// removed the user or changed their role).
+pub async fn begin(
+    db: &PgPool,
+    user: &AuthUser,
+    ident: &str,
+    min: ProjectRole,
+) -> ApiResult<(Transaction<'static, Postgres>, ProjectAccess)> {
+    let mut tx = db.begin().await?;
+    // Nobody without access takes the lock.
+    let p = find(&mut tx, user, ident, min, |_| true).await?;
+    super::lock_project(&mut tx, p.id).await?;
+    let p = find(&mut tx, user, &p.id.to_string(), min, |_| true).await?;
+    Ok((tx, p))
+}
+
+/// Same as [`project_or_space`] for writes that belong to neither area, such as
+/// file uploads: also rejects archived projects.
 pub async fn active_project(
     db: &PgPool,
     user: &AuthUser,
     ident: &str,
     min: ProjectRole,
 ) -> ApiResult<ProjectAccess> {
-    let p = project(db, user, ident, min).await?;
+    let p = project_or_space(db, user, ident, min).await?;
+    p.ensure_active()?;
+    Ok(p)
+}
+
+/// Same as [`project`] for everything that belongs to its tickets (issues,
+/// boards, issue types, workflow): also requires that they are on.
+pub async fn ticket_project(
+    db: &PgPool,
+    user: &AuthUser,
+    ident: &str,
+    min: ProjectRole,
+) -> ApiResult<ProjectAccess> {
+    let p = project(db, user, ident, ProjectRole::Viewer).await?;
+    p.ensure_tickets()?;
+    p.role.require(min)?;
+    Ok(p)
+}
+
+/// Same as [`ticket_project`] for writes: also rejects archived projects.
+pub async fn active_ticket_project(
+    db: &PgPool,
+    user: &AuthUser,
+    ident: &str,
+    min: ProjectRole,
+) -> ApiResult<ProjectAccess> {
+    let p = ticket_project(db, user, ident, min).await?;
     p.ensure_active()?;
     Ok(p)
 }
@@ -115,8 +293,6 @@ struct IssueRow {
     id: Uuid,
     number: i64,
     project_id: Uuid,
-    project_key: String,
-    is_archived: bool,
 }
 
 /// Resolve an issue id without any permission check (`None` if absent).
@@ -128,7 +304,7 @@ async fn lookup_issue(db: &PgPool, ident: &str) -> ApiResult<Option<IssueRow>> {
     macro_rules! select {
         ($where:literal) => {
             concat!(
-                "SELECT i.id, i.number, i.project_id, p.key AS project_key, p.is_archived
+                "SELECT i.id, i.number, i.project_id
                    FROM issues i JOIN projects p ON p.id = i.project_id WHERE ",
                 $where
             )
@@ -150,29 +326,25 @@ async fn lookup_issue(db: &PgPool, ident: &str) -> ApiResult<Option<IssueRow>> {
     })
 }
 
-/// Look up an issue by key (`KEY-12`) or UUID and require `min` in its project.
+/// Look up an issue by key (`KEY-12`) or UUID and require `min` in its
+/// project, whose tickets must be on.
 pub async fn issue(
     db: &PgPool,
     user: &AuthUser,
     ident: &str,
     min: ProjectRole,
 ) -> ApiResult<IssueAccess> {
-    let row = lookup_issue(db, ident)
+    let not_found = || ApiError::not_found("issue");
+    let row = lookup_issue(db, ident).await?.ok_or_else(not_found)?;
+    let project = find_project(db, user.viewer(), &row.project_id.to_string())
         .await?
-        .ok_or_else(|| ApiError::not_found("issue"))?;
-    let role = match authz::require_project_role(db, user, row.project_id, min).await {
-        Err(ApiError::NotFound(_)) => return Err(ApiError::not_found("issue")),
-        other => other?,
-    };
+        .ok_or_else(not_found)?;
+    project.ensure_tickets()?;
+    project.role.require(min)?;
     Ok(IssueAccess {
         id: row.id,
-        key: format!("{}-{}", row.project_key, row.number),
-        project: ProjectAccess {
-            id: row.project_id,
-            key: row.project_key,
-            is_archived: row.is_archived,
-            role,
-        },
+        key: format!("{}-{}", project.key, row.number),
+        project,
     })
 }
 
@@ -188,13 +360,14 @@ pub async fn active_issue(
     Ok(i)
 }
 
-/// The role a given (other) user has in a project, as `authz` would compute it.
-pub async fn role_of(
+/// The role a given (other) user has as far as a project's tickets go:
+/// `None` also while they are off.
+pub async fn ticket_role_of(
     db: impl sqlx::PgExecutor<'_>,
     user_id: Uuid,
     project_id: Uuid,
 ) -> ApiResult<Option<ProjectRole>> {
-    Ok(sqlx::query_scalar("SELECT project_role_of($1, $2)")
+    Ok(sqlx::query_scalar("SELECT ticket_role_of($1, $2)")
         .bind(user_id)
         .bind(project_id)
         .fetch_one(db)

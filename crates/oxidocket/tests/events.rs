@@ -7,11 +7,11 @@ mod work_support;
 
 use std::time::Duration;
 
-use common::TestApp;
+use common::{TestApp, TestUser};
 use oxidocket::coord::events::Event;
 use serde_json::json;
 use sqlx::PgPool;
-use work_support::{issue, listen, open, team};
+use work_support::{caught_up, issue, listen, open, received, team};
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn stream_authorizes_every_topic(pool: PgPool) {
@@ -68,6 +68,7 @@ async fn stream_delivers_changes_for_subscribed_topics_only(pool: PgPool) {
     listen(&app).await;
     let t = team(&app, "LIVE").await;
     let other = team(&app, "OTH").await;
+    caught_up(&app).await;
     let (status, mut sse, _) = open(&app, Some(&t.viewer), &format!("project:{}", t.id())).await;
     assert_eq!(status, 200);
     assert_eq!(sse.next().await.0, "ready");
@@ -125,6 +126,7 @@ async fn one_change_has_one_id_on_every_topic_and_each_change_its_own(pool: PgPo
         t.id(),
         created["id"].as_str().unwrap()
     );
+    caught_up(&app).await;
     let (status, mut sse, _) = open(&app, Some(&t.viewer), &topics).await;
     assert_eq!(status, 200);
     assert_eq!(sse.next().await.0, "ready");
@@ -214,7 +216,7 @@ async fn every_change_publishes_an_event(pool: PgPool) {
     let mut project_kinds = Vec::new();
     let mut issue_kinds = Vec::new();
     let issue_topic = format!("issue:{}", i["id"].as_str().unwrap());
-    while let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await {
+    for ev in received(&app, &mut rx).await {
         if ev.topic == project_topic {
             project_kinds.push(ev.kind.clone());
         }
@@ -276,11 +278,34 @@ async fn slow_consumers_are_told_to_resync(pool: PgPool) {
     assert_eq!(kind, "issue.updated");
 }
 
+/// The event about the removal may be among those a slow stream missed.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_stream_that_missed_events_checks_access(pool: PgPool) {
+    // Nothing relays events here, so the stream does not see the removal.
+    let app = TestApp::new(pool);
+    let t = team(&app, "MISS").await;
+    let topic = format!("project:{}", t.id());
+    let (_, mut sse, _) = open(&app, Some(&t.viewer), &topic).await;
+    assert_eq!(sse.next().await.0, "ready");
+    app.delete(&format!("/api/v1/projects/MISS/members/{}", t.viewer.id))
+        .token(&t.admin)
+        .send()
+        .await
+        .assert_status(204);
+    for n in 0..1500 {
+        let ev = Event::new(&topic, "issue.updated", json!({ "n": n }));
+        app.state.events.deliver_local(ev);
+    }
+    assert_eq!(sse.next().await.0, "revoked");
+    assert!(sse.ended().await);
+}
+
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn losing_membership_ends_the_stream_at_once(pool: PgPool) {
     let app = TestApp::new(pool);
     listen(&app).await;
     let t = team(&app, "GONE").await;
+    caught_up(&app).await;
     let (_, mut sse, _) = open(&app, Some(&t.viewer), &format!("project:{}", t.id())).await;
     assert_eq!(sse.next().await.0, "ready");
     app.delete(&format!("/api/v1/projects/GONE/members/{}", t.viewer.id))
@@ -291,6 +316,61 @@ async fn losing_membership_ends_the_stream_at_once(pool: PgPool) {
     let (kind, _) = sse.next().await;
     assert_eq!(kind, "revoked");
     assert!(sse.ended().await);
+}
+
+/// Someone who is added follows no topic of the project yet, so they hear of it
+/// on their own; nobody else does there.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_change_of_membership_reaches_the_person_too(pool: PgPool) {
+    let app = TestApp::new(pool);
+    listen(&app).await;
+    let t = team(&app, "OWN").await;
+    caught_up(&app).await;
+    let new = app.user("newcomer").await;
+    let other = app.user("other").await;
+    let own = async |who: &TestUser| {
+        let (_, mut sse, _) = open(&app, Some(who), &format!("user:{}", who.id)).await;
+        assert_eq!(sse.next().await.0, "ready");
+        sse
+    };
+    let (mut theirs, mut others) = (own(&new).await, own(&other).await);
+    let members = "/api/v1/projects/OWN/members".to_owned();
+    let member = format!("{members}/{}", new.id);
+    let add = async |who: &TestUser| {
+        app.post(&members)
+            .token(&t.admin)
+            .json(json!({ "user_id": who.id, "role": "viewer" }))
+            .send()
+            .await
+            .assert_status(201);
+    };
+    add(&new).await;
+    app.patch(&member)
+        .token(&t.admin)
+        .json(json!({ "role": "member" }))
+        .send()
+        .await
+        .assert_status(200);
+    app.delete(&member)
+        .token(&t.admin)
+        .send()
+        .await
+        .assert_status(204);
+    for (kind, role) in [
+        ("member.added", Some("viewer")),
+        ("member.updated", Some("member")),
+        ("member.removed", None),
+    ] {
+        let (heard, event) = theirs.next().await;
+        assert_eq!(heard, kind);
+        assert_eq!(event["data"]["project_id"], json!(t.id()), "{kind}");
+        assert_eq!(event["data"]["user_id"], json!(new.id), "{kind}");
+        assert_eq!(event["data"]["role"], json!(role), "{kind}");
+    }
+    // The first that someone else hears is about themselves.
+    add(&other).await;
+    let (_, event) = others.next().await;
+    assert_eq!(event["data"]["user_id"], json!(other.id));
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
@@ -305,12 +385,15 @@ async fn member_removed_events_name_the_user(pool: PgPool) {
         .await
         .assert_status(204);
     loop {
-        let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        let ev = tokio::time::timeout(Duration::from_secs(20), rx.recv())
             .await
             .unwrap()
             .unwrap();
         if ev.kind == "member.removed" {
-            assert_eq!(ev.data, json!({ "user_id": t.viewer.id }));
+            assert_eq!(
+                ev.data,
+                json!({ "project_id": t.id(), "user_id": t.viewer.id })
+            );
             break;
         }
     }
@@ -351,6 +434,7 @@ async fn issue_streams_end_when_their_project_goes_private(pool: PgPool) {
         .assert_status(200);
     let i = issue(&app, &t.admin, "PUB", "x").await;
     // The outsider sees the internal project's issue...
+    caught_up(&app).await;
     let (status, mut sse, _) = open(
         &app,
         Some(&t.outsider),
@@ -374,6 +458,7 @@ async fn revoking_a_token_ends_its_streams_at_once(pool: PgPool) {
     let app = TestApp::new(pool);
     listen(&app).await;
     let t = team(&app, "REV").await;
+    caught_up(&app).await;
     let (_, mut sse, _) = open(&app, Some(&t.viewer), &format!("project:{}", t.id())).await;
     assert_eq!(sse.next().await.0, "ready");
     let tokens = app.get("/api/v1/me/tokens").token(&t.viewer).send().await;

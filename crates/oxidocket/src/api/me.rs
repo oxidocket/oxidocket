@@ -12,7 +12,7 @@
 
 use axum::{
     Json,
-    extract::{Path, Query, State},
+    extract::{DefaultBodyLimit, Path, Query, State},
     http::{HeaderMap, StatusCode},
 };
 use axum_extra::extract::CookieJar;
@@ -34,11 +34,14 @@ use crate::{
     auth::{
         AuthUser, Credential, SESSION_COOKIE, bearer,
         grants::{Grant, MCP_ONLY_SCOPE, is_mcp_only},
-        password, session, token,
+        password::{self, By},
+        session, token,
         token_policy::{self, Lifetime},
     },
+    bodies,
+    connections::Slot,
     crypto::SecretKey,
-    error::{ApiError, ApiResult, Problem},
+    error::{ApiError, ApiResult, MAX_MESSAGES, Problem},
     pi,
     state::AppState,
     users::{self, FieldErrors, User, UserChanges},
@@ -48,6 +51,9 @@ pub const THEMES: [&str; 3] = ["dark", "light", "system"];
 pub const DEFAULT_THEME: &str = "dark";
 /// Serialized preferences are capped so the column cannot be abused as storage.
 pub const MAX_PREFERENCES_BYTES: usize = 16 * 1024;
+/// Objects and lists in them. Each takes up to 1 KB of memory, however short its
+/// text is, while the request waits for the database.
+const MAX_PREFERENCES_GROUPS: usize = 200;
 pub const MAX_TOKEN_NAME: usize = 100;
 pub const MAX_ACTIVE_TOKENS: i64 = 100;
 /// Token scopes, weakest first. Each scope implies the ones before it.
@@ -243,8 +249,18 @@ async fn get_preferences(State(state): State<AppState>, user: AuthUser) -> ApiRe
     Ok(Json(load_preferences(&state, user.id).await?))
 }
 
+/// How many objects and lists `value` has, itself included.
+fn groups(value: &Value) -> usize {
+    match value {
+        Value::Object(members) => 1 + members.values().map(groups).sum::<usize>(),
+        Value::Array(items) => 1 + items.iter().map(groups).sum::<usize>(),
+        _ => 0,
+    }
+}
+
 /// Replace your UI preferences: `{ "theme": "dark" | "light" | "system", ... }`.
-/// Other keys are free-form UI settings (16 KiB max in total).
+/// Other keys are free-form UI settings (16 KiB max in total, with at most
+/// 200 objects and lists).
 #[utoipa::path(
     put, path = "/me/preferences", tag = "me", operation_id = "putPreferences",
     request_body = Object,
@@ -257,7 +273,7 @@ async fn get_preferences(State(state): State<AppState>, user: AuthUser) -> ApiRe
 async fn put_preferences(
     State(state): State<AppState>,
     user: AuthUser,
-    Json(prefs): Json<Value>,
+    JsonBody(prefs): JsonBody<Value>,
 ) -> ApiResult<Json<Value>> {
     let Value::Object(map) = &prefs else {
         return Err(ApiError::invalid("preferences", "must be a JSON object"));
@@ -273,6 +289,14 @@ async fn put_preferences(
         errs.add(
             "preferences",
             [format!("must be at most {MAX_PREFERENCES_BYTES} bytes")],
+        );
+    }
+    if groups(&prefs) > MAX_PREFERENCES_GROUPS {
+        errs.add(
+            "preferences",
+            [format!(
+                "must have at most {MAX_PREFERENCES_GROUPS} objects and lists"
+            )],
         );
     }
     // serde_json escapes NUL as \u0000, which jsonb cannot store.
@@ -363,6 +387,11 @@ async fn swap_password(
         .bind(user.id)
         .execute(&mut *tx)
         .await?;
+    // All of them, by id: this one gives its proof, and the others end.
+    sqlx::query("SELECT 1 FROM sessions WHERE user_id = $1 ORDER BY id FOR UPDATE")
+        .bind(user.id)
+        .execute(&mut *tx)
+        .await?;
     if proven && !consume_session_proof(tx, user, jar, stored).await? {
         return Err(ApiError::invalid("current_password", "is required"));
     }
@@ -414,36 +443,24 @@ pub(crate) fn current_session_hash(user: &AuthUser, jar: &CookieJar) -> Option<V
         .flatten()
 }
 
-/// Change your password. Signs out every other session; with
-/// `revoke_tokens` also revokes all API tokens. Browser sessions only.
-///
-/// Wrong current passwords are audited and limited per account, separately
-/// from anonymous login failures. `current_password` may be omitted only
-/// during a forced change, once, from the session that just signed on with
-/// the temporary password (within 5 minutes, and only while that password is
-/// still current). The change applies only if the verified password is
-/// still the current one.
-#[utoipa::path(
-    post, path = "/me/password", tag = "me", operation_id = "changePassword",
-    request_body = ChangePassword,
-    responses(
-        (status = 204, description = "Password changed; other sessions revoked"),
-        (status = 401, body = Problem),
-        (status = 403, body = Problem, description = "Not a browser session, or missing CSRF header"),
-        (status = 409, body = Problem, description = "Account has no local password (SSO)"),
-        (status = 422, body = Problem),
-        (status = 429, body = Problem),
-    )
-)]
-#[allow(clippy::too_many_lines)]
-async fn change_password(
-    State(state): State<AppState>,
-    user: AuthUser,
-    client: ClientInfo,
-    jar: CookieJar,
-    Json(req): Json<ChangePassword>,
-) -> ApiResult<StatusCode> {
-    require_session(&user)?;
+/// A password change that was checked.
+struct NewPassword {
+    /// The hash of the password that was checked.
+    stored: String,
+    /// By the session, not by the password.
+    proven: bool,
+    new_hash: String,
+}
+
+/// Check a password change and hash the new password. It waits for its turn, so the
+/// request has no slot for changes meanwhile.
+async fn new_password(
+    state: &AppState,
+    user: &AuthUser,
+    client: &ClientInfo,
+    jar: &CookieJar,
+    req: ChangePassword,
+) -> ApiResult<NewPassword> {
     let stored: Option<String> =
         sqlx::query_scalar("SELECT password_hash FROM users WHERE id = $1")
             .bind(user.id)
@@ -455,16 +472,17 @@ async fn change_password(
         ));
     };
     let proven =
-        req.current_password.is_none() && session_proves(&state.db, &user, &jar, &stored).await?;
+        req.current_password.is_none() && session_proves(&state.db, user, jar, &stored).await?;
     if req.current_password.is_none() && !proven {
         return Err(ApiError::invalid("current_password", "is required"));
     }
     let mut errs = FieldErrors::default();
     errs.add("new_password", users::password_errors(&req.new_password));
+    let by = By::Person(user.id);
     let same = match &req.current_password {
         Some(current) => *current == req.new_password,
         // Proven by the session: compare with the stored one instead.
-        None => password::verify(req.new_password.clone(), stored.clone()).await,
+        None => password::verify(by, req.new_password.clone(), stored.clone()).await?,
     };
     if same {
         errs.add(
@@ -487,17 +505,17 @@ async fn change_password(
     };
     let verified = match req.current_password {
         None => proven,
+        Some(current) if current.len() > users::MAX_PASSWORD || users::has_nul(&current) => false,
         Some(current) => {
-            current.len() <= users::MAX_PASSWORD
-                && !users::has_nul(&current)
-                && password::verify(current, stored.clone()).await
+            let tried = password::verify(by, current, stored.clone()).await;
+            attempt.counted(&state.db, tried).await?
         }
     };
     if !verified {
         audit::record(
             &state.db,
             audit_self(
-                &user,
+                user,
                 "user.password_change_failed",
                 client.sealed_into(
                     &state.config.secret_key,
@@ -510,7 +528,52 @@ async fn change_password(
     }
     attempt.succeeded(&state.db).await?;
 
-    let new_hash = password::hash(req.new_password).await?;
+    let new_hash = password::hash(by, req.new_password).await?;
+    Ok(NewPassword {
+        stored,
+        proven,
+        new_hash,
+    })
+}
+
+/// Change your password. Signs out every other session; with
+/// `revoke_tokens` also revokes all API tokens. Browser sessions only.
+///
+/// Wrong current passwords are audited and limited per account, separately
+/// from anonymous login failures. `current_password` may be omitted only
+/// during a forced change, once, from the session that just signed on with
+/// the temporary password (within 5 minutes, and only while that password is
+/// still current). The change applies only if the verified password is
+/// still the current one.
+#[utoipa::path(
+    post, path = "/me/password", tag = "me", operation_id = "changePassword",
+    request_body = ChangePassword,
+    responses(
+        (status = 204, description = "Password changed; other sessions revoked"),
+        (status = 401, body = Problem),
+        (status = 403, body = Problem, description = "Not a browser session, or missing CSRF header"),
+        (status = 409, body = Problem, description = "Account has no local password (SSO)"),
+        (status = 422, body = Problem),
+        (status = 429, body = Problem),
+    )
+)]
+async fn change_password(
+    State(state): State<AppState>,
+    user: AuthUser,
+    client: ClientInfo,
+    jar: CookieJar,
+    slot: Slot,
+    Json(req): Json<ChangePassword>,
+) -> ApiResult<StatusCode> {
+    require_session(&user)?;
+    let revoke_tokens = req.revoke_tokens;
+    let NewPassword {
+        stored,
+        proven,
+        new_hash,
+    } = slot
+        .after(new_password(&state, &user, &client, &jar, req))
+        .await?;
     let keep = current_session_hash(&user, &jar);
     let mut tx = state.db.begin().await?;
     swap_password(&mut tx, &user, &jar, &stored, new_hash, proven).await?;
@@ -522,7 +585,7 @@ async fn change_password(
     .execute(&mut *tx)
     .await?
     .rows_affected();
-    let tokens_revoked = if req.revoke_tokens {
+    let tokens_revoked = if revoke_tokens {
         users::announce_revocation(&mut tx, &state.events, user.id, "token.revoked").await?;
         users::revoke_all_tokens(&mut tx, user.id).await?
     } else {
@@ -564,7 +627,8 @@ pub struct TokenInfo {
     /// no REST access at all.
     pub scopes: Vec<String>,
     /// What the key may do on the `/mcp` endpoint (see `docs/mcp.md`). Empty:
-    /// nothing. Independent of `scopes`.
+    /// nothing. Independent of `scopes`, but for `spaces.include`: without it the
+    /// key reaches no personal space over REST either.
     #[schema(value_type = Vec<Grant>)]
     pub mcp_grants: Vec<String>,
     pub created_at: DateTime<Utc>,
@@ -600,10 +664,11 @@ pub struct CreateToken {
     #[serde(default)]
     #[schema(value_type = Vec<TokenScope>, example = json!(["read"]))]
     pub scopes: Vec<String>,
-    /// What the key may do on the `/mcp` endpoint: any of `issues.search`,
-    /// `issues.read`, `issues.create`, `issues.update`, `issues.delete`,
-    /// `users.find`. Grants never imply REST access, and never go beyond what
-    /// the key's owner may do at the time of the call.
+    /// What the key may do on the `/mcp` endpoint (see `docs/mcp.md`). These
+    /// grants never imply REST access, and never go beyond what the key's owner
+    /// may do at the time of the call. `pages.update` and `pages.delete` need
+    /// `pages.read`. `spaces.include` is for the whole key: without it, there are
+    /// no personal spaces for it, on `/mcp` or over REST.
     #[serde(default)]
     #[schema(value_type = Vec<Grant>, example = json!(["issues.search", "issues.read"]))]
     pub mcp_grants: Vec<String>,
@@ -635,11 +700,13 @@ const TOKEN_COLUMNS: &str =
 
 /// Validate requested MCP grants: known values only, deduplicated, in the
 /// canonical order. Creating keys is session-only, so the creator holds every
-/// right; the owner's rights are checked again at each call.
-fn effective_grants(requested: &[String]) -> Result<Vec<String>, Vec<String>> {
+/// right; the owner's rights are checked again at each call. `has_scopes`: the
+/// key can use the REST API too.
+fn effective_grants(requested: &[String], has_scopes: bool) -> Result<Vec<String>, Vec<String>> {
     let unknown: Vec<String> = requested
         .iter()
         .filter(|g| Grant::parse(g).is_none())
+        .take(MAX_MESSAGES)
         .map(|g| {
             format!(
                 "unknown grant {g:?}; use any of {}",
@@ -650,11 +717,23 @@ fn effective_grants(requested: &[String]) -> Result<Vec<String>, Vec<String>> {
     if !unknown.is_empty() {
         return Err(unknown);
     }
-    Ok(Grant::ALL
+    let grants: Vec<Grant> = Grant::ALL
         .into_iter()
         .filter(|g| requested.iter().any(|r| r == g.as_str()))
-        .map(|g| g.as_str().to_owned())
-        .collect())
+        .collect();
+    if !grants.contains(&Grant::PagesRead)
+        && let Some(g) = grants.iter().find(|g| g.needs_reading())
+    {
+        return Err(vec![format!("{} needs pages.read as well", g.as_str())]);
+    }
+    let for_pages = grants.iter().any(|g| g.is_for_pages());
+    if grants.contains(&Grant::SpacesInclude) && !for_pages && !has_scopes {
+        return Err(vec![
+            "spaces.include has nothing that it could apply to; add a scope or a grant for pages"
+                .into(),
+        ]);
+    }
+    Ok(grants.iter().map(|g| g.as_str().to_owned()).collect())
 }
 
 /// Validate requested scopes and expand implied ones. A caller can never mint
@@ -823,7 +902,7 @@ async fn max_token_lifetime(
     state: &AppState,
     tx: &mut sqlx::PgConnection,
 ) -> ApiResult<Option<u32>> {
-    let stored = settings::hold(tx, state.config.settings_wait).await?;
+    let stored = settings::hold(tx, settings::Lock::Share, state.config.settings_wait).await?;
     Ok(stored.settings.max_token_lifetime_days)
 }
 
@@ -876,10 +955,11 @@ async fn create_token(
     let name = req.name.trim().to_owned();
     let mut errs = FieldErrors::default();
     errs.add("name", users::text_errors(&name, 1, MAX_TOKEN_NAME));
-    let mcp_grants = effective_grants(&req.mcp_grants).unwrap_or_else(|e| {
-        errs.add("mcp_grants", e);
-        Vec::new()
-    });
+    let mcp_grants =
+        effective_grants(&req.mcp_grants, !req.scopes.is_empty()).unwrap_or_else(|e| {
+            errs.add("mcp_grants", e);
+            Vec::new()
+        });
     let scopes =
         effective_scopes(&user, &req.scopes, !req.mcp_grants.is_empty()).unwrap_or_else(|e| {
             errs.add("scopes", e);
@@ -1251,7 +1331,12 @@ pub fn router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(get_me, update_me))
         .routes(routes!(get_session))
-        .routes(routes!(get_preferences, put_preferences))
+        .merge(
+            OpenApiRouter::new()
+                .routes(routes!(get_preferences, put_preferences))
+                // They are read as a tree of any shape, so not a large one.
+                .layer(DefaultBodyLimit::max(bodies::SMALL)),
+        )
         .routes(routes!(change_password))
         .routes(routes!(list_tokens, create_token, revoke_all_tokens))
         .routes(routes!(get_token_policy))
@@ -1271,6 +1356,7 @@ mod tests {
             display_name: "U".into(),
             is_admin,
             credential,
+            reach: crate::auth::Reach::InPerson,
             scopes: scopes.iter().map(|s| (*s).to_owned()).collect(),
         }
     }
@@ -1323,11 +1409,17 @@ mod tests {
     #[test]
     fn grants_are_validated_deduplicated_and_ordered() {
         assert_eq!(
-            effective_grants(&req(&["users.find", "issues.read", "issues.read"])).unwrap(),
+            effective_grants(&req(&["users.find", "issues.read", "issues.read"]), false).unwrap(),
             ["issues.read", "users.find"]
         );
-        assert_eq!(effective_grants(&req(&[])).unwrap(), Vec::<String>::new());
-        let errs = effective_grants(&req(&["issues.read", "issues.*", "admin"])).unwrap_err();
+        assert_eq!(
+            effective_grants(&req(&[]), false).unwrap(),
+            Vec::<String>::new()
+        );
+        assert!(effective_grants(&req(&["spaces.include", "issues.read"]), false).is_err());
+        assert!(effective_grants(&req(&["spaces.include", "pages.read"]), false).is_ok());
+        let errs =
+            effective_grants(&req(&["issues.read", "issues.*", "admin"]), false).unwrap_err();
         assert_eq!(errs.len(), 2);
         assert!(errs[0].contains("issues.*"));
     }

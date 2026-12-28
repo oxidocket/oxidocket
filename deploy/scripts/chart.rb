@@ -12,6 +12,7 @@
 #
 # Needs: helm (v3.8+ or v4), kubeconform (validate only).
 
+require "fileutils"
 require "open3"
 
 ROOT = File.expand_path("../..", __dir__)
@@ -20,6 +21,14 @@ RENDERED = File.join(ROOT, "deploy/k8s/oxidocket.yaml")
 KUBE_VERSION = ENV.fetch("KUBE_VERSION", "1.31.0")
 CRD_SCHEMAS = "https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/" \
               "{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json"
+
+# Kinds that do not come with Kubernetes: `monitoring.coreos.com/v1`, but not
+# `apps/v1` or `policy.k8s.io/v1`.
+ADDED_KINDS = %r{^apiVersion: (?!\S+\.k8s\.io/)\S+\.\S+/}
+
+# Schemas that were downloaded stay here, so that a later run needs no network
+# for them. (CI keeps the folder too.) Delete it to get them again.
+SCHEMAS = File.join(ROOT, "target/kube-schemas")
 
 # Values that the plain (Helm-less) manifests are rendered with.
 PLAIN_VALUES = %w[
@@ -50,6 +59,9 @@ MUST_FAIL = {
   "grace period <= preStop sleep" => ["terminationGracePeriodSeconds=5", "preStopSleepSeconds=10",
                                       "secrets.databaseUrl=postgres://x"],
   "ingress without hosts" => ["ingress.enabled=true", "ingress.hosts=null", "secrets.databaseUrl=postgres://x"],
+  "converter without a network policy" => ["converter.enabled=true", "networkPolicy.enabled=false",
+                                            "secrets.databaseUrl=postgres://x"],
+  "converter URL with a password" => ["converter.url=http://me:secret@gotenberg:3000", "secrets.databaseUrl=postgres://x"],
   "no database configured" => [],
 }.freeze
 
@@ -61,6 +73,11 @@ end
 
 def template(*args)
   run!("helm", "template", "oxidocket", CHART, "--kube-version", KUBE_VERSION, *args)
+end
+
+def kubeconform(*args, input: nil)
+  FileUtils.mkdir_p(SCHEMAS)
+  run!("kubeconform", "-strict", "-summary", "-kubernetes-version", KUBE_VERSION, "-cache", SCHEMAS, *args, input: input)
 end
 
 def plain_manifests
@@ -85,14 +102,16 @@ def validate
     name = File.basename(file)
     run!("helm", "lint", "--strict", CHART, "-f", file)
     manifests = template("-f", file)
-    run!("kubeconform", "-strict", "-summary", "-kubernetes-version", KUBE_VERSION,
-         "-schema-location", "default", "-schema-location", CRD_SCHEMAS, input: manifests)
+    # Each kind is looked up in its own catalog only: that one is missing in the
+    # other is not remembered, and would be asked for each time.
+    added, builtin = manifests.split(/^---$/).partition { |m| m.match?(ADDED_KINDS) }
+    kubeconform(input: builtin.join("---"))
+    kubeconform("-schema-location", CRD_SCHEMAS, input: added.join("---")) if added.any?
     puts "ok   #{name}: lint, template, kubeconform"
   end
-  run!("kubeconform", "-strict", "-summary", "-kubernetes-version", KUBE_VERSION, RENDERED)
+  kubeconform(RENDERED)
   puts "ok   deploy/k8s/oxidocket.yaml: kubeconform"
-  run!("kubeconform", "-strict", "-summary", "-kubernetes-version", KUBE_VERSION,
-       input: run!("kubectl", "kustomize", File.join(ROOT, "deploy/k8s")))
+  kubeconform(input: run!("kubectl", "kustomize", File.join(ROOT, "deploy/k8s")))
   puts "ok   kubectl kustomize deploy/k8s: kubeconform"
 
   MUST_FAIL.each do |what, sets|

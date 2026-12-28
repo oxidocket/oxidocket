@@ -10,6 +10,7 @@
   import { focusFirstInvalid, submitOnModEnter } from '../../lib/forms.js';
   import { PROJECT_COLORS, VISIBILITY, defaultVisibility, newProjectBody } from '../../lib/projects.js';
   import { instance } from '../../state/instance.svelte.js';
+  import AreaSwitches from './AreaSwitches.svelte';
   import ColorSwatches from '../../components/ColorSwatches.svelte';
   import { createProject } from '../../state/projects.svelte.js';
   import { navigate } from '../../state/nav.svelte.js';
@@ -26,6 +27,8 @@
   let description = $state('');
   let visibility = $state(defaultVisibility(instance));
   let color = $state(COLORS[0]);
+  let tickets = $state(true);
+  let pages = $state(true);
   let errors = $state({});
   let busy = $state(false);
 
@@ -33,6 +36,7 @@
     if (!open) return;
     name = key = description = '';
     keyTouched = false;
+    tickets = pages = true;
     visibility = defaultVisibility(instance);
     color = COLORS[Math.floor(Math.random() * COLORS.length)];
     errors = {};
@@ -56,7 +60,7 @@
     busy = true;
     errors = {};
     try {
-      const p = await createProject(newProjectBody({ name, key, description, visibility, color }));
+      const p = await createProject(newProjectBody({ name, key, description, visibility, color, tickets, pages }));
       open = false;
       toast.success(`Created ${p.name}`);
       navigate(`/projects/${encodeURIComponent(p.key)}`);
@@ -72,14 +76,14 @@
   }
 </script>
 
-<Dialog bind:open title="Create project" description="Projects group issues, boards and sprints. You'll be its admin.">
+<Dialog bind:open title="Create project" description="A project holds issues, pages or both. You'll be its admin.">
   <form id="create-project" class="form" onsubmit={submit} {@attach submitOnModEnter} novalidate>
     <Input label="Name" bind:value={name} error={errors.name} placeholder="e.g. Payments" required autofocus maxlength={80} />
     <Input
       label="Key"
       bind:value={key}
       error={errors.key}
-      hint="Prefixes issue numbers, like {key || 'PAY'}-42. 2–10 capital letters or digits."
+      hint={tickets ? `Prefixes issue numbers, like ${key || 'PAY'}-42. 2–10 capital letters or digits.` : 'Names the project in links. 2–10 capital letters or digits.'}
       required
       maxlength={10}
       class="key"
@@ -100,6 +104,7 @@
       />
       <ColorSwatches bind:value={color} name="color" legend="Colour" />
     </div>
+    <AreaSwitches bind:tickets bind:pages {errors} legend="What it holds" />
   </form>
   {#snippet footer()}
     <Button variant="ghost" onclick={() => (open = false)}>Cancel</Button>

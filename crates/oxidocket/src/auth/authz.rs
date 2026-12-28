@@ -3,7 +3,7 @@
 //! Authorization: what the caller may do in a project.
 //!
 //! Roles are ordered `Viewer < Member < Admin`. System administrators act as
-//! project admins everywhere. `internal` projects grant `Viewer` to every
+//! project admins everywhere but in personal spaces. `internal` projects grant `Viewer` to every
 //! signed-in user. Missing access to a private project is reported as 404 so
 //! project existence is not leaked.
 
@@ -26,17 +26,31 @@ pub enum ProjectRole {
     Admin,
 }
 
+impl ProjectRole {
+    /// 403 unless this role is at least `min`.
+    pub fn require(self, min: Self) -> ApiResult<()> {
+        if self >= min {
+            Ok(())
+        } else {
+            Err(ApiError::forbidden(format!(
+                "this action requires the {min:?} role in the project"
+            )))
+        }
+    }
+}
+
 /// The caller's effective role in a project, or `None` if they cannot see it.
 /// The rule lives in one place, the SQL function `project_role_of` (migration
-/// 0301), which queries embedding visibility checks reuse too.
+/// 1006), which queries embedding visibility checks reuse too.
 pub async fn project_role(
     db: &PgPool,
     user: &AuthUser,
     project_id: Uuid,
 ) -> ApiResult<Option<ProjectRole>> {
-    Ok(sqlx::query_scalar("SELECT project_role_of($1, $2)")
+    Ok(sqlx::query_scalar("SELECT project_role_of($1, $2, $3)")
         .bind(user.id)
         .bind(project_id)
+        .bind(user.reach)
         .fetch_one(db)
         .await?)
 }
@@ -48,21 +62,9 @@ pub async fn require_project_role(
     project_id: Uuid,
     min: ProjectRole,
 ) -> ApiResult<ProjectRole> {
-    match project_role(db, user, project_id).await? {
-        None => Err(ApiError::not_found("project")),
-        Some(role) if role >= min => Ok(role),
-        Some(_) => Err(ApiError::forbidden(format!(
-            "this action requires the {min:?} role in the project"
-        ))),
-    }
-}
-
-/// IDs of every project the caller can see.
-pub async fn visible_project_ids(db: &PgPool, user: &AuthUser) -> ApiResult<Vec<Uuid>> {
-    Ok(sqlx::query_scalar(
-        "SELECT p.id FROM projects p WHERE project_role_of($1, p.id) IS NOT NULL",
-    )
-    .bind(user.id)
-    .fetch_all(db)
-    .await?)
+    let role = project_role(db, user, project_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("project"))?;
+    role.require(min)?;
+    Ok(role)
 }

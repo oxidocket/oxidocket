@@ -18,12 +18,14 @@
 import { compile } from '../lib/router.js';
 import { BASE } from '../lib/api.js';
 import { reasonPhrase } from '../lib/http.js';
+import { pageRoutes } from './pages.js';
+import { spaceAsProject, spaceRoutes } from './spaces.js';
 import { schemas, ref } from './schemas.js';
 import { id, load, publicUser, resetDb, save, userRef } from './db.js';
 
 const SCENARIO_KEY = 'oxidocket.mock.scenario';
 
-/** The open event streams. Only changes of the settings and of tokens are published. */
+/** The open event streams. Only changes of the settings, of tokens, of pages and of previews are published. */
 const streams = new Set();
 const sse = (event, data) => new TextEncoder().encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
 const publish = (topic, kind, data) => {
@@ -67,10 +69,12 @@ function scenario() {
   return sessionStorage.getItem(SCENARIO_KEY) ?? 'default';
 }
 
+const spaces = spaceRoutes({ Problem, invalid, notFound, adminOnly: (user) => adminOnly(user), publish });
+
 /**
  * Route table. `body`/`response` name schemas for the generated OpenAPI doc.
  * @type {Array<{ method: string, path: string, tag: string, op: string, summary: string, public?: boolean,
- *   body?: string, response?: string, status?: number, query?: string[], etag?: (result: any) => string,
+ *   body?: string, binary?: boolean, response?: string, status?: number, query?: string[], etag?: (result: any) => string,
  *   handler: (ctx: any) => any }>}
  */
 const routes = [
@@ -245,14 +249,110 @@ const routes = [
       if (!/^[A-Z][A-Z0-9]{1,9}$/.test(key)) errors.key = ['Use 2–10 capital letters or digits, starting with a letter.'];
       else if (db.projects.some((p) => p.key === key)) errors.key = ['is already in use'];
       if (!body.name?.trim()) errors.name = ['Enter a project name.'];
+      Object.assign(errors, areaErrors(body, {}));
       if (Object.keys(errors).length) throw invalid(errors);
       const at = new Date().toISOString();
-      const p = { id: id(), key, name: body.name.trim(), description: body.description?.trim() ?? '', lead: userRef(user), visibility: body.visibility ?? 'private', color: body.color ?? null, icon: null, is_archived: false, created_at: at, updated_at: at, my_role: 'admin' };
+      const p = { id: id(), key, name: body.name.trim(), description: body.description?.trim() ?? '', lead: userRef(user), visibility: body.visibility ?? 'private', color: body.color ?? null, icon: null, is_archived: false, tickets_enabled: body.tickets_enabled ?? true, pages_enabled: body.pages_enabled ?? true, created_at: at, updated_at: at, my_role: 'admin' };
       db.projects.push(p);
       return p;
     },
   },
+  {
+    method: 'GET', path: '/projects/{key}/members', tag: 'projects', op: 'listProjectMembers', summary: 'List project members.',
+    handler: ({ db, user, params }) => {
+      const p = findProject(db, params.key);
+      if (p.space) return spaces.membersOf(db, user, p.id);
+      return db.users.map((u) => ({ user: userRef(u), role: u.id === user.id ? p.my_role : 'member' }));
+    },
+  },
+  // The mock has no issues: these are what a project screen asks for first.
+  { method: 'GET', path: '/projects/{key}/workflow', tag: 'workflows', op: 'getWorkflow', summary: 'The workflow of a project.', handler: ({ db, params }) => (ticketsOf(db, params.key), { statuses: [], transitions: [], restricted: false }) },
+  { method: 'GET', path: '/projects/{key}/issue-types', tag: 'issue-types', op: 'listIssueTypes', summary: 'The issue types of a project.', handler: ({ db, params }) => (ticketsOf(db, params.key), []) },
+  { method: 'GET', path: '/projects/{key}/boards', tag: 'boards', op: 'listBoards', summary: 'The boards of a project.', handler: ({ db, params }) => (ticketsOf(db, params.key), []) },
   { method: 'GET', path: '/projects/{key}', tag: 'projects', op: 'getProject', summary: 'A project by key or id.', response: 'Project', handler: ({ db, params }) => findProject(db, params.key) },
+  // ---- attachments: who refers to a file is not simulated, so all of them are unused, everyone signed on can read them, and none moves with a page
+  {
+    method: 'POST', path: '/projects/{key}/attachments', tag: 'attachments', op: 'uploadAttachment', summary: 'Upload a file. The body is the file; its name is in Content-Disposition or ?name=.', response: 'Attachment', status: 201, query: ['name'], binary: true,
+    handler: async ({ db, user, params, query, headers, body }) => {
+      const project = findProject(db, params.key);
+      const sent = new Headers(headers).get('content-disposition') ?? '';
+      const encoded = /filename\*=UTF-8''([^;]+)/i.exec(sent)?.[1];
+      const name = query.name ?? (encoded ? decodeURIComponent(encoded) : /filename="?([^";]+)/i.exec(sent)?.[1]);
+      if (!name) throw invalid({ name: ['is required, in Content-Disposition or as ?name='] });
+      const bytes = new Uint8Array(await new Response(body).arrayBuffer());
+      if (!bytes.length) throw invalid({ file: ['is empty'] });
+      const usage = attachmentUsage(db, project);
+      if (bytes.length > usage.max_file_bytes) throw new Problem(413, 'Payload Too Large', `the file is larger than the limit of ${db.settings.max_attachment_mib} MiB`, undefined, { type: 'payload_too_large' });
+      if (usage.bytes + bytes.length > usage.max_bytes) throw new Problem(409, 'Conflict', 'The project has no room for this file.', undefined, { type: 'attachment_quota_exceeded' });
+      const unused = db.attachments.filter((a) => a.project_id === project.id && a.uploaded_by.id === user.id).reduce((sum, a) => sum + a.size_bytes, bytes.length);
+      if (unused > 10 * usage.max_file_bytes) throw new Problem(409, 'Conflict', 'Your files in this project that no text has used yet would take too much space.', undefined, { type: 'unused_quota_exceeded' });
+      const media_type = mediaType(bytes);
+      const file = {
+        id: id(), project_id: project.id, name, media_type, size_bytes: bytes.length,
+        sha256: [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))].map((b) => b.toString(16).padStart(2, '0')).join(''),
+        inline: media_type.startsWith('image/'), uploaded_by: userRef(user), created_at: new Date().toISOString(),
+      };
+      file.content_url = `${BASE}/attachments/${file.id}/content`;
+      db.attachments.push(file);
+      contents.set(file.id, bytes);
+      return file;
+    },
+  },
+  { method: 'GET', path: '/projects/{key}/attachments/usage', tag: 'attachments', op: 'getAttachmentUsage', summary: "The space a project's attachments take, and the limits.", response: 'AttachmentUsage', handler: ({ db, params }) => attachmentUsage(db, findProject(db, params.key)) },
+  {
+    method: 'GET', path: '/projects/{key}/attachments/unused', tag: 'attachments', op: 'listUnusedAttachments', summary: "The files of a project that no text refers to: yours, or everyone's for project administrators.", response: 'UnusedAttachmentPage', query: ['limit', 'cursor'],
+    handler: ({ db, user, params }) => {
+      const project = findProject(db, params.key);
+      const listed = (a) => a.project_id === project.id && (project.my_role === 'admin' || a.uploaded_by.id === user.id);
+      return { items: db.attachments.filter(listed).map(({ id, size_bytes, uploaded_by, created_at }) => ({ id, size_bytes, uploaded_by, created_at })), next_cursor: null };
+    },
+  },
+  { method: 'GET', path: '/attachments/{id}', tag: 'attachments', op: 'getAttachment', summary: 'An attachment without its content.', response: 'Attachment', handler: ({ db, params }) => findAttachment(db, params.id) },
+  {
+    method: 'GET', path: '/attachments/{id}/content', tag: 'attachments', op: 'getAttachmentContent', summary: 'The content of an attachment. The mock keeps it until the page is reloaded.',
+    handler: ({ db, params }) => {
+      const file = findAttachment(db, params.id);
+      if (!contents.has(file.id)) throw notFound();
+      return new Response(contents.get(file.id), { headers: { 'content-type': file.media_type, etag: `"${file.sha256}"` } });
+    },
+  },
+  { method: 'GET', path: '/attachments/{id}/preview', tag: 'attachments', op: 'getAttachmentPreview', summary: 'The preview of an attachment: whether there is a PDF to show, and where.', response: 'Preview', handler: ({ db, params }) => preview(db, findAttachment(db, params.id)) },
+  {
+    method: 'POST', path: '/attachments/{id}/preview', tag: 'attachments', op: 'requestAttachmentPreview', summary: 'Ask for the preview of an office document. The mock pretends to convert it.', response: 'Preview',
+    handler: ({ db, params }) => {
+      const file = findAttachment(db, params.id);
+      if (preview(db, file).state === 'available') convert(file, ['waiting', 'converting', 'ready']);
+      return preview(db, file);
+    },
+  },
+  {
+    method: 'GET', path: '/attachments/{id}/preview/content', tag: 'attachments', op: 'getAttachmentPreviewContent', summary: 'The PDF of a converted preview.',
+    handler: ({ db, params }) => {
+      const file = findAttachment(db, params.id);
+      if (preview(db, file).state !== 'ready' || file.media_type === PDF) throw new Problem(404, 'Not Found', 'There is no converted preview of this file.', undefined, { type: 'preview_not_ready' });
+      return new Response(PREVIEW, { headers: { 'content-type': PDF, etag: '"preview"' } });
+    },
+  },
+  {
+    method: 'DELETE', path: '/attachments/{id}', tag: 'attachments', op: 'deleteAttachment', summary: 'Delete an attachment.', status: 204, query: ['unused_only'],
+    handler: ({ db, params }) => {
+      const file = findAttachment(db, params.id);
+      db.attachments.splice(db.attachments.indexOf(file), 1);
+      contents.delete(file.id);
+    },
+  },
+  {
+    method: 'PATCH', path: '/projects/{key}', tag: 'projects', op: 'updateProject', summary: 'Update a project. Project admins only.', body: 'ProjectPatch', response: 'Project',
+    handler: ({ db, params, body }) => {
+      const p = findProject(db, params.key);
+      if (p.my_role !== 'admin') throw new Problem(403, 'Forbidden', 'this action requires the Admin role in the project');
+      const errors = areaErrors(body, p);
+      if (Object.keys(errors).length) throw invalid(errors);
+      return Object.assign(p, body, { updated_at: new Date().toISOString() });
+    },
+  },
+  ...spaces.routes,
+  ...pageRoutes({ Problem, invalid, notFound, findProject, publish }),
   // ---- admin: the settings, and what a maximum token lifetime affects
   { method: 'GET', path: '/admin/settings', tag: 'admin', op: 'getInstanceSettings', summary: 'Instance settings. Administrators only.', etag: settingsEtag, handler: ({ db, user }) => (adminOnly(user), settingsView(db)) },
   {
@@ -270,6 +370,14 @@ const routes = [
       if (max !== null && (before === null || max < before) && !action) throw invalid({ existing_tokens: ['is required when the maximum gets shorter'] });
       if (action && max === null) throw invalid({ existing_tokens: ['needs a maximum'] });
       if (action?.action === 'grace' && !(action.days >= 1 && action.days <= 365)) throw invalid({ 'existing_tokens.days': ['must be between 1 and 365'] });
+      for (const [key, most] of [['max_attachment_mib', 1024], ['max_project_attachments_mib', 1024 * 1024]]) {
+        if (key in patch && !(Number.isInteger(patch[key]) && patch[key] >= 1 && patch[key] <= most)) throw invalid({ [key]: [`must be between 1 and ${most}`] });
+      }
+      for (const key of ['office_previews_enabled', 'unsafe_previews_enabled']) {
+        if (key in patch && typeof patch[key] !== 'boolean') throw invalid({ [key]: ['must be true or false'] });
+      }
+      const { max_attachment_mib: file, max_project_attachments_mib: space } = { ...settings, ...patch };
+      if (file > space) throw invalid('max_attachment_mib' in patch ? { max_attachment_mib: [`must not be more than the space per project (${space})`] } : { max_project_attachments_mib: [`must be at least the size of the largest file (${file})`] });
       const changed = Object.keys(patch).filter((k) => JSON.stringify(patch[k]) !== JSON.stringify(settings[k]));
       if (changed.length) {
         Object.assign(settings, patch, { version: settings.version + 1, updated_at: new Date().toISOString(), updated_by: userRef(user) });
@@ -367,10 +475,85 @@ function passwordLogin(db, body) {
 const prefs = (db, user) => db.prefs[user.id] ?? { theme: 'dark' };
 const me = (db, user) => ({ ...publicUser(user), preferences: prefs(db, user) });
 const stripOwner = ({ user_id: _u, ...rest }) => rest;
+/** As the server: an error on each field that would switch the last area off. */
+function areaErrors(body, now) {
+  const fields = ['tickets_enabled', 'pages_enabled'];
+  if (fields.some((f) => body[f] ?? now[f] ?? true)) return {};
+  return Object.fromEntries(fields.filter((f) => body[f] === false).map((f) => [f, ['a project needs issues or pages: leave one of them on']]));
+}
 function findProject(db, key) {
-  const p = db.projects.find((x) => x.key === key || x.id === key);
+  const p = db.projects.find((x) => x.key === key || x.id === key) ?? spaceAsProject(db, key);
   if (!p) throw notFound();
   return p;
+}
+
+function ticketsOf(db, key) {
+  if (!findProject(db, key).tickets_enabled) throw new Problem(404, 'Not Found', 'issues are turned off in this project', undefined, { type: 'tickets_disabled' });
+}
+
+/** The bytes of the attachments. Only here: they would not fit in localStorage. */
+const contents = new Map();
+function findAttachment(db, key) {
+  const file = db.attachments.find((a) => a.id === key);
+  if (!file) throw notFound();
+  return file;
+}
+const PDF = 'application/pdf';
+const OFFICE = { 'word/': 'wordprocessingml.document', 'xl/': 'spreadsheetml.sheet', 'ppt/': 'presentationml.presentation' };
+/** What the pretended converter makes of every document: one page. */
+const PREVIEW = (() => {
+  const text = 'BT /F 24 Tf 72 720 Td (Preview of a document) Tj ET';
+  const objects = [
+    '<</Type/Catalog/Pages 2 0 R>>', '<</Type/Pages/Kids[3 0 R]/Count 1>>',
+    '<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/Contents 4 0 R/Resources<</Font<</F 5 0 R>>>>>>',
+    `<</Length ${text.length}>>stream\n${text}\nendstream`, '<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>',
+  ];
+  let out = '%PDF-1.7\n';
+  const starts = objects.map((object, i) => {
+    const at = out.length;
+    out += `${i + 1} 0 obj${object}endobj\n`;
+    return at;
+  });
+  const list = starts.map((at) => `${String(at).padStart(10, '0')} 00000 n \n`).join('');
+  return new TextEncoder().encode(`${out}xref\n0 6\n0000000000 65535 f \n${list}trailer<</Size 6/Root 1 0 R>>\nstartxref\n${out.length}\n%%EOF\n`);
+})();
+/** The state of each conversion, by file, until the page is reloaded. */
+const conversions = new Map();
+function convert(file, [state, ...later]) {
+  conversions.set(file.id, state);
+  publish(`attachment:${file.id}`, 'attachment.preview', { attachment_id: file.id, state, reason: null });
+  if (later.length) setTimeout(() => convert(file, later), 600);
+}
+function preview(db, file) {
+  const plain = (state) => ({ state, reason: null, content_url: null, size_bytes: null, truncated: false, incomplete: false, retry_at: null });
+  if (file.media_type === PDF) return { ...plain('ready'), content_url: file.content_url, size_bytes: file.size_bytes };
+  const unsafe = /spreadsheet|ole-storage|rtf/.test(file.media_type);
+  if (!unsafe && !file.media_type.includes('openxmlformats')) return plain('none');
+  const { office_previews_enabled: on, unsafe_previews_enabled: all } = db.settings;
+  if (!on || (unsafe && !all)) return plain('no_converter');
+  const state = conversions.get(file.id) ?? 'available';
+  return state === 'ready' ? { ...plain(state), content_url: `${BASE}/attachments/${file.id}/preview/content`, size_bytes: PREVIEW.length } : plain(state);
+}
+function attachmentUsage(db, project) {
+  const files = db.attachments.filter((a) => a.project_id === project.id);
+  return { files: files.length, bytes: files.reduce((sum, a) => sum + a.size_bytes, 0), max_bytes: db.settings.max_project_attachments_mib * 2 ** 20, max_file_bytes: db.settings.max_attachment_mib * 2 ** 20 };
+}
+/** As the server: from the content, never from the name. */
+function mediaType(bytes) {
+  const head = String.fromCharCode(...bytes.slice(0, 12));
+  if (head.startsWith('\x89PNG')) return 'image/png';
+  if (head.startsWith('\xFF\xD8\xFF')) return 'image/jpeg';
+  if (head.startsWith('GIF8')) return 'image/gif';
+  if (/^RIFF.{4}WEBP/s.test(head)) return 'image/webp';
+  if (head.startsWith('%PDF-')) return PDF;
+  if (head.startsWith('{\\rtf')) return 'application/rtf';
+  if (head.startsWith('\xd0\xcf\x11\xe0')) return 'application/x-ole-storage';
+  if (head.startsWith('PK\x03\x04')) {
+    const text = new TextDecoder('latin1').decode(bytes.slice(0, 2 ** 20));
+    const dir = Object.keys(OFFICE).find((d) => text.includes(d));
+    return dir ? `application/vnd.openxmlformats-officedocument.${OFFICE[dir]}` : 'application/zip';
+  }
+  return bytes.includes(0) ? 'application/octet-stream' : 'text/plain';
 }
 
 function openapi(base, fallback = false) {
@@ -387,6 +570,7 @@ function openapi(base, fallback = false) {
       summary: r.summary,
       operationId: r.op,
       ...(params.length ? { parameters: params } : {}),
+      ...(r.binary ? { requestBody: { required: true, content: { 'application/octet-stream': {} } } } : {}),
       ...(r.body ? { requestBody: { required: true, content: { 'application/json': { schema: schemaFor(r.body) } } } } : {}),
       responses: {
         [r.status ?? 200]: r.response ? { description: reasonPhrase(r.status ?? 200), content: { 'application/json': { schema: schemaFor(r.response) } } } : { description: reasonPhrase(r.status ?? 200) },
@@ -494,13 +678,14 @@ export async function installMock({ fallback = false } = {}) {
     const params = Object.fromEntries(hit.keys.map((k, i) => [k, decodeURIComponent(m[i + 1])]));
     let body;
     try {
-      body = init.body ? JSON.parse(init.body) : undefined;
+      body = init.body && !hit.r.binary ? JSON.parse(init.body) : init.body;
     } catch {
       return json(400, { title: 'Bad Request', status: 400, detail: 'The request body is not valid JSON.' });
     }
     try {
-      const result = hit.r.handler({ db, user, params, body: body ?? {}, query: Object.fromEntries(url.searchParams), headers: init.headers ?? {}, mode, fallback });
+      const result = await hit.r.handler({ db, user, params, body: body ?? {}, query: Object.fromEntries(url.searchParams), headers: init.headers ?? {}, mode, fallback });
       save(mode, db);
+      if (result instanceof Response) return result;
       return json(hit.r.status ?? 200, result, hit.r.etag ? { etag: hit.r.etag(result) } : {});
     } catch (e) {
       save(mode, db);

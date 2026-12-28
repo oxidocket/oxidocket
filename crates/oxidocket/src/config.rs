@@ -7,10 +7,13 @@
 
 use std::{fmt, net::SocketAddr, path::PathBuf, time::Duration};
 
-use crate::auth::master_key::MasterKeyHash;
+use crate::{auth::master_key::MasterKeyHash, converter::Converter};
 
 /// [`Config::settings_wait`]: a change of the settings takes milliseconds.
 const SETTINGS_WAIT: Duration = Duration::from_secs(1);
+/// [`Config::notify_wait`]: most changes that hold a page or a ticket take
+/// milliseconds, and a job that gives up costs little.
+const NOTIFY_WAIT: Duration = Duration::from_millis(500);
 
 #[derive(Clone)]
 pub struct Config {
@@ -58,6 +61,10 @@ pub struct Config {
     /// How long a request waits for the instance settings while they change
     /// ([`SETTINGS_WAIT`]; only tests have another value).
     pub settings_wait: Duration,
+    /// How long a job that notifies people waits for each lock before it goes
+    /// back to the queue ([`NOTIFY_WAIT`]; tests wait longer, so that a slow
+    /// machine changes nothing).
+    pub notify_wait: Duration,
     /// Brute-force limits for login and signup.
     pub login_limits: LoginLimits,
     /// `OXIDOCKET_METRICS_LISTEN` (e.g. `0.0.0.0:9090`; unset or `off` disables):
@@ -69,6 +76,11 @@ pub struct Config {
     /// (ends with `/`). Clients join relative doc paths such as
     /// `operations.md#upgrading` onto it. Unset: no doc links.
     pub docs_url: Option<String>,
+    /// `OXIDOCKET_CONVERTER_URL`: the converter for previews of office
+    /// documents; unset, there are none. Only here, not a setting: it gets the
+    /// content of files. `OXIDOCKET_CONVERTER_PARALLEL` (default 1): how many
+    /// documents it gets at once; the number of its replicas.
+    pub converter: Option<Converter>,
 }
 
 impl fmt::Debug for Config {
@@ -90,6 +102,7 @@ impl fmt::Debug for Config {
             .field("login_limits", &self.login_limits)
             .field("metrics_listen", &self.metrics_listen)
             .field("docs_url", &self.docs_url)
+            .field("converter", &self.converter)
             .finish_non_exhaustive()
     }
 }
@@ -162,6 +175,14 @@ fn flag(name: &str, default: bool) -> Result<bool, ConfigError> {
 /// `OXIDOCKET_LISTEN`, on its own so `oxidocket healthcheck` needs no other config.
 pub fn listen_from_env() -> Result<SocketAddr, ConfigError> {
     parse("OXIDOCKET_LISTEN", SocketAddr::from(([0, 0, 0, 0], 8080)))
+}
+
+/// Scheme, host and port of an address.
+pub(crate) fn origin(address: &str) -> Option<url::Origin> {
+    url::Url::parse(address)
+        .ok()
+        .map(|u| u.origin())
+        .filter(url::Origin::is_tuple)
 }
 
 /// Whether a base URL can only be opened on the machine the server runs on
@@ -247,6 +268,24 @@ impl Config {
         }
     }
 
+    /// Interpret `OXIDOCKET_CONVERTER_URL`. The error never repeats the value.
+    pub fn converter_from(
+        url: Option<&str>,
+        parallel: u16,
+    ) -> Result<Option<Converter>, ConfigError> {
+        let Some(url) = url.map(str::trim).filter(|v| !v.is_empty()) else {
+            return Ok(None);
+        };
+        if !(1..=16).contains(&parallel) {
+            return Err(ConfigError(
+                "OXIDOCKET_CONVERTER_PARALLEL must be between 1 and 16".into(),
+            ));
+        }
+        Converter::new(url, parallel)
+            .map(Some)
+            .map_err(|e| ConfigError(format!("OXIDOCKET_CONVERTER_URL {e}")))
+    }
+
     pub fn from_env() -> Result<Self, ConfigError> {
         let database_url = var("OXIDOCKET_DATABASE_URL")
             .or_else(|| var("DATABASE_URL"))
@@ -275,6 +314,7 @@ impl Config {
             allow_signup: flag("OXIDOCKET_ALLOW_SIGNUP", false)?,
             trusted_proxy_hops: parse("OXIDOCKET_TRUSTED_PROXY_HOPS", 0)?,
             settings_wait: SETTINGS_WAIT,
+            notify_wait: NOTIFY_WAIT,
             login_limits: LoginLimits {
                 per_user: parse("OXIDOCKET_LOGIN_MAX_PER_USER", 10)?,
                 per_ip: parse("OXIDOCKET_LOGIN_MAX_PER_IP", 50)?,
@@ -284,6 +324,10 @@ impl Config {
             metrics_listen: Self::metrics_listen_from(var("OXIDOCKET_METRICS_LISTEN").as_deref())?,
             metrics_token: var("OXIDOCKET_METRICS_TOKEN"),
             docs_url: Self::docs_url_from(var("OXIDOCKET_DOCS_URL").as_deref())?,
+            converter: Self::converter_from(
+                var("OXIDOCKET_CONVERTER_URL").as_deref(),
+                parse("OXIDOCKET_CONVERTER_PARALLEL", 1)?,
+            )?,
         })
     }
 
@@ -306,10 +350,12 @@ impl Config {
             allow_signup: false,
             trusted_proxy_hops: 0,
             settings_wait: SETTINGS_WAIT,
+            notify_wait: Duration::from_secs(60),
             login_limits: LoginLimits::default(),
             metrics_listen: None,
             metrics_token: None,
             docs_url: None,
+            converter: None,
         }
     }
 
@@ -342,6 +388,23 @@ mod tests {
             "https://localhost.example.com",
         ] {
             assert!(!is_local_url(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn there_is_no_converter_unless_it_is_configured() {
+        for unset in [None, Some(""), Some("  ")] {
+            assert!(Config::converter_from(unset, 1).unwrap().is_none());
+        }
+        let on = Config::converter_from(Some("http://converter:3000"), 2).unwrap();
+        assert_eq!(on.unwrap().parallel, 2);
+        for (url, parallel) in [
+            ("http://converter:3000", 0),
+            ("http://converter:3000", 17),
+            ("http://me:hunter2@converter", 1),
+        ] {
+            let error = Config::converter_from(Some(url), parallel).unwrap_err();
+            assert!(!error.to_string().contains("hunter2"), "{error}");
         }
     }
 

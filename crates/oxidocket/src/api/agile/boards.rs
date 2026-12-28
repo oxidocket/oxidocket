@@ -24,9 +24,11 @@ use crate::{
     },
     api::{
         body::{JsonBody, QueryParams},
+        conditional::not_modified,
         pagination::PageParams,
     },
     auth::{AuthUser, authz::ProjectRole},
+    connections::Slot,
     error::{ApiError, ApiResult, Problem},
     search::error::{OqlProblem, SearchError},
     state::AppState,
@@ -44,7 +46,7 @@ async fn list_boards(
     user: AuthUser,
     Path(key): Path<String>,
 ) -> ApiResult<Json<Vec<Board>>> {
-    let p = access::project(&state.db, &user, &key, ProjectRole::Viewer).await?;
+    let p = access::ticket_project(&state.db, &user, &key, ProjectRole::Viewer).await?;
     let ids = boards::list(&state.db, p.id).await?;
     let mut conn = state.db.acquire().await?;
     let mut out = Vec::with_capacity(ids.len());
@@ -70,7 +72,7 @@ async fn create_board(
     Path(key): Path<String>,
     JsonBody(body): JsonBody<NewBoard>,
 ) -> Result<(StatusCode, Json<Board>), SearchError> {
-    let p = access::active_project(&state.db, &user, &key, ProjectRole::Admin).await?;
+    let p = access::active_ticket_project(&state.db, &user, &key, ProjectRole::Admin).await?;
     let oql = body.filter_oql.clone();
     let mut tx = state.db.begin().await?;
     let board = boards::create(
@@ -273,19 +275,6 @@ struct ViewQuery {
     limit: Option<i64>,
 }
 
-/// `If-None-Match` matches `etag`.
-fn not_modified(headers: &HeaderMap, etag: &str) -> bool {
-    headers
-        .get(header::IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| {
-            v.split(',').any(|t| {
-                t.trim() == "*"
-                    || t.trim().trim_start_matches("W/") == etag.trim_start_matches("W/")
-            })
-        })
-}
-
 /// The board in one round trip: columns → lanes → cards, true counts and
 /// WIP status, and lookups (users, types, statuses, parents) for every id
 /// the cards use. Each column returns at most `limit` cards; continue with
@@ -323,7 +312,7 @@ async fn get_board_view(
     let limit = view::column_limit(q.limit)?;
     // One pooled connection for the whole view.
     // Evaluate the scope (OQL) before taking a connection: see `view::prepare`.
-    let scope = filter::Scope::of_board(&state.db, state.people(), user.id, &b.board).await?;
+    let scope = filter::Scope::of_board(&state, user.id, &b.board).await?;
     let mut conn = state.db.acquire().await?;
     let prepared = view::prepare(
         &mut conn,
@@ -385,7 +374,7 @@ async fn list_column_cards(
     )
     .await?;
     // Evaluate the scope (OQL) before taking a connection: see `view::prepare`.
-    let scope = filter::Scope::of_board(&state.db, state.people(), user.id, &b.board).await?;
+    let scope = filter::Scope::of_board(&state, user.id, &b.board).await?;
     let mut conn = state.db.acquire().await?;
     let prepared = view::prepare(
         &mut conn,
@@ -463,6 +452,7 @@ fn wip_conflict(v: WipViolation) -> Response {
 async fn move_card(
     State(state): State<AppState>,
     user: AuthUser,
+    slot: Slot,
     Path(id): Path<String>,
     JsonBody(body): JsonBody<MoveCard>,
 ) -> Response {
@@ -476,7 +466,9 @@ async fn move_card(
         )
         .await?;
         // OQL is evaluated before the transaction takes the project lock.
-        let (oql, _) = filter::oql_ids(&state.db, state.people(), user.id, &b.board).await?;
+        let (oql, _) = filter::oql_ids(&state, user.id, &b.board).await?;
+        let turn = state.turns.acquire_project(user.id, b.project.id);
+        let _turn = slot.after(turn).await?;
         let mut tx = state.db.begin().await?;
         let moved = moves::move_card(
             &mut tx,
@@ -512,6 +504,7 @@ async fn move_card(
 async fn rank_cards(
     State(state): State<AppState>,
     user: AuthUser,
+    slot: Slot,
     Path(id): Path<String>,
     JsonBody(body): JsonBody<RankCards>,
 ) -> ApiResult<Json<Vec<RankChange>>> {
@@ -523,6 +516,8 @@ async fn rank_cards(
         ProjectRole::Member,
     )
     .await?;
+    let turn = state.turns.acquire_project(user.id, b.project.id);
+    let _turn = slot.after(turn).await?;
     let mut tx = state.db.begin().await?;
     let board = boards::get(&mut tx, &state.config.secret_key, b.board.id).await?;
     let changes = moves::rank_cards(&mut tx, &state.events, &board, &body).await?;
@@ -554,15 +549,7 @@ async fn get_board_backlog(
     )
     .await?;
     Ok(Json(
-        sprints::backlog(
-            &state.db,
-            state.people(),
-            user.id,
-            &b.board,
-            &b.project.key,
-            &page,
-        )
-        .await?,
+        sprints::backlog(&state, user.id, &b.board, &b.project.key, &page).await?,
     ))
 }
 

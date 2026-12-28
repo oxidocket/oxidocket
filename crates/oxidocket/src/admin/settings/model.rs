@@ -23,6 +23,8 @@ pub const MAX_BANNER: usize = 4000;
 pub const MAX_MAINTENANCE_MESSAGE: usize = 1000;
 pub const MAX_DOMAINS: usize = 100;
 pub const MAX_SESSION_TTL_HOURS: u32 = 24 * 365;
+pub const MAX_ATTACHMENT_MIB: u32 = 1024;
+pub const MAX_PROJECT_ATTACHMENTS_MIB: u32 = 1024 * 1024;
 
 /// Field path -> messages, as in `ApiError::Validation`.
 pub type Errors = BTreeMap<String, Vec<String>>;
@@ -102,6 +104,24 @@ pub struct Settings {
     /// maximum. Existing tokens keep their expiry unless `existing_tokens`
     /// says otherwise.
     pub max_token_lifetime_days: Option<u32>,
+    /// Everyone may have a personal space. Off: nothing is deleted, and only
+    /// the owner of a space can still open it, to read. (The SQL function
+    /// `personal_spaces_on` reads this too.)
+    pub personal_spaces_enabled: bool,
+    /// The largest file people can attach, in MiB (1 to 1024).
+    pub max_attachment_mib: u32,
+    /// The space the attachments of one project may take, in MiB (1 to
+    /// 1048576, which is 1 TiB). A lower limit deletes nothing.
+    pub max_project_attachments_mib: u32,
+    /// Show documents and presentations as PDF. Needs a converter
+    /// (`OXIDOCKET_CONVERTER_URL`); without one it has no effect.
+    pub office_previews_enabled: bool,
+    /// Show spreadsheets and old formats (`.xls`, `.doc`, `.ppt`, `.rtf`) too.
+    /// Off by default: a known hole in `LibreOffice` lets a crafted spreadsheet
+    /// run code in the converter, there is no fix, and these formats cannot be
+    /// cleaned first, as the others are (see "Office previews" in
+    /// `docs/operations.md`).
+    pub unsafe_previews_enabled: bool,
     pub maintenance: Maintenance,
 }
 
@@ -116,6 +136,11 @@ impl Default for Settings {
             default_project_visibility: Visibility::Private,
             session_ttl_hours: None,
             max_token_lifetime_days: None,
+            personal_spaces_enabled: true,
+            max_attachment_mib: 25,
+            max_project_attachments_mib: 5 * 1024,
+            office_previews_enabled: true,
+            unsafe_previews_enabled: false,
             maintenance: Maintenance::default(),
         }
     }
@@ -273,6 +298,36 @@ impl Settings {
             &mut s.max_token_lifetime_days,
             &mut problems,
         );
+        field(
+            map,
+            "personal_spaces_enabled",
+            &mut s.personal_spaces_enabled,
+            &mut problems,
+        );
+        field(
+            map,
+            "max_attachment_mib",
+            &mut s.max_attachment_mib,
+            &mut problems,
+        );
+        field(
+            map,
+            "max_project_attachments_mib",
+            &mut s.max_project_attachments_mib,
+            &mut problems,
+        );
+        field(
+            map,
+            "office_previews_enabled",
+            &mut s.office_previews_enabled,
+            &mut problems,
+        );
+        field(
+            map,
+            "unsafe_previews_enabled",
+            &mut s.unsafe_previews_enabled,
+            &mut problems,
+        );
         field(map, "maintenance", &mut s.maintenance, &mut problems);
         // Values that parse but break the rules (e.g. edited by hand) are
         // not trusted either.
@@ -296,6 +351,10 @@ impl Settings {
             "session_ttl_hours" => self.session_ttl_hours = d.session_ttl_hours,
             "max_token_lifetime_days" => {
                 self.max_token_lifetime_days = d.max_token_lifetime_days;
+            }
+            "max_attachment_mib" => self.max_attachment_mib = d.max_attachment_mib,
+            "max_project_attachments_mib" => {
+                self.max_project_attachments_mib = d.max_project_attachments_mib;
             }
             "maintenance" => self.maintenance.clone_from(&d.maintenance),
             _ => {}
@@ -339,6 +398,13 @@ impl Settings {
                 "default_project_visibility" => set(key, &mut n.default_project_visibility, value),
                 "session_ttl_hours" => set(key, &mut n.session_ttl_hours, value),
                 "max_token_lifetime_days" => set(key, &mut n.max_token_lifetime_days, value),
+                "personal_spaces_enabled" => set(key, &mut n.personal_spaces_enabled, value),
+                "max_attachment_mib" => set(key, &mut n.max_attachment_mib, value),
+                "max_project_attachments_mib" => {
+                    set(key, &mut n.max_project_attachments_mib, value)
+                }
+                "office_previews_enabled" => set(key, &mut n.office_previews_enabled, value),
+                "unsafe_previews_enabled" => set(key, &mut n.unsafe_previews_enabled, value),
                 "maintenance" => set(key, &mut n.maintenance, value),
                 _ => Err((key.clone(), "is not a known setting".to_owned())),
             };
@@ -444,6 +510,7 @@ impl Settings {
                 token_policy::days_error(days),
             );
         }
+        self.attachment_problems(changed, &mut errs);
         let m = &self.maintenance;
         if let Some(msg) = &m.message {
             add(
@@ -466,6 +533,55 @@ impl Settings {
     pub fn session_ttl(&self, env: std::time::Duration) -> std::time::Duration {
         self.session_ttl_hours
             .map_or(env, |h| std::time::Duration::from_hours(u64::from(h)))
+    }
+
+    fn attachment_problems(&self, changed: &dyn Fn(&str) -> bool, errs: &mut Errors) {
+        for (key, value, max) in [
+            (
+                "max_attachment_mib",
+                self.max_attachment_mib,
+                MAX_ATTACHMENT_MIB,
+            ),
+            (
+                "max_project_attachments_mib",
+                self.max_project_attachments_mib,
+                MAX_PROJECT_ATTACHMENTS_MIB,
+            ),
+        ] {
+            if !(1..=max).contains(&value) {
+                add(errs, key, [format!("must be between 1 and {max}")]);
+            }
+        }
+        let (file, project) = (self.max_attachment_mib, self.max_project_attachments_mib);
+        if (1..=MAX_ATTACHMENT_MIB).contains(&file) && project >= 1 && file > project {
+            let (key, message) = if changed("max_attachment_mib") {
+                (
+                    "max_attachment_mib",
+                    format!("must not be more than the space per project ({project})"),
+                )
+            } else {
+                (
+                    "max_project_attachments_mib",
+                    format!("must be at least the size of the largest file ({file})"),
+                )
+            };
+            add(errs, key, [message]);
+        }
+    }
+
+    /// Unsafe formats have previews: only if office documents have them at all.
+    pub fn unsafe_previews(&self) -> bool {
+        self.office_previews_enabled && self.unsafe_previews_enabled
+    }
+
+    /// The largest file people can attach, in bytes.
+    pub fn max_attachment_bytes(&self) -> u64 {
+        u64::from(self.max_attachment_mib) << 20
+    }
+
+    /// The space the attachments of one project may take, in bytes.
+    pub fn max_project_attachments_bytes(&self) -> u64 {
+        u64::from(self.max_project_attachments_mib) << 20
     }
 
     /// The banner, unless it has expired.
@@ -517,18 +633,23 @@ mod tests {
             "future_setting": true,
             "session_ttl_hours": 0,
             "max_token_lifetime_days": 31,
+            "max_attachment_mib": 0,
+            "max_project_attachments_mib": 70,
             "signup": { "mode": "domains", "allowed_domains": [] },
         }));
         assert_eq!(s.instance_name, "Acme");
         assert_eq!(s.default_theme, Theme::Dark);
         assert_eq!(s.session_ttl_hours, None, "invalid values are not trusted");
         assert_eq!(s.max_token_lifetime_days, None);
+        assert_eq!(s.max_attachment_bytes(), 25 << 20);
+        assert_eq!(s.max_project_attachments_bytes(), 70 << 20);
         assert!(s.signup.is_none());
         let keys: Vec<&String> = problems.keys().collect();
         assert_eq!(
             keys,
             [
                 "default_theme",
+                "max_attachment_mib",
                 "max_token_lifetime_days",
                 "session_ttl_hours",
                 "signup"
@@ -591,6 +712,25 @@ mod tests {
                 "signup.allowed_domains",
             ),
             (json!({"session_ttl_hours": 0}), "session_ttl_hours"),
+            (json!({"max_attachment_mib": 0}), "max_attachment_mib"),
+            (json!({"max_attachment_mib": 1025}), "max_attachment_mib"),
+            (json!({"max_attachment_mib": null}), "max_attachment_mib"),
+            (
+                json!({"max_project_attachments_mib": 0}),
+                "max_project_attachments_mib",
+            ),
+            (
+                json!({"max_project_attachments_mib": 1_048_577}),
+                "max_project_attachments_mib",
+            ),
+            (
+                json!({"max_project_attachments_mib": 24}),
+                "max_project_attachments_mib",
+            ),
+            (
+                json!({"max_attachment_mib": 21, "max_project_attachments_mib": 20}),
+                "max_attachment_mib",
+            ),
             (
                 json!({"banner": {"message": "x", "severity": "info", "expires_at": "2000-01-01T00:00:00Z"}}),
                 "banner.expires_at",

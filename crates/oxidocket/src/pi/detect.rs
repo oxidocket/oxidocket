@@ -102,6 +102,17 @@ pub fn alias_indexes(key: &SecretKey, kind: &str, value: &str) -> Vec<[u8; 32]> 
 /// for diagnostics that must never carry personal data and need nothing
 /// recovered (job errors, audit copies).
 pub fn redact(text: &str) -> String {
+    replace_all(text, |f| {
+        detector(f.kind).map_or("[removed]", |d| d.redacted)
+    })
+}
+
+/// Whether `text` still has a letter or digit once every value is taken out.
+pub fn says_more(text: &str) -> bool {
+    replace_all(text, |_| "").contains(char::is_alphanumeric)
+}
+
+fn replace_all(text: &str, with: impl Fn(&Found) -> &'static str) -> String {
     let found = find_all(text);
     if found.is_empty() {
         return text.to_owned();
@@ -110,7 +121,7 @@ pub fn redact(text: &str) -> String {
     let mut at = 0;
     for f in found {
         out.push_str(&text[at..f.range.start]);
-        out.push_str(detector(f.kind).map_or("[removed]", |d| d.redacted));
+        out.push_str(with(&f));
         at = f.range.end;
     }
     out.push_str(&text[at..]);
@@ -138,7 +149,7 @@ fn is_mark(c: char) -> bool {
 /// "alphanumeric" to Rust but are part of a name. Punctuation, symbols and
 /// emoji (`📧ada@example.com`, `1` plus U+FE0F U+20E3 before `ada@example.com`: a keycap is an
 /// enclosing mark), spaces and format characters are not.
-fn is_word(c: char) -> bool {
+pub fn is_word(c: char) -> bool {
     if c.is_ascii() {
         c.is_ascii_alphanumeric()
     } else {
@@ -756,22 +767,30 @@ mod tests {
     }
 
     #[test]
-    fn a_megabyte_of_hostile_text_is_scanned_in_linear_time() {
-        let started = std::time::Instant::now();
-        for text in [
-            "a@".repeat(500_000),
-            "a".repeat(1_000_000),
-            format!("{}@{}", "a".repeat(500_000), "b".repeat(500_000)),
-            "a.".repeat(500_000) + "@x",
-            "@a.b.c.d.".repeat(110_000),
-            "ada@example.com ".repeat(65_000),
-        ] {
-            let _ = find_all(&text);
-        }
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(5),
-            "{:?}",
-            started.elapsed()
-        );
+    fn hostile_text_is_scanned_in_linear_time() {
+        // Of `n` characters or a little less. Seconds would say more about the
+        // computer and what else it does.
+        let scan = |n: usize| {
+            let texts = [
+                "a@".repeat(n / 2),
+                "a".repeat(n),
+                format!("{}@{}", "a".repeat(n / 2), "b".repeat(n / 2)),
+                "a.".repeat(n / 2) + "@x",
+                "@a.b.c.d.".repeat(n / 9),
+                "ada@example.com ".repeat(n / 16),
+            ];
+            texts.map(|text| {
+                let started = std::time::Instant::now();
+                let _ = find_all(&text);
+                started.elapsed()
+            })
+        };
+        // Ten times the text takes about ten times as long, not a hundred times.
+        // The computer can be busy with something else for one of them.
+        let linear = || {
+            let [few, many] = [scan(100_000), scan(1_000_000)];
+            many.iter().zip(few).all(|(many, few)| *many < few * 40)
+        };
+        assert!(linear() || linear() || linear());
     }
 }

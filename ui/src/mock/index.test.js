@@ -23,6 +23,53 @@ afterAll(() => {
 });
 
 describe('the mock API', () => {
+  it('keeps attachments, with a type from their content and within the limits', async () => {
+    const upload = (bytes, headers = {}) => window.fetch('/api/v1/projects/OXI/attachments', { method: 'POST', headers: { 'X-Requested-With': 'oxidocket', ...headers }, body: bytes });
+    const named = { 'Content-Disposition': "attachment; filename*=UTF-8''%C3%A9.html" };
+    const res = await upload(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0, 0xff]), named);
+    expect(res.status).toBe(201);
+    const file = await res.json();
+    expect(file).toMatchObject({ name: 'é.html', media_type: 'image/png', inline: true, size_bytes: 6 });
+    const content = await window.fetch(file.content_url);
+    expect([content.headers.get('content-type'), (await content.arrayBuffer()).byteLength]).toEqual(['image/png', 6]);
+    expect((await call('GET', '/projects/OXI/attachments/usage')).body).toEqual({ files: 1, bytes: 6, max_bytes: 5 * 2 ** 30, max_file_bytes: 25 * 2 ** 20 });
+    const { id, size_bytes, uploaded_by, created_at } = file;
+    expect((await call('GET', '/projects/OXI/attachments/unused')).body.items).toEqual([{ id, size_bytes, uploaded_by, created_at }]);
+    expect((await upload(new Uint8Array([1]))).status).toBe(422);
+    window.oxidocketMock.saveSettings({ max_attachment_mib: 1 });
+    expect((await upload(new Uint8Array(2 ** 20 + 1), named)).status).toBe(413);
+    expect((await window.fetch(`/api/v1/attachments/${file.id}`, { method: 'DELETE', headers: { 'X-Requested-With': 'oxidocket' } })).status).toBe(204);
+    expect((await call('GET', `/attachments/${file.id}`)).status).toBe(404);
+  });
+
+  // The mock takes its time, as a converter does: more than 4 seconds here.
+  it('converts office documents when somebody asks, and says so', { timeout: 20_000 }, async () => {
+    const upload = async (text) => (await window.fetch('/api/v1/projects/OXI/attachments?name=a', { method: 'POST', headers: { 'X-Requested-With': 'oxidocket' }, body: new TextEncoder().encode(text) })).json();
+    const state = async (method, file) => (await call(method, `/attachments/${file.id}/preview`)).body;
+    const [doc, sheet, text, pdf] = [await upload('PK\x03\x04 word/a.xml'), await upload('PK\x03\x04 xl/a.xml'), await upload('text'), await upload('%PDF-1.7')];
+    for (const file of [sheet, await upload('{\\rtf1 a}')]) expect((await state('GET', file)).state).toBe('no_converter');
+    expect((await state('POST', text)).state).toBe('none');
+    expect(await state('GET', pdf)).toMatchObject({ state: 'ready', content_url: pdf.content_url });
+
+    const abort = new AbortController();
+    const reader = (await window.fetch('/api/v1/events/stream', { signal: abort.signal })).body.pipeThrough(new TextDecoderStream()).getReader();
+    await reader.read();
+    const none = { reason: null, content_url: null, size_bytes: null, truncated: false, incomplete: false, retry_at: null };
+    expect(await state('GET', doc)).toEqual({ state: 'available', ...none });
+    expect(await state('POST', doc)).toEqual({ state: 'waiting', ...none });
+    for (const now of ['waiting', 'converting', 'ready']) expect((await reader.read()).value).toContain(`"data":{"attachment_id":"${doc.id}","state":"${now}","reason":null}`);
+    abort.abort();
+    const ready = await state('POST', doc);
+    const content = await window.fetch(ready.content_url);
+    const bytes = await content.arrayBuffer();
+    expect([content.headers.get('content-type'), bytes.byteLength]).toEqual(['application/pdf', ready.size_bytes]);
+    expect(new TextDecoder().decode(bytes)).toMatch(/^%PDF-1\.7[^]*%%EOF\n$/);
+    window.oxidocketMock.saveSettings({ unsafe_previews_enabled: true });
+    expect((await state('GET', sheet)).state).toBe('available');
+    window.oxidocketMock.saveSettings({ office_previews_enabled: false });
+    expect((await state('GET', doc)).state).toBe('no_converter');
+  });
+
   it('leaves the expiry of a token alone when a change does not mention it', async () => {
     const token = (await call('GET', '/me/tokens')).body.find((t) => t.expires_at && Date.parse(t.expires_at) > Date.now());
     const kept = await call('PATCH', `/me/tokens/${token.id}`, {});

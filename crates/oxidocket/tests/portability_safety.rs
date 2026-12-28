@@ -10,10 +10,13 @@
 #![allow(clippy::unwrap_used, clippy::too_many_lines)]
 
 mod common;
+mod log_support;
 mod portability_support;
 mod work_support;
 
 use common::{TestApp, TestUser};
+use log_support::Logs;
+use oxidocket::portability::codec::sha256_hex;
 use portability_support::{
     apply_import, drop_instance, export, fresh_instance, rehash, repack, run_jobs, seed_project,
     unpack, upload,
@@ -108,7 +111,9 @@ async fn project_archives_cannot_carry_instance_wide_data(pool: PgPool) {
     for (file, line, what) in cases {
         let mut files = good.clone();
         if !files.iter().any(|(n, _)| n == file) {
-            files.push((file.to_owned(), Vec::new())); // last in archive order
+            // In archive order.
+            let at = files.iter().position(|(n, _)| n == "page_versions.ndjson");
+            files.insert(at.unwrap(), (file.to_owned(), Vec::new()));
         }
         let target = member(&mut files, file);
         if file == "users.ndjson" {
@@ -202,7 +207,7 @@ async fn providers_arrive_disabled_with_their_risks_named_and_settings_as_a_diff
     .unwrap();
     sqlx::query(
         r#"UPDATE instance_settings SET settings = '{"instance_name": "Acme", "signup": {"mode": "open"},
-               "session_ttl_hours": 2000, "banner": {"message": "Hello **all**", "severity": "info"},
+               "session_ttl_hours": 2000, "unsafe_previews_enabled": true, "banner": {"message": "Hello **all**", "severity": "info"},
                "maintenance": {"enabled": true, "message": "Back soon"}}'"#,
     )
     .execute(a.db())
@@ -247,6 +252,7 @@ async fn providers_arrive_disabled_with_their_risks_named_and_settings_as_a_diff
     for code in [
         "signup_open",
         "long_sessions",
+        "unsafe_previews_on",
         "banner",
         "maintenance_on",
         "replaces_settings",
@@ -311,6 +317,45 @@ async fn providers_arrive_disabled_with_their_risks_named_and_settings_as_a_diff
         .clone();
     assert_eq!(error["field"], "settings.session_ttl_hours", "{error}");
     drop_instance(&pool, b, &db_b).await;
+}
+
+/// Unsafe formats go to the converter only if both switches are on. The dry run
+/// warns exactly if they do after the import and did not before.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn an_import_warns_if_it_starts_previews_of_unsafe_formats(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    let mut files = unpack(&export(&app, &root, "/api/v1/admin/export").await);
+    let mut warned = Vec::new();
+    let switches = [(false, false), (false, true), (true, false), (true, true)];
+    let both = |(office, unsafe_too): (bool, bool)| json!({ "office_previews_enabled": office, "unsafe_previews_enabled": unsafe_too });
+    for before in switches {
+        sqlx::query("UPDATE instance_settings SET settings = settings || $1")
+            .bind(both(before))
+            .execute(app.db())
+            .await
+            .unwrap();
+        for after in switches {
+            let settings = member(&mut files, "instance_settings.ndjson");
+            let mut record: Value = serde_json::from_slice(settings).unwrap();
+            let changed = both(after);
+            for (key, on) in changed.as_object().unwrap() {
+                record["settings"][key] = on.clone();
+            }
+            *settings = format!("{record}\n").into_bytes();
+            rehash(&mut files);
+            let plan = upload(&app, &root, "/api/v1/admin/import", repack(&files)).await;
+            plan.assert_status(201);
+            if codes(&plan.json, "warnings").contains(&"unsafe_previews_on".to_owned()) {
+                warned.push((before, after));
+            }
+        }
+    }
+    let on = (true, true);
+    assert_eq!(
+        warned,
+        switches[..3].iter().map(|b| (*b, on)).collect::<Vec<_>>()
+    );
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
@@ -654,4 +699,364 @@ async fn boards_sprints_and_filters_travel_and_follow_a_new_key(pool: PgPool) {
         .await
         .unwrap();
     assert!(names.iter().any(|n| n == "OXI hot (imported)"), "{names:?}");
+}
+
+async fn set_settings(app: &TestApp, settings: Value) {
+    sqlx::query("UPDATE instance_settings SET settings = $1")
+        .bind(settings)
+        .execute(app.db())
+        .await
+        .unwrap();
+}
+
+/// What an administrator reviewed is what is imported: if the settings changed
+/// since, they look again.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn an_import_is_refused_when_the_settings_changed_since_the_review(pool: PgPool) {
+    const CHANGED: &str = "The settings changed since you looked. Review the import again.";
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    set_settings(&app, json!({ "signup": { "mode": "open" } })).await;
+    let bytes = export(&app, &root, "/api/v1/admin/export").await;
+    let first = upload(&app, &root, "/api/v1/admin/import", bytes).await;
+    first.assert_status(201);
+    let id = first.json["id"].as_str().unwrap();
+    let seen = |plan: &Value| json!({ "fingerprint": plan["fingerprint"] });
+    let apply = async |options: Value| {
+        app.post(&format!("/api/v1/imports/{id}/apply"))
+            .token(&root)
+            .json(options)
+            .send()
+            .await
+    };
+    let look = async || {
+        let plan = app.get(&format!("/api/v1/imports/{id}")).token(&root);
+        plan.send().await.json
+    };
+    assert_eq!(first.json["settings_changes"], json!({}));
+
+    set_settings(&app, json!({})).await;
+    let refused = apply(seen(&first.json)).await;
+    refused.assert_status(409);
+    assert_eq!(refused.json["detail"], CHANGED);
+    let second = look().await;
+    assert_eq!(second["ready"], true, "{second}");
+    assert!(second["settings_changes"]["signup"].is_object(), "{second}");
+
+    // Also while the job waits for its turn.
+    apply(seen(&second)).await.assert_status(202);
+    set_settings(&app, json!({ "instance_name": "New" })).await;
+    run_jobs(&app).await;
+    let third = look().await;
+    assert_eq!(third["last_failure"]["message"], CHANGED, "{third}");
+    assert_eq!(third["applied_at"], Value::Null);
+    assert_eq!(third["ready"], true, "{third}");
+    apply_import(&app, &root, id, seen(&third)).await;
+}
+
+/// A client that does not say what it saw is refused if there is a warning now
+/// that the last dry run did not have.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn an_import_without_a_fingerprint_is_refused_at_a_new_high_risk(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    let mut files = unpack(&export(&app, &root, "/api/v1/admin/export").await);
+    // From an instance without this setting: it stays as it is here.
+    let settings = member(&mut files, "instance_settings.ndjson");
+    let mut record: Value = serde_json::from_slice(settings).unwrap();
+    record["settings"].as_object_mut().unwrap().remove("signup");
+    *settings = format!("{record}\n").into_bytes();
+    rehash(&mut files);
+    let bytes = repack(&files);
+    let review = async || {
+        let plan = upload(&app, &root, "/api/v1/admin/import", bytes.clone()).await;
+        plan.assert_status(201);
+        assert!(!codes(&plan.json, "warnings").contains(&"signup_open".to_owned()));
+        plan.json["id"].as_str().unwrap().to_owned()
+    };
+    // Any other change is no reason.
+    let id = review().await;
+    set_settings(&app, json!({ "instance_name": "New" })).await;
+    apply_import(&app, &root, &id, json!({})).await;
+
+    let id = review().await;
+    set_settings(&app, json!({ "signup": { "mode": "open" } })).await;
+    let refused = app
+        .post(&format!("/api/v1/imports/{id}/apply"))
+        .token(&root)
+        .json(json!({}))
+        .send()
+        .await;
+    refused.assert_status(409);
+    assert_eq!(
+        refused.json["detail"],
+        "There are new warnings since you looked. Review the import again."
+    );
+    let plan = app.get(&format!("/api/v1/imports/{id}")).token(&root);
+    let plan = plan.send().await.json;
+    assert!(codes(&plan, "warnings").contains(&"signup_open".to_owned()));
+    apply_import(&app, &root, &id, json!({})).await;
+}
+
+/// Else nobody could apply what they reviewed.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn the_same_plan_has_the_same_fingerprint(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    let bytes = export(&app, &root, "/api/v1/admin/export").await;
+    let plan = upload(&app, &root, "/api/v1/admin/import", bytes).await;
+    let id = plan.json["id"].as_str().unwrap();
+    let user = plan.json["users"][0]["archive_id"].as_str().unwrap();
+    // A new account for someone whose id is taken here gets a new id each time.
+    let mut found = Vec::new();
+    for _ in 0..2 {
+        let path = format!("/api/v1/imports/{id}/plan");
+        let options = json!({ "user_mapping": { user: "create" } });
+        let plan = app.post(&path).token(&root).json(options).send().await;
+        found.push(plan.json["fingerprint"].clone());
+    }
+    assert!(found[0].is_string());
+    assert_eq!(found[0], found[1]);
+}
+
+/// Both can cover names, and are stored: a plain hash of a known sentence with
+/// a name in it could be guessed by whoever reads the database.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn what_was_reviewed_is_kept_under_the_key_of_the_instance(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    set_settings(&app, json!({ "signup": { "mode": "open" } })).await;
+    let bytes = export(&app, &root, "/api/v1/admin/export").await;
+    let mut kept = Vec::new();
+    for _ in 0..2 {
+        let plan = upload(&app, &root, "/api/v1/admin/import", bytes.clone()).await;
+        plan.assert_status(201);
+        let warnings = plan.json["warnings"].as_array().unwrap();
+        let open = warnings.iter().find(|w| w["code"] == "signup_open");
+        let sentence = format!("signup_open {}", open.unwrap()["message"].as_str().unwrap());
+        let id = Uuid::parse_str(plan.json["id"].as_str().unwrap()).unwrap();
+        let risks: Vec<String> =
+            sqlx::query_scalar("SELECT seen_risks FROM portability_archives WHERE id = $1")
+                .bind(id)
+                .fetch_one(app.db())
+                .await
+                .unwrap();
+        let hash = |context: &str, text: &str| {
+            let message = [id.as_bytes(), text.as_bytes()].concat();
+            hex::encode(app.state.config.secret_key.mac(context, &message))
+        };
+        assert_eq!(risks, [hash("portability.risk.v1", &sentence)]);
+        assert_ne!(risks, [sha256_hex(sentence.as_bytes())]);
+        // Nothing changes in the settings.
+        let fingerprint = plan.json["fingerprint"].as_str().unwrap().to_owned();
+        let (settings, decisions) = fingerprint.split_once('-').unwrap();
+        assert_eq!(settings, hash("portability.plan.settings.v1", "{}"));
+        kept.push((risks, decisions.to_owned()));
+    }
+    // Nor does it tell that two uploads are alike.
+    assert_ne!(kept[0].0, kept[1].0);
+    assert_ne!(kept[0].1, kept[1].1);
+}
+
+/// Ask to apply an import, which may be refused.
+async fn ask(app: &TestApp, by: &TestUser, id: &str, options: &Value) -> common::TestResponse {
+    let path = format!("/api/v1/imports/{id}/apply");
+    app.post(&path).token(by).json(options.clone()).send().await
+}
+
+/// The plan of an import with these options.
+async fn review(app: &TestApp, by: &TestUser, id: &str, options: &Value) -> Value {
+    let path = format!("/api/v1/imports/{id}/plan");
+    let plan = app.post(&path).token(by).json(options.clone()).send().await;
+    plan.assert_status(200);
+    plan.json
+}
+
+const CHANGED: &str = "Something changed since you looked. Review the import again.";
+
+/// The names that the accounts get are part of what was reviewed.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn an_import_is_refused_when_a_name_was_taken_since_the_review(pool: PgPool) {
+    let a = TestApp::new(pool.clone());
+    let root = a.admin("root").await;
+    let files = project_archive(&a, &root).await;
+    let (b, db_b) = fresh_instance(&pool).await;
+    let importer = b.admin("importer").await;
+    let plan = upload(&b, &importer, "/api/v1/projects/import", repack(&files)).await;
+    let id = plan.json["id"].as_str().unwrap();
+    let member = a.id_of("oxi_member").await;
+    let mut options = json!({ "user_mapping": { member.to_string(): "create" } });
+    let name_of = |plan: &Value| {
+        let users = plan["users"].as_array().unwrap();
+        let user = users.iter().find(|u| u["archive_id"] == json!(member));
+        user.unwrap()["local_username"].clone()
+    };
+    let first = review(&b, &importer, id, &options).await;
+    assert_eq!(name_of(&first), "oxi_member");
+    let again = review(&b, &importer, id, &options).await;
+    assert_eq!(first["fingerprint"], again["fingerprint"]);
+
+    b.user("oxi_member").await;
+    options["fingerprint"] = first["fingerprint"].clone();
+    let refused = ask(&b, &importer, id, &options).await;
+    refused.assert_status(409);
+    assert_eq!(refused.json["detail"], CHANGED);
+    let second = review(&b, &importer, id, &options).await;
+    assert_eq!(name_of(&second), "oxi_member-imported");
+
+    // Also while the job waits for its turn.
+    options["fingerprint"] = second["fingerprint"].clone();
+    ask(&b, &importer, id, &options).await.assert_status(202);
+    b.user("oxi_member-imported").await;
+    run_jobs(&b).await;
+    let third = review(&b, &importer, id, &options).await;
+    assert_eq!(third["last_failure"]["message"], CHANGED, "{third}");
+    assert_eq!(third["applied_at"], Value::Null);
+    assert_eq!(name_of(&third), "oxi_member-imported-2");
+
+    // So is a new error. The plan did not fail: it can be applied without the error.
+    options["fingerprint"] = third["fingerprint"].clone();
+    ask(&b, &importer, id, &options).await.assert_status(202);
+    work_support::create_project(&b, &importer, "OXI").await;
+    run_jobs(&b).await;
+    let fourth = review(&b, &importer, id, &options).await;
+    assert_eq!(codes(&fourth, "errors"), ["key_taken"]);
+    assert_eq!(fourth["last_failure"]["message"], CHANGED, "{fourth}");
+    sqlx::query("UPDATE projects SET key = 'OTHER' WHERE key = 'OXI'")
+        .execute(b.db())
+        .await
+        .unwrap();
+    apply_import(&b, &importer, id, options).await;
+    drop_instance(&pool, b, &db_b).await;
+}
+
+/// Nothing was tried with the plan that was reviewed.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_plan_can_be_applied_when_everything_is_as_reviewed_again(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    let before = json!({ "instance_name": "Before" });
+    set_settings(&app, before.clone()).await;
+    let bytes = export(&app, &root, "/api/v1/admin/export").await;
+    let first = upload(&app, &root, "/api/v1/admin/import", bytes)
+        .await
+        .json;
+    let id = first["id"].as_str().unwrap();
+    let seen = json!({ "fingerprint": first["fingerprint"] });
+    ask(&app, &root, id, &seen).await.assert_status(202);
+    set_settings(&app, json!({ "instance_name": "New" })).await;
+    run_jobs(&app).await;
+    set_settings(&app, before).await;
+    let again = review(&app, &root, id, &json!({})).await;
+    assert_eq!(again["fingerprint"], first["fingerprint"]);
+    assert!(again["last_failure"].is_object());
+    assert_eq!(again["ready"], true, "{again}");
+    apply_import(&app, &root, id, seen).await;
+}
+
+/// Whom a failure is about is for the administrator who imports: it is stored
+/// sealed, and not in the log.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_failed_import_names_people_only_to_the_administrator(pool: PgPool) {
+    let a = TestApp::new(pool.clone());
+    let root = a.admin("root").await;
+    let files = project_archive(&a, &root).await;
+    let (b, db_b) = fresh_instance(&pool).await;
+    let importer = b.admin("importer").await;
+    let plan = upload(&b, &importer, "/api/v1/projects/import", repack(&files)).await;
+    let id = plan.json["id"].as_str().unwrap();
+    // What is wrong with the archive itself names people, too.
+    let mut twice = files.clone();
+    let users = member(&mut twice, "users.ndjson");
+    users.extend_from_within(..);
+    rehash(&mut twice);
+    let wrong = upload(&b, &importer, "/api/v1/projects/import", repack(&twice)).await;
+    let errors = wrong.json["errors"].to_string();
+    assert!(errors.contains("oxi_member"), "{}", wrong.text());
+    let logs = Logs::default();
+    let fail = async || {
+        let plan = review(&b, &importer, id, &json!({})).await;
+        let options = json!({ "fingerprint": plan["fingerprint"], "retry": true });
+        let started = ask(&b, &importer, id, &options).await;
+        started.assert_status(202);
+        started.json["job_id"].as_str().unwrap().to_owned()
+    };
+    let shown = async || {
+        let plan = b.get(&format!("/api/v1/imports/{id}")).token(&importer);
+        plan.send().await.json
+    };
+    // The database refuses an account, and quotes it.
+    sqlx::raw_sql(
+        "CREATE FUNCTION refuse_users() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'not oxi_quoted' USING ERRCODE = '23514'; END $$;
+         CREATE TRIGGER refuse_users BEFORE INSERT ON users FOR EACH ROW EXECUTE FUNCTION refuse_users();",
+    )
+    .execute(b.db())
+    .await
+    .unwrap();
+    let job = fail().await;
+    {
+        let _guard = logs.capture();
+        run_jobs(&b).await;
+    }
+    let failure = shown().await["last_failure"].clone();
+    assert_eq!(failure["file"], "users.ndjson", "{failure}");
+    assert!(
+        failure["record"].as_str().unwrap().starts_with("oxi_"),
+        "{failure}"
+    );
+    let message = failure["message"].as_str().unwrap();
+    assert!(message.contains("oxi_quoted"), "{failure}");
+    let status = b.get(&format!("/api/v1/jobs/{job}")).token(&importer);
+    let error = status.send().await.json["last_error"].clone();
+    let error = error.as_str().unwrap();
+    assert!(
+        error.contains("users.ndjson line") && error.contains("breaks a data rule"),
+        "{error}"
+    );
+    // The error goes into the audit log when someone retries the job.
+    b.post(&format!("/api/v1/admin/jobs/{job}/retry"))
+        .token(&importer)
+        .send()
+        .await
+        .assert_status(200);
+    {
+        let _guard = logs.capture();
+        run_jobs(&b).await;
+    }
+    sqlx::raw_sql("DROP TRIGGER refuse_users ON users")
+        .execute(b.db())
+        .await
+        .unwrap();
+
+    // Someone else takes a name while the job waits.
+    fail().await;
+    let other = b.user("oxi_member").await;
+    b.set_email(other.id, Some("someone.else@example.com"))
+        .await;
+    {
+        let _guard = logs.capture();
+        run_jobs(&b).await;
+    }
+    let now = shown().await;
+    assert_eq!(now["last_failure"]["message"], CHANGED);
+    assert!(now["errors"].to_string().contains("oxi_member"), "{now}");
+
+    let logged = logs.text();
+    assert!(logged.contains("job failed"));
+    let stored: Vec<String> = sqlx::query_scalar(
+        "SELECT to_jsonb(j)::text FROM jobs j
+         UNION ALL SELECT failure::text FROM portability_archives WHERE failure IS NOT NULL
+         UNION ALL SELECT analysis::text FROM portability_archives
+         UNION ALL SELECT data::text FROM audit_log",
+    )
+    .fetch_all(b.db())
+    .await
+    .unwrap();
+    for text in stored.iter().chain([&logged]) {
+        for name in ["oxi_member", "oxi_admin", "oxi_viewer", "oxi_quoted"] {
+            assert!(!text.contains(name), "{name}: {text}");
+        }
+    }
+    drop_instance(&pool, b, &db_b).await;
 }

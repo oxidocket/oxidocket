@@ -17,13 +17,14 @@
   import { focusFirstInvalid, keepFocus, submitOnModEnter } from '../../lib/forms.js';
   import { copyText } from '../../lib/clipboard.js';
   import { formatDate, formatDateTime, relativeTime } from '../../lib/format.js';
-  import { MCP_GRANTS, createPayload, mcpSnippets, missingAccess, restScopes } from '../../lib/mcpGrants.js';
+  import { GRANT_GROUPS, SPACES_GRANT, accessSummary, allowsSpaces, createPayload, mcpSnippets, missingAccess, needsReading, restScopes, toolGrants, settle } from '../../lib/mcpGrants.js';
   import { canRestore, choiceChanged, createChoices, createExpiry, customDates, defaultChoice, editExpiry, editNote, editState, expiryRefused, expiresIn, isExpired, isExpiringSoon, lifetimeText } from '../../lib/tokenExpiry.js';
   import { errorText } from '../../state/issues.svelte.js';
   import { navigate } from '../../state/nav.svelte.js';
   import { session } from '../../state/session.svelte.js';
   import { saved, toast } from '../../state/toasts.svelte.js';
-  import { createToken, loadTokens, revokeToken, serverNow, setTokenExpiry, tokens } from '../../state/tokens.svelte.js';
+  import { serverNow } from '../../lib/clock.js';
+  import { createToken, loadTokens, revokeToken, setTokenExpiry, tokens } from '../../state/tokens.svelte.js';
   import PausedNote from '../../components/PausedNote.svelte';
   import { writesPaused, WRITES_PAUSED } from '../../state/instance.svelte.js';
 
@@ -31,8 +32,8 @@
   let { query } = $props();
 
   const SCOPES = [
-    { id: 'read', label: 'Read', body: 'View projects, issues and comments you can see.' },
-    { id: 'write', label: 'Write', body: 'Create and change issues, comments and boards.' },
+    { id: 'read', label: 'Read', body: 'View all that you can see: projects, issues and pages.' },
+    { id: 'write', label: 'Write', body: 'Create and change issues, comments, boards and pages.' },
     { id: 'admin', label: 'Admin', body: 'Manage users, projects and server settings.', adminOnly: true },
   ];
 
@@ -43,6 +44,11 @@
   let name = $state('');
   let scopes = $state(['read']);
   /** @type {string[]} */ let grants = $state([]);
+  $effect(() => {
+    const settled = settle(scopes, grants);
+    if (settled !== grants) grants = settled;
+  });
+  const summary = $derived(accessSummary(scopes, grants));
   /** What was just created, to show how to use it. */
   let createdAccess = $state({ scopes: [], grants: [] });
   let expiry = $state(defaultChoice(null));
@@ -105,7 +111,7 @@
     try {
       const created = await createToken(createPayload({ name, scopes, grants, expires_at: createExpiry(chosen, serverNow()) }));
       const { info } = created;
-      createdAccess = { scopes: restScopes(info.scopes), grants: info.mcp_grants ?? [] };
+      createdAccess = { scopes: restScopes(info.scopes), grants: toolGrants(info.mcp_grants) };
       secret = created.secret;
       // The form (and the focused submit button) just disappeared: put focus
       // on the one thing to do next.
@@ -252,10 +258,8 @@
               <strong>{t.name}</strong>
               {#if t.token_prefix}<span class="mono muted prefix">{t.token_prefix}…</span>{/if}
               {#each restScopes(t.scopes) as s}<Badge mono>{s}</Badge>{/each}
-              {#if t.mcp_grants?.length}
-                <Badge tone="accent" mono>{restScopes(t.scopes).length ? 'MCP' : 'MCP only'}</Badge>
-                {#each t.mcp_grants as g}<Badge mono>{g}</Badge>{/each}
-              {/if}
+              {#if toolGrants(t.mcp_grants).length}<Badge tone="accent" mono>{restScopes(t.scopes).length ? 'MCP' : 'MCP only'}</Badge>{/if}
+              {#each t.mcp_grants ?? [] as g}<Badge mono>{g}</Badge>{/each}
               {#if expired(t)}<Lozenge tone="danger">Expired</Lozenge>{:else if isExpiringSoon(t, tokens.now)}<Lozenge tone="warn">Expires {expiresIn(t, tokens.now)}</Lozenge>{/if}
             </div>
             <div class="when muted">
@@ -275,6 +279,13 @@
     </ul>
   {/if}
 </section>
+
+{#snippet grant(g, off, why)}
+  <label class="scope" class:danger={g.danger} class:off>
+    <input type="checkbox" value={g.id} bind:group={grants} disabled={off} />
+    <span><strong>{g.label}</strong><span class="muted">{g.body}{off ? ` ${why}` : ''}</span></span>
+  </label>
+{/snippet}
 
 <Dialog bind:open={createOpen} title={secret ? 'Copy your new token' : 'Create API token'} description={secret ? undefined : 'Give it a name and only the access it needs.'} dismissible={!secret}>
   {#if secret}
@@ -311,15 +322,22 @@
       <fieldset aria-describedby="mcp-help">
         <legend>AI agents (MCP)</legend>
         <p id="mcp-help" class="muted help">
-          What an agent connected to <code>{origin}/mcp</code> with this token may do. These apply to that endpoint only, never to the REST API, and never go beyond what you can do yourself. Leave all unchecked for no agent access.
+          What an agent connected to <code>{origin}/mcp</code> with this token may do. These open tools at that endpoint, and nothing in the REST API. They never go beyond what you can do yourself. Leave all unchecked for no tools.
         </p>
-        {#each MCP_GRANTS as g (g.id)}
-          <label class="scope" class:danger={g.danger}>
-            <input type="checkbox" value={g.id} bind:group={grants} />
-            <span><strong>{g.label}</strong><span class="muted">{g.body}</span></span>
-          </label>
+        {#each GRANT_GROUPS as group (group.id)}
+          <div class="group" role="group" aria-labelledby="mcp-{group.id}">
+            <h3 id="mcp-{group.id}">{group.label}</h3>
+            {#each group.grants as g (g.id)}
+              {@const off = g.id === 'pages.read' && needsReading(grants)}
+              {@render grant(g, off, 'What you chose below needs it.')}
+            {/each}
+          </div>
         {/each}
         {#if errors.mcp_grants}<p class="field-error" role="alert">{errors.mcp_grants.join(' ')}</p>{/if}
+      </fieldset>
+      <fieldset>
+        <legend>Personal spaces</legend>
+        {@render grant(SPACES_GRANT, !allowsSpaces(scopes, grants), 'Choose REST API access or something for pages first.')}
       </fieldset>
       <div>
         <Select label="Expires after" bind:value={expiry} options={expiries} error={errors.expires_at} hint={tokens.max ? `Tokens can last ${lifetimeText(tokens.max)} at most on this instance.` : expiry === 'never' ? 'Tokens without an expiry are riskier. Prefer rotating them.' : undefined} onchange={() => (expiryNote = '')} />
@@ -332,9 +350,24 @@
     {#if secret}
       <Button variant="primary" onclick={() => (createOpen = false)}>{copied ? 'Done' : "I've saved it"}</Button>
     {:else}
-      <PausedNote />
-      <Button variant="ghost" onclick={() => (createOpen = false)}>Cancel</Button>
-      <Button variant="primary" type="submit" form="create-token" loading={busy} disabled={writesPaused()}>Create token</Button>
+      <!-- Here, and not below the choices, so that nobody has to scroll to see it. -->
+      <div class="foot">
+        <section class="summary" aria-labelledby="token-summary">
+          <h3 id="token-summary">What this token can do</h3>
+          <div role="status">
+            {#if summary.length}
+              <ul>{#each summary as line}<li>{line}</li>{/each}</ul>
+            {:else}
+              <p class="muted">Nothing yet.</p>
+            {/if}
+          </div>
+        </section>
+        <div class="buttons">
+          <PausedNote />
+          <Button variant="ghost" onclick={() => (createOpen = false)}>Cancel</Button>
+          <Button variant="primary" type="submit" form="create-token" loading={busy} disabled={writesPaused()}>Create token</Button>
+        </div>
+      </div>
     {/if}
   {/snippet}
 </Dialog>
@@ -484,6 +517,57 @@
     font-size: var(--text-sm);
     margin: 0 0 var(--space-1);
     max-width: 60ch;
+  }
+  .scope.off {
+    cursor: not-allowed;
+  }
+  .scope.off strong {
+    color: var(--text-muted);
+  }
+  .group {
+    display: grid;
+    gap: var(--space-2);
+  }
+  .group + .group {
+    margin-top: var(--space-2);
+  }
+  .group h3 {
+    font-size: var(--text-sm);
+    font-weight: var(--weight-medium);
+    color: var(--text-muted);
+  }
+  .foot {
+    flex: 1;
+    min-width: 0;
+  }
+  .buttons {
+    display: flex;
+    justify-content: flex-end;
+    gap: var(--space-2);
+    margin-top: var(--space-3);
+  }
+  .summary {
+    font-size: var(--text-sm);
+  }
+  .summary h3 {
+    font-size: var(--text-sm);
+    margin-bottom: var(--space-1);
+  }
+  .summary ul {
+    margin: 0;
+    padding-left: var(--space-5);
+  }
+  /* On a low screen the choices need the room. */
+  @media (max-height: 560px) {
+    .summary ul {
+      padding-left: 0;
+    }
+    .summary li {
+      display: inline;
+    }
+    .summary li::after {
+      content: ' ';
+    }
   }
   .scope > span {
     display: grid;

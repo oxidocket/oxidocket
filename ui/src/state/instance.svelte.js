@@ -39,6 +39,7 @@ export const instance = $state({
   signup: { enabled: false, mode: 'off', allowed_domains: /** @type {string[]} */ ([]) },
   default_theme: 'dark',
   default_project_visibility: 'private',
+  personal_spaces_enabled: true,
 });
 
 /** Take a GET /instance body. */
@@ -67,7 +68,7 @@ export function loadInstance({ force = false } = {}) {
   if (instance.status === 'ready' && !force) return Promise.resolve();
   if (instance.status !== 'ready') instance.status = 'loading';
   inflight = api
-    .get('/instance', { auth: false })
+    .get('/instance', { auth: false, anyone: true })
     .then(adoptInstance)
     // Branding is decoration: on failure keep the defaults (or the last values).
     .catch(() => instance.status !== 'ready' && (instance.status = 'error'))

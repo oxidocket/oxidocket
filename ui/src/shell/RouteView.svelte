@@ -4,32 +4,45 @@
   // Loads the current route's chunk and keeps the previous screen (with its
   // own params) visible until the next one is ready. A slim progress bar
   // appears only for slow loads.
-  import { tick } from 'svelte';
+  import { onDestroy, tick } from 'svelte';
   import { nav } from '../state/nav.svelte.js';
   import { toast } from '../state/toasts.svelte.js';
-  import { focusPageHeading } from '../lib/a11y.js';
+  import { arriveAtHeading } from '../lib/a11y.js';
 
   /** @type {{ C: any, name: string, params: any, query: any } | null} */
   let view = $state.raw(null);
   let loading = $state(false);
+  /** Without a connection the screen could not be loaded: it is, as soon as there is one. */
+  let isOffline = $state(false);
+  let retries = $state(0);
   let token = 0;
 
   // Client-side navigation is silent to assistive tech unless we act: move
-  // focus to the new page's h1 and announce its title. Query-only changes
-  // (filters, ?new=1) keep focus where it is.
+  // focus to the new page's h1, unless the screen has put it in a field of its
+  // own, and announce its title. Query-only changes (filters, ?new=1) keep
+  // focus where it is.
   let announcement = $state('');
+  let announcing;
+  onDestroy(() => clearTimeout(announcing));
   let lastPath = null;
-  async function arrive(path, isPublic) {
-    if (path === lastPath) return;
+  /** `had`: what had the focus before the new screen. */
+  async function arrive(path, isPublic, had) {
+    const same = path === lastPath || nav.corrected;
     lastPath = path;
+    if (same) return;
     await tick();
-    if (!isPublic && !document.querySelector('dialog[open]')) focusPageHeading(document.getElementById('main'));
+    const main = document.getElementById('main');
+    const has = document.activeElement;
+    const isTaken = has !== had && main?.contains(has);
+    if (!isPublic && !isTaken && !document.querySelector('dialog[open]')) arriveAtHeading(main);
     // Let App update document.title first, then announce it.
-    setTimeout(() => (announcement = document.title), 50);
+    clearTimeout(announcing);
+    announcing = setTimeout(() => (announcement = document.title), 50);
   }
 
   $effect(() => {
     const { route, params, query } = nav;
+    void retries;
     if (!route) return;
     const mine = ++token;
     const slow = setTimeout(() => mine === token && (loading = true), 120);
@@ -37,11 +50,16 @@
       .load()
       .then((m) => {
         if (mine !== token) return;
+        isOffline = false;
+        const had = document.activeElement;
         view = { C: m.default, name: route.name, params, query };
-        arrive(nav.path, !!route.public);
+        arrive(nav.path, !!route.public, had);
       })
       .catch(() => {
-        if (mine === token) toast.error('This screen failed to load. Reload the page to get the latest version.');
+        if (mine !== token) return;
+        // A reload would show nothing at all.
+        if (!navigator.onLine) isOffline = true;
+        else toast.error('This screen failed to load. Reload the page to get the latest version.');
       })
       .finally(() => {
         clearTimeout(slow);
@@ -50,6 +68,9 @@
   });
 </script>
 
+<svelte:window ononline={() => isOffline && retries++} />
+
+{#if isOffline}<p class="offline" role="alert">There is no connection. The screen you asked for opens as soon as you are online again.</p>{/if}
 {#if loading}<div class="progress" role="progressbar" aria-label="Loading"></div>{/if}
 <div class="visually-hidden" aria-live="polite" aria-atomic="true">{announcement}</div>
 {#if view}
@@ -59,6 +80,13 @@
 {/if}
 
 <style>
+  .offline {
+    margin: var(--space-4) var(--space-6) 0;
+    padding: var(--space-3) var(--space-4);
+    border-radius: var(--radius-md);
+    background: var(--warn-soft);
+    color: var(--text);
+  }
   .progress {
     position: fixed;
     top: 0;

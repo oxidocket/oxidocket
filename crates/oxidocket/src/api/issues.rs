@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use axum::{
     Json,
     extract::{Path, State},
-    http::{HeaderValue, StatusCode, header},
+    http::StatusCode,
     response::{IntoResponse, Response},
 };
 use chrono::{DateTime, Utc};
@@ -20,10 +20,12 @@ use uuid::Uuid;
 use crate::{
     api::{
         body::{JsonBody, QueryParams},
-        pagination::{Page, PageParams},
+        pagination::{Page, PageParams, Read},
     },
+    attachments::listed::{WithFiles, one_with_files, with_files},
     auth::{AuthUser, authz::ProjectRole},
-    error::{ApiError, ApiResult, Problem},
+    connections::Slot,
+    error::{ApiError, ApiResult, Problem, problem_response},
     state::AppState,
     work::{
         access::{self, ProjectAccess},
@@ -183,8 +185,8 @@ async fn list_issues(
     Path(key): Path<String>,
     QueryParams(q): QueryParams<IssueQuery>,
     QueryParams(page): QueryParams<PageParams>,
-) -> ApiResult<Json<Page<Issue>>> {
-    let p = access::project(&state.db, &user, &key, ProjectRole::Viewer).await?;
+) -> ApiResult<Response> {
+    let p = access::ticket_project(&state.db, &user, &key, ProjectRole::Viewer).await?;
     let order = q.order.unwrap_or_default();
     if let Some(unknown) = q
         .include
@@ -201,6 +203,12 @@ async fn list_issues(
         .as_deref()
         .is_some_and(|i| split(i).any(|f| f == "description"));
     let filter = build_filter(&state, &user, &p, q).await?;
+    // Only the descriptions can be long.
+    let long = if with_description {
+        Some(state.answers.list(&user).await)
+    } else {
+        None
+    };
     let rows = issues::list(
         &mut *state.db.acquire().await?,
         &state.config.secret_key,
@@ -210,21 +218,14 @@ async fn list_issues(
         order,
         page.after()?,
         page.limit(),
+        long.as_ref().map(|(_, max_texts)| *max_texts),
     )
     .await?;
-    let rows = if with_description {
-        rows
-    } else {
-        rows.into_iter()
-            .map(|i| Issue {
-                description: None,
-                ..i
-            })
-            .collect()
-    };
-    Ok(Json(Page::from_rows(rows, page.limit(), |i| {
-        order.cursor_of(i)
-    })))
+    let page = Page::from_read(rows, |i| order.cursor_of(i));
+    Ok(match long {
+        Some((room, _)) => room.answer(&page),
+        None => Json(page).into_response(),
+    })
 }
 
 /// Create an issue (members). You are the reporter.
@@ -232,15 +233,15 @@ async fn list_issues(
     post, path = "/projects/{key}/issues", tag = "issues", operation_id = "createIssue",
     params(("key" = String, Path, description = "Project key or id")),
     request_body = NewIssue,
-    responses((status = 201, body = Issue), (status = 403, body = Problem), (status = 404, body = Problem), (status = 409, body = Problem), (status = 422, body = Problem))
+    responses((status = 201, body = WithFiles<Issue>), (status = 403, body = Problem), (status = 404, body = Problem), (status = 409, body = Problem), (status = 422, body = Problem))
 )]
 async fn create_issue(
     State(state): State<AppState>,
     user: AuthUser,
     Path(key): Path<String>,
     JsonBody(body): JsonBody<NewIssue>,
-) -> ApiResult<(StatusCode, Json<Issue>)> {
-    let p = access::active_project(&state.db, &user, &key, ProjectRole::Member).await?;
+) -> ApiResult<(StatusCode, Json<WithFiles<Issue>>)> {
+    let p = access::active_ticket_project(&state.db, &user, &key, ProjectRole::Member).await?;
     let mut tx = state.db.begin().await?;
     let issue = issues::create(
         &mut tx,
@@ -252,7 +253,7 @@ async fn create_issue(
     )
     .await?;
     tx.commit().await?;
-    Ok((StatusCode::CREATED, Json(issue)))
+    Ok((StatusCode::CREATED, files(&state, &user, issue).await?))
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -265,20 +266,24 @@ struct BulkUpdate {
 
 const MAX_BULK: usize = 500;
 
-/// Apply the same changes to many issues (members). All or nothing.
+/// Apply the same changes to many issues (members). All or nothing. The answer
+/// has the issues without their descriptions, like lists. Calls for one project run
+/// one after another, so a call waits for those before it. Someone who sends many at
+/// once gets 429 for those that wait too long.
 #[utoipa::path(
     post, path = "/projects/{key}/issues/bulk-update", tag = "issues", operation_id = "bulkUpdateIssues",
     params(("key" = String, Path, description = "Project key or id")),
     request_body = BulkUpdate,
-    responses((status = 200, body = Vec<Issue>), (status = 403, body = Problem), (status = 404, body = Problem), (status = 422, body = Problem))
+    responses((status = 200, body = Vec<Issue>), (status = 403, body = Problem), (status = 404, body = Problem), (status = 422, body = Problem), (status = 429, body = Problem, description = "Too many at once; see Retry-After"))
 )]
 async fn bulk_update_issues(
     State(state): State<AppState>,
     user: AuthUser,
+    slot: Slot,
     Path(key): Path<String>,
     JsonBody(body): JsonBody<BulkUpdate>,
 ) -> ApiResult<Json<Vec<Issue>>> {
-    let p = access::active_project(&state.db, &user, &key, ProjectRole::Member).await?;
+    let p = access::active_ticket_project(&state.db, &user, &key, ProjectRole::Member).await?;
     if body.issues.is_empty() || body.issues.len() > MAX_BULK {
         return Err(ApiError::invalid(
             "issues",
@@ -305,6 +310,9 @@ async fn bulk_update_issues(
             ids.push(id);
         }
     }
+    // Before the transaction, so that waiting takes no connection from others.
+    let turn = state.turns.acquire_project(user.id, p.id);
+    let _turn = slot.after(turn).await?;
     let mut tx = state.db.begin().await?;
     let updated = issues::bulk_update(
         &mut tx,
@@ -320,26 +328,39 @@ async fn bulk_update_issues(
     Ok(Json(updated))
 }
 
+/// An issue with the files of its description. Give back your connection first.
+async fn files(
+    state: &AppState,
+    user: &AuthUser,
+    issue: Issue,
+) -> ApiResult<Json<WithFiles<Issue>>> {
+    let key = &state.config.secret_key;
+    let issue = one_with_files(&state.db, key, user.viewer(), issue).await?;
+    Ok(Json(issue))
+}
+
 /// Get an issue by key (`KEY-12`) or id.
 #[utoipa::path(
     get, path = "/issues/{issue_key}", tag = "issues", operation_id = "getIssue",
     params(("issue_key" = String, Path, description = "Issue key or id")),
-    responses((status = 200, body = Issue), (status = 404, body = Problem))
+    responses((status = 200, body = WithFiles<Issue>), (status = 404, body = Problem))
 )]
 async fn get_issue(
     State(state): State<AppState>,
     user: AuthUser,
     Path(issue_key): Path<String>,
-) -> ApiResult<Json<Issue>> {
+) -> ApiResult<Response> {
     let i = access::issue(&state.db, &user, &issue_key, ProjectRole::Viewer).await?;
-    Ok(Json(
-        issues::get(
-            &mut *state.db.acquire().await?,
-            &state.config.secret_key,
-            i.id,
-        )
-        .await?,
-    ))
+    let length = issues::length(&state.db, i.id).await?;
+    let room = state.answers.text(&user, length).await?;
+    let issue = issues::get(
+        &mut *state.db.acquire().await?,
+        &state.config.secret_key,
+        i.id,
+    )
+    .await?;
+    let Json(issue) = files(&state, &user, issue).await?;
+    Ok(room.answer(&issue))
 }
 
 /// 409 body of a stale update: the problem plus the issue as it is now, so a
@@ -348,7 +369,7 @@ async fn get_issue(
 pub struct IssueConflict {
     #[serde(flatten)]
     pub problem: Problem,
-    pub current: Issue,
+    pub current: WithFiles<Issue>,
 }
 
 /// Update an issue (members). Every change is recorded in its history.
@@ -358,7 +379,7 @@ pub struct IssueConflict {
     patch, path = "/issues/{issue_key}", tag = "issues", operation_id = "updateIssue",
     params(("issue_key" = String, Path, description = "Issue key or id")),
     request_body = IssueChanges,
-    responses((status = 200, body = Issue), (status = 403, body = Problem), (status = 404, body = Problem), (status = 409, body = IssueConflict, description = "Changed since `expected_updated_at`"), (status = 422, body = Problem))
+    responses((status = 200, body = WithFiles<Issue>), (status = 403, body = Problem), (status = 404, body = Problem), (status = 409, body = IssueConflict, description = "Changed since `expected_updated_at`"), (status = 422, body = Problem))
 )]
 async fn update_issue(
     State(state): State<AppState>,
@@ -381,31 +402,21 @@ async fn update_issue(
     match result {
         Ok(issue) => {
             tx.commit().await?;
-            Ok(Json(issue).into_response())
+            Ok(files(&state, &user, issue).await?.into_response())
         }
         Err(ApiError::Conflict(detail)) if detail == issues::STALE_ISSUE => {
             drop(tx);
+            let current = issues::get(
+                &mut *state.db.acquire().await?,
+                &state.config.secret_key,
+                i.id,
+            )
+            .await?;
             let body = IssueConflict {
-                problem: Problem {
-                    kind: "conflict".to_owned(),
-                    title: "Conflict".to_owned(),
-                    status: StatusCode::CONFLICT.as_u16(),
-                    detail: Some(detail),
-                    errors: None,
-                },
-                current: issues::get(
-                    &mut *state.db.acquire().await?,
-                    &state.config.secret_key,
-                    i.id,
-                )
-                .await?,
+                problem: Problem::stale(&detail),
+                current: files(&state, &user, current).await?.0,
             };
-            let mut res = (StatusCode::CONFLICT, Json(body)).into_response();
-            res.headers_mut().insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("application/problem+json"),
-            );
-            Ok(res)
+            Ok(problem_response(StatusCode::CONFLICT, &body))
         }
         Err(e) => Err(e),
     }
@@ -462,14 +473,15 @@ struct RankRequest {
     post, path = "/issues/{issue_key}/rank", tag = "issues", operation_id = "rankIssue",
     params(("issue_key" = String, Path, description = "Issue key or id")),
     request_body = RankRequest,
-    responses((status = 200, body = Issue), (status = 403, body = Problem), (status = 404, body = Problem), (status = 422, body = Problem))
+    responses((status = 200, body = WithFiles<Issue>), (status = 403, body = Problem), (status = 404, body = Problem), (status = 422, body = Problem))
 )]
 async fn rank_issue(
     State(state): State<AppState>,
     user: AuthUser,
+    slot: Slot,
     Path(issue_key): Path<String>,
     JsonBody(body): JsonBody<RankRequest>,
-) -> ApiResult<Json<Issue>> {
+) -> ApiResult<Json<WithFiles<Issue>>> {
     let i = access::active_issue(&state.db, &user, &issue_key, ProjectRole::Member).await?;
     let (field, ident, make): (&str, String, fn(Uuid) -> Placement) =
         match (body.before, body.after) {
@@ -485,6 +497,8 @@ async fn rank_issue(
     let anchor = access::find_issue_id(&state.db, &ident)
         .await?
         .ok_or_else(|| ApiError::invalid(field, "no such issue in this project"))?;
+    let turn = state.turns.acquire_project(user.id, i.project.id);
+    let _turn = slot.after(turn).await?;
     let mut tx = state.db.begin().await?;
     let issue = issues::rank(
         &mut tx,
@@ -495,35 +509,38 @@ async fn rank_issue(
     )
     .await?;
     tx.commit().await?;
-    Ok(Json(issue))
+    files(&state, &user, issue).await
 }
 
 /// The issue's activity: field changes and comments, oldest first.
 #[utoipa::path(
     get, path = "/issues/{issue_key}/activity", tag = "issues", operation_id = "listIssueActivity",
     params(("issue_key" = String, Path, description = "Issue key or id"), PageParams),
-    responses((status = 200, body = Page<Activity>), (status = 404, body = Problem))
+    responses((status = 200, body = Page<WithFiles<Activity>>), (status = 404, body = Problem))
 )]
 async fn list_activity(
     State(state): State<AppState>,
     user: AuthUser,
     Path(issue_key): Path<String>,
     QueryParams(page): QueryParams<PageParams>,
-) -> ApiResult<Json<Page<Activity>>> {
+) -> ApiResult<Response> {
     let i = access::issue(&state.db, &user, &issue_key, ProjectRole::Viewer).await?;
     let after: Option<(DateTime<Utc>, String)> = page.after()?;
-    let rows = history::activity(
+    let (room, max_texts) = state.answers.list(&user).await;
+    let key = &state.config.secret_key;
+    let Read { rows, more } = history::activity(
         &state.db,
-        &state.config.secret_key,
+        key,
         Viewer::from(&user),
         i.id,
         after,
         page.limit(),
+        max_texts,
     )
     .await?;
-    Ok(Json(Page::from_rows(rows, page.limit(), |a| {
-        (a.at, a.id.clone())
-    })))
+    let rows = with_files(&state.db, key, user.viewer(), rows).await?;
+    let page = Page::from_read(Read { rows, more }, |a| (a.item.at, a.item.id.clone()));
+    Ok(room.answer(&page))
 }
 
 pub fn router() -> OpenApiRouter<AppState> {

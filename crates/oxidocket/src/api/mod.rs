@@ -11,9 +11,11 @@
 
 pub mod admin;
 pub mod agile;
+pub mod attachments;
 pub mod auth;
 pub mod body;
 pub mod comments;
+pub mod conditional;
 pub mod events;
 pub mod issue_types;
 pub mod issues;
@@ -22,13 +24,16 @@ pub mod links;
 pub mod me;
 pub mod meta;
 pub mod notifications;
+pub mod pages;
 pub mod pagination;
 pub mod portability;
 pub mod projects;
 pub mod search;
 pub(crate) mod secrets;
 pub mod serde_util;
+pub mod spaces;
 pub mod sso;
+pub mod text_links;
 pub mod users;
 pub mod workflows;
 
@@ -83,6 +88,7 @@ fn v1() -> OpenApiRouter<AppState> {
         .merge(jobs::router())
         .merge(admin::router())
         .merge(agile::router())
+        .merge(attachments::router())
         .merge(auth::router())
         .merge(comments::router())
         .merge(events::router())
@@ -91,9 +97,12 @@ fn v1() -> OpenApiRouter<AppState> {
         .merge(links::router())
         .merge(me::router())
         .merge(notifications::router())
+        .merge(text_links::router())
+        .merge(pages::router())
         .merge(portability::router())
         .merge(projects::router())
         .merge(search::router())
+        .merge(spaces::router())
         .merge(sso::router())
         .merge(users::router())
         .merge(workflows::router())

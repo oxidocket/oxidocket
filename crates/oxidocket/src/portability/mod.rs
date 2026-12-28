@@ -23,17 +23,29 @@
 //! blocking threads, never on the async runtime.
 
 pub mod analysis;
+mod analysis_pages;
+pub mod analysis_spaces;
 pub mod apply;
 pub mod codec;
+#[cfg(test)]
+pub(crate) mod examples;
 pub mod export;
 pub mod format;
+mod html;
 pub mod jira;
+pub(crate) mod layout;
+mod lists;
+pub(crate) mod look;
 pub mod oql;
 pub mod plan;
+mod plan_spaces;
+pub(crate) mod references;
+pub mod sealed;
 pub mod staged;
 pub mod store;
 pub mod text;
 pub mod write;
+mod write_pages;
 
 use std::{
     sync::{
@@ -61,18 +73,23 @@ pub const CLEANUP_JOB: &str = "portability.cleanup";
 /// Size limits for uploads and archive decoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
-    /// `OXIDOCKET_IMPORT_MAX_BYTES` (default 100 MiB): largest upload. Uploads
-    /// stream to the database, so this bounds storage, not memory.
+    /// `OXIDOCKET_IMPORT_MAX_BYTES` (default 100 MiB), or [`export_limit`] if
+    /// that is more: an instance takes its own exports back. Uploads stream to
+    /// the database, so this bounds storage, not memory.
     pub max_upload_bytes: u64,
-    /// `OXIDOCKET_IMPORT_MAX_UNCOMPRESSED_BYTES` (default 1 GiB): the most an
-    /// archive may expand to (bounds work, not memory).
+    /// `OXIDOCKET_IMPORT_MAX_UNCOMPRESSED_BYTES` (default 64 GiB): the most
+    /// an archive may expand to (bounds work, not memory).
     pub max_uncompressed_bytes: u64,
     /// `OXIDOCKET_IMPORT_MAX_RATIO` (default 200): the most an archive may
     /// expand relative to its compressed size...
     pub max_ratio: u64,
     /// ...once it is larger than this (16 MiB), so tiny archives of empty
-    /// files are not flagged.
+    /// files are not flagged. The versions of a page repeat each other, and a
+    /// file can be anything: neither counts (`Entity::is_bulk`).
     pub ratio_floor_bytes: u64,
+    /// `OXIDOCKET_IMPORT_MAX_RECORDS` (default 20 million): the most records,
+    /// apart from history. The check remembers a little of each (bounds memory).
+    pub max_records: u64,
     /// `OXIDOCKET_JIRA_MAX_BYTES` (default 32 MiB): largest Jira export.
     /// Jira files are converted in memory (several times their size).
     pub max_jira_bytes: u64,
@@ -82,9 +99,10 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             max_upload_bytes: 100 << 20,
-            max_uncompressed_bytes: 1 << 30,
+            max_uncompressed_bytes: 64 << 30,
             max_ratio: 200,
             ratio_floor_bytes: 16 << 20,
+            max_records: 20_000_000,
             max_jira_bytes: 32 << 20,
         }
     }
@@ -104,13 +122,15 @@ impl Limits {
     pub fn from_env() -> Self {
         let d = Self::default();
         Self {
-            max_upload_bytes: env_u64("OXIDOCKET_IMPORT_MAX_BYTES", d.max_upload_bytes),
+            max_upload_bytes: env_u64("OXIDOCKET_IMPORT_MAX_BYTES", d.max_upload_bytes)
+                .max(export_limit()),
             max_uncompressed_bytes: env_u64(
                 "OXIDOCKET_IMPORT_MAX_UNCOMPRESSED_BYTES",
                 d.max_uncompressed_bytes,
             ),
             max_ratio: env_u64("OXIDOCKET_IMPORT_MAX_RATIO", d.max_ratio),
             ratio_floor_bytes: d.ratio_floor_bytes,
+            max_records: env_u64("OXIDOCKET_IMPORT_MAX_RECORDS", d.max_records),
             max_jira_bytes: env_u64("OXIDOCKET_JIRA_MAX_BYTES", d.max_jira_bytes),
         }
     }
@@ -149,10 +169,10 @@ pub static JIRA_CONVERSIONS: LazyLock<tokio::sync::Semaphore> = LazyLock::new(||
     )
 });
 
-/// `OXIDOCKET_EXPORT_MAX_BYTES` (default 2 GiB): the largest export archive
+/// `OXIDOCKET_EXPORT_MAX_BYTES` (default 16 GiB): the largest export archive
 /// (compressed). Larger exports fail with a clear message.
 pub fn export_limit() -> u64 {
-    static LIMIT: LazyLock<u64> = LazyLock::new(|| env_u64("OXIDOCKET_EXPORT_MAX_BYTES", 2 << 30));
+    static LIMIT: LazyLock<u64> = LazyLock::new(|| env_u64("OXIDOCKET_EXPORT_MAX_BYTES", 16 << 30));
     *LIMIT
 }
 
@@ -161,6 +181,12 @@ pub fn export_limit() -> u64 {
 pub fn upload_timeout() -> Duration {
     static SECS: LazyLock<u64> = LazyLock::new(|| env_u64("OXIDOCKET_UPLOAD_TIMEOUT_SECS", 900));
     Duration::from_secs(*SECS)
+}
+
+/// How long the upload of an archive of `size` bytes may take: more than
+/// [`upload_timeout`] if it is large, down to 2 MiB in a second.
+pub fn archive_timeout(size: u64) -> Duration {
+    upload_timeout() + Duration::from_secs(size.min(LIMITS.max_upload_bytes) >> 21)
 }
 
 /// `OXIDOCKET_PORTABILITY_JOBS` (default 1): exports and imports run at once
@@ -232,7 +258,7 @@ pub fn io_err(e: std::io::Error) -> ApiError {
     }
 }
 
-/// Run CPU-bound codec work on a blocking thread, off the async runtime.
+/// Run CPU-bound work on a blocking thread, off the async runtime.
 pub async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> ApiResult<T> + Send + 'static,
 ) -> ApiResult<T> {
@@ -290,10 +316,20 @@ impl Drop for Heartbeat {
     }
 }
 
-/// Job failures from bad input or conflicts are permanent (no retries).
+/// Job failures from bad input or conflicts are permanent (no retries). The job
+/// and the log keep the text: it has nothing that the database quotes.
 pub fn job_error(e: ApiError) -> anyhow::Error {
     if !transient(&e) {
-        return Permanent(apply::describe(&e)).into();
+        return Permanent(match &e {
+            // (Nor what a panic was about.)
+            ApiError::Internal(err)
+                if err.is::<sqlx::Error>() || err.is::<tokio::task::JoinError>() =>
+            {
+                apply::internal_words(err)
+            }
+            other => apply::describe(other),
+        })
+        .into();
     }
     match e {
         ApiError::Internal(err) => err,

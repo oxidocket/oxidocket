@@ -21,6 +21,9 @@ const ORDER = [
   'links',
   'history',
   'watchers',
+  'pages',
+  'page_versions',
+  'attachments',
   'boards',
   'board_columns',
   'board_ranks',
@@ -35,6 +38,8 @@ const ORDER = [
 const LABELS = {
   issue_types: 'Issue types',
   history: 'History entries',
+  page_versions: 'Versions of pages',
+  attachments: 'Files',
   board_columns: 'Board columns',
   board_ranks: 'Card positions',
   sprint_issues: 'Sprint issues',
@@ -44,6 +49,8 @@ const LABELS = {
   providers: 'Sign-on providers',
   settings: 'Instance settings',
 };
+// Pieces of files and of sealed personal spaces: their number means nothing to a person.
+const PIECES = new Set(['attachment_data', 'sealed_spaces', 'spaces']);
 const humanize = (key) => {
   const s = String(key).replaceAll('_', ' ');
   return s.charAt(0).toUpperCase() + s.slice(1);
@@ -53,7 +60,7 @@ const humanize = (key) => {
 export function countRows(counts = {}) {
   const rank = (k) => (ORDER.includes(k) ? ORDER.indexOf(k) : ORDER.length);
   return Object.entries(counts)
-    .filter(([, n]) => n > 0)
+    .filter(([k, n]) => n > 0 && !PIECES.has(k))
     .sort(([a], [b]) => rank(a) - rank(b) || a.localeCompare(b))
     .map(([key, count]) => ({ key, label: LABELS[key] ?? humanize(key), count }));
 }
@@ -87,8 +94,8 @@ export function groupErrors(errors = [], { except = [] } = {}) {
 }
 
 // What each warning risks if applied without a look.
-const HIGH = new Set(['email_differs', 'provider_review', 'creates_administrators', 'creates_password_logins', 'signup_open', 'matches_admin']);
-const MEDIUM = new Set(['matched_by_username', 'replaces_settings', 'provider_disabled', 'creates_sso_logins', 'local_login_kept', 'long_sessions', 'maintenance_on', 'tokens_over_maximum', 'banner', 'provider_skipped']);
+const HIGH = new Set(['email_differs', 'provider_review', 'creates_administrators', 'creates_password_logins', 'signup_open', 'unsafe_previews_on', 'matches_admin', 'space_other_key']);
+const MEDIUM = new Set(['matched_by_username', 'replaces_settings', 'provider_disabled', 'creates_sso_logins', 'local_login_kept', 'long_sessions', 'maintenance_on', 'tokens_over_maximum', 'banner', 'provider_skipped', 'too_many_attachments', 'space_owner_differs', 'space_account_differs', 'space_owner_has_one', 'space_owner_inactive', 'space_unshared']);
 const LEVELS = [
   { level: 'high', title: 'Review before applying' },
   { level: 'medium', title: 'Worth checking' },
@@ -101,9 +108,18 @@ export function groupWarnings(warnings = []) {
   return LEVELS.map((l) => ({ ...l, items: warnings.filter((w) => riskOf(w.code) === l.level).map((w) => ({ ...w, where: locate(w) })) })).filter((g) => g.items.length);
 }
 
+/** The personal spaces of an archive, in a sentence (`''`: it has none). */
+export function spacesText(spaces = []) {
+  if (!spaces.length) return '';
+  const come = spaces.filter((s) => s.imported).length;
+  const count = (n) => `${formatCount(n)} personal space${n === 1 ? '' : 's'}`;
+  if (come === spaces.length) return `${count(come)} will be imported.`;
+  return `${formatCount(come)} of ${count(spaces.length)} will be imported. The notes say why the others are left out.`;
+}
+
 const isPlain = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const show = (v) => (v == null || (Array.isArray(v) && !v.length) ? 'none' : typeof v === 'string' ? v : Array.isArray(v) ? v.join(', ') : JSON.stringify(v));
-const RISKY_SETTINGS = /^(banner|signup|maintenance|session_ttl_hours|max_token_lifetime_days)/;
+const RISKY_SETTINGS = /^(banner|signup|maintenance|session_ttl_hours|max_token_lifetime_days|office_previews_enabled|unsafe_previews_enabled)/;
 
 /** The instance settings an import changes, as before → after rows (nested settings flattened). */
 export function settingsRows(changes = {}) {
@@ -153,6 +169,11 @@ export function userSummary(users = []) {
  * account here (each can be overridden). Which section a person is in comes
  * from `base` (the plan as uploaded), so it does not move while choices are
  * dry-run; their details come from `plan` (the latest dry run).
+ *
+ * `owner`: whose the space is that comes by itself (`scope` "space"), apart
+ * from the others, because this choice decides who gets it. It is made also
+ * when the importer would create an account (`isNew`), but not when their own
+ * account is here (`isFixed`): then the server gives it to nobody else.
  */
 export function decisions(plan, mapping = {}, { base = plan } = {}) {
   const errors = plan.errors ?? [];
@@ -164,11 +185,18 @@ export function decisions(plan, mapping = {}, { base = plan } = {}) {
   const baseUsers = new Map((base.users ?? []).map((u) => [u.archive_id, u]));
   const people = [];
   const matched = [];
-  for (const u of plan.users ?? []) {
+  let owner = null;
+  const users = plan.users ?? [];
+  const lone = ownerIn(base);
+  // An account that was chosen can be gone since: then the server leaves its person out.
+  const gone = lone && !users.some((u) => u.archive_id === lone.archive_id) ? [lone] : [];
+  for (const u of [...users, ...gone]) {
     const b = baseUsers.get(u.archive_id) ?? u;
+    const isOwner = u.archive_id === lone?.archive_id;
+    const isNew = b.action.startsWith('create');
     const isMatched = b.action === 'match' && !baseFlags.has(b.username);
     const flag = nowFlags.get(u.username);
-    if (!isMatched && !baseFlags.has(b.username) && !flag && !mapping[u.archive_id]) continue;
+    if (!isOwner && !isMatched && !baseFlags.has(b.username) && !flag && !mapping[u.archive_id]) continue;
     const email = u.email ?? null;
     const localEmail = b.local_email ?? null;
     const person = {
@@ -176,7 +204,7 @@ export function decisions(plan, mapping = {}, { base = plan } = {}) {
       username: u.username,
       name: u.display_name,
       email,
-      reason: flag?.code ?? (isMatched ? 'matched' : 'chosen'),
+      reason: flag?.code ?? (isMatched ? 'matched' : isOwner && isNew ? 'new' : 'chosen'),
       // The server's sentence, without its "users.ndjson (name): " prefix.
       message: (flag?.message ?? '').replace(/^users\.ndjson \([^)]*\): /, ''),
       localId: b.local_id,
@@ -184,8 +212,12 @@ export function decisions(plan, mapping = {}, { base = plan } = {}) {
       localEmail,
       matchedBy: b.matched_by ?? null,
       emailDiffers: !!(email && localEmail && email.toLowerCase() !== localEmail.toLowerCase()),
+      isNew,
+      isOwner,
+      isFixed: isOwner && b.matched_by === 'id',
     };
-    (isMatched ? matched : people).push(person);
+    if (isOwner) owner = person;
+    else (isMatched ? matched : people).push(person);
   }
   return {
     keys: (plan.projects ?? []).map((p) => {
@@ -194,7 +226,29 @@ export function decisions(plan, mapping = {}, { base = plan } = {}) {
     }),
     people,
     matched,
+    owner,
   };
+}
+
+/** The person in the archive whose space comes by itself. */
+const ownerIn = (plan) => (plan?.scope === 'space' && plan.users?.find((u) => u.username === plan.spaces?.[0]?.owner)) || null;
+
+/** What to do in the review when the space cannot go to `owner` (of `decisions`); `''`: nothing there. */
+export function ownerFix(code, owner) {
+  if (!owner) return '';
+  if (code === 'space_owner_differs') return 'Decide under People above.';
+  if (code !== 'space_owner_has_one') return '';
+  return owner.isFixed ? 'Nobody can have two, and this one can only go back to its owner.' : 'Nobody can have two. Under People above, choose another account or a new one.';
+}
+
+/** The account here that got the space that came by itself, or null. */
+export function spaceOwner(plan, result) {
+  const u = ownerIn(plan);
+  const id = u && result?.user_map?.[u.archive_id];
+  if (!id) return null;
+  const created = result.users_created?.find((c) => c.id === id);
+  const username = created?.username ?? (u.local_id === id ? u.local_username : '');
+  return { id, username, isNew: !!created };
 }
 
 const MATCHED_BY = { id: 'account id', external_id: 'sign-on identity', email: 'email', username: 'username', override: 'your choice' };
@@ -222,13 +276,18 @@ const sentence = (t) => {
   return /[.!?]$/.test(c) ? c : `${c}.`;
 };
 
-/** A server finding in plain words: what to do in the review, not which API option to send. */
-export function plainMessage(text = '') {
+/**
+ * A server finding in plain words: what to do in the review, not which API option to send.
+ * `done`: after the import, when nothing can be decided there any more.
+ */
+export function plainMessage(text = '', { done = false } = {}) {
   return sentence(
     plainText(text)
       .replace(/^users\.ndjson \([^)]*\): /, '')
       .replace(/[:;] (confirm with|map this user explicitly with) user_mapping \([^)]*\)/, ': choose whether this is the same person')
-      .replace(/; check it, or map this user with user_mapping$/, '. Check it under People')
+      .replace(/Map the owner to "create" with user_mapping(, or let)?/, (_, or) => (done && or ? 'Let' : `Under People, create an account for the owner${or ?? ''}`))
+      .replace(/, or map its owner to an existing account with user_mapping$/, done ? '' : ', or choose an existing account for its owner under People')
+      .replace(/; check it, or map this user with user_mapping$/, done ? '' : '. Check it under People')
       .replace(/ \(option [^)]*\)/g, '')
       .replace(/ \(or pass "retry": true\)/, ''),
   );
@@ -257,9 +316,10 @@ export const copyName = (name) => `${name} (copy)`;
 /**
  * Options for a dry run or apply. `keys`: archive key → new key (blank:
  * keep); `mapping`: archive user id → local user id or "create" (blank:
- * let the importer decide).
+ * let the importer decide). `seen`: the plan that was reviewed, to apply
+ * nothing else.
  */
-export function optionsFor({ keys = {}, mapping = {}, copies = {} }, projectCount, { retry = false } = {}) {
+export function optionsFor({ keys = {}, mapping = {}, copies = {} }, projectCount, { retry = false, seen = null } = {}) {
   const out = {};
   const renamed = Object.entries(keys)
     .map(([k, v]) => [k, String(v ?? '').trim().toUpperCase()])
@@ -280,6 +340,7 @@ export function optionsFor({ keys = {}, mapping = {}, copies = {} }, projectCoun
   const mapped = Object.entries(mapping).filter(([, v]) => v);
   if (mapped.length) out.user_mapping = Object.fromEntries(mapped);
   if (retry) out.retry = true;
+  if (seen) out.fingerprint = seen.fingerprint;
   return out;
 }
 
@@ -298,6 +359,7 @@ export function resultRows(result = {}) {
   const projects = (result.projects ?? []).map((p) => (p.key && p.key !== p.archive_key ? `${p.archive_key} → ${p.key}` : p.archive_key));
   if (projects.length) rows.push({ label: 'Projects', value: projects.join(', ') });
   for (const r of countRows(result.counts).filter((r) => r.key !== 'projects' && r.key !== 'users')) rows.push({ label: r.label, value: formatCount(r.count) });
+  if (result.spaces) rows.push({ label: 'Personal spaces', value: formatCount(result.spaces) });
   // Each {id, archive_id, archive_username, username}: a different username
   // means the archived one was taken here.
   const created = result.users_created;
@@ -317,6 +379,7 @@ export function uploadErrorText(err, kind) {
   if (err?.status === 413) return 'The file is larger than this server accepts. An administrator can raise OXIDOCKET_IMPORT_MAX_BYTES.';
   const first = err?.fieldErrors ? Object.values(err.fieldErrors).flat()[0] : null;
   const text = first ?? err?.problem?.detail ?? err?.message ?? 'The upload failed.';
+  if (/\barchive of a personal space\b/i.test(text) && kind !== 'project') return 'This is the archive of a personal space. Choose “Project archive” above and upload it again.';
   if (/\bproject archive\b/i.test(text) && kind !== 'project') return 'This is a project archive. Choose “Project archive” above and upload it again.';
   if (/\binstance archive\b/i.test(text) && kind !== 'instance') return 'This is a whole-instance archive. Choose “Whole instance” above and upload it again.';
   return first ? sentence(text.replace(/: import it with [A-Z]+ \/\S+/, '')) : text;

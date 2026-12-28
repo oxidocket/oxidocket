@@ -183,10 +183,10 @@ macro_rules! visible_to {
             $u,
             " OR f.visibility = 'public'
               OR (f.visibility = 'project'
-                  AND project_role_of(",
+                  AND ticket_role_of(",
             $u,
             ", f.project_id) IS NOT NULL
-                  AND project_role_of(f.owner_id, f.project_id) IS NOT NULL))"
+                  AND ticket_role_of(f.owner_id, f.project_id) IS NOT NULL))"
         )
     };
 }
@@ -197,7 +197,7 @@ macro_rules! select {
         concat!(
             "SELECT f.id, f.name, f.description, f.oql,
                     CASE WHEN f.visibility = 'project'
-                              AND project_role_of(f.owner_id, f.project_id) IS NULL
+                              AND ticket_role_of(f.owner_id, f.project_id) IS NULL
                          THEN 'private' ELSE f.visibility END AS visibility,
                     f.owner_id, o.username_ct AS owner_username_ct,
                     o.display_name_ct AS owner_display_name_ct,
@@ -211,15 +211,15 @@ macro_rules! select {
             ") AS stars,
                     (f.owner_id = $1
                      OR EXISTS (SELECT 1 FROM users me WHERE me.id = $1 AND me.is_admin)
-                     OR (pr.id IS NOT NULL AND project_role_of($1, pr.id) = 'admin')) AS can_delete,
+                     OR (pr.id IS NOT NULL AND ticket_role_of($1, pr.id) = 'admin')) AS can_delete,
                     f.run_count, f.last_run_at,
                     f.created_at, f.updated_at,
                     $1::uuid AS caller, f.name_sort AS sort_name
                FROM saved_filters f
                JOIN users o ON o.id = f.owner_id
           LEFT JOIN projects pr ON pr.id = f.project_id AND f.visibility = 'project'
-                               AND project_role_of($1, pr.id) IS NOT NULL
-                               AND project_role_of(f.owner_id, pr.id) IS NOT NULL
+                               AND ticket_role_of($1, pr.id) IS NOT NULL
+                               AND ticket_role_of(f.owner_id, pr.id) IS NOT NULL
               WHERE ",
             visible_to!("$1"),
             " ",
@@ -366,7 +366,7 @@ pub async fn add_name_warnings(
     }
     let mut conn = db.acquire().await?;
     let scope = guard::scope(&mut conn, caller).await?;
-    let found = names::found(&mut conn, &scope.projects, &refs).await?;
+    let found = names::found(&mut conn, &scope, &refs).await?;
     for f in filters {
         f.validation
             .warnings
@@ -439,19 +439,20 @@ async fn check(
     let mut project_id = f.project_id;
     match (f.visibility, project) {
         (FilterVisibility::Project, Some(ident)) => {
-            match access::project(db, user, ident, ProjectRole::Viewer).await {
+            match access::ticket_project(db, user, ident, ProjectRole::Viewer).await {
                 Ok(p) => project_id = Some(p.id),
                 Err(ApiError::NotFound(_) | ApiError::Forbidden(_)) => {
                     errors.add("project", "no such project");
                 }
+                Err(e @ ApiError::NotFoundOf(..)) => errors.add("project", e.to_string()),
                 Err(e) => return Err(e.into()),
             }
         }
         (FilterVisibility::Project, None) => match project_id {
             None => errors.add("project", "choose the project to share the filter with"),
-            Some(id) if access::role_of(db, user.id, id).await?.is_none() => errors.add(
+            Some(id) if access::ticket_role_of(db, user.id, id).await?.is_none() => errors.add(
                 "project",
-                "you no longer have access to this project: share the filter with another project or make it private",
+                "you no longer have access to this project's issues: share the filter with another project or make it private",
             ),
             Some(_) => {}
         },

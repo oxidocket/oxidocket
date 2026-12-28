@@ -3,6 +3,8 @@
 //! Cursor pagination shared by every list endpoint.
 //!
 //! Request: `?limit=50&cursor=<opaque>`. Response: `{ "items": [...], "next_cursor": "..." | null }`.
+//! A page of long texts ends early ([`MAX_TEXTS`]), so it can be shorter than
+//! `limit` with more to come: only a `next_cursor` of null is the end.
 //! Cursors are opaque base64url JSON of the last row's sort key — stable under
 //! concurrent inserts, unlike offsets.
 
@@ -14,11 +16,17 @@ use crate::error::ApiError;
 
 pub const DEFAULT_LIMIT: u32 = 50;
 pub const MAX_LIMIT: u32 = 200;
+/// Bytes of long texts in one answer. A list that would have more ends early,
+/// but never before its first entry. However they are escaped (`\u0001` takes
+/// six bytes), an answer with as many stays below what a tool reads
+/// (`mcp::api`).
+pub const MAX_TEXTS: i64 = 512 * 1024;
 
 #[derive(Debug, Default, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct PageParams {
-    /// Page size, 1..=200 (default 50).
+    /// Page size at most, 1..=200 (default 50). A page of long texts ends
+    /// earlier: there is more until `next_cursor` is null.
     pub limit: Option<u32>,
     /// Opaque cursor from a previous page's `next_cursor`.
     pub cursor: Option<String>,
@@ -44,9 +52,55 @@ impl PageParams {
     }
 }
 
+/// SQL: the first rows of the query `$rows`, which reads one more than wanted
+/// (`LIMIT $limit`), until they have `$max` bytes of texts; always the first.
+/// `$order` sorts them, `$bytes` is the size of the texts of one, both in terms
+/// of `x`. The texts of the other rows never leave the database. Each row has
+/// `found`, how many `$rows` returned, for [`Read::new`].
+#[macro_export]
+macro_rules! first_rows {
+    (order: $order:literal, bytes: $bytes:literal, limit: $limit:literal, max: $max:literal, rows: $($rows:tt)+) => {
+        concat!(
+            "SELECT * FROM (
+                 SELECT x.*, count(*) OVER () AS found, row_number() OVER w AS nth,
+                        sum(", $bytes, ") OVER w AS bytes_so_far
+                   FROM (", $($rows)+, ") x
+                 WINDOW w AS (ORDER BY ", $order, ")) x
+              WHERE nth < ", $limit, " AND (nth = 1 OR bytes_so_far <= ", $max, ")
+              ORDER BY nth"
+        )
+    };
+}
+
+/// Rows of a list, and whether there are more after them.
+#[derive(Debug)]
+pub struct Read<T> {
+    pub rows: Vec<T>,
+    pub more: bool,
+}
+
+impl<T> Read<T> {
+    /// From the rows of [`first_rows!`].
+    pub fn new(rows: Vec<T>, found: impl Fn(&T) -> i64) -> Self {
+        let more = rows
+            .first()
+            .is_some_and(|r| usize::try_from(found(r)).is_ok_and(|n| n > rows.len()));
+        Self { rows, more }
+    }
+
+    pub fn map<U>(self, f: impl FnMut(T) -> U) -> Read<U> {
+        Read {
+            rows: self.rows.into_iter().map(f).collect(),
+            more: self.more,
+        }
+    }
+}
+
 #[derive(Debug, Serialize, ToSchema)]
 pub struct Page<T> {
     pub items: Vec<T>,
+    /// Null at the end of the list. A page can have fewer entries than asked for
+    /// and still not be the last.
     pub next_cursor: Option<String>,
 }
 
@@ -56,11 +110,17 @@ impl<T> Page<T> {
     pub fn from_rows<K: Serialize>(mut rows: Vec<T>, limit: u32, key: impl Fn(&T) -> K) -> Self {
         let more = rows.len() > limit as usize;
         rows.truncate(limit as usize);
-        let next_cursor = more
-            .then(|| rows.last().map(|r| encode_cursor(&key(r))))
+        Self::from_read(Read { rows, more }, key)
+    }
+
+    /// Build a page from rows that were counted when they were read.
+    pub fn from_read<K: Serialize>(read: Read<T>, key: impl Fn(&T) -> K) -> Self {
+        let next_cursor = read
+            .more
+            .then(|| read.rows.last().map(|r| encode_cursor(&key(r))))
             .flatten();
         Self {
-            items: rows,
+            items: read.rows,
             next_cursor,
         }
     }

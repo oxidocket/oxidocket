@@ -18,18 +18,20 @@
   import PlanReview from './PlanReview.svelte';
   import { api } from '../lib/api.js';
   import { watchJob } from '../lib/portability/jobs.js';
-  import { applyState, checkedKey, freshChoices, optionsFor, plainMessage, resultRows, sniffMismatch, uploadErrorText } from '../lib/portability/plan.js';
+  import { applyState, checkedKey, freshChoices, optionsFor, plainMessage, resultRows, sniffMismatch, spaceOwner, uploadErrorText } from '../lib/portability/plan.js';
   import { confirmAction } from '../state/confirm.svelte.js';
   import { session } from '../state/session.svelte.js';
   import { errorText } from '../state/issues.svelte.js';
   import { toast } from '../state/toasts.svelte.js';
   import { loadProjects } from '../state/projects.svelte.js';
+  import { loadSpaces, mySpace } from '../state/spaces.svelte.js';
+  import { basePath } from '../lib/pages/paths.js';
 
   /** @type {{ importId: string|null, jobId: string|null, go: (href: string, opts?: any) => void }} */
   let { importId, jobId, go } = $props();
 
   const KINDS = [
-    { id: 'project', title: 'Project archive', icon: 'projects', text: 'One or more projects exported from OxiDocket (.tar.zst).', accept: '.zst,.tar.zst,application/zstd', path: '/projects/import' },
+    { id: 'project', title: 'Project archive', icon: 'projects', text: 'One or more projects, or a personal space, exported from OxiDocket (.tar.zst).', accept: '.zst,.tar.zst,application/zstd', path: '/projects/import' },
     { id: 'instance', title: 'Whole instance', icon: 'server', text: 'An instance export: every user, project and setting (.tar.zst).', accept: '.zst,.tar.zst,application/zstd', path: '/admin/import' },
     { id: 'jira', title: 'Jira project', icon: 'ticket', text: 'Jira’s REST search JSON (recommended) or its CSV export.', accept: '.json,.csv,application/json,text/csv', path: '/projects/import/jira' },
   ];
@@ -208,6 +210,7 @@
       async (j) => {
         if (j.status === 'succeeded') {
           loadProjects({ force: true });
+          loadSpaces({ force: true });
           return focusHeading();
         }
         // Failed: back to the review of the same choices, which shows why
@@ -233,7 +236,7 @@
     applying = true;
     applyError = '';
     try {
-      const started = await api.post(`/imports/${plan.id}/apply`, optionsFor(choices, plan.projects.length, { retry }));
+      const started = await api.post(`/imports/${plan.id}/apply`, optionsFor(choices, plan.projects.length, { retry, seen: plan }));
       follow(started.job_id);
       go(`/admin/data/${plan.id}?job=${started.job_id}`, { replace: true });
       focusHeading();
@@ -244,6 +247,8 @@
         applyError = e.status === 409 ? errorText(e) : 'Not imported: something changed here since you reviewed the plan. The problems are listed below.';
         await replan();
       } else ((authFailed = e?.status === 401), (applyError = errorText(e)));
+      // The message and the new plan are up there, not at the button.
+      if (!authFailed) focusHeading();
     } finally {
       applying = false;
     }
@@ -259,6 +264,12 @@
   }
 
   const result = $derived(job?.status === 'succeeded' ? job.result : null);
+  // A space that came by itself: who has it now, and what can still be done.
+  const owner = $derived(spaceOwner(plan, result));
+  const isOwn = $derived(!!owner && owner.id === session.user?.id);
+  const notes = $derived((result?.warnings ?? []).filter((w) => !(owner && w.code === 'space_owner_inactive')));
+  /** So many names stand in the result unfolded. */
+  const FEW = 10;
   const STEPS = [
     ['upload', 'Upload'],
     ['review', 'Review'],
@@ -266,6 +277,8 @@
   ];
   const stepIndex = $derived(step === 'done' ? 3 : STEPS.findIndex(([s]) => s === step));
 </script>
+
+{#snippet names(list)}<ul class="names">{#each list as d (d)}<li>{d}</li>{/each}</ul>{/snippet}
 
 <div class="wizard">
   <ol class="steps" aria-label="Import steps">
@@ -319,9 +332,9 @@
     {:else if !plan}
       <Skeleton lines={8} />
     {:else}
+      {#if applyError}<p class="error" role="alert">{applyError}</p>{/if}
       <PlanReview {plan} base={basePlan?.id === plan.id ? basePlan : plan} bind:choices {checking} onchange={replan} />
       {#if optionError}<p class="error" role="alert">{optionError}</p>{/if}
-      {#if applyError}<p class="error" role="alert">{applyError}</p>{/if}
       <div class="actions sticky">
         <Button variant="ghost" icon="trash" onclick={discard} disabled={applying}>Discard upload</Button>
         <span class="grow muted" role="status">{checking || unchecked ? 'Checking your changes…' : gate?.reason}</span>
@@ -338,18 +351,31 @@
     <JobProgress {job} label="Import progress" />
   {:else if result}
     <h4 bind:this={heading} tabindex="-1"><Icon name="check-circle" size={18} /> Imported</h4>
-    <dl class="result">
-      {#each resultRows(result) as r (r.label)}
-        <div><dt>{r.label}</dt><dd>{r.value}{#if r.hint}<span class="muted"> · {r.hint}</span>{/if}{#if r.detail}<ul class="names">{#each r.detail as d (d)}<li>{d}</li>{/each}</ul>{/if}</dd></div>
-      {/each}
-    </dl>
-    {#if result.warnings?.length}
-      <ul class="notes">{#each result.warnings as w, i (i)}<li><Icon name="info" size={13} /><span>{plainMessage(w.message)}</span></li>{/each}</ul>
+    {#if owner}
+      <p class="arrived">
+        {#if isOwn}The space is yours.
+        {:else if owner.isNew}The space belongs to the new account <strong>{owner.username}</strong>. Nobody can sign on to it until you activate it and set a password. To give the space to someone else, leave the account inactive: after 7 days you can do that under Administration › Spaces.
+        {:else}The space belongs to {#if owner.username}<strong>{owner.username}</strong>{:else}the account you chose{/if}.{/if}
+      </p>
     {/if}
     <div class="actions">
       {#each result.projects ?? [] as p (p.id ?? p.key)}<Button href="/projects/{encodeURIComponent(p.key)}" icon="arrow-right">Open {p.key}</Button>{/each}
+      {#if isOwn && mySpace()}
+        <Button href={basePath({ space: mySpace().name })} icon="arrow-right">Open your space</Button>
+      {:else if owner && !isOwn}
+        <Button href="/admin/users?user={encodeURIComponent(owner.id)}" icon="arrow-right">Open the account</Button>
+        <Button href="/admin/spaces" variant="ghost">See all spaces</Button>
+      {/if}
       <Button variant="ghost" onclick={startOver}>Import something else</Button>
     </div>
+    {#if notes.length}
+      <ul class="notes">{#each notes as w, i (i)}<li><Icon name="info" size={13} /><span>{plainMessage(w.message, { done: true })}</span></li>{/each}</ul>
+    {/if}
+    <dl class="result">
+      {#each resultRows(result) as r (r.label)}
+        <div><dt>{r.label}</dt><dd>{r.value}{#if r.hint}<span class="muted"> · {r.hint}</span>{/if}{#if r.detail?.length > FEW}<details><summary>Show the names</summary>{@render names(r.detail)}</details>{:else if r.detail}{@render names(r.detail)}{/if}</dd></div>
+      {/each}
+    </dl>
   {/if}
 </div>
 
@@ -507,6 +533,11 @@
   .result dd {
     margin: 0;
   }
+  .arrived {
+    max-width: 70ch;
+    margin: 0;
+    font-size: var(--text-sm);
+  }
   .notes {
     display: grid;
     gap: var(--space-1);
@@ -534,6 +565,10 @@
     .bar span {
       transition: none;
     }
+  }
+  .result summary {
+    color: var(--text-muted);
+    cursor: pointer;
   }
   .names {
     margin: 0.25rem 0 0;

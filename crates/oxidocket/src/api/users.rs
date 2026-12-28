@@ -26,7 +26,9 @@ use super::{
 use crate::{
     audit,
     auth::{AdminUser, AuthUser, session},
+    connections::Slot,
     error::{ApiError, ApiResult, Problem},
+    spaces,
     state::AppState,
     user_columns,
     users::{self, NewUser, User, UserChanges},
@@ -321,6 +323,7 @@ pub struct UserWithPassword {
 async fn create_user(
     State(state): State<AppState>,
     admin: AdminUser,
+    slot: Slot,
     Json(req): Json<CreateUser>,
 ) -> ApiResult<(StatusCode, Json<UserWithPassword>)> {
     let username = req.username.trim().to_owned();
@@ -331,7 +334,8 @@ async fn create_user(
         req.display_name.as_deref(),
         req.password.as_deref(),
     )?;
-    let password = users::choose_password(req.password).await?;
+    let password = users::choose_password(admin.hashes(), req.password);
+    let password = slot.after(password).await?;
     let mut tx = state.db.begin().await?;
     let user = NewUser {
         username,
@@ -418,11 +422,7 @@ async fn update_user(
     let mut tx = state.db.begin().await?;
     // Lock every active admin row first: concurrent demotions serialise here,
     // so two admins cannot demote each other into an admin-less instance.
-    let admins: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM users WHERE is_admin AND is_active ORDER BY id FOR NO KEY UPDATE",
-    )
-    .fetch_all(&mut *tx)
-    .await?;
+    let admins = crate::sso::guards::lock_admins(&mut tx, Some(id)).await?;
     let before = users::get(&mut *tx, &state.config.secret_key, id).await?;
     let loses_admin = changes.is_admin == Some(false) || changes.is_active == Some(false);
     if loses_admin && admins == [id] {
@@ -430,18 +430,28 @@ async fn update_user(
             "this is the last active administrator; promote another user first",
         ));
     }
-    let after = changes
-        .apply(&mut *tx, &state.config.secret_key, id)
-        .await?;
-    // Names, address and the account's state all feed the directory.
-    users::directory::announce_users(&mut *tx, &[id]).await?;
     let mut data = changes.audit_data(&state.config.secret_key, &before);
-    if before.is_active && !after.is_active {
+    // Before the change: a new administrator may see more notifications, and
+    // what a trigger locks for that comes after sessions and tokens.
+    if before.is_active && changes.is_active == Some(false) {
         // Kill every credential: sessions are deleted, tokens revoked (not
         // merely inert), so reactivation does not resurrect them.
         data["sessions_revoked"] = json!(session::destroy_all_for_user(&mut *tx, id).await?);
         data["tokens_revoked"] = json!(users::revoke_all_tokens(&mut tx, id).await?);
         users::announce_revocation(&mut tx, &state.events, id, "token.revoked").await?;
+    }
+    let after = changes
+        .apply(&mut *tx, &state.config.secret_key, id)
+        .await?;
+    // Names, address and the account's state all feed the directory.
+    users::directory::announce_users(&mut *tx, &[id]).await?;
+    if before.is_active != after.is_active {
+        let mut writer = spaces::Writer {
+            conn: &mut tx,
+            events: &state.events,
+            secret: &state.config.secret_key,
+        };
+        spaces::store::owner_changed(&mut writer, id).await?;
     }
     if !before.is_active && after.is_active {
         data["login_attempts_cleared"] = json!(limiter::clear_account(&mut *tx, id).await?);
@@ -494,6 +504,7 @@ async fn reset_password(
     State(state): State<AppState>,
     admin: AdminUser,
     Path(id): Path<Uuid>,
+    slot: Slot,
     body: Option<Json<ResetPassword>>,
 ) -> ApiResult<Json<ResetPasswordResult>> {
     let req = body.map(|Json(b)| b).unwrap_or_default();
@@ -512,7 +523,8 @@ async fn reset_password(
             target.auth_source
         )));
     }
-    let password = users::choose_password(req.new_password).await?;
+    let password = users::choose_password(admin.hashes(), req.new_password);
+    let password = slot.after(password).await?;
     let must_change = req
         .must_change_password
         .unwrap_or(password.generated.is_some());
@@ -675,7 +687,7 @@ async fn list_user_projects(
     let rows: Vec<UserProject> = sqlx::query_as(
         "SELECT p.id, p.key, p.name, m.role, p.is_archived
            FROM project_members m JOIN projects p ON p.id = m.project_id
-          WHERE m.user_id = $1 AND ($2::text IS NULL OR p.key > $2)
+          WHERE m.user_id = $1 AND p.kind = 'team' AND ($2::text IS NULL OR p.key > $2)
           ORDER BY p.key LIMIT $3",
     )
     .bind(id)

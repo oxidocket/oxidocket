@@ -3,6 +3,7 @@
 <script>
   import { untrack } from 'svelte';
   import AppShell from './shell/AppShell.svelte';
+  import ConfirmHost from './shell/ConfirmHost.svelte';
   import ForcedPasswordChange from './shell/ForcedPasswordChange.svelte';
   import RouteView from './shell/RouteView.svelte';
   import Toaster from './components/Toaster.svelte';
@@ -11,9 +12,10 @@
   import { nav, navigate, page, startRouter } from './state/nav.svelte.js';
   import { session, loadSession } from './state/session.svelte.js';
   import { instance, loadInstance, titleNameStatus } from './state/instance.svelte.js';
+  import { forgetPerson } from './lib/forget.js';
   import { rememberTitle } from './lib/tabTitle.js';
   import { initTheme } from './state/theme.svelte.js';
-  import { loadProjects, resetProjects } from './state/projects.svelte.js';
+  import { loadProjects } from './state/projects.svelte.js';
   import { boundCommands } from './state/commands.js';
   import { createKeymap, isMacPlatform } from './lib/keymap.js';
   import { safeRedirect } from './lib/router.js';
@@ -30,8 +32,9 @@
       loadSession();
       // The instance name brands the tab title; fetch it alongside the session.
       loadInstance();
-      // Fetch the current screen's code while the session loads, not after.
-      nav.route?.load?.().catch(() => {});
+      // Fetch the current screen's code while the session loads, not after, but
+      // behind it: over HTTP/1.1 the session would wait for all the files.
+      setTimeout(() => nav.route?.load?.().catch(() => {}));
       return stopTheme;
     }),
   );
@@ -48,10 +51,11 @@
     }
   });
 
-  $effect(() => {
+  // Before the screens ask for theirs: the list says which areas a project has.
+  $effect.pre(() => {
     // Not while a forced password change is pending: the server refuses it.
     if (session.status === 'authed' && !session.user?.must_change_password) loadProjects();
-    else if (session.status === 'anon') resetProjects();
+    else if (session.status === 'anon') untrack(forgetPerson);
   });
 
   // One writer for the tab title, and only once it is final (see titlePlan):
@@ -107,6 +111,8 @@
   </AppShell>
 {/if}
 
+<!-- For the screens without the shell, too: they can sign out. -->
+<ConfirmHost />
 <Toaster />
 
 <style>

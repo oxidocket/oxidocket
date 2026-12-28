@@ -8,7 +8,6 @@
   import Icon from './Icon.svelte';
   import IconButton from './IconButton.svelte';
   import { pageMain } from '../lib/a11y.js';
-  import { renderBanner } from '../lib/banner.js';
 
   const ICONS = { info: 'info', warning: 'alert', critical: 'alert' };
   const LABELS = { info: 'Announcement', warning: 'Warning', critical: 'Important' };
@@ -17,7 +16,15 @@
    *           label?: string, dismissLabel?: string, role?: string, children?: import('svelte').Snippet }} */
   let { banner, ondismiss, preview = false, label, dismissLabel = 'Dismiss announcement', role, children } = $props();
   const severity = $derived(ICONS[banner.severity] ? banner.severity : 'info');
-  const html = $derived(children ? '' : renderBanner(banner.message));
+  // Markdown is large and few instances have an announcement: loaded with the
+  // first one, which shows once it is there.
+  let render = $state.raw(/** @type {((message?: string) => string) | null} */ (null));
+  let failed = $state(false);
+  $effect(() => {
+    if (children || render) return;
+    import('../lib/banner.js').then((m) => (render = m.renderBanner), () => (failed = true));
+  });
+  const html = $derived(children || !render ? '' : render(banner.message));
   // The button goes away with the notice: focus moves on to the page.
   function dismiss() {
     ondismiss();
@@ -25,13 +32,15 @@
   }
 </script>
 
+{#if children || render || failed}
 <div class="banner {severity}" class:preview role={preview ? undefined : (role ?? (severity === 'info' ? 'status' : 'alert'))} aria-label={label ?? LABELS[severity]}>
   <Icon name={ICONS[severity]} size={16} class="lead" />
-  <div class="msg">{#if children}{@render children()}{:else}{@html html}{/if}</div>
+  <div class="msg">{#if children}{@render children()}{:else if failed}{banner.message}{:else}{@html html}{/if}</div>
   {#if ondismiss}
     <IconButton icon="x" label={dismissLabel} size="sm" class="dismiss" onclick={dismiss} />
   {/if}
 </div>
+{/if}
 
 <style>
   .banner {

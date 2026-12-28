@@ -38,12 +38,13 @@
     busy = true;
     const me = session.user;
     const before = watchers;
+    const at = path;
     watchers = watching ? watchers.filter((w) => w.id !== me.id) : [...watchers, me];
     try {
-      if (before.some((w) => w.id === me.id)) await api.delete(`${path}/${me.id}`);
-      else await api.post(path, {});
+      if (before.some((w) => w.id === me.id)) await api.delete(`${at}/${me.id}`);
+      else await api.post(at, {});
     } catch (e) {
-      watchers = before;
+      if (at === path) watchers = before;
       failToast(`Couldn't change watching`, e);
     } finally {
       busy = false;

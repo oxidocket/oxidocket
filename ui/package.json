@@ -13,6 +13,7 @@
   "devDependencies": {
     "@fontsource-variable/bricolage-grotesque": "^5.3.2",
     "@fontsource-variable/hanken-grotesk": "^5.3.1",
+    "@napi-rs/canvas": "^1.2.1",
     "@sveltejs/vite-plugin-svelte": "^7.3.3",
     "jsdom": "^31.3.0",
     "svelte": "^5.61.1",
@@ -20,7 +21,22 @@
     "vitest": "^5.1.2"
   },
   "dependencies": {
+    "@milkdown/core": "^7.25.0",
+    "@milkdown/plugin-history": "^7.25.0",
+    "@milkdown/preset-commonmark": "^7.25.0",
+    "@milkdown/preset-gfm": "^7.25.0",
+    "@milkdown/prose": "^7.25.0",
+    "@milkdown/utils": "^7.25.0",
     "dompurify": "^3.5.1",
-    "marked": "^18.4.2"
+    "marked": "^18.4.2",
+    "mdast-util-gfm-strikethrough": "^2.0.1",
+    "mdast-util-gfm-table": "^2.0.1",
+    "mdast-util-gfm-task-list-item": "^2.0.1",
+    "mdast-util-to-markdown": "^2.2.6",
+    "micromark-extension-gfm-strikethrough": "^2.1.0",
+    "micromark-extension-gfm-table": "^2.1.2",
+    "micromark-extension-gfm-task-list-item": "^2.1.0",
+    "pdfjs-dist": "^6.5.438",
+    "unist-util-visit": "^5.2.0"
   }
 }

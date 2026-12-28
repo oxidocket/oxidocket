@@ -16,6 +16,9 @@
 //! Storage is abstracted by [`RankStore`], so other orderings (e.g. per-board
 //! ranks) reuse the same algorithm with their own table.
 
+use sqlx::{AssertSqlSafe, PgConnection};
+use uuid::Uuid;
+
 use crate::error::{ApiError, ApiResult};
 
 /// Characters per rank.
@@ -88,6 +91,16 @@ pub fn spread(n: usize) -> Vec<String> {
     (1..=count).map(|i| encode(i * step)).collect()
 }
 
+/// Ranks for `n` items after `last`, in order, or `None` if there is no room.
+pub fn append(last: Option<&str>, n: usize) -> Option<Vec<String>> {
+    let mut ranks: Vec<String> = Vec::with_capacity(n);
+    for _ in 0..n {
+        let rank = between(ranks.last().map(String::as_str).or(last), None)?;
+        ranks.push(rank);
+    }
+    Some(ranks)
+}
+
 /// `n` evenly spaced ranks strictly between `lo` and `hi` (`None` = open
 /// end), or `None` if there are not enough free ranks.
 pub fn spread_between(lo: Option<&str>, hi: Option<&str>, n: usize) -> Option<Vec<String>> {
@@ -140,6 +153,109 @@ pub trait RankStore {
     /// Store new ranks (all in one go: values may swap between items).
     fn write(&mut self, ranks: &[(Self::Id, String)])
     -> impl Future<Output = ApiResult<()>> + Send;
+}
+
+/// A table whose rows carry their own rank: in which column a row names its
+/// list, and the deferrable unique constraint over the list and the rank.
+pub struct Ranked {
+    pub table: &'static str,
+    pub list: &'static str,
+    pub constraint: &'static str,
+}
+
+/// One list of a [`Ranked`] table. Use inside a transaction that holds the
+/// lock of the list.
+pub struct RankedRows<'c> {
+    pub conn: &'c mut PgConnection,
+    pub of: &'static Ranked,
+    pub list: Uuid,
+}
+
+impl RankedRows<'_> {
+    /// Rows next to `rank`, nearest first.
+    async fn beside(
+        &mut self,
+        compare: &str,
+        order: &str,
+        rank: &str,
+        exclude: Uuid,
+        limit: usize,
+    ) -> ApiResult<Vec<(Uuid, String)>> {
+        let Ranked { table, list, .. } = self.of;
+        Ok(sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT id, rank FROM {table} WHERE {list} = $1 AND rank {compare} $2 AND id <> $3
+              ORDER BY rank {order} LIMIT $4"
+        )))
+        .bind(self.list)
+        .bind(rank)
+        .bind(exclude)
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .fetch_all(&mut *self.conn)
+        .await?)
+    }
+
+    async fn constraint(&mut self, mode: &str) -> ApiResult<()> {
+        let sql = format!("SET CONSTRAINTS {} {mode}", self.of.constraint);
+        sqlx::query(AssertSqlSafe(sql))
+            .execute(&mut *self.conn)
+            .await?;
+        Ok(())
+    }
+}
+
+impl RankStore for RankedRows<'_> {
+    type Id = Uuid;
+
+    async fn rank_of(&mut self, id: Uuid) -> ApiResult<Option<String>> {
+        let Ranked { table, list, .. } = self.of;
+        let sql = format!("SELECT rank FROM {table} WHERE id = $1 AND {list} = $2");
+        Ok(sqlx::query_scalar(AssertSqlSafe(sql))
+            .bind(id)
+            .bind(self.list)
+            .fetch_optional(&mut *self.conn)
+            .await?)
+    }
+
+    async fn below(
+        &mut self,
+        rank: &str,
+        exclude: Uuid,
+        limit: usize,
+    ) -> ApiResult<Vec<(Uuid, String)>> {
+        self.beside("<", "DESC", rank, exclude, limit).await
+    }
+
+    async fn above(
+        &mut self,
+        rank: &str,
+        exclude: Uuid,
+        limit: usize,
+    ) -> ApiResult<Vec<(Uuid, String)>> {
+        self.beside(">", "ASC", rank, exclude, limit).await
+    }
+
+    async fn write(&mut self, ranks: &[(Uuid, String)]) -> ApiResult<()> {
+        let (ids, values): (Vec<Uuid>, Vec<String>) = ranks.iter().cloned().unzip();
+        // Respacing may move a value from one row to its neighbour.
+        if ranks.len() > 1 {
+            self.constraint("DEFERRED").await?;
+        }
+        let Ranked { table, list, .. } = self.of;
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE {table} t SET rank = x.rank
+               FROM unnest($1::uuid[], $2::text[]) AS x(id, rank)
+              WHERE t.id = x.id AND t.{list} = $3"
+        )))
+        .bind(&ids)
+        .bind(&values)
+        .bind(self.list)
+        .execute(&mut *self.conn)
+        .await?;
+        if ranks.len() > 1 {
+            self.constraint("IMMEDIATE").await?;
+        }
+        Ok(())
+    }
 }
 
 /// Move `item` next to its anchor. Returns every `(id, rank)` that changed:

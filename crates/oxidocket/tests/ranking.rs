@@ -10,7 +10,7 @@ use common::TestApp;
 use oxidocket::work::rank;
 use serde_json::{Value, json};
 use sqlx::PgPool;
-use work_support::{issue, keys, listen, team};
+use work_support::{issue, keys, listen, received, team};
 
 fn ranks(page: &Value) -> Vec<String> {
     page["items"]
@@ -87,9 +87,7 @@ async fn full_gaps_respace_only_the_neighbours(pool: PgPool) {
     assert_eq!(keys(&list.json), ["REB-1", "REB-3", "REB-2"]);
 
     let mut kinds = Vec::new();
-    while let Ok(Ok(ev)) =
-        tokio::time::timeout(std::time::Duration::from_millis(500), rx.recv()).await
-    {
+    for ev in received(&app, &mut rx).await {
         if ev.topic == format!("project:{}", t.id()) {
             if ev.kind == "issues.reranked" {
                 // Only the respaced neighbours are listed, with their new ranks.
@@ -147,9 +145,7 @@ async fn a_patch_can_change_status_and_position_in_one_event(pool: PgPool) {
     assert_eq!(keys(&list.json), ["DRG-3", "DRG-1", "DRG-2"]);
 
     let mut events = Vec::new();
-    while let Ok(Ok(ev)) =
-        tokio::time::timeout(std::time::Duration::from_millis(500), rx.recv()).await
-    {
+    for ev in received(&app, &mut rx).await {
         if ev.topic == format!("project:{}", t.id()) {
             events.push(ev);
         }

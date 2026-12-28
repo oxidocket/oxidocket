@@ -19,7 +19,7 @@ use crate::{
         self, Banner, EffectiveSignup, Errors, Lock, Maintenance, Settings, Source, Stored, Theme,
         Visibility,
     },
-    api::body::QueryParams,
+    api::body::{JsonBody, QueryParams},
     audit,
     auth::{
         AdminUser,
@@ -169,11 +169,20 @@ pub struct SettingsPatch {
     session_ttl_hours: Option<u32>,
     /// 30, 90 or 365.
     max_token_lifetime_days: Option<u32>,
+    /// 1 to 1024, and not more than `max_project_attachments_mib`.
+    max_attachment_mib: Option<u32>,
+    /// 1 to 1048576.
+    max_project_attachments_mib: Option<u32>,
+    /// Needs a converter (`OXIDOCKET_CONVERTER_URL`).
+    office_previews_enabled: Option<bool>,
+    /// Read "Office previews" in `docs/operations.md` first.
+    unsafe_previews_enabled: Option<bool>,
     /// What happens to the API tokens over the maximum lifetime. Required when
     /// the maximum gets shorter (or is set for the first time). Without a new
     /// maximum it applies the one in force, e.g. after an earlier `keep`. Not
     /// a setting: it is not stored.
     existing_tokens: Option<Existing>,
+    personal_spaces_enabled: Option<bool>,
     maintenance: Option<Maintenance>,
 }
 
@@ -221,6 +230,9 @@ fn check_existing(
         (status = 401, body = Problem), (status = 403, body = Problem),
         (status = 409, body = VersionConflict, description = "Changed since the expected version"),
         (status = 422, body = Problem, description = "Unknown setting or invalid value (field errors)"),
+        (status = 503, body = Problem,
+         description = "The settings are being changed or restored (`overloaded`): try again",
+         headers(("Retry-After" = i64, description = "Seconds to wait"))),
     ),
     extensions(("x-oxidocket-admin" = json!(true))),
 )]
@@ -228,13 +240,13 @@ async fn update_settings(
     State(state): State<AppState>,
     admin: AdminUser,
     headers: HeaderMap,
-    Json(mut patch): Json<Map<String, Value>>,
+    JsonBody(mut patch): JsonBody<Map<String, Value>>,
 ) -> ApiResult<Response> {
     let expected = expected_version(&headers, &mut patch)?;
     let existing = existing_tokens(&mut patch);
     let mut tx = state.db.begin().await?;
     // The row lock serialises edits, so the version check cannot race.
-    let before = settings::load(&mut *tx, Lock::Update).await?;
+    let before = settings::hold(&mut tx, Lock::Update, state.config.settings_wait).await?;
     if let Some(v) = expected
         && v != before.version
     {
@@ -294,17 +306,23 @@ async fn update_settings(
         ));
     }
     let actor = admin.actor();
+    let mut tokens_changed = None;
+    let mut of_tokens = None;
+    // Before the settings are saved: that marks what notifications people may
+    // see again, and those locks come after the people and their tokens.
+    if let (Some(action), Some(max)) = (existing, next.max_token_lifetime_days) {
+        let count = token_policy::apply(&mut tx, &state.events, max, action).await?;
+        of_tokens = Some(action.audit_data(count));
+        tokens_changed = Some(count);
+    }
     let stored = if changes.is_empty() {
         before
     } else {
         settings::save(&mut *tx, &next, &changes, actor.user_id()).await?
     };
     let mut data = json!({ "changes": changes, "version": stored.version });
-    let mut tokens_changed = None;
-    if let (Some(action), Some(max)) = (existing, next.max_token_lifetime_days) {
-        let count = token_policy::apply(&mut tx, &state.events, max, action).await?;
-        data["existing_tokens"] = action.audit_data(count);
-        tokens_changed = Some(count);
+    if let Some(tokens) = of_tokens {
+        data["existing_tokens"] = tokens;
     }
     audit::record(
         &mut *tx,
@@ -397,6 +415,8 @@ pub struct InstanceInfo {
     pub default_theme: Theme,
     /// Preselect this when creating a project.
     pub default_project_visibility: Visibility,
+    /// Whether people can have a personal space.
+    pub personal_spaces_enabled: bool,
     /// The announcement banner, unless unset or expired.
     pub banner: Option<Banner>,
     pub signup: PublicSignup,
@@ -420,6 +440,7 @@ async fn get_instance(State(state): State<AppState>) -> ApiResult<Json<InstanceI
         logo_url: s.logo_url.clone(),
         default_theme: s.default_theme,
         default_project_visibility: s.default_project_visibility,
+        personal_spaces_enabled: s.personal_spaces_enabled,
         banner: s.active_banner().cloned(),
         signup: PublicSignup {
             enabled: signup.enabled,

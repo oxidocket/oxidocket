@@ -96,6 +96,123 @@ async fn project_round_trip_into_a_fresh_instance_is_identical(pool: PgPool) {
     drop_instance(&pool, b, &db_b).await;
 }
 
+/// An import can take minutes. It holds the settings from its start, before the
+/// people it adds: whoever needs them is told soon to try again, and so cannot
+/// wait for the import with something that it needs later. A changed setting can
+/// take what everyone's notifications need, so it is written after all the rest.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn an_import_locks_the_settings_first_and_writes_them_last(pool: PgPool) {
+    const SOON: Duration = Duration::from_secs(20);
+    let a = TestApp::new(pool.clone());
+    let root_a = a.admin("root").await;
+    seed_project(&a, "OXI").await;
+    sqlx::query(
+        r#"UPDATE instance_settings
+              SET settings = '{"instance_name": "Acme", "personal_spaces_enabled": false}'"#,
+    )
+    .execute(a.db())
+    .await
+    .unwrap();
+    let archive = export(&a, &root_a, "/api/v1/admin/export").await;
+    let filters: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM saved_filters")
+        .fetch_all(a.db())
+        .await
+        .unwrap();
+    assert_ne!(filters, Vec::<Uuid>::new());
+
+    let (b, db_b) = fresh_instance(&pool).await;
+    let root_b = b.admin("root").await;
+    let cookie = b.session(&root_b).await;
+    let mia = b.user("mia").await;
+    let made = b.post("/api/v1/me/space").token(&mia).json(json!({}));
+    made.send().await.assert_status(201);
+    // As after a look that found nothing: a change of the settings marks it.
+    sqlx::query(
+        "INSERT INTO notification_areas (user_id, project_id, area, updated_at, shown, unread)
+         SELECT owner_id, id, 'pages', now(), false, false FROM projects",
+    )
+    .execute(b.db())
+    .await
+    .unwrap();
+    let plan = upload(&b, &root_b, "/api/v1/admin/import", archive).await;
+    assert_eq!(plan.json["ready"], true, "{}", plan.json);
+
+    // An administrator gives someone the address of an account that the import
+    // is about to add: first one waits for the other, and then that one.
+    let key = &b.state.config.secret_key;
+    let address = oxidocket::users::email::seal(key, mia.id, "oxi_member@example.com");
+    let mut early = b.db().begin().await.unwrap();
+    sqlx::query("UPDATE users SET email_ct = $2, email_bidx = $3 WHERE id = $1")
+        .bind(mia.id)
+        .bind(&address.ct)
+        .bind(&address.bidx)
+        .execute(&mut *early)
+        .await
+        .unwrap();
+    // Saved filters are the last records before the settings.
+    let mut taken = b.db().begin().await.unwrap();
+    for id in filters {
+        sqlx::query(
+            "INSERT INTO saved_filters (id, owner_id, name, oql, name_bidx, name_sort)
+             VALUES ($1, $2, 'x', '', $3, 'x')",
+        )
+        .bind(id)
+        .bind(root_b.id)
+        .bind(id.as_bytes().as_slice())
+        .execute(&mut *taken)
+        .await
+        .unwrap();
+    }
+    let id = plan.json["id"].as_str().unwrap();
+    let waits_in = async |table: &str| {
+        let sql = "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()
+                      AND wait_event_type = 'Lock' AND query LIKE 'INSERT INTO ' || $1 || ' %'";
+        let waiting = async {
+            while sqlx::query_scalar::<_, i64>(sql)
+                .bind(table)
+                .fetch_one(b.db())
+                .await
+                .unwrap()
+                == 0
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let waited = tokio::time::timeout(Duration::from_secs(20), waiting).await;
+        waited.unwrap_or_else(|_| panic!("the import did not wait in {table}"));
+    };
+    tokio::join!(apply_import(&b, &root_b, id, json!({})), async {
+        waits_in("users").await;
+        let token = b.post("/api/v1/me/tokens").session(&cookie);
+        let token = token.json(json!({ "name": "ci", "scopes": ["read"] }));
+        let change = b.patch("/api/v1/admin/settings").token(&root_b);
+        let change = change.json(json!({ "instance_name": "Other" }));
+        for (what, request) in [("a token", token), ("a change", change)] {
+            let res = tokio::time::timeout(SOON, request.send()).await;
+            let res = res.unwrap_or_else(|_| panic!("{what} waited for the import"));
+            res.assert_status(503);
+            assert_eq!(res.json["type"], "overloaded", "{what}");
+        }
+        early.rollback().await.unwrap();
+
+        waits_in("saved_filters").await;
+        let free = sqlx::query("SELECT 1 FROM notification_areas FOR UPDATE SKIP LOCKED")
+            .fetch_optional(&mut *taken)
+            .await
+            .unwrap()
+            .is_some();
+        assert!(free, "the import wrote the settings before the rest");
+        taken.rollback().await.unwrap();
+    });
+    let restored: Value = sqlx::query_scalar("SELECT settings FROM instance_settings")
+        .fetch_one(b.db())
+        .await
+        .unwrap();
+    assert_eq!(restored["instance_name"], "Acme");
+    assert_eq!(restored["personal_spaces_enabled"], false);
+    drop_instance(&pool, b, &db_b).await;
+}
+
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn instance_round_trip_into_a_fresh_instance_is_identical(pool: PgPool) {
     let a = TestApp::new(pool.clone());
@@ -600,6 +717,7 @@ fn bomb_limits() -> Limits {
         max_uncompressed_bytes: 8 << 20,
         max_ratio: 50,
         ratio_floor_bytes: 1 << 20,
+        max_records: 1_000_000,
         max_jira_bytes: 1 << 20,
     }
 }

@@ -18,15 +18,17 @@ vi.mock('./live.svelte.js', () => ({
 }));
 
 const { api } = await import('../lib/api.js');
+const { noteServerTime, serverNow } = await import('../lib/clock.js');
 const { session } = await import('./session.svelte.js');
-const { tokens, createToken, dismissWarnings, followTokens, loadTokens, revokeToken, serverNow, setTokenExpiry, warnings } = await import('./tokens.svelte.js');
+const { tokens, createToken, dismissWarnings, followTokens, loadTokens, revokeToken, setTokenExpiry, warnings } = await import('./tokens.svelte.js');
 
 const inDays = (n) => new Date(Date.now() + n * 864e5).toISOString();
 const token = (id, days) => ({ id, name: id, created_at: inDays(-20), expires_at: inDays(days) });
 const signOn = (id) => Object.assign(session, { status: 'authed', user: { id }, switchedTo: null });
 const settle = () => new Promise((r) => setTimeout(r));
 const shown = () => warnings().map((t) => t.id);
-const policy = (max, date = null) => ({ data: { max_lifetime_days: max }, headers: new Headers(date ? { date } : {}) });
+/** The answer with the policy, and the server's time that came with it. */
+const policy = (max, date = null) => (noteServerTime(date, Date.now()), { max_lifetime_days: max });
 const serve = (items, max = 90) => {
   api.list.mockResolvedValue(items);
   api.get.mockResolvedValue(policy(max));
@@ -55,6 +57,20 @@ describe('the token store', () => {
     expect(tokens).toMatchObject({ status: 'ready', max: 90 });
     expect(api.list).toHaveBeenCalledOnce();
     expect(shown()).toEqual(['a']);
+  });
+
+  it('lists a new token once, when a list with it comes before the answer', async () => {
+    serve([token('a', 3)]);
+    follow();
+    await settle();
+    const answer = held(api.post);
+    const creating = createToken({ name: 'b' });
+    serve([token('b', 30), token('a', 3)]);
+    emit({ kind: 'token.updated' });
+    await settle();
+    answer({ ...token('b', 30), token: 'secret' });
+    await creating;
+    expect(tokens.items.map((t) => t.id)).toEqual(['b', 'a']);
   });
 
   it('warns or stops warning after a token is created, edited or revoked', async () => {

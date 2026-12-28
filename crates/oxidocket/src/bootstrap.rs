@@ -8,7 +8,12 @@ use sqlx::{Connection, PgPool};
 use uuid::Uuid;
 
 use crate::{
-    audit, auth::password, coord::lock, crypto::SecretKey, error::ApiError, state::AppState,
+    audit,
+    auth::password::{self, By},
+    coord::lock,
+    crypto::SecretKey,
+    error::ApiError,
+    state::AppState,
     users::NewUser,
 };
 
@@ -24,7 +29,7 @@ pub async fn ensure_admin(
     if any {
         return Ok(None);
     }
-    let hash = password::hash(password_plain.to_owned()).await?;
+    let hash = password::hash(By::SERVER, password_plain.to_owned()).await?;
     let created = NewUser {
         username: "admin".to_owned(),
         email: None,
@@ -87,7 +92,7 @@ pub async fn create_admin(
 ) -> Result<Uuid, ApiError> {
     let username = username.trim();
     NewUser::validate(username, None, None, Some(password_plain))?;
-    let password_hash = password::hash(password_plain.to_owned()).await?;
+    let password_hash = password::hash(By::SERVER, password_plain.to_owned()).await?;
     let mut tx = db.begin().await?;
     let user = NewUser {
         username: username.to_owned(),
@@ -132,7 +137,10 @@ pub fn spawn_housekeeping_every(state: AppState, period: Duration) -> tokio::tas
             tick.tick().await;
             match lock::try_singleton(&state.db, "housekeeping").await {
                 Ok(Some(mut tx)) => {
-                    let res = sqlx::query("DELETE FROM sessions WHERE expires_at < now()")
+                    let res = sqlx::query(
+                        "DELETE FROM sessions WHERE id IN
+                            (SELECT id FROM sessions WHERE expires_at < now() ORDER BY id FOR UPDATE)",
+                    )
                         .execute(&mut *tx)
                         .await;
                     if let Err(e) = res {
@@ -143,10 +151,15 @@ pub fn spawn_housekeeping_every(state: AppState, period: Duration) -> tokio::tas
                         let mut savepoint = tx.begin().await?;
                         crate::invitations::prune(&mut *savepoint).await?;
                         crate::token_warnings::prune(&mut *savepoint).await?;
+                        crate::pages::trash::prune(&mut *savepoint).await?;
+                        crate::spaces::prune(&mut *savepoint).await?;
                         savepoint.commit().await
                     };
                     if let Err(e) = pruned.await {
                         tracing::warn!(error = %e, "invitation and job cleanup failed");
+                    }
+                    if let Err(e) = crate::attachments::housekeeping(&mut tx).await {
+                        tracing::warn!(error = %e, "attachment cleanup failed");
                     }
                     let warned = async {
                         let mut savepoint = tx.begin().await?;
@@ -157,7 +170,24 @@ pub fn spawn_housekeeping_every(state: AppState, period: Duration) -> tokio::tas
                     if let Err(e) = warned.await {
                         tracing::warn!(error = %e, "queueing token expiry emails failed");
                     }
+                    let purging = async {
+                        let mut savepoint = tx.begin().await?;
+                        crate::pages::trash::queue_due(&mut savepoint).await?;
+                        savepoint.commit().await?;
+                        anyhow::Ok(())
+                    };
+                    if let Err(e) = purging.await {
+                        tracing::warn!(error = %e, "queueing the purge of deleted pages failed");
+                    }
                     let _ = tx.commit().await;
+                    // Not in that transaction, which would keep the space
+                    // counters of the projects locked until its end.
+                    if let Err(e) = crate::attachments::store::remove_abandoned(&state.db).await {
+                        tracing::warn!(error = %e, "removing unfinished uploads failed");
+                    }
+                    if let Err(e) = crate::attachments::previews::housekeeping(&state).await {
+                        tracing::warn!(error = %e, "the queue of previews could not be checked");
+                    }
                 }
                 Ok(None) => {}
                 Err(e) => tracing::warn!(error = %e, "housekeeping lock failed"),

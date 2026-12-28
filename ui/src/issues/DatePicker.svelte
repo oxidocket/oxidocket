@@ -145,7 +145,7 @@
     tabindex="-1"
     style:top="{pos.top}px"
     style:left="{pos.left}px"
-    style:visibility={placed ? null : 'hidden'}
+    style:opacity={placed ? null : 0}
     onkeydown={onPopKey}
   >
     <label class="typed">

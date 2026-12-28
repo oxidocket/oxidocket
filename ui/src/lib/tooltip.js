@@ -39,15 +39,16 @@ function hide() {
 
 /**
  * @param {string} text
- * @param {{ placement?: string, shortcut?: string }} [opts]
+ * @param {{ placement?: string, shortcut?: string, whenCut?: boolean }} [opts] `whenCut`: only while the element's own text doesn't fit
  */
-export function tooltip(text, { placement = 'bottom', shortcut } = {}) {
+export function tooltip(text, { placement = 'bottom', shortcut, whenCut = false } = {}) {
   /** @param {HTMLElement} node */
   return (node) => {
     if (!text) return;
     const label = shortcut ? `${text}  ${shortcut}` : text;
     const enter = () => {
       clearTimeout(timer);
+      if (whenCut && node.scrollWidth <= node.clientWidth) return;
       timer = setTimeout(() => show(node, label, placement), Date.now() < warmUntil ? 0 : DELAY);
     };
     const focus = () => node.matches(':focus-visible') && show(node, label, placement);

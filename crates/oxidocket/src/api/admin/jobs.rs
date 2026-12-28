@@ -19,8 +19,8 @@ use super::CountedPage;
 use crate::{
     api::pagination::{Page, PageParams},
     audit,
-    auth::AdminUser,
-    coord::jobs::{self, JOB_COLUMNS, Job},
+    auth::{AdminUser, AuthUser},
+    coord::jobs::{self, JOB_COLUMNS, Job, NO_SPACE},
     error::{ApiError, ApiResult, Problem},
     state::AppState,
     users::{self, UserRef},
@@ -106,6 +106,8 @@ pub fn kind_label(kind: &str) -> &str {
         "export.project" => "Project export",
         crate::invitations::JOB => "Invitation email",
         crate::token_warnings::JOB => "API token expiry email",
+        crate::pages::trash::JOB => "Empty the trash of pages",
+        crate::attachments::previews::JOB => "Office preview",
         other => other,
     }
 }
@@ -113,8 +115,11 @@ pub fn kind_label(kind: &str) -> &str {
 /// What a housekeeping job does. The server schedules these itself; they
 /// can't be cancelled (cancelling would leave expired data behind).
 fn housekeeping(kind: &str) -> Option<&'static str> {
-    (kind == crate::portability::CLEANUP_JOB)
-        .then_some("deletes expired export and import archives")
+    match kind {
+        crate::portability::CLEANUP_JOB => Some("deletes expired export and import archives"),
+        crate::pages::trash::JOB => Some("deletes pages that were in the trash for 30 days"),
+        _ => None,
+    }
 }
 
 fn row_sql(where_clause: &str) -> String {
@@ -199,7 +204,7 @@ fn hint(r: &Row, registered: bool, now: DateTime<Utc>) -> String {
     }
 }
 
-async fn to_admin(state: &AppState, rows: Vec<Row>) -> ApiResult<Vec<AdminJob>> {
+async fn to_admin(state: &AppState, admin: &AdminUser, rows: Vec<Row>) -> ApiResult<Vec<AdminJob>> {
     let ids: Vec<Uuid> = rows.iter().filter_map(|r| r.job.created_by).collect();
     let refs = users::refs_by_ids(&state.db, &state.config.secret_key, &ids).await?;
     let mut project_ids: Vec<Uuid> = rows
@@ -211,18 +216,24 @@ async fn to_admin(state: &AppState, rows: Vec<Row>) -> ApiResult<Vec<AdminJob>> 
     let keys: HashMap<Uuid, String> = if project_ids.is_empty() {
         HashMap::new()
     } else {
-        sqlx::query_as::<_, (Uuid, String)>("SELECT id, key FROM projects WHERE id = ANY($1)")
-            .bind(&project_ids)
-            .fetch_all(&state.db)
-            .await?
-            .into_iter()
-            .collect()
+        sqlx::query_as::<_, (Uuid, String)>(
+            "SELECT id, key FROM projects WHERE id = ANY($1) AND kind = 'team'",
+        )
+        .bind(&project_ids)
+        .fetch_all(&state.db)
+        .await?
+        .into_iter()
+        .collect()
     };
     let now = Utc::now();
+    let viewer = admin.user().map(AuthUser::viewer);
     Ok(rows
         .into_iter()
-        .map(|mut r| {
-            r.job.reveal(&state.config.secret_key);
+        .filter_map(|r| {
+            let job = r.job.for_viewer(&state.config.secret_key, viewer)?;
+            Some(Row { job, ..r })
+        })
+        .map(|r| {
             let registered = state.jobs.kinds().any(|k| *k == r.job.kind);
             AdminJob {
                 hint: hint(&r, registered, now),
@@ -240,13 +251,14 @@ async fn to_admin(state: &AppState, rows: Vec<Row>) -> ApiResult<Vec<AdminJob>> 
         .collect())
 }
 
-async fn load(state: &AppState, id: Uuid) -> ApiResult<AdminJob> {
+async fn load(state: &AppState, admin: &AdminUser, id: Uuid) -> ApiResult<AdminJob> {
     let row: Row = sqlx::query_as(sqlx::AssertSqlSafe(row_sql("WHERE id = $1")))
         .bind(id)
         .fetch_optional(&state.db)
         .await?
         .ok_or_else(|| ApiError::not_found("job"))?;
-    Ok(to_admin(state, vec![row]).await?.remove(0))
+    let mut seen = to_admin(state, admin, vec![row]).await?;
+    seen.pop().ok_or_else(|| ApiError::not_found("job"))
 }
 
 #[derive(Debug, Deserialize, IntoParams)]
@@ -295,33 +307,35 @@ impl JobFilter {
 )]
 async fn list_jobs(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    admin: AdminUser,
     Query(filter): Query<JobFilter>,
     Query(page): Query<PageParams>,
 ) -> ApiResult<Json<CountedPage<AdminJob>>> {
     let (status, kind) = filter.validated()?;
     let after: Option<(DateTime<Utc>, Uuid)> = page.after()?;
     let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(row_sql(&format!(
-        "WHERE {FILTER}
-           AND ($3::timestamptz IS NULL OR (created_at, id) < ($3, $4))
-         ORDER BY created_at DESC, id DESC LIMIT $5"
+        "WHERE {FILTER} AND ($3 OR {NO_SPACE})
+           AND ($4::timestamptz IS NULL OR (created_at, id) < ($4, $5))
+         ORDER BY created_at DESC, id DESC LIMIT $6"
     ))))
     .bind(&status)
     .bind(&kind)
+    .bind(admin.knows_spaces())
     .bind(after.map(|a| a.0))
     .bind(after.map(|a| a.1))
     .bind(i64::from(page.limit()) + 1)
     .fetch_all(&state.db)
     .await?;
     let total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT count(*) FROM jobs WHERE {FILTER}"
+        "SELECT count(*) FROM jobs WHERE {FILTER} AND ($3 OR {NO_SPACE})"
     )))
     .bind(&status)
     .bind(&kind)
+    .bind(admin.knows_spaces())
     .fetch_one(&state.db)
     .await?;
     let rows = Page::from_rows(rows, page.limit(), |r| (r.job.created_at, r.job.id));
-    let items = to_admin(&state, rows.items).await?;
+    let items = to_admin(&state, &admin, rows.items).await?;
     Ok(Json(CountedPage::new(
         Page {
             items,
@@ -343,10 +357,10 @@ async fn list_jobs(
 )]
 async fn get_job(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    admin: AdminUser,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<AdminJob>> {
-    Ok(Json(load(&state, id).await?))
+    Ok(Json(load(&state, &admin, id).await?))
 }
 
 async fn status_of(state: &AppState, id: Uuid) -> ApiResult<String> {
@@ -355,6 +369,23 @@ async fn status_of(state: &AppState, id: Uuid) -> ApiResult<String> {
         .fetch_optional(&state.db)
         .await?
         .ok_or_else(|| ApiError::not_found("job"))
+}
+
+/// An entry about a job in the audit log. That it is of a personal space is said there,
+/// so who may not know of the job is not shown the entry either.
+fn entry(
+    admin: &AdminUser,
+    action: &'static str,
+    id: Uuid,
+    kind: &str,
+    payload: &Value,
+    mut data: Value,
+) -> audit::Entry<'static> {
+    data["kind"] = kind.into();
+    if jobs::of_a_space(payload) {
+        data["scope"] = payload["scope"].clone();
+    }
+    admin.actor().entry(action, "job", &id, data)
 }
 
 /// Re-queue a failed or cancelled job with a fresh set of attempts.
@@ -373,23 +404,25 @@ async fn retry_job(
     admin: AdminUser,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<AdminJob>> {
+    // Not for whoever may not know of it.
+    load(&state, &admin, id).await?;
     let mut tx = state.db.begin().await?;
     // Attempts restart at 0 (`finish` retries only while attempts < max), also
     // those that an email provider did not answer.
     // The old error is cleared from the job and kept in the audit log.
-    let previous: Option<(String, String, Option<String>, i32)> = sqlx::query_as(
+    let previous: Option<(String, String, Value, Option<String>, i32)> = sqlx::query_as(
         "UPDATE jobs j SET status = 'queued', attempts = 0, progress = 0, run_at = now(),
                 payload = CASE jsonb_typeof(j.payload) WHEN 'object' THEN j.payload - $2 ELSE j.payload END,
                 finished_at = NULL, locked_by = NULL, locked_until = NULL, last_error = NULL
-           FROM (SELECT id, status, last_error, attempts FROM jobs WHERE id = $1 FOR UPDATE) old
+           FROM (SELECT id, status, payload, last_error, attempts FROM jobs WHERE id = $1 FOR UPDATE) old
           WHERE j.id = old.id AND old.status IN ('failed', 'cancelled')
-      RETURNING old.status, j.kind, old.last_error, old.attempts",
+      RETURNING old.status, j.kind, old.payload, old.last_error, old.attempts",
     )
     .bind(id)
     .bind(crate::email::UNANSWERED)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some((previous, kind, last_error, attempts)) = previous else {
+    let Some((previous, kind, payload, last_error, attempts)) = previous else {
         let status = status_of(&state, id).await?;
         return Err(ApiError::conflict(format!(
             "job is {status}; only failed or cancelled jobs can be retried"
@@ -399,23 +432,20 @@ async fn retry_job(
         .bind(jobs::CHANNEL)
         .execute(&mut *tx)
         .await?;
-    audit::record(
-        &mut *tx,
-        admin.actor().entry(
-            "job.retry",
-            "job",
-            &id,
-            json!({
-                "kind": kind,
-                "previous_status": previous,
-                "previous_attempts": attempts,
-                "previous_error": last_error,
-            }),
-        ),
-    )
-    .await?;
+    let error = json!({ "previous_error": last_error });
+    let mut data = json!({
+        "previous_status": previous,
+        "previous_attempts": attempts,
+    });
+    if jobs::error_tells_of_spaces(&kind, &payload) {
+        data[audit::IN_SPACES] = error;
+    } else {
+        data["previous_error"] = error["previous_error"].clone();
+    }
+    let entry = entry(&admin, "job.retry", id, &kind, &payload, data);
+    audit::record(&mut *tx, entry).await?;
     tx.commit().await?;
-    Ok(Json(load(&state, id).await?))
+    Ok(Json(load(&state, &admin, id).await?))
 }
 
 /// Cancel a queued job. Running jobs cannot be stopped (409).
@@ -434,6 +464,8 @@ async fn cancel_job(
     admin: AdminUser,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<AdminJob>> {
+    // Not for whoever may not know of it.
+    load(&state, &admin, id).await?;
     let mut tx = state.db.begin().await?;
     let kind: Option<String> = sqlx::query_scalar("SELECT kind FROM jobs WHERE id = $1")
         .bind(id)
@@ -453,19 +485,15 @@ async fn cancel_job(
         };
         return Err(ApiError::conflict(why));
     }
-    let kind: String = sqlx::query_scalar("SELECT kind FROM jobs WHERE id = $1")
-        .bind(id)
-        .fetch_one(&mut *tx)
-        .await?;
-    audit::record(
-        &mut *tx,
-        admin
-            .actor()
-            .entry("job.cancel", "job", &id, json!({ "kind": kind })),
-    )
-    .await?;
+    let (kind, payload): (String, Value) =
+        sqlx::query_as("SELECT kind, payload FROM jobs WHERE id = $1")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+    let entry = entry(&admin, "job.cancel", id, &kind, &payload, json!({}));
+    audit::record(&mut *tx, entry).await?;
     tx.commit().await?;
-    Ok(Json(load(&state, id).await?))
+    Ok(Json(load(&state, &admin, id).await?))
 }
 
 #[derive(Debug, Default, Serialize, ToSchema)]
@@ -498,10 +526,14 @@ fn zeroed() -> BTreeMap<String, i64> {
     STATUSES.iter().map(|s| ((*s).to_owned(), 0)).collect()
 }
 
-pub async fn stats(state: &AppState) -> ApiResult<JobStats> {
-    let rows: Vec<(String, String, i64)> = sqlx::query_as(
-        "SELECT kind, status, count(*) FROM jobs GROUP BY kind, status ORDER BY kind",
-    )
+/// The numbers for `admin`: without jobs that they may not know of.
+pub async fn stats(state: &AppState, admin: &AdminUser) -> ApiResult<JobStats> {
+    let spaces = admin.knows_spaces();
+    let rows: Vec<(String, String, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT kind, status, count(*) FROM jobs WHERE $1 OR {NO_SPACE}
+          GROUP BY kind, status ORDER BY kind"
+    )))
+    .bind(spaces)
     .fetch_all(&state.db)
     .await?;
     let mut by_status = zeroed();
@@ -518,12 +550,13 @@ pub async fn stats(state: &AppState) -> ApiResult<JobStats> {
         *k.by_status.entry(status).or_default() += n;
         k.total += n;
     }
-    let (_, _, oldest) = crate::metrics::queue_depth(&state.db).await?;
-    let (expired_leases, failed_last_24h): (i64, i64) = sqlx::query_as(
+    let (_, _, oldest) = crate::metrics::queue_depth(&state.db, spaces).await?;
+    let (expired_leases, failed_last_24h): (i64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT count(*) FILTER (WHERE status = 'running' AND locked_until < now()),
                 count(*) FILTER (WHERE status = 'failed' AND finished_at > now() - interval '24 hours')
-           FROM jobs WHERE status IN ('running', 'failed')",
-    )
+           FROM jobs WHERE status IN ('running', 'failed') AND ($1 OR {NO_SPACE})"
+    )))
+    .bind(spaces)
     .fetch_one(&state.db)
     .await?;
     Ok(JobStats {
@@ -545,8 +578,8 @@ pub async fn stats(state: &AppState) -> ApiResult<JobStats> {
     ),
     extensions(("x-oxidocket-admin" = json!(true))),
 )]
-async fn job_stats(State(state): State<AppState>, _admin: AdminUser) -> ApiResult<Json<JobStats>> {
-    Ok(Json(stats(&state).await?))
+async fn job_stats(State(state): State<AppState>, admin: AdminUser) -> ApiResult<Json<JobStats>> {
+    Ok(Json(stats(&state, &admin).await?))
 }
 
 pub fn router() -> OpenApiRouter<AppState> {

@@ -720,10 +720,15 @@ fn only_the_known_free_text_columns_are_exempt_from_the_scan() {
         "issue_history.old_value",
         "issues.description",
         "issues.summary",
+        "page_versions.body",
+        "page_versions.title",
+        "pages.body",
+        "pages.title",
         "projects.description",
         "saved_filters.description",
         "saved_filters.name",
         "saved_filters.oql",
+        "space_access.reason",
         "sprints.goal",
     ]
     .into_iter()
@@ -950,7 +955,7 @@ async fn sorting_by_reporter_ranks_only_the_reporters_in_the_results(pool: PgPoo
         &oxidocket::search::issues::Request {
             oql: "key = RKR-1 OR key = RKR-2 ORDER BY reporter",
             page: &oxidocket::api::pagination::PageParams::default(),
-            include_description: false,
+            descriptions: None,
         },
     )
     .await

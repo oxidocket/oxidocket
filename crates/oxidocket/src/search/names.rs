@@ -6,6 +6,7 @@
 //! runs; it just cannot match through that condition, which would otherwise
 //! look like an honest "no results".
 //!
+//! A project without tickets counts as known: the caller can see it.
 //! Names are compared only with the caller's visible projects, so a name
 //! that exists only in a project they cannot see reads exactly like one that
 //! does not exist: nothing about hidden projects leaks.
@@ -13,22 +14,24 @@
 use std::collections::HashSet;
 
 use sqlx::PgConnection;
-use uuid::Uuid;
 
-use super::oql::{
-    OqlError,
-    compile::{NameKind, NameRef},
+use super::{
+    guard::Scope,
+    oql::{
+        OqlError,
+        compile::{NameKind, NameRef},
+    },
 };
 use crate::error::ApiResult;
 
 /// Warnings, in query order, for the names in `names` that no project in
-/// `visible` has.
+/// `scope` has.
 pub async fn unknown(
     conn: &mut PgConnection,
-    visible: &[Uuid],
+    scope: &Scope,
     names: &[NameRef],
 ) -> ApiResult<Vec<OqlError>> {
-    let found = found(conn, visible, names).await?;
+    let found = found(conn, scope, names).await?;
     Ok(warnings(names, &found))
 }
 
@@ -43,12 +46,8 @@ impl Found {
     }
 }
 
-/// Which of `names` some project in `visible` has.
-pub async fn found(
-    conn: &mut PgConnection,
-    visible: &[Uuid],
-    names: &[NameRef],
-) -> ApiResult<Found> {
+/// Which of `names` some project in `scope` has.
+pub async fn found(conn: &mut PgConnection, scope: &Scope, names: &[NameRef]) -> ApiResult<Found> {
     if names.is_empty() {
         return Ok(Found::default());
     }
@@ -60,7 +59,7 @@ pub async fn found(
         "SELECT DISTINCT q.k, q.v FROM unnest($2::text[], $3::text[]) AS q(k, v)
           WHERE (q.k = 'project' AND EXISTS (
                    SELECT 1 FROM projects p
-                    WHERE p.id = ANY($1) AND (p.key = upper(q.v) OR lower(p.name) = lower(q.v))))
+                    WHERE p.id = ANY($4) AND (p.key = upper(q.v) OR lower(p.name) = lower(q.v))))
              OR (q.k = 'status' AND EXISTS (
                    SELECT 1 FROM statuses s
                     WHERE s.project_id = ANY($1) AND lower(s.name) = lower(q.v)))
@@ -68,9 +67,10 @@ pub async fn found(
                    SELECT 1 FROM issue_types t
                     WHERE t.project_id = ANY($1) AND lower(t.name) = lower(q.v)))",
     )
-    .bind(visible)
+    .bind(&scope.projects)
     .bind(&kinds)
     .bind(&values)
+    .bind(&scope.all_projects)
     .fetch_all(&mut *conn)
     .await?;
     Ok(Found(found.into_iter().collect()))

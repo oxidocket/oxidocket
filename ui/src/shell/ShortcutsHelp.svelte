@@ -14,6 +14,9 @@
     { title: 'Move through a list or menu', keys: 'arrowdown', group: 'In lists and menus' },
     { title: 'Choose the highlighted item', keys: 'enter', group: 'In lists and menus' },
     { title: 'Close a dialog or menu', keys: 'escape', group: 'In lists and menus' },
+    { title: 'Go to the formatting toolbar', keys: 'alt+f10', group: 'While writing' },
+    { title: 'Back from the toolbar to the text', keys: 'escape', group: 'While writing' },
+    { title: 'Save or send', keys: 'mod+enter', group: 'While writing' },
   ];
 
   const groups = $derived(helpGroups(contextCommands(), baseCommands(), extras));

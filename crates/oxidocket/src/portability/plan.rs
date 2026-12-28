@@ -6,23 +6,28 @@
 //! recomputes the plan inside its transaction and refuses to run while it
 //! has errors.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
 use sqlx::PgConnection;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+pub use super::plan_spaces::SpacePlan;
 use super::{
     analysis::{Analysis, Finding, UserSummary},
     format::{ScopeKind, UserRecord},
+    plan_spaces::plan_spaces,
 };
 use crate::{
     admin::settings::{self, Lock},
     auth::token_policy,
     crypto::SecretKey,
     error::{ApiError, ApiResult},
+    sealed_json,
+    spaces::names,
     users::{self, email, external},
     work::projects::valid_key,
 };
@@ -83,6 +88,11 @@ pub struct ImportOptions {
     #[serde(default, deserialize_with = "crate::api::body::null_as_default")]
     #[schema(nullable)]
     pub retry: bool,
+    /// Only to apply: the `fingerprint` of the plan that was reviewed. If the
+    /// import would do something else by now, it is refused (409). Without it,
+    /// it is refused if there is a new warning of a high risk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
 }
 
 /// A project's name and colour here, instead of the archive's.
@@ -106,6 +116,10 @@ pub struct ProjectPlan {
     /// The colour it gets here, when `project_details` sets one.
     pub new_color: Option<String>,
     pub issues: u64,
+    /// In the trash or not.
+    pub pages: u64,
+    /// What its attachments take.
+    pub attachment_bytes: i64,
     /// `true` when the archive's ids are kept; `false` when they already
     /// exist here (e.g. re-importing into the source instance) and every id
     /// of the project is regenerated.
@@ -156,6 +170,13 @@ pub struct UserPlan {
     pub auth_source: String,
 }
 
+impl UserPlan {
+    /// A placeholder, or an account that was deactivated in the archive.
+    pub(super) fn is_new_and_inactive(&self) -> bool {
+        !matches!(self.action, UserAction::Match | UserAction::NeedsReview) && !self.is_active
+    }
+}
+
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct Privileges {
     /// Accounts created as administrators.
@@ -189,6 +210,31 @@ pub struct Failure {
     pub fingerprint: Option<String>,
 }
 
+/// What the sealed texts of a stored failure are bound to.
+const FAILURE_DOMAIN: &str = "portability.import.failure";
+
+impl Failure {
+    /// As it is stored with the upload `import`. What it says and the record can name
+    /// people: they are sealed.
+    pub(super) fn sealed(&self, key: &SecretKey, import: Uuid) -> serde_json::Result<Value> {
+        let mut stored = serde_json::to_value(self)?;
+        for (field, text) in [
+            ("message", Some(&self.message)),
+            ("record", self.record.as_ref()),
+        ] {
+            if let Some(text) = text {
+                stored[field] = sealed_json::seal(key, FAILURE_DOMAIN, import, field, text);
+            }
+        }
+        Ok(stored)
+    }
+
+    fn open(key: &SecretKey, import: Uuid, mut stored: Value) -> Option<Self> {
+        sealed_json::open_all(key, FAILURE_DOMAIN, Some(import), &mut stored);
+        serde_json::from_value(stored).ok()
+    }
+}
+
 /// The dry-run result.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct Plan {
@@ -206,6 +252,11 @@ pub struct Plan {
     /// Records per entity type.
     pub counts: BTreeMap<String, u64>,
     pub projects: Vec<ProjectPlan>,
+    /// Personal spaces: whose they are, and which are left out.
+    pub spaces: Vec<SpacePlan>,
+    /// False for a token that does not include personal spaces: nothing here says
+    /// whether the archive has any. They are imported all the same.
+    pub personal_spaces_included: bool,
     pub users: Vec<UserPlan>,
     /// What the import grants: review before applying.
     pub privileges: Privileges,
@@ -226,9 +277,115 @@ pub struct Plan {
     /// Instance settings the import changes: setting -> `{before, after}`.
     #[schema(value_type = Object)]
     pub settings_changes: serde_json::Map<String, serde_json::Value>,
-    /// Identifies this plan's decisions; an apply that failed with the same
-    /// fingerprint is not retried without `retry: true`.
+    /// Identifies this plan's decisions: send it with the apply, so that
+    /// nothing else is imported than what was reviewed. An apply that failed
+    /// with the same fingerprint is not retried without `retry: true`.
     pub fingerprint: String,
+}
+
+/// Said to a token that does not include personal spaces, whatever went wrong: the reason
+/// could tell that there is one.
+pub const ERROR_NOT_SHOWN: &str =
+    "it failed, and this token is not shown why: sign on, or use one that includes personal spaces";
+/// The same, of what keeps an archive from being imported.
+const NOT_SHOWN: &str = "there is an error that this token is not shown: sign on to see it";
+
+/// Whether a finding with this code is about a personal space.
+fn is_about_spaces(code: &str) -> bool {
+    code.starts_with("space_") || code == "personal_spaces_off"
+}
+
+/// Take what tells of personal spaces out of the result of an export or import.
+pub(crate) fn without_spaces(result: &mut Value) {
+    if let Some(result) = result.as_object_mut() {
+        result.remove("spaces");
+        result.insert("personal_spaces_included".into(), false.into());
+    }
+    if let Some(counts) = result.get_mut("counts").and_then(Value::as_object_mut) {
+        for kind in COUNTED_SPACES {
+            counts.remove(kind);
+        }
+    }
+    if let Some(warnings) = result.get_mut("warnings").and_then(Value::as_array_mut) {
+        warnings.retain(|w| !w["code"].as_str().is_some_and(is_about_spaces));
+    }
+}
+
+/// The records of personal spaces among those that are counted.
+const COUNTED_SPACES: [&str; 2] = ["spaces", "sealed_spaces"];
+
+/// Leave personal spaces out of the numbers of records.
+pub(super) fn uncount_spaces<T>(counts: &mut BTreeMap<String, T>) {
+    counts.retain(|kind, _| !COUNTED_SPACES.contains(&kind.as_str()));
+}
+
+impl Plan {
+    /// The plan as a token reads it that does not include personal spaces.
+    #[must_use]
+    pub fn without_spaces(mut self) -> Self {
+        self.personal_spaces_included = false;
+        self.spaces.clear();
+        uncount_spaces(&mut self.counts);
+        self.warnings.retain(|w| !is_about_spaces(&w.code));
+        let all = self.errors.len();
+        self.errors.retain(|e| !is_about_spaces(&e.code));
+        if self.errors.len() < all {
+            self.errors
+                .push(Finding::new("not_shown", NOT_SHOWN.to_owned()));
+        }
+        if let Some(failure) = &mut self.last_failure {
+            ERROR_NOT_SHOWN.clone_into(&mut failure.message);
+            (failure.file, failure.line, failure.record) = (None, None, None);
+        }
+        self
+    }
+}
+
+/// Warnings of what nobody should apply without having read it. The review
+/// shows them first (`HIGH` in `ui/src/lib/portability/plan.js`).
+const HIGH_RISKS: [&str; 6] = [
+    "creates_administrators",
+    "creates_password_logins",
+    "provider_review",
+    "signup_open",
+    "space_other_key",
+    "unsafe_previews_on",
+];
+
+/// A hash of `text` to keep with the upload `id`. It can name people, so it is
+/// keyed, for one purpose and one upload: nobody can find out what it was by
+/// trying names, or see that two uploads are alike.
+fn kept_hash(key: &SecretKey, id: Uuid, purpose: &str, text: &str) -> String {
+    hex::encode(key.mac(purpose, &[id.as_bytes(), text.as_bytes()].concat()))
+}
+
+impl Plan {
+    /// The high risks that it warns of, each as a hash ([`kept_hash`]). With
+    /// another key they are all new: then somebody has to look again.
+    pub fn risks(&self, key: &SecretKey) -> Vec<String> {
+        let high = |w: &&Finding| HIGH_RISKS.contains(&w.code.as_str());
+        let hash = |w: &Finding| {
+            let text = format!("{} {}", w.code, w.message);
+            kept_hash(key, self.id, "portability.risk.v1", &text)
+        };
+        self.warnings.iter().filter(high).map(hash).collect()
+    }
+
+    /// Refuse to apply it if `reviewed`, a fingerprint, is that of another one.
+    pub fn check_reviewed(&self, reviewed: &str) -> ApiResult<()> {
+        if self.fingerprint == reviewed {
+            return Ok(());
+        }
+        let settings = |fingerprint: &str| fingerprint.split('-').next().map(str::to_owned);
+        let what = if settings(&self.fingerprint) == settings(reviewed) {
+            "Something"
+        } else {
+            "The settings"
+        };
+        Err(ApiError::conflict(format!(
+            "{what} changed since you looked. Review the import again."
+        )))
+    }
 }
 
 /// What [`apply`](super::apply) needs beyond the plan.
@@ -244,7 +401,12 @@ pub struct Resolution {
     pub keys: HashMap<Uuid, String>,
     /// Archive project id -> the name and colour it gets here (validated).
     pub details: HashMap<Uuid, ProjectDetails>,
-    /// Projects whose ids are regenerated.
+    /// The personal spaces to import.
+    pub spaces: HashSet<Uuid>,
+    /// Accounts here that are from an import and not the ones that the spaces of
+    /// the archive were sealed for: they get no space, and no share in one.
+    pub strangers: HashSet<Uuid>,
+    /// Projects and spaces whose ids are regenerated.
     pub remap: HashSet<Uuid>,
     /// Providers to create (ids not configured here yet).
     pub providers: HashSet<Uuid>,
@@ -284,17 +446,14 @@ pub struct Upload {
 }
 
 impl Upload {
-    pub fn of(stored: &super::store::StoredArchive) -> Self {
+    pub fn of(stored: &super::store::StoredArchive, key: &SecretKey) -> Self {
         Self {
             id: stored.id,
             source: stored.source.clone(),
             expires_at: stored.expires_at,
             job_id: stored.apply_job_id,
             applied_at: stored.applied_at,
-            failure: stored
-                .failure
-                .clone()
-                .and_then(|f| serde_json::from_value(f).ok()),
+            failure: (stored.failure.clone()).and_then(|f| Failure::open(key, stored.id, f)),
         }
     }
 }
@@ -307,7 +466,7 @@ pub async fn build(
     analysis: &Analysis,
     options: &ImportOptions,
 ) -> ApiResult<(Plan, Resolution)> {
-    let scope = analysis.manifest.scope.kind;
+    let scope = analysis.scope();
     let mut errors = analysis.errors.clone();
     let mut warnings = analysis.warnings.clone();
     let mut res = Resolution::default();
@@ -322,6 +481,17 @@ pub async fn build(
     )
     .await?;
     let projects = plan_projects(conn, analysis, options, &mut res, &mut errors).await?;
+    let spaces = plan_spaces(
+        conn,
+        key,
+        analysis,
+        &users,
+        &mut res,
+        &mut errors,
+        &mut warnings,
+    )
+    .await?;
+    plan_space(conn, analysis, &mut errors, &mut warnings).await?;
     plan_instance(conn, analysis, &mut res, &mut errors, &mut warnings).await?;
     let settings_changes = plan_settings(conn, analysis, &mut errors, &mut warnings).await?;
     plan_outside_refs(conn, analysis, &mut warnings).await?;
@@ -351,7 +521,24 @@ pub async fn build(
     warnings.splice(0..0, privilege_notices(&privileges));
 
     let failure = upload.failure;
-    let fingerprint = fingerprint(options, &projects, &users, &settings_changes);
+    let hash = |purpose: &str, text: &str| kept_hash(key, upload.id, purpose, text);
+    let decisions = decisions(
+        options,
+        &projects,
+        &spaces,
+        &users,
+        &res,
+        [&errors, &warnings],
+    );
+    // The settings apart: a refusal says whether it was them that changed.
+    let fingerprint = format!(
+        "{}-{}",
+        hash(
+            "portability.plan.settings.v1",
+            &serde_json::json!(settings_changes).to_string()
+        ),
+        hash("portability.plan.decisions.v1", &decisions.to_string())
+    );
     let blocked_by_failure = failure.as_ref().is_some_and(|f| {
         f.permanent && f.fingerprint.as_deref() == Some(fingerprint.as_str()) && !options.retry
     });
@@ -365,6 +552,8 @@ pub async fn build(
         includes_password_hashes: analysis.manifest.includes.password_hashes,
         counts: analysis.counts.clone(),
         projects,
+        spaces,
+        personal_spaces_included: true,
         users,
         privileges,
         ready: errors.is_empty() && !blocked_by_failure && upload.applied_at.is_none(),
@@ -412,6 +601,7 @@ async fn candidates(
           WHERE id = ANY($1) OR username_bidx = ANY($2) OR email_bidx = ANY($3)
              OR external_id_bidx = ANY($4)",
     )
+    .persistent(false)
     .bind(&ids)
     .bind(&names)
     .bind(&emails)
@@ -571,11 +761,11 @@ fn admin_match_needs_review(u: &UserRecord, l: &Local, how: &str, scope: ScopeKi
         || u.email
             .as_deref()
             .is_some_and(|e| Some(email::normalize(e)) != l.email.as_deref().map(email::normalize));
-    l.is_admin && how != "override" && (differs || scope == ScopeKind::Project)
+    l.is_admin && how != "override" && (differs || scope != ScopeKind::Instance)
 }
 
-/// The first of `name-imported`, `name-imported-2`, … that no account here
-/// and no other created user has.
+/// The first of `name-imported`, `name-imported-2`, … that is free here and
+/// that no other created user has.
 async fn free_username(
     conn: &mut PgConnection,
     key: &SecretKey,
@@ -593,12 +783,9 @@ async fn free_username(
             .take(users::MAX_USERNAME - suffix.len())
             .collect();
         let candidate = format!("{stem}{suffix}");
-        let exists: bool =
-            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users WHERE username_bidx = $1)")
-                .bind(users::name::username_index(key, &candidate).as_slice())
-                .fetch_one(&mut *conn)
-                .await?;
-        if !exists && !taken.contains(&candidate.to_lowercase()) {
+        let index = users::name::username_index(key, &candidate).to_vec();
+        let taken_here = !names::unavailable(&mut *conn, &[index]).await?.is_empty();
+        if !taken_here && !taken.contains(&candidate.to_lowercase()) {
             return Ok(candidate);
         }
     }
@@ -634,7 +821,7 @@ async fn plan_outside_refs(
         for name in &r.projects {
             let local: Option<(String, String)> = sqlx::query_as(
                 "SELECT key, name FROM projects
-                  WHERE lower(key) = lower($1) OR lower(name) = lower($1)
+                  WHERE kind = 'team' AND (lower(key) = lower($1) OR lower(name) = lower($1))
                   ORDER BY lower(key) = lower($1) DESC, key LIMIT 1",
             )
             .bind(name)
@@ -685,7 +872,7 @@ async fn plan_users(
     let lower = |s: &str| s.to_lowercase();
     let locals = candidates(conn, key, analysis, options).await?;
     let by_id: HashMap<Uuid, &Local> = locals.iter().map(|l| (l.id, l)).collect();
-    let scope = analysis.manifest.scope.kind;
+    let scope = analysis.scope();
     if let Some(unknown) = options
         .user_mapping
         .keys()
@@ -697,6 +884,11 @@ async fn plan_users(
         ));
     }
 
+    // Also names of personal spaces, and those on hold.
+    let indexes: Vec<Vec<u8>> = (analysis.users.iter())
+        .map(|u| users::name::username_index(key, &u.record.username).to_vec())
+        .collect();
+    let unavailable = names::unavailable(&mut *conn, &indexes).await?;
     let mut plans = Vec::new();
     let mut created_names: HashSet<String> = HashSet::new();
     let mut created_emails: HashSet<String> = HashSet::new();
@@ -786,9 +978,8 @@ async fn plan_users(
         let full = scope == ScopeKind::Instance && u.account.is_some();
         let mut problems = field_problems(u);
         let mut username = u.username.clone();
-        if locals
-            .iter()
-            .any(|l| lower(&l.username) == lower(&u.username))
+        let index = users::name::username_index(key, &u.username);
+        if unavailable.iter().any(|n| n[..] == index[..])
             || created_names.contains(&lower(&u.username))
         {
             username = free_username(conn, key, &u.username, &created_names).await?;
@@ -844,6 +1035,7 @@ async fn plan_users(
     Ok(plans)
 }
 
+#[allow(clippy::too_many_lines)] // one check after the other
 async fn plan_projects(
     conn: &mut PgConnection,
     analysis: &Analysis,
@@ -910,6 +1102,7 @@ async fn plan_projects(
                  OR EXISTS (SELECT 1 FROM issue_types WHERE id = ANY($2))
                  OR EXISTS (SELECT 1 FROM statuses WHERE id = ANY($3))",
         )
+        .persistent(false)
         .bind(p.id)
         .bind(&summary.type_ids)
         .bind(&summary.status_ids)
@@ -928,6 +1121,8 @@ async fn plan_projects(
             new_name: details.name,
             new_color: details.color,
             issues: summary.issues,
+            pages: summary.pages,
+            attachment_bytes: summary.attachment_bytes,
             ids_preserved: !collides,
         });
     }
@@ -996,25 +1191,88 @@ fn plan_details(
     }
 }
 
-/// Instance-wide parts: providers to add, and what their admins must redo.
-/// The plan's fingerprint: a hash of the decisions it would carry out.
-fn fingerprint(
+/// What the plan's fingerprint covers besides the settings: everything that the
+/// review shows and that can change here, also what it says in words, such as that a
+/// space gets another name. It names people, so only its keyed hash is kept.
+fn decisions(
     options: &ImportOptions,
     projects: &[ProjectPlan],
+    spaces: &[SpacePlan],
     users: &[UserPlan],
-    settings: &serde_json::Map<String, serde_json::Value>,
-) -> String {
-    use sha2::{Digest, Sha256};
-    let decisions = serde_json::json!({
+    res: &Resolution,
+    findings: [&[Finding]; 2],
+) -> Value {
+    // An account whose id is taken here gets another one in each plan.
+    let known = |u: &UserPlan| match u.action {
+        UserAction::Match | UserAction::NeedsReview => Some(u.local_id),
+        _ => Some(u.local_id).filter(|id| *id == u.archive_id),
+    };
+    // How many tokens are over the maximum changes by itself, as they expire.
+    let said = |f: &Finding| {
+        let message = (f.code != "tokens_over_maximum").then(|| f.message.clone());
+        (f.code.clone(), message)
+    };
+    let findings = findings.map(|all| all.iter().map(said).collect::<Vec<_>>());
+    serde_json::json!({
         "project_key": options.project_key,
         "project_keys": options.project_keys,
-        "projects_here": projects.iter().map(|p| (&p.key, &p.new_name, &p.new_color)).collect::<Vec<_>>(),
         "user_mapping": options.user_mapping,
-        "projects": projects.iter().map(|p| (&p.key, p.ids_preserved)).collect::<Vec<_>>(),
-        "users": users.iter().map(|u| (u.archive_id, u.action, u.local_id)).collect::<Vec<_>>(),
-        "settings": settings,
+        "projects": projects.iter().map(|p| (&p.key, &p.new_name, &p.new_color, p.ids_preserved)).collect::<Vec<_>>(),
+        "spaces": spaces.iter().map(|s| (&s.owner, s.imported)).collect::<Vec<_>>(),
+        "users": users.iter().map(|u| (u.archive_id, u.action, known(u), &u.matched_by, &u.local_username)).collect::<Vec<_>>(),
+        "providers": res.providers.iter().collect::<BTreeSet<_>>(),
+        "strangers": res.strangers.iter().collect::<BTreeSet<_>>(),
+        "findings": findings,
+    })
+}
+
+/// The space for attachments. A restored instance gets back what it had, also
+/// if its projects have more than they may have here.
+async fn plan_space(
+    conn: &mut PgConnection,
+    analysis: &Analysis,
+    errors: &mut Vec<Finding>,
+    warnings: &mut Vec<Finding>,
+) -> ApiResult<()> {
+    let stored = settings::load(&mut *conn, Lock::None).await?;
+    let most = i64::try_from(stored.settings.max_project_attachments_bytes()).unwrap_or(i64::MAX);
+    let projects = (analysis.projects.iter()).map(|p| {
+        (
+            super::format::clip(&p.record.key),
+            "project ",
+            p.attachment_bytes,
+        )
     });
-    hex::encode(Sha256::digest(decisions.to_string()))
+    // What a sealed space takes is nobody's business but its owner's.
+    let restore = analysis.scope() == ScopeKind::Instance;
+    let spaces = (analysis.spaces.iter())
+        .filter(|_| !restore)
+        .map(|s| ("the space".to_owned(), "", s.attachment_bytes));
+    for (shown, what, bytes) in projects.chain(spaces) {
+        if bytes <= most {
+            continue;
+        }
+        let (has, may) = (bytes >> 20, most >> 20);
+        let mut f = Finding::new(
+            "too_many_attachments",
+            format!(
+                "{what}{shown}: its attachments take {has} MiB, and a project may have {may} MiB here{}",
+                if restore {
+                    ". They are imported, but nobody can add more"
+                } else {
+                    "; an administrator can raise that in the settings"
+                }
+            ),
+        );
+        f.record = Some(shown);
+        if restore {
+            &mut *warnings
+        } else {
+            &mut *errors
+        }
+        .push(f);
+    }
+    Ok(())
 }
 
 /// Instance settings: validated by the settings rules (invalid values are
@@ -1056,6 +1314,9 @@ async fn plan_settings(
         .is_some_and(|p| p.mode == crate::admin::settings::SignupMode::Open)
     {
         note("signup_open", "the archived settings open sign-up: anyone who can reach this instance can create an account".into());
+    }
+    if restored.unsafe_previews() && !current.settings.unsafe_previews() {
+        note("unsafe_previews_on", "the archived settings allow previews of spreadsheets and old Office files: a crafted file can run code in the converter, if there is one".into());
     }
     if let Some(h) = restored.session_ttl_hours
         && h > 24 * 30
@@ -1113,6 +1374,7 @@ async fn plan_settings(
 
 /// Instance-wide parts: providers to add (always disabled, for review), and
 /// what an administrator must check before enabling them.
+/// Instance-wide parts: providers to add, and what their admins must redo.
 async fn plan_instance(
     conn: &mut PgConnection,
     analysis: &Analysis,
@@ -1216,4 +1478,158 @@ async fn plan_instance(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_review_shows_every_high_risk_first() {
+        let ui = include_str!("../../../../ui/src/lib/portability/plan.js");
+        let high = ui.lines().find(|l| l.starts_with("const HIGH = ")).unwrap();
+        for code in HIGH_RISKS {
+            assert!(high.contains(&format!("'{code}'")), "{code}");
+        }
+    }
+
+    /// Everything that [`decisions`] is made of.
+    struct Seen {
+        options: ImportOptions,
+        project: ProjectPlan,
+        space: SpacePlan,
+        user: UserPlan,
+        res: Resolution,
+        error: Finding,
+        warning: Finding,
+    }
+
+    const ARCHIVED: Uuid = Uuid::from_u128(1);
+    const LOCAL: Uuid = Uuid::from_u128(2);
+    const OTHER: Uuid = Uuid::from_u128(3);
+
+    /// The hashed text after `change`. The person is matched to an account here.
+    fn hashed(change: impl FnOnce(&mut Seen)) -> String {
+        let mut seen = Seen {
+            options: ImportOptions::default(),
+            project: ProjectPlan {
+                archive_key: "OXI".into(),
+                key: "OXI".into(),
+                name: "Oxi".into(),
+                new_name: None,
+                new_color: None,
+                issues: 0,
+                pages: 0,
+                attachment_bytes: 0,
+                ids_preserved: true,
+            },
+            space: SpacePlan {
+                owner: Some("ada".into()),
+                imported: true,
+            },
+            user: UserPlan {
+                archive_id: ARCHIVED,
+                username: "ada".into(),
+                display_name: "Ada".into(),
+                email: None,
+                action: UserAction::Match,
+                matched_by: Some("username".into()),
+                local_id: LOCAL,
+                local_username: "ada".into(),
+                local_display_name: "Ada".into(),
+                local_email: None,
+                is_admin: false,
+                is_active: true,
+                has_password: false,
+                auth_source: "local".into(),
+            },
+            res: Resolution::default(),
+            error: Finding::new("an_error", "an error"),
+            warning: Finding::new("a_warning", "a warning"),
+        };
+        change(&mut seen);
+        decisions(
+            &seen.options,
+            &[seen.project],
+            &[seen.space],
+            &[seen.user],
+            &seen.res,
+            [&[seen.error], &[seen.warning]],
+        )
+        .to_string()
+    }
+
+    #[test]
+    fn the_fingerprint_covers_each_thing_that_the_review_shows() {
+        type Change = fn(&mut Seen);
+        let changes: [(&str, Change); 21] = [
+            ("option project_key", |s| {
+                s.options.project_key = Some("NEW".into());
+            }),
+            ("option project_keys", |s| {
+                s.options.project_keys.insert("OXI".into(), "NEW".into());
+            }),
+            ("option user_mapping", |s| {
+                s.options.user_mapping.insert(ARCHIVED, UserChoice::Create);
+            }),
+            ("key of a project", |s| s.project.key = "NEW".into()),
+            ("name of a project", |s| {
+                s.project.new_name = Some("New".into());
+            }),
+            ("color of a project", |s| {
+                s.project.new_color = Some("#22c55e".into());
+            }),
+            ("ids of a project", |s| s.project.ids_preserved = false),
+            ("owner of a space", |s| s.space.owner = None),
+            ("a space left out", |s| s.space.imported = false),
+            ("who it is", |s| s.user.archive_id = OTHER),
+            ("what happens to them", |s| {
+                s.user.action = UserAction::NeedsReview;
+            }),
+            ("their account here", |s| s.user.local_id = OTHER),
+            ("how it was found", |s| {
+                s.user.matched_by = Some("email".into());
+            }),
+            ("its name", |s| {
+                s.user.local_username = "ada-imported".into();
+            }),
+            ("a provider", |s| {
+                s.res.providers.insert(OTHER);
+            }),
+            ("whose shares are dropped", |s| {
+                s.res.strangers.insert(OTHER);
+            }),
+            ("code of an error", |s| s.error.code = "other".into()),
+            ("text of an error", |s| s.error.message = "other".into()),
+            ("code of a warning", |s| s.warning.code = "other".into()),
+            ("text of a warning", |s| s.warning.message = "other".into()),
+            ("an error is a warning", |s| {
+                std::mem::swap(&mut s.error, &mut s.warning);
+            }),
+        ];
+        let before = hashed(|_| ());
+        for (what, change) in changes {
+            assert_ne!(hashed(change), before, "{what}");
+        }
+    }
+
+    #[test]
+    fn the_fingerprint_leaves_out_what_changes_by_itself() {
+        let with = |action: UserAction, id: Uuid| {
+            hashed(|s| {
+                s.user.action = action;
+                s.user.local_id = id;
+            })
+        };
+        // The id of a new account, if it cannot keep its own.
+        let new = UserAction::CreateAccount;
+        assert_eq!(with(new, LOCAL), with(new, OTHER));
+        assert_ne!(with(new, ARCHIVED), with(new, OTHER));
+        // An account that somebody still has to confirm is not a new one.
+        let review = UserAction::NeedsReview;
+        assert_ne!(with(review, LOCAL), with(review, OTHER));
+        // Tokens expire.
+        let tokens = |text: &str| hashed(|s| s.warning = Finding::new("tokens_over_maximum", text));
+        assert_eq!(tokens("2 tokens"), tokens("1 token"));
+    }
 }

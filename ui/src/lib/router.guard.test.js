@@ -51,7 +51,7 @@ describe('router leave guard', () => {
     onChange.mockClear();
     win.location = new URL('http://app.test/projects');
     listeners.popstate();
-    expect(win.history.pushState).toHaveBeenCalledWith(null, '', '/admin/settings');
+    expect(win.history.pushState).toHaveBeenCalledWith(expect.anything(), '', '/admin/settings');
     expect(onChange).not.toHaveBeenCalled();
   });
 

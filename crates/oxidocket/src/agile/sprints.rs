@@ -31,7 +31,7 @@ use crate::{
     crypto::SecretKey,
     error::{ApiError, ApiResult},
     pi::{self, Owner},
-    users::directory::People,
+    state::AppState,
     work::{
         FieldErrors, history, hooks::ProposedValues, issues, lock_project, rank::Placement,
         statuses::StatusCategory,
@@ -1063,7 +1063,7 @@ pub async fn sprint_ids(
         "SELECT s.id FROM sprints s
           WHERE s.state = ANY($3)
             AND ($2::uuid IS NULL OR s.project_id = $2)
-            AND project_role_of($1, s.project_id) IS NOT NULL
+            AND ticket_role_of($1, s.project_id) IS NOT NULL
           ORDER BY s.started_at NULLS LAST, s.number, s.id",
     )
     .bind(user_id)
@@ -1116,8 +1116,7 @@ pub struct Backlog {
 pub const DEFAULT_BACKLOG_PAGE: i64 = 100;
 
 pub async fn backlog(
-    db: &PgPool,
-    people: People<'_>,
+    state: &AppState,
     user_id: Uuid,
     board: &Board,
     project_key: &str,
@@ -1128,9 +1127,10 @@ pub async fn backlog(
         .limit
         .map_or(DEFAULT_BACKLOG_PAGE, |l| i64::from(l.clamp(1, 1000)));
     let after: Option<view::CardKey> = page.after()?;
-    let (scope, filter_applied) = Scope::of_board(db, people, user_id, board).await?;
-    let mut conn = db.acquire().await?;
-    let open: Vec<Sprint> = list(&mut conn, people.key, board.id)
+    let (scope, filter_applied) = Scope::of_board(state, user_id, board).await?;
+    let key = &state.config.secret_key;
+    let mut conn = state.db.acquire().await?;
+    let open: Vec<Sprint> = list(&mut conn, key, board.id)
         .await?
         .into_iter()
         .filter(|s| s.state != SprintState::Closed)
@@ -1141,7 +1141,7 @@ pub async fn backlog(
             sprint_ids: Some(open.iter().map(|s| s.id).collect()),
             ..scope.clone()
         };
-        view::cards(&mut conn, people.key, &in_sprints, project_key, None, None).await?
+        view::cards(&mut conn, key, &in_sprints, project_key, None, None).await?
     } else {
         Vec::new()
     };
@@ -1161,22 +1161,13 @@ pub async fn backlog(
         limit: Some(limit + 1),
         ..view::CardQuery::default()
     };
-    let mut items =
-        view::query_cards(&mut conn, people.key, &backlog_scope, project_key, &q).await?;
+    let mut items = view::query_cards(&mut conn, key, &backlog_scope, project_key, &q).await?;
     let more = i64::try_from(items.len()).unwrap_or(i64::MAX) > limit;
     items.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
     let (total, points) = view::count(&mut conn, &backlog_scope, &not_done, None).await?;
     let mut all = sprint_cards.clone();
     all.extend(items.iter().cloned());
-    let lookups = Lookups::build(
-        &mut conn,
-        people.key,
-        board.project_id,
-        project_key,
-        &all,
-        &[],
-    )
-    .await?;
+    let lookups = Lookups::build(&mut conn, key, board.project_id, project_key, &all, &[]).await?;
     let sprints = if sprint_cards.is_empty() && !open.is_empty() && q.after.is_some() {
         Vec::new()
     } else {

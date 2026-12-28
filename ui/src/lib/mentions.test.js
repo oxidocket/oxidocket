@@ -2,7 +2,7 @@
 
 // @vitest-environment jsdom
 import { describe, expect, it } from 'vitest';
-import { insertMention, mentionAtCaret, mentionNames } from './mentions.js';
+import { mentionAtCaret, mentionNames } from './mentions.js';
 import { renderMarkdown } from './markdown.js';
 // The vectors the server parser tests too (src/notifications/mentions.rs).
 import shared from '../../../crates/oxidocket/tests/fixtures/mentions.json';
@@ -18,8 +18,8 @@ const dom = (md) => {
 describe('shared mention vectors', () => {
   for (const { markdown, mentions } of shared.cases) {
     it(`agrees with the server on ${JSON.stringify(markdown)}`, () => {
-      expect(mentionNames(markdown)).toEqual(mentions);
-      // And exactly those become chips when everyone resolves.
+      expect(mentionNames(markdown)).toEqual(expect.arrayContaining(mentions));
+      // Exactly those become chips when everyone resolves.
       const t = document.createElement('template');
       t.innerHTML = renderMarkdown(markdown, { mentions: (name) => ({ username: name, display_name: name }) });
       const chips = [...t.content.querySelectorAll('.mention')].map((c) => c.textContent.slice(1).toLowerCase());
@@ -30,10 +30,12 @@ describe('shared mention vectors', () => {
 });
 
 describe('mentionNames', () => {
-  it('finds mentions outside code, like the server', () => {
+  it('finds everybody to look up; only the renderer knows what is code', () => {
     expect(mentionNames('hi @Ada and @bob.smith, see @ada.')).toEqual(['ada', 'bob.smith']);
-    expect(mentionNames('mail ana@example.com, `@code`, a/@path')).toEqual([]);
-    expect(mentionNames('```\n@fenced\n```\n    @indented\n@real')).toEqual(['real']);
+    expect(mentionNames('mail ana@example.com, a/@path')).toEqual([]);
+    expect(mentionNames('_@ada_ @bob\\_smith &#64;eve \\@no')).toEqual(expect.arrayContaining(['ada', 'bob_smith', 'eve']));
+    expect(mentionNames('\\@no')).toEqual([]);
+    expect(mentionNames('`@code`')).toEqual(['code']);
     expect(mentionNames('@a')).toEqual([]);
     expect(mentionNames(null)).toEqual([]);
   });
@@ -65,6 +67,31 @@ describe('rendering mentions', () => {
     expect(t.content.querySelector('.mention').title).toContain('<img');
   });
 
+  it.each([
+    ['> ```\n> \\@ada\n> ```', 'pre'],
+    ['> ~~~js\n> \\@ada\n> ~~~', 'pre'],
+    ['> - ```\n>   \\@ada\n>   ```', 'pre'],
+    ['>     \\@ada', 'pre'],
+    ['- a\n\n      \\@ada', 'pre'],
+    ['`a\n\\@ada`', 'code'],
+    ['> `\\@ada`', 'code'],
+  ])('leaves a backslash in code where it is: %j', (md, code) => {
+    const t = document.createElement('template');
+    t.innerHTML = renderMarkdown(md, { mentions: (name) => ({ username: name }) });
+    expect(t.content.querySelector(code).textContent).toContain('\\@ada');
+  });
+
+  it.each(['\\@ada', '> \\@ada', '**\\@ada**', '| a |\n|---|\n| \\@ada |', '[x \\@ada](/p)', ':::figure\n![a](/a.png)\n\n\\@ada\n:::', '`` ` `` \\@ada'])('makes no chip of an escaped mention: %j', (md) => {
+    const t = document.createElement('template');
+    t.innerHTML = renderMarkdown(md, { mentions: (name) => ({ username: name }) });
+    expect(t.content.querySelector('.mention')).toBeNull();
+    expect(t.content.textContent).toMatch(/(^|[^\\\uE000])@ada/);
+  });
+
+  it('keeps an escaped @ in an address', () => {
+    expect(renderMarkdown('[p](https://x.io/\\@ada)', { mentions: (name) => ({ username: name }) })).toContain('href="https://x.io/@ada"');
+  });
+
   it('is unchanged without a resolver', () => {
     expect(renderMarkdown('@ada')).toBe('<p>@ada</p>\n');
   });
@@ -76,18 +103,5 @@ describe('typing a mention', () => {
     expect(mentionAtCaret('@', 1)).toEqual({ start: 0, query: '' });
     expect(mentionAtCaret('mail a@b', 8)).toBeNull();
     expect(mentionAtCaret('hello @ad and more', 18)).toBeNull();
-  });
-
-  it('inserts the username with a following space', () => {
-    expect(insertMention('hi @ad', { start: 3, query: 'ad' }, 'ada')).toEqual({ value: 'hi @ada ', caret: 8 });
-    expect(insertMention('hi @ad there', { start: 3, query: 'ad' }, 'ada')).toEqual({ value: 'hi @ada there', caret: 8 });
-  });
-});
-
-describe('inserting a mention before punctuation', () => {
-  it('adds no space before punctuation, one before words or the end', () => {
-    expect(insertMention('Thanks @gr?', { start: 7, query: 'gr' }, 'grace')).toEqual({ value: 'Thanks @grace?', caret: 13 });
-    expect(insertMention('Ping @gr, please', { start: 5, query: 'gr' }, 'grace').value).toBe('Ping @grace, please');
-    expect(insertMention('Ping @gr', { start: 5, query: 'gr' }, 'grace')).toEqual({ value: 'Ping @grace ', caret: 12 });
   });
 });

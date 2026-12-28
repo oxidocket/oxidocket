@@ -17,7 +17,8 @@
   import { DEFAULT_NAME, instance } from '../state/instance.svelte.js';
   import MyWork from '../home/MyWork.svelte';
   import StarredFilters from '../home/StarredFilters.svelte';
-  import RecentIssues from '../home/RecentIssues.svelte';
+  import { canCreateIssues } from '../lib/projects.js';
+  import RecentlyViewed from '../home/RecentlyViewed.svelte';
 
   const hour = new Date().getHours();
   const greeting = hour < 5 ? 'Working late' : hour < 12 ? 'Good morning' : hour < 18 ? 'Good afternoon' : 'Good evening';
@@ -59,8 +60,8 @@
   const steps = $derived(
     setupSteps({ hasProjects: active.length > 0, prefs: session.prefs, tokenCount, defaultTheme: instance.default_theme, admin }).map((s) => ({ ...s, ...ACTIONS[s.id] })),
   );
-  // Can you create issues anywhere (member or admin of an active project)?
-  const canCreate = $derived(active.some((p) => ['member', 'admin'].includes(p.my_role)));
+  // Can you create issues anywhere (member or admin of an active project with tickets)?
+  const canCreate = $derived(projects.items.some(canCreateIssues));
   const doneCount = $derived(steps.filter((s) => s.done).length);
   // Shown once projects are known (the steps depend on them), until done or hidden.
   const showSetup = $derived(projects.status === 'ready' && !session.prefs.onboarding_dismissed && doneCount < steps.length);
@@ -78,7 +79,7 @@
       <MyWork {canCreate} oncreate={() => openCreateIssue()} />
       <div class="side">
         <StarredFilters />
-        <RecentIssues />
+        <RecentlyViewed />
       </div>
     </div>
   {/if}
@@ -154,7 +155,7 @@
   <section class="tips" aria-label="Tips">
     <button class="tip panel" type="button" onclick={() => (ui.paletteOpen = true)}>
       <Icon name="command" size={20} />
-      <span><strong>Jump anywhere</strong> Search projects, settings and every API endpoint.</span>
+      <span><strong>Jump anywhere</strong> Search issues, pages, settings and every API endpoint.</span>
       <Kbd keys="mod+k" />
     </button>
     <a class="tip panel" href="/explorer">
@@ -186,6 +187,7 @@
   }
   .side {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: var(--space-6);
   }
   .work :global(h2) {

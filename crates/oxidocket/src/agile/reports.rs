@@ -19,7 +19,7 @@ use chrono::{DateTime, Duration, LocalResult, NaiveDate, TimeDelta, TimeZone, Ut
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::{PgConnection, PgPool};
+use sqlx::PgConnection;
 use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
@@ -30,7 +30,7 @@ use super::{
 };
 use crate::{
     error::{ApiError, ApiResult},
-    users::directory::People,
+    state::AppState,
     work::statuses::StatusCategory,
 };
 
@@ -575,16 +575,15 @@ fn column_flows(board: &Board, series: &[FlowSeries], days: usize) -> Vec<Column
 /// an imported copy with new ids) count as the current status of the same
 /// name, else the first current status of the same category.
 pub async fn cfd(
-    db: &PgPool,
-    people: People<'_>,
+    state: &AppState,
     user_id: Uuid,
     board: &Board,
     range: &Range,
     tz: Tz,
 ) -> ApiResult<Cfd> {
     let (from, to) = range.resolve(30, tz)?;
-    let (oql, _) = super::filter::oql_ids(db, people, user_id, board).await?;
-    let mut conn = db.acquire().await?;
+    let (oql, _) = super::filter::oql_ids(state, user_id, board).await?;
+    let mut conn = state.db.acquire().await?;
     let ids = board_issue_ids(&mut conn, board, oql).await?;
     let issues = load(&mut conn, &ids).await?;
     let days = dates(from, to);
@@ -772,16 +771,15 @@ fn finished(i: &IssueTimes) -> Option<(DateTime<Utc>, Option<DateTime<Utc>>)> {
 }
 
 pub async fn cycle_time(
-    db: &PgPool,
-    people: People<'_>,
+    state: &AppState,
     user_id: Uuid,
     board: &Board,
     range: &Range,
     tz: Tz,
 ) -> ApiResult<CycleTime> {
     let (from, to) = range.resolve(90, tz)?;
-    let (oql, _) = super::filter::oql_ids(db, people, user_id, board).await?;
-    let mut conn = db.acquire().await?;
+    let (oql, _) = super::filter::oql_ids(state, user_id, board).await?;
+    let mut conn = state.db.acquire().await?;
     let ids = board_issue_ids(&mut conn, board, oql).await?;
     let issues = load(&mut conn, &ids).await?;
     let lo = start_of_day(from, tz);

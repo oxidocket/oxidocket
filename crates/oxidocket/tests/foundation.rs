@@ -267,6 +267,37 @@ fn openapi_operations_are_complete_and_unique() {
     }
 }
 
+/// People read "issues" everywhere. "Ticket" is only in names, and it is the
+/// one-time ticket of a single sign-on.
+#[test]
+fn the_api_document_speaks_of_issues() {
+    fn read(value: &serde_json::Value, at: &str, found: &mut Vec<String>) {
+        match value {
+            serde_json::Value::Object(map) => {
+                for (key, value) in map {
+                    let text = value
+                        .as_str()
+                        .filter(|_| matches!(key.as_str(), "summary" | "description" | "title"));
+                    if text.is_some_and(|t| t.to_lowercase().contains("ticket")) {
+                        found.push(format!("{at}/{key}: {value}"));
+                    }
+                    read(value, &format!("{at}/{key}"), found);
+                }
+            }
+            serde_json::Value::Array(all) => all.iter().for_each(|v| read(v, at, found)),
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    read(
+        &serde_json::to_value(oxidocket::api::openapi()).unwrap(),
+        "",
+        &mut found,
+    );
+    found.retain(|f| !f.starts_with("/paths//api/v1/auth/s"));
+    assert!(found.is_empty(), "{found:#?}");
+}
+
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn framework_rejections_are_problem_json(pool: PgPool) {
     let app = TestApp::new(pool);

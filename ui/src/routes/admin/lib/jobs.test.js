@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { describe, expect, it } from 'vitest';
-import { canCancel, canRetry, jobKind, jobState, JOB_FILTERS, JOB_STATUSES, progressPercent, STATUS_META } from './jobs.js';
+import { canCancel, canRetry, jobKind, jobState, jobOrigin, JOB_FILTERS, JOB_STATUSES, payloadNote, progressPercent, STATUS_META } from './jobs.js';
 import { apiParams, parseFilters } from './filters.js';
 
 describe('job actions', () => {
@@ -50,6 +50,22 @@ describe('progressPercent', () => {
     expect(progressPercent({ status: 'queued', progress: 0 })).toBeNull();
     expect(progressPercent({ status: 'succeeded', progress: 0.2 })).toBe(100);
     expect(progressPercent({ status: 'running', progress: 7 })).toBe(100);
+  });
+});
+
+describe('jobs that keep to themselves what they are about', () => {
+  const job = (more) => ({ kind: 'export.project', payload: {}, attempts: 1, max_attempts: 5, status: 'succeeded', ...more });
+  it('say so instead of showing an empty payload', () => {
+    expect(payloadNote(job({ kind: 'notifications.fanout' }))).toContain('who mentions whom');
+    expect(payloadNote(job())).toBe('This job needs none.');
+    expect(payloadNote(job({ payload: null }))).toBe('This job needs none.');
+    expect(payloadNote(job({ payload: { project: 'x' } }))).toBeNull();
+  });
+  it('do not pass for jobs of the system', () => {
+    expect(jobOrigin(job({ kind: 'notifications.fanout' }))).toBe('');
+    expect(jobOrigin(job({ kind: 'notifications.fanout', status: 'failed', attempts: 5 }))).toBe('Attempt 5 of 5');
+    expect(jobOrigin(job())).toBe('System');
+    expect(jobOrigin(job({ creator: { username: 'ada' }, attempts: 2 }))).toBe('by ada, attempt 2 of 5');
   });
 });
 

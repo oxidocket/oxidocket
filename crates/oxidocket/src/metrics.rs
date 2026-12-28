@@ -13,6 +13,7 @@
 //! * Job queue: jobs by status and the age of the oldest queued job. The
 //!   queue is shared, so every pod reports the same numbers: aggregate with
 //!   `max()`, not `sum()`.
+//! * Previews: conversions of office documents by outcome, and their time.
 
 use std::{
     sync::atomic::AtomicU64,
@@ -42,6 +43,7 @@ use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use subtle::ConstantTimeEq;
 
+use crate::coord::jobs::NO_SPACE;
 use crate::state::AppState;
 
 const CONTENT_TYPE: &str = "application/openmetrics-text; version=1.0.0; charset=utf-8";
@@ -71,6 +73,11 @@ struct StatusLabel {
     status: &'static str,
 }
 
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct OutcomeLabel {
+    outcome: &'static str,
+}
+
 type HistogramFamily = Family<RouteLabels, Histogram, fn() -> Histogram>;
 
 /// All metrics for one process. Lives in [`AppState`].
@@ -83,6 +90,8 @@ pub struct Metrics {
     db_up: Gauge,
     jobs: Family<StatusLabel, Gauge>,
     oldest_queued: Gauge<f64, AtomicU64>,
+    conversions: Family<OutcomeLabel, Counter>,
+    conversion_time: Histogram,
 }
 
 impl std::fmt::Debug for Metrics {
@@ -106,6 +115,9 @@ impl Default for Metrics {
         let db_up = Gauge::default();
         let jobs = Family::<StatusLabel, Gauge>::default();
         let oldest_queued = Gauge::<f64, AtomicU64>::default();
+        let conversions = Family::<OutcomeLabel, Counter>::default();
+        // 0.1 s .. 102 s
+        let conversion_time = Histogram::new(exponential_buckets(0.1, 2.0, 11));
 
         registry.register(
             "build",
@@ -147,6 +159,16 @@ impl Default for Metrics {
             "Age of the oldest runnable queued job (cluster-wide), 0 if none",
             oldest_queued.clone(),
         );
+        registry.register(
+            "document_conversions",
+            "Office documents sent to the converter by this pod, by outcome",
+            conversions.clone(),
+        );
+        registry.register(
+            "document_conversion_duration_seconds",
+            "How long this pod waited for each conversion",
+            conversion_time.clone(),
+        );
 
         Self {
             registry,
@@ -157,11 +179,21 @@ impl Default for Metrics {
             db_up,
             jobs,
             oldest_queued,
+            conversions,
+            conversion_time,
         }
     }
 }
 
 impl Metrics {
+    /// Count a conversion of `attachments::previews`.
+    pub fn conversion(&self, outcome: &'static str, elapsed: Duration) {
+        self.conversions
+            .get_or_create(&OutcomeLabel { outcome })
+            .inc();
+        self.conversion_time.observe(elapsed.as_secs_f64());
+    }
+
     fn observe(&self, method: &Method, route: &str, status: StatusCode, elapsed: Duration) {
         // Only standard methods become label values: bounded cardinality.
         let method = match *method {
@@ -201,7 +233,7 @@ impl Metrics {
             .set((size - idle).max(0));
         self.pool_max.set(i64::from(max_connections));
 
-        match tokio::time::timeout(crate::db::PROBE_TIMEOUT, queue_depth(db)).await {
+        match tokio::time::timeout(crate::db::PROBE_TIMEOUT, queue_depth(db, true)).await {
             Ok(Ok((queued, running, oldest))) => {
                 self.db_up.set(1);
                 self.jobs
@@ -230,14 +262,17 @@ impl Metrics {
     }
 }
 
-pub(crate) async fn queue_depth(db: &PgPool) -> sqlx::Result<(i64, i64, f64)> {
-    sqlx::query_as(
+/// Jobs that are queued and that run, and for how many seconds the oldest waits.
+/// `spaces`: with exports of personal spaces.
+pub(crate) async fn queue_depth(db: &PgPool, spaces: bool) -> sqlx::Result<(i64, i64, f64)> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT count(*) FILTER (WHERE status = 'queued'),
                 count(*) FILTER (WHERE status = 'running'),
                 COALESCE(EXTRACT(EPOCH FROM now() - min(run_at)
                          FILTER (WHERE status = 'queued' AND run_at <= now())), 0)::float8
-         FROM jobs WHERE status IN ('queued', 'running')",
-    )
+         FROM jobs WHERE status IN ('queued', 'running') AND ($1 OR {NO_SPACE})"
+    )))
+    .bind(spaces)
     .fetch_one(db)
     .await
 }

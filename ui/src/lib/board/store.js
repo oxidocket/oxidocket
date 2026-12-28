@@ -12,6 +12,7 @@
 //   settle, so the card doesn't jump back and forth (our own move comes
 //   back over SSE too).
 
+import { onForget } from '../forget.js';
 import {
   applyEvent,
   applyMoved,
@@ -38,6 +39,7 @@ const CACHED_VIEWS = 6;
  * @type {Map<string, { etag: string|null, data: any }>}
  */
 export const viewCache = new Map();
+onForget(() => viewCache.clear());
 
 function remember(cache, key, entry) {
   cache.delete(key);

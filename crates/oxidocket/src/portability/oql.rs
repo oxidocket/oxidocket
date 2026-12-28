@@ -5,6 +5,8 @@
 //! and `parent` conditions. Everything else, such as quoted text searched
 //! in other fields, is never touched.
 
+use std::collections::HashMap;
+
 use crate::search::oql::{
     fields::{self, Kind},
     lexer::{self, Tok, Token},
@@ -74,7 +76,7 @@ fn issue_project(value: &str) -> Option<&str> {
 /// Project keys renamed in OQL: a value that is a renamed key or one of its
 /// issue keys (`OLD`, `old-12`, `"OLD"`) follows, matched case-insensitively.
 /// A query the lexer cannot read is kept as written.
-pub fn rekey_oql(oql: &str, renamed: &[(String, String)]) -> String {
+pub(crate) fn rekey_oql(oql: &str, renamed: &HashMap<String, String>) -> String {
     let Ok(tokens) = lexer::tokenize(oql, false) else {
         return oql.to_owned();
     };
@@ -138,7 +140,7 @@ mod tests {
 
     #[test]
     fn oql_keys_follow_a_new_project_key() {
-        let renamed = [("OXI".to_owned(), "NEW".to_owned())];
+        let renamed = HashMap::from([("OXI".to_owned(), "NEW".to_owned())]);
         assert_eq!(
             rekey_oql("project = OXI AND key = OXI-4 or OXIDE", &renamed),
             "project = NEW AND key = NEW-4 or OXIDE"
@@ -147,7 +149,7 @@ mod tests {
 
     #[test]
     fn oql_rekeys_key_values_only_and_ignores_case() {
-        let renamed = [("ALPHA".to_owned(), "BETA".to_owned())];
+        let renamed = HashMap::from([("ALPHA".to_owned(), "BETA".to_owned())]);
         let rekey = |q: &str| rekey_oql(q, &renamed);
         assert_eq!(
             rekey(r#"summary ~ "ALPHA-1 ALPHA""#),

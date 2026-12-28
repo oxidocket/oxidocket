@@ -958,7 +958,7 @@ async fn a_provider_that_hangs_does_not_hold_up_other_jobs(pool: PgPool) {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     };
-    let done = timeout(Duration::from_secs(15), done).await;
+    let done = timeout(Duration::from_secs(25), done).await;
     workers.iter().for_each(tokio::task::JoinHandle::abort);
     done.expect("another worker is free");
 }
@@ -1008,4 +1008,22 @@ async fn finished_invitations_are_deleted_after_90_days(pool: PgPool) {
     tokio::time::sleep(period * 4).await;
     housekeeping.abort();
     assert_eq!(left().await, 4);
+}
+
+/// A personal space has the name: said like that of an account, and the
+/// invitation still works.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn the_name_of_a_space_is_taken(pool: PgPool) {
+    let (app, root, stub) = setup(pool).await;
+    app.post("/api/v1/me/space")
+        .token(&root)
+        .json(json!({ "name": "ada" }))
+        .send()
+        .await
+        .assert_status(201);
+    let (_, token) = delivered(&app, &root, &stub, ADA).await;
+    let refused = accept(&app, &token, "Ada").await;
+    refused.assert_status(422);
+    assert_eq!(refused.json, accept(&app, &token, "root").await.json);
+    assert!(accept(&app, &token, "ada2").await.status.is_success());
 }

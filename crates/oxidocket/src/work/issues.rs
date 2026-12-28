@@ -3,10 +3,12 @@
 //! Issues: the single write path for creating, changing, ranking and deleting
 //! issues. Every change records history and publishes realtime events.
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::PgConnection;
+use sqlx::{PgConnection, PgPool};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -15,12 +17,16 @@ use super::{
     statuses, statuses::StatusCategory, watchers,
 };
 use crate::{
+    api::pagination::Read,
+    attachments::{self, listed::HasText},
     audit,
     auth::authz::ProjectRole,
     coord::events::Events,
     crypto::SecretKey,
     error::{ApiError, ApiResult},
+    notifications::{Subject, before_delete},
     pi::{self, Owner},
+    text_links::{self, Source},
     users::{self, UserRef},
 };
 
@@ -91,6 +97,12 @@ pub struct Issue {
     pub resolved_at: Option<DateTime<Utc>>,
 }
 
+impl HasText for Issue {
+    fn text(&self) -> &str {
+        self.description.as_deref().unwrap_or_default()
+    }
+}
+
 #[derive(sqlx::FromRow)]
 struct Row {
     id: Uuid,
@@ -98,7 +110,8 @@ struct Row {
     project_key: String,
     number: i64,
     summary: String,
-    description: String,
+    /// Not read in lists: see [`describe`].
+    description: Option<String>,
     type_id: Uuid,
     type_name: String,
     type_icon: String,
@@ -147,7 +160,7 @@ impl Row {
             project_key: r.project_key,
             number: r.number,
             summary: r.summary,
-            description: Some(r.description),
+            description: r.description,
             issue_type: IssueTypeRef {
                 id: r.type_id,
                 name: r.type_name,
@@ -188,9 +201,10 @@ impl Row {
 }
 
 macro_rules! select {
-    ($($rest:literal),*) => {
+    (description: $description:literal, $($rest:literal),*) => {
         concat!(
-            "SELECT i.id, i.project_id, p.key AS project_key, i.number, i.summary, i.description,
+            "SELECT i.id, i.project_id, p.key AS project_key, i.number, i.summary,
+                    ", $description, " AS description,
                     t.id AS type_id, t.name AS type_name, t.icon AS type_icon, t.color AS type_color,
                     s.id AS status_id, s.name AS status_name, s.category AS status_category,
                     s.color AS status_color, i.priority,
@@ -234,8 +248,17 @@ pub async fn interpolate(
     batch.resolve(conn, key).await
 }
 
+/// Bytes of an issue's description.
+pub async fn length(db: &PgPool, id: Uuid) -> sqlx::Result<i32> {
+    let length = sqlx::query_scalar("SELECT octet_length(description) FROM issues WHERE id = $1")
+        .bind(id)
+        .fetch_optional(db)
+        .await?;
+    Ok(length.unwrap_or_default())
+}
+
 pub async fn get(conn: &mut PgConnection, key: &SecretKey, id: Uuid) -> ApiResult<Issue> {
-    let row: Row = sqlx::query_as(select!("WHERE i.id = $1"))
+    let row: Row = sqlx::query_as(select!(description: "i.description", "WHERE i.id = $1"))
         .bind(id)
         .fetch_optional(&mut *conn)
         .await?
@@ -246,22 +269,61 @@ pub async fn get(conn: &mut PgConnection, key: &SecretKey, id: Uuid) -> ApiResul
     Ok(issue)
 }
 
-/// The issues with these ids, in the order given (missing ids are skipped).
+/// Read the descriptions of `issues`, which come without them, as far as they
+/// have `max` bytes together, and at least the first. The issues after that are
+/// taken off the end; true if there were any.
+async fn describe(conn: &mut PgConnection, issues: &mut Vec<Issue>, max: i64) -> ApiResult<bool> {
+    let ids: Vec<Uuid> = issues.iter().map(|i| i.id).collect();
+    let texts: Vec<(Uuid, Option<String>)> = sqlx::query_as(
+        "SELECT x.id, CASE WHEN x.nth = 1 OR x.bytes <= $2 THEN i.description END
+           FROM (SELECT o.id, row_number() OVER w AS nth, sum(octet_length(i.description)) OVER w AS bytes
+                   FROM unnest($1::uuid[]) WITH ORDINALITY AS o(id, n) JOIN issues i ON i.id = o.id
+                 WINDOW w AS (ORDER BY o.n)) x
+           JOIN issues i ON i.id = x.id",
+    )
+    .bind(&ids)
+    .bind(max)
+    .fetch_all(conn)
+    .await?;
+    let mut texts: HashMap<Uuid, Option<String>> = texts.into_iter().collect();
+    for (at, issue) in issues.iter_mut().enumerate() {
+        match texts.remove(&issue.id) {
+            Some(None) => {
+                issues.truncate(at);
+                return Ok(true);
+            }
+            // (One that was deleted meanwhile has no text any more.)
+            text => issue.description = text.flatten(),
+        }
+    }
+    Ok(false)
+}
+
+/// The issues with these ids, in the order given (missing ids are skipped),
+/// without their descriptions, or with at most so many bytes of them: then maybe
+/// only the first issues (see [`describe`]).
 /// No permission check: callers pass ids they have already authorized.
 pub async fn get_many(
     conn: &mut PgConnection,
     key: &SecretKey,
     ids: &[Uuid],
-) -> ApiResult<Vec<Issue>> {
-    let rows: Vec<Row> = sqlx::query_as(select!("WHERE i.id = ANY($1)"))
+    descriptions: Option<i64>,
+) -> ApiResult<Read<Issue>> {
+    let rows: Vec<Row> = sqlx::query_as(select!(description: "NULL::text", "WHERE i.id = ANY($1)"))
         .bind(ids)
         .fetch_all(&mut *conn)
         .await?;
-    let mut found: Vec<Issue> = rows.into_iter().map(|r| r.into_issue(key)).collect();
-    interpolate(conn, key, &mut found).await?;
-    let mut by_id: std::collections::HashMap<Uuid, Issue> =
-        found.into_iter().map(|i| (i.id, i)).collect();
-    Ok(ids.iter().filter_map(|id| by_id.remove(id)).collect())
+    let mut by_id: HashMap<Uuid, Issue> = rows
+        .into_iter()
+        .map(|r| (r.id, r.into_issue(key)))
+        .collect();
+    let mut rows: Vec<Issue> = ids.iter().filter_map(|id| by_id.remove(id)).collect();
+    let more = match descriptions {
+        Some(max) => describe(conn, &mut rows, max).await?,
+        None => false,
+    };
+    interpolate(conn, key, &mut rows).await?;
+    Ok(Read { rows, more })
 }
 
 /// Lock the bare issue row, then read it. (Locking through the joined SELECT
@@ -355,7 +417,7 @@ async fn check_assignee(
     project_id: Uuid,
     user_id: Uuid,
 ) -> ApiResult<()> {
-    match access::role_of(&mut *conn, user_id, project_id).await? {
+    match access::ticket_role_of(&mut *conn, user_id, project_id).await? {
         Some(role) if role >= ProjectRole::Member => {}
         _ => errors.add("assignee_id", "must be an active member of the project"),
     }
@@ -529,6 +591,7 @@ pub(super) struct IssueRecord {
 pub(super) async fn insert_record(
     conn: &mut PgConnection,
     key: &SecretKey,
+    by: attachments::By,
     r: &IssueRecord,
 ) -> ApiResult<()> {
     let (mut summary, mut description) = (r.summary.clone(), r.description.clone());
@@ -581,7 +644,24 @@ pub(super) async fn insert_record(
     .execute(&mut *conn)
     .await
     .map_err(reference_error)?;
+    text_links::add(conn, [(Source::Issue(r.id), description.as_str())]).await?;
+    let owner = attachments::Owner::Issue(r.id);
+    attachments::sync_refs(conn, r.project_id, owner, by, &[], &r.description).await?;
     Ok(())
+}
+
+/// The projects of these issues.
+pub async fn projects_of(
+    conn: &mut PgConnection,
+    issues: &[Uuid],
+) -> sqlx::Result<HashMap<Uuid, Uuid>> {
+    let found: Vec<(Uuid, Uuid)> =
+        sqlx::query_as("SELECT id, project_id FROM issues WHERE id = ANY($1)")
+            .persistent(false)
+            .bind(issues)
+            .fetch_all(conn)
+            .await?;
+    Ok(found.into_iter().collect())
 }
 
 /// Resolve a parent reference, reporting unknown ones as a field error.
@@ -656,7 +736,7 @@ pub async fn create(
     new: NewIssue,
 ) -> ApiResult<Issue> {
     let mut errors = FieldErrors::default();
-    let summary = errors.text("summary", &new.summary, 1, 255);
+    let summary = errors.title("summary", &new.summary, 255);
     check_description(&mut errors, &new.description);
     let labels = normalize_labels(&mut errors, "labels", &new.labels);
     check_estimate(&mut errors, new.estimate);
@@ -718,6 +798,7 @@ pub async fn create(
     insert_record(
         conn,
         key,
+        attachments::By::User(actor),
         &IssueRecord {
             id,
             project_id,
@@ -872,7 +953,7 @@ struct Values {
 fn apply_plain(errors: &mut FieldErrors, before: &Issue, changes: &IssueChanges) -> Values {
     let summary = changes.summary.as_deref().map_or_else(
         || before.summary.clone(),
-        |s| errors.text("summary", s, 1, 255),
+        |s| errors.title("summary", s, 255),
     );
     let description = changes.description.as_deref().map_or_else(
         || before.description.clone().unwrap_or_default(),
@@ -1146,8 +1227,28 @@ pub async fn apply(
     .execute(&mut *conn)
     .await
     .map_err(reference_error)?;
+    if let Some(text) = &description {
+        text_links::sync(conn, Source::Issue(issue_id), text).await?;
+    }
+    // Other tickets may make room: they come before the files in the lock order.
     if let Some(p) = placement {
         place(conn, events, before.project_id, issue_id, p).await?;
+    }
+    if description.is_some() {
+        let (owner, by) = (
+            attachments::Owner::Issue(issue_id),
+            attachments::By::User(actor),
+        );
+        let said = before.description.as_deref();
+        attachments::sync_refs(
+            conn,
+            before.project_id,
+            owner,
+            by,
+            said.as_slice(),
+            &v.description,
+        )
+        .await?;
     }
     if let Some(pending) = pending {
         hooks::check_written(conn, ctx, pending).await?;
@@ -1189,6 +1290,23 @@ pub async fn bulk_update(
     }
     // Project before issue rows, as everywhere else (see `update`).
     lock_project(conn, project_id).await?;
+    if let Some(description) = &changes.description {
+        // All rows, then all files, as for a single issue.
+        sqlx::query(
+            "SELECT 1 FROM issues WHERE id = ANY($1) AND project_id = $2
+              ORDER BY id FOR NO KEY UPDATE",
+        )
+        .persistent(false)
+        .bind(issue_ids)
+        .bind(project_id)
+        .execute(&mut *conn)
+        .await?;
+        let owners: Vec<_> = issue_ids
+            .iter()
+            .map(|id| attachments::Owner::Issue(*id))
+            .collect();
+        attachments::lock_files(conn, project_id, description, &owners).await?;
+    }
     let mut out = Vec::with_capacity(issue_ids.len());
     for id in issue_ids {
         let current = get(&mut *conn, secret, *id).await?;
@@ -1217,7 +1335,11 @@ pub async fn bulk_update(
             ),
             other => other,
         })?;
-        out.push(updated);
+        // As in lists: 500 of them can be long.
+        out.push(Issue {
+            description: None,
+            ..updated
+        });
     }
     Ok(out)
 }
@@ -1226,86 +1348,19 @@ pub async fn bulk_update(
 
 pub type Placement = rank::Placement<Uuid>;
 
+static RANKED: rank::Ranked = rank::Ranked {
+    table: "issues",
+    list: "project_id",
+    constraint: "issues_rank_key",
+};
+
 /// A project's issues as a [`rank::RankStore`]. Use inside a transaction that
 /// holds the project lock.
-pub struct ProjectRanks<'c> {
-    pub conn: &'c mut PgConnection,
-    pub project_id: Uuid,
-}
-
-impl rank::RankStore for ProjectRanks<'_> {
-    type Id = Uuid;
-
-    async fn rank_of(&mut self, id: Uuid) -> ApiResult<Option<String>> {
-        Ok(
-            sqlx::query_scalar("SELECT rank FROM issues WHERE id = $1 AND project_id = $2")
-                .bind(id)
-                .bind(self.project_id)
-                .fetch_optional(&mut *self.conn)
-                .await?,
-        )
-    }
-
-    async fn below(
-        &mut self,
-        rank: &str,
-        exclude: Uuid,
-        limit: usize,
-    ) -> ApiResult<Vec<(Uuid, String)>> {
-        Ok(sqlx::query_as(
-            "SELECT id, rank FROM issues WHERE project_id = $1 AND rank < $2 AND id <> $3
-              ORDER BY rank DESC LIMIT $4",
-        )
-        .bind(self.project_id)
-        .bind(rank)
-        .bind(exclude)
-        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
-        .fetch_all(&mut *self.conn)
-        .await?)
-    }
-
-    async fn above(
-        &mut self,
-        rank: &str,
-        exclude: Uuid,
-        limit: usize,
-    ) -> ApiResult<Vec<(Uuid, String)>> {
-        Ok(sqlx::query_as(
-            "SELECT id, rank FROM issues WHERE project_id = $1 AND rank > $2 AND id <> $3
-              ORDER BY rank LIMIT $4",
-        )
-        .bind(self.project_id)
-        .bind(rank)
-        .bind(exclude)
-        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
-        .fetch_all(&mut *self.conn)
-        .await?)
-    }
-
-    async fn write(&mut self, ranks: &[(Uuid, String)]) -> ApiResult<()> {
-        let (ids, values): (Vec<Uuid>, Vec<String>) = ranks.iter().cloned().unzip();
-        // Respacing may move a value from one row to its neighbour.
-        if ranks.len() > 1 {
-            sqlx::query("SET CONSTRAINTS issues_rank_key DEFERRED")
-                .execute(&mut *self.conn)
-                .await?;
-        }
-        sqlx::query(
-            "UPDATE issues i SET rank = x.rank
-               FROM unnest($1::uuid[], $2::text[]) AS x(id, rank)
-              WHERE i.id = x.id AND i.project_id = $3",
-        )
-        .bind(&ids)
-        .bind(&values)
-        .bind(self.project_id)
-        .execute(&mut *self.conn)
-        .await?;
-        if ranks.len() > 1 {
-            sqlx::query("SET CONSTRAINTS issues_rank_key IMMEDIATE")
-                .execute(&mut *self.conn)
-                .await?;
-        }
-        Ok(())
+pub fn project_ranks(conn: &mut PgConnection, project_id: Uuid) -> rank::RankedRows<'_> {
+    rank::RankedRows {
+        conn,
+        of: &RANKED,
+        list: project_id,
     }
 }
 
@@ -1367,10 +1422,7 @@ pub async fn rebalance(
             .await?;
     let ranks = rank::spread(ids.len());
     let changes: Vec<(Uuid, String)> = ids.into_iter().zip(ranks).collect();
-    let mut store = ProjectRanks {
-        conn: &mut *conn,
-        project_id,
-    };
+    let mut store = project_ranks(conn, project_id);
     rank::RankStore::write(&mut store, &changes).await?;
     publish_reranked(conn, events, project_id, None, &changes).await
 }
@@ -1388,10 +1440,7 @@ async fn place(
         Placement::Before(_) => "before",
         Placement::After(_) => "after",
     };
-    let mut store = ProjectRanks {
-        conn: &mut *conn,
-        project_id,
-    };
+    let mut store = project_ranks(conn, project_id);
     let changes = rank::place(&mut store, issue_id, placement)
         .await
         .map_err(|e| match e {
@@ -1437,7 +1486,8 @@ pub async fn delete(
     actor: Uuid,
     issue_id: Uuid,
 ) -> ApiResult<()> {
-    let issue = get_for_update(conn, key, issue_id).await?;
+    before_delete(conn, Subject::Issue, &[issue_id]).await?;
+    let issue = get(&mut *conn, key, issue_id).await?;
     sqlx::query("DELETE FROM issues WHERE id = $1")
         .bind(issue_id)
         .execute(&mut *conn)
@@ -1512,6 +1562,7 @@ impl Order {
 macro_rules! list_sql {
     ($q:literal, $cursor:literal, $order:literal) => {
         select!(
+            description: "NULL::text",
             "WHERE i.project_id = $1
                AND ($2::uuid[] IS NULL OR i.status_id = ANY($2))
                AND ($3::text[] IS NULL OR s.category = ANY($3))
@@ -1539,7 +1590,8 @@ pub(crate) fn like_pattern(q: &str) -> String {
     format!("%{escaped}%")
 }
 
-/// Issues of a project matching `filter`, at most `limit + 1` (for paging).
+/// Issues of a project matching `filter`, at most `limit`, and with
+/// `descriptions` (at most so many bytes) maybe fewer (see [`describe`]).
 #[allow(clippy::too_many_arguments)]
 pub async fn list(
     conn: &mut PgConnection,
@@ -1550,7 +1602,8 @@ pub async fn list(
     order: Order,
     after: Option<Cursor>,
     limit: u32,
-) -> ApiResult<Vec<Issue>> {
+    descriptions: Option<i64>,
+) -> ApiResult<Read<Issue>> {
     let q = filter.q.as_deref().map(str::trim).filter(|q| !q.is_empty());
     let q_number: Option<i64> = q.and_then(|q| {
         q.parse().ok().or_else(|| {
@@ -1642,9 +1695,17 @@ pub async fn list(
         query = query.bind(bidx);
     }
     let rows: Vec<Row> = query.fetch_all(&mut *conn).await?;
-    let mut issues: Vec<Issue> = rows.into_iter().map(|r| r.into_issue(key)).collect();
-    interpolate(conn, key, &mut issues).await?;
-    Ok(issues)
+    let mut more = rows.len() > limit as usize;
+    let mut rows: Vec<Issue> = rows
+        .into_iter()
+        .take(limit as usize)
+        .map(|r| r.into_issue(key))
+        .collect();
+    if let Some(max) = descriptions {
+        more |= describe(conn, &mut rows, max).await?;
+    }
+    interpolate(conn, key, &mut rows).await?;
+    Ok(Read { rows, more })
 }
 
 #[cfg(test)]

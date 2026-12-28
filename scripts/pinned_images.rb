@@ -17,17 +17,22 @@ module PinnedImages
     .github/workflows/ci.yml
     scripts/test_db.rb
   ].freeze
-  PATTERN = %r{docker\.io/library/(?<name>[a-z0-9._-]+):(?<tag>[A-Za-z0-9._-]+)@(?<digest>sha256:[0-9a-f]{64})}
+  PATTERN = %r{docker\.io/(?<name>[a-z0-9._-]+/[a-z0-9._-]+):(?<tag>[A-Za-z0-9._-]+)@(?<digest>sha256:[0-9a-f]{64})}
 
   Ref = Struct.new(:name, :tag, :digest) do
-    def to_s = "docker.io/library/#{name}:#{tag}@#{digest}"
+    def to_s = "docker.io/#{name}:#{tag}@#{digest}"
   end
 
   def self.refs(root)
     FILES.flat_map { |file| File.read(File.join(root, file)).scan(PATTERN) }.uniq.map { |parts| Ref.new(*parts) }
   end
 
-  # One official image on Docker Hub.
+  # Images whose build attaches no SBOM. The date in the image itself counts for
+  # them. Before adding one, check that it is the time of the build, not a
+  # rounded or fixed one.
+  WITHOUT_SBOM = %w[gotenberg/gotenberg].freeze
+
+  # One image on Docker Hub, e.g. `library/postgres`.
   class Repository
     TYPES = %w[
       application/vnd.oci.image.index.v1+json
@@ -52,11 +57,15 @@ module PinnedImages
     # soon after the build. The date comes from the SBOM that the build attaches,
     # because the date in the image itself can be rounded down (Debian).
     # Docker Hub counts every manifest request (100 an hour without an account),
-    # so this makes only three for an image.
+    # so this makes only three for an image. Whoever builds the image writes both
+    # dates: this keeps us from being the first users of a bad release, not from
+    # one that lies about its age.
     def built_at(digest)
       entries = json("manifests/#{digest}").fetch("manifests")
       PLATFORMS.map do |arch|
         image = entries.find { |m| m.dig("platform", "architecture") == arch } or raise "#{@name}@#{digest}: no #{arch} image"
+        next config_date(image) if WITHOUT_SBOM.include?(@name)
+
         sbom_date(entries, image) or raise "#{@name}@#{digest}: no SBOM for #{arch}, so its build date is not known"
       end.max
     end
@@ -72,9 +81,14 @@ module PinnedImages
       Time.parse(json("blobs/#{sbom['digest']}").dig("predicate", "creationInfo", "created"))
     end
 
+    def config_date(image)
+      config = json("manifests/#{image['digest']}").dig("config", "digest")
+      Time.parse(json("blobs/#{config}").fetch("created"))
+    end
+
     def request(path, method = Net::HTTP::Get)
       headers = { "Authorization" => "Bearer #{token}", "Accept" => TYPES }
-      res = send_request(URI("https://registry-1.docker.io/v2/library/#{@name}/#{path}"), headers, method)
+      res = send_request(URI("https://registry-1.docker.io/v2/#{@name}/#{path}"), headers, method)
       # Blobs are served from another host, which must not get the token.
       res = send_request(URI(res["location"]), {}, method) if res.is_a?(Net::HTTPRedirection)
       raise "#{@name} #{path}: HTTP #{res.code}" unless res.is_a?(Net::HTTPSuccess)
@@ -84,7 +98,7 @@ module PinnedImages
 
     def token
       @token ||= begin
-        scope = "repository:library/#{@name}:pull"
+        scope = "repository:#{@name}:pull"
         res = send_request(URI("https://auth.docker.io/token?service=registry.docker.io&scope=#{scope}"), {}, Net::HTTP::Get)
         raise "#{@name}: no registry token: HTTP #{res.code}" unless res.is_a?(Net::HTTPSuccess)
 

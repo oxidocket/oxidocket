@@ -38,7 +38,7 @@ async fn get_workflow(
     user: AuthUser,
     Path(key): Path<String>,
 ) -> ApiResult<Response> {
-    let p = access::project(&state.db, &user, &key, ProjectRole::Viewer).await?;
+    let p = access::ticket_project(&state.db, &user, &key, ProjectRole::Viewer).await?;
     let mut conn = state.db.acquire().await?;
     with_version(statuses::workflow(&mut conn, p.id).await?)
 }
@@ -76,7 +76,7 @@ async fn set_transitions(
     headers: HeaderMap,
     JsonBody(body): JsonBody<TransitionsUpdate>,
 ) -> ApiResult<Response> {
-    let p = access::active_project(&state.db, &user, &key, ProjectRole::Admin).await?;
+    let p = access::active_ticket_project(&state.db, &user, &key, ProjectRole::Admin).await?;
     let mut tx = state.db.begin().await?;
     let version = if_match(&headers);
     let w = statuses::set_transitions(
@@ -103,7 +103,7 @@ async fn list_statuses(
     user: AuthUser,
     Path(key): Path<String>,
 ) -> ApiResult<Json<Vec<Status>>> {
-    let p = access::project(&state.db, &user, &key, ProjectRole::Viewer).await?;
+    let p = access::ticket_project(&state.db, &user, &key, ProjectRole::Viewer).await?;
     Ok(Json(statuses::list(&state.db, p.id).await?))
 }
 
@@ -120,7 +120,7 @@ async fn create_status(
     Path(key): Path<String>,
     JsonBody(body): JsonBody<NewStatus>,
 ) -> ApiResult<(StatusCode, Json<Status>)> {
-    let p = access::active_project(&state.db, &user, &key, ProjectRole::Admin).await?;
+    let p = access::active_ticket_project(&state.db, &user, &key, ProjectRole::Admin).await?;
     let mut tx = state.db.begin().await?;
     let s = statuses::create(&mut tx, &state.events, user.id, p.id, body).await?;
     tx.commit().await?;
@@ -140,7 +140,7 @@ async fn update_status(
     Path((key, status_id)): Path<(String, Uuid)>,
     JsonBody(body): JsonBody<StatusPatch>,
 ) -> ApiResult<Json<Status>> {
-    let p = access::active_project(&state.db, &user, &key, ProjectRole::Admin).await?;
+    let p = access::active_ticket_project(&state.db, &user, &key, ProjectRole::Admin).await?;
     let mut tx = state.db.begin().await?;
     let s = statuses::update(&mut tx, &state.events, user.id, p.id, status_id, body).await?;
     tx.commit().await?;
@@ -159,7 +159,7 @@ async fn delete_status(
     Path((key, status_id)): Path<(String, Uuid)>,
     QueryParams(q): QueryParams<Replacement>,
 ) -> ApiResult<StatusCode> {
-    let p = access::active_project(&state.db, &user, &key, ProjectRole::Admin).await?;
+    let p = access::active_ticket_project(&state.db, &user, &key, ProjectRole::Admin).await?;
     let mut tx = state.db.begin().await?;
     statuses::delete(
         &mut tx,
@@ -195,7 +195,7 @@ async fn reorder_statuses(
     Path(key): Path<String>,
     JsonBody(body): JsonBody<StatusOrder>,
 ) -> ApiResult<Json<Vec<Status>>> {
-    let p = access::active_project(&state.db, &user, &key, ProjectRole::Admin).await?;
+    let p = access::active_ticket_project(&state.db, &user, &key, ProjectRole::Admin).await?;
     let mut tx = state.db.begin().await?;
     let list = statuses::reorder(&mut tx, &state.events, user.id, p.id, &body.status_ids).await?;
     tx.commit().await?;

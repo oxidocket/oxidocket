@@ -5,9 +5,13 @@
 //! names (actor, the user an entry is about, the target, the project).
 
 use serde_json::{Map, Value};
+use uuid::Uuid;
 
 use super::jobs::kind_label;
-use crate::audit::{VIA_FIELD, VIA_MASTER_KEY};
+use crate::{
+    audit::{IN_SPACES, VIA_FIELD, VIA_MASTER_KEY},
+    users::UserRef,
+};
 
 /// Everything a sentence may mention, already resolved to display text.
 pub struct Context<'a> {
@@ -21,9 +25,21 @@ pub struct Context<'a> {
     pub target_type: &'a str,
     /// The target's current (or recorded) name; `None` when unknown or deleted.
     pub target: Option<&'a str>,
-    /// Key of the project the entry belongs to.
+    /// Key of the project the entry belongs to, or [`whose_space`].
     pub project: Option<&'a str>,
     pub data: &'a Value,
+}
+
+/// A personal space by its owner at the time of the entry (`owner_id`, and
+/// `owner` unless that account is deleted). Not by its name, which may be
+/// another person's by now.
+pub fn whose_space(owner_id: Option<Uuid>, owner: Option<&UserRef>, actor: Option<Uuid>) -> String {
+    match (owner_id, owner) {
+        (None, _) => "a personal space without an owner".into(),
+        (id, _) if id == actor => "their personal space".into(),
+        (_, Some(owner)) => format!("{}'s personal space", owner.username),
+        (_, None) => "the personal space of a deleted account".into(),
+    }
 }
 
 /// Instance setting keys as people say them.
@@ -36,6 +52,11 @@ fn setting(key: &str) -> &str {
         "default_project_visibility" => "new project visibility",
         "session_ttl_hours" => "session length",
         "max_token_lifetime_days" => "maximum API token lifetime",
+        "personal_spaces_enabled" => "personal spaces",
+        "max_attachment_mib" => "largest attachment",
+        "max_project_attachments_mib" => "attachment space per project",
+        "office_previews_enabled" => "office previews",
+        "unsafe_previews_enabled" => "previews of spreadsheets and old formats",
         "maintenance" => "maintenance mode",
         other => other,
     }
@@ -63,6 +84,7 @@ fn and_list(items: &[&str]) -> String {
 fn noun(target_type: &str) -> &'static str {
     match target_type {
         "project" => "project",
+        "space" => "personal space",
         "board" => "board",
         "sprint" => "sprint",
         "saved_filter" => "filter",
@@ -155,6 +177,22 @@ fn settings_update(data: &Value) -> String {
     }
 }
 
+fn space_update(data: &Value) -> String {
+    let visibility = changes(data).and_then(|c| c.get("visibility")?.get("after")?.as_str());
+    let renamed = changes(data).is_some_and(|c| c.contains_key("name"));
+    let (first, it) = if renamed {
+        ("renamed their personal space and ", "it")
+    } else {
+        ("", "their personal space")
+    };
+    match visibility {
+        Some("internal") => format!("{first}let everyone read {it}"),
+        Some(_) => format!("{first}made {it} private"),
+        None if renamed => "renamed their personal space".into(),
+        None => "changed their personal space".into(),
+    }
+}
+
 /// What an administrator did to the tokens over the maximum lifetime.
 fn existing_tokens(done: &Value) -> String {
     let n = done.get("tokens_changed").and_then(Value::as_i64);
@@ -202,6 +240,11 @@ fn about_project(c: &Context<'_>, user: &str) -> Option<String> {
     let t = |noun: &str| the(noun, c.target);
     let project = c.project.unwrap_or("a project");
     let role = c.data.get("role").and_then(Value::as_str);
+    // Set only when it is a personal space.
+    let other_side = |way: &str| {
+        let other = c.data.get("other_side").and_then(Value::as_str);
+        other.map_or_else(String::new, |o| format!("{way}{o}"))
+    };
     Some(match c.action {
         "project.create" => format!("created {}", t("project")),
         "project.update" => format!("changed {}", t("project")),
@@ -218,6 +261,7 @@ fn about_project(c: &Context<'_>, user: &str) -> Option<String> {
         },
         "project.member_removed" => format!("removed {user} from {project}"),
         "issue.delete" => format!("deleted {}", t("issue")),
+        "attachment.delete" => format!("deleted a file from {project}"),
         "comment.moderate_update" => {
             format!("edited someone else's comment on {}", t("issue"))
         }
@@ -238,6 +282,24 @@ fn about_project(c: &Context<'_>, user: &str) -> Option<String> {
         "board.wip_override" => {
             format!("moved a card past a WIP limit on {}", t("board"))
         }
+        "page.delete" => format!("moved {} in {project} to the trash", t("page")),
+        "page.restore" => format!("restored {} in {project} from the trash", t("page")),
+        "page.delete_permanent" => {
+            format!("permanently deleted {} from {project}", t("page"))
+        }
+        "page.purge" => {
+            format!(
+                "deleted {} from {project} after its time in the trash",
+                t("page")
+            )
+        }
+        "page.move_out" => format!("moved {} out of {project}{}", t("page"), other_side(" to ")),
+        "page.move_in" => format!("moved {} into {project}{}", t("page"), other_side(" from ")),
+        "space.create" => "created their personal space".into(),
+        "space.update" => space_update(c.data),
+        "space.import" => format!("imported {project}"),
+        "space.open" => format!("opened {project} for an hour"),
+        "space.reassign" => format!("gave {project} to {user}"),
         "sprint.create" => format!("created {} in {project}", t("sprint")),
         "sprint.update" => format!("changed {}", t("sprint")),
         "sprint.start" => format!("started {}", t("sprint")),
@@ -291,11 +353,11 @@ fn about_instance(c: &Context<'_>) -> Option<String> {
         "job.retry" => format!("retried {job}"),
         "pi.find" => "looked up an email address".into(),
         "pi.erase" => {
-            let n = |k: &str| c.data.get(k).and_then(Value::as_u64).unwrap_or(0);
+            let n = |data: &Value, k: &str| data[k].as_u64().unwrap_or(0);
             format!(
                 "erased an email address ({} stored value(s) in free text, {} invitation(s))",
-                n("erased"),
-                n("invitations")
+                n(c.data, "erased") + n(&c.data[IN_SPACES], "erased"),
+                n(c.data, "invitations")
             )
         }
         "job.cancel" => format!("cancelled {job}"),
@@ -477,6 +539,17 @@ mod tests {
         assert_eq!(
             say(Some("admin"), None, "issue.delete", None, Some("WR"), &none),
             "admin deleted an issue"
+        );
+        assert_eq!(
+            say(
+                Some("admin"),
+                None,
+                "attachment.delete",
+                None,
+                Some("WR"),
+                &none
+            ),
+            "admin deleted a file from WR"
         );
     }
 

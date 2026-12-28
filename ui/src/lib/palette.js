@@ -25,6 +25,7 @@ const SYNONYMS = [
   ['token', 'pat', 'api key', 'personal access'],
   ['theme', 'appearance', 'dark', 'light', 'mode', 'colours', 'colors'],
   ['search', 'find', 'query', 'filter', 'oql'],
+  ['page', 'pages', 'document', 'doc', 'docs', 'wiki'],
   ['board', 'kanban', 'scrum'],
   ['sprint', 'iteration', 'cycle'],
   ['export', 'download', 'backup'],

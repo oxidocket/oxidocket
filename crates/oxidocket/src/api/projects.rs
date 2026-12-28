@@ -6,8 +6,10 @@ use axum::{
     Json,
     extract::{Path, State},
     http::StatusCode,
+    response::Response,
 };
 use serde::Deserialize;
+use sqlx::PgConnection;
 use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
@@ -19,9 +21,10 @@ use crate::{
     },
     auth::{AuthUser, authz::ProjectRole},
     error::{ApiResult, Problem},
+    spaces,
     state::AppState,
     work::{
-        access,
+        access::{self, ProjectAccess, ProjectKind},
         members::{self, Member},
         projects::{self, NewProject, Project, ProjectPatch, Viewer},
     },
@@ -46,8 +49,9 @@ async fn list_projects(
     user: AuthUser,
     QueryParams(page): QueryParams<PageParams>,
     QueryParams(filter): QueryParams<ProjectFilter>,
-) -> ApiResult<Json<Page<Project>>> {
+) -> ApiResult<Response> {
     let after: Option<String> = page.after()?;
+    let (room, max_texts) = state.answers.list(&user).await;
     let rows = projects::list(
         &mut *state.db.acquire().await?,
         &state.config.secret_key,
@@ -55,9 +59,10 @@ async fn list_projects(
         filter.archived,
         after.as_deref(),
         page.limit(),
+        max_texts,
     )
     .await?;
-    Ok(Json(Page::from_rows(rows, page.limit(), |p| p.key.clone())))
+    Ok(room.answer(&Page::from_read(rows, |p| p.key.clone())))
 }
 
 /// Create a project. You become its admin; default issue types and workflow are added.
@@ -164,10 +169,11 @@ async fn archive_project(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// List project members.
+/// List the members of a project, or the people a personal space is shared with
+/// (by its id). Only its owner sees those; the owner is not among them.
 #[utoipa::path(
     get, path = "/projects/{key}/members", tag = "projects", operation_id = "listProjectMembers",
-    params(("key" = String, Path, description = "Project key or id")),
+    params(("key" = String, Path, description = access::PROJECT_OR_SPACE)),
     responses((status = 200, body = Vec<Member>), (status = 404, body = Problem))
 )]
 async fn list_members(
@@ -175,7 +181,11 @@ async fn list_members(
     user: AuthUser,
     Path(key): Path<String>,
 ) -> ApiResult<Json<Vec<Member>>> {
-    let p = access::project(&state.db, &user, &key, ProjectRole::Viewer).await?;
+    let p = access::project_or_space(&state.db, &user, &key, ProjectRole::Viewer).await?;
+    if p.kind == ProjectKind::Personal {
+        let mut conn = state.db.acquire().await?;
+        spaces::store::ensure_owner(&mut conn, user.id, p.id).await?;
+    }
     Ok(Json(
         members::list(&state.db, &state.config.secret_key, p.id).await?,
     ))
@@ -194,10 +204,31 @@ struct MemberPatch {
     role: ProjectRole,
 }
 
-/// Add a member (project admins).
+/// What the people of a personal space need beyond those of a project.
+async fn share(
+    state: &AppState,
+    conn: &mut PgConnection,
+    project: &ProjectAccess,
+    actor: Viewer,
+    person: Uuid,
+    role: Option<ProjectRole>,
+) -> ApiResult<()> {
+    if project.kind == ProjectKind::Team {
+        return Ok(());
+    }
+    let mut writer = spaces::Writer {
+        conn,
+        events: &state.events,
+        secret: &state.config.secret_key,
+    };
+    spaces::store::share(&mut writer, project.id, actor, person, role).await
+}
+
+/// Add a member (project admins), or share a personal space (its owner; as
+/// `member` or `viewer`).
 #[utoipa::path(
     post, path = "/projects/{key}/members", tag = "projects", operation_id = "addProjectMember",
-    params(("key" = String, Path, description = "Project key or id")),
+    params(("key" = String, Path, description = access::PROJECT_OR_SPACE)),
     request_body = NewMember,
     responses((status = 201, body = Member), (status = 403, body = Problem), (status = 404, body = Problem), (status = 409, body = Problem), (status = 422, body = Problem))
 )]
@@ -207,8 +238,16 @@ async fn add_member(
     Path(key): Path<String>,
     JsonBody(body): JsonBody<NewMember>,
 ) -> ApiResult<(StatusCode, Json<Member>)> {
-    let p = access::project(&state.db, &user, &key, ProjectRole::Admin).await?;
-    let mut tx = state.db.begin().await?;
+    let (mut tx, p) = access::begin(&state.db, &user, &key, ProjectRole::Admin).await?;
+    share(
+        &state,
+        &mut tx,
+        &p,
+        user.viewer(),
+        body.user_id,
+        Some(body.role),
+    )
+    .await?;
     let m = members::add(
         &mut tx,
         &state.events,
@@ -226,7 +265,7 @@ async fn add_member(
 /// Change a member's role (project admins). The last admin cannot be demoted.
 #[utoipa::path(
     patch, path = "/projects/{key}/members/{user_id}", tag = "projects", operation_id = "updateProjectMember",
-    params(("key" = String, Path, description = "Project key or id"), ("user_id" = Uuid, Path, description = "User id")),
+    params(("key" = String, Path, description = access::PROJECT_OR_SPACE), ("user_id" = Uuid, Path, description = "User id")),
     request_body = MemberPatch,
     responses((status = 200, body = Member), (status = 403, body = Problem), (status = 404, body = Problem), (status = 409, body = Problem))
 )]
@@ -236,8 +275,8 @@ async fn update_member(
     Path((key, user_id)): Path<(String, Uuid)>,
     JsonBody(body): JsonBody<MemberPatch>,
 ) -> ApiResult<Json<Member>> {
-    let p = access::project(&state.db, &user, &key, ProjectRole::Admin).await?;
-    let mut tx = state.db.begin().await?;
+    let (mut tx, p) = access::begin(&state.db, &user, &key, ProjectRole::Admin).await?;
+    share(&state, &mut tx, &p, user.viewer(), user_id, Some(body.role)).await?;
     let m = members::change_role(
         &mut tx,
         &state.events,
@@ -252,10 +291,11 @@ async fn update_member(
     Ok(Json(m))
 }
 
-/// Remove a member (project admins, or members leaving). The last admin cannot be removed.
+/// Remove a member (project admins, or members leaving). The last admin cannot
+/// be removed. Also stops sharing a personal space.
 #[utoipa::path(
     delete, path = "/projects/{key}/members/{user_id}", tag = "projects", operation_id = "removeProjectMember",
-    params(("key" = String, Path, description = "Project key or id"), ("user_id" = Uuid, Path, description = "User id")),
+    params(("key" = String, Path, description = access::PROJECT_OR_SPACE), ("user_id" = Uuid, Path, description = "User id")),
     responses((status = 204), (status = 403, body = Problem), (status = 404, body = Problem), (status = 409, body = Problem))
 )]
 async fn remove_member(
@@ -268,8 +308,8 @@ async fn remove_member(
     } else {
         ProjectRole::Admin
     };
-    let p = access::project(&state.db, &user, &key, min).await?;
-    let mut tx = state.db.begin().await?;
+    let (mut tx, p) = access::begin(&state.db, &user, &key, min).await?;
+    share(&state, &mut tx, &p, user.viewer(), user_id, None).await?;
     members::remove(
         &mut tx,
         &state.events,

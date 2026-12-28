@@ -83,7 +83,9 @@ async fn create_link(
     let other = access::issue(&state.db, &user, &body.issue, ProjectRole::Viewer)
         .await
         .map_err(|e| match e {
-            ApiError::NotFound(_) => ApiError::invalid("issue", "no such issue"),
+            ApiError::NotFound(_) | ApiError::NotFoundOf(..) => {
+                ApiError::invalid("issue", "no such issue")
+            }
             other => other,
         })?;
     let mut tx = state.db.begin().await?;
@@ -173,7 +175,7 @@ async fn add_watcher(
     // No new watchers on archived projects (unwatching stays possible).
     let i = access::active_issue(&state.db, &user, &issue_key, min).await?;
     if target != user.id
-        && access::role_of(&state.db, target, i.project.id)
+        && access::ticket_role_of(&state.db, target, i.project.id)
             .await?
             .is_none()
     {
