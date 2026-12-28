@@ -690,15 +690,18 @@ async fn saving_goes_on_beside_uploads(pool: PgPool) {
     for _ in 0..MAX_PARALLEL {
         arriving.push(server.upload(&ada, &file, 2 << 20).await);
     }
-    until("all arrive", async || {
-        let running: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM attachments WHERE state = 'uploading'")
-                .fetch_one(server.app.db())
-                .await
-                .unwrap();
-        running == i64::from(MAX_PARALLEL)
-    })
-    .await;
+    let arrive = async |uploads: u32| {
+        until("all arrive", async || {
+            let running: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM attachments WHERE state = 'uploading'")
+                    .fetch_one(server.app.db())
+                    .await
+                    .unwrap();
+            running == i64::from(uploads)
+        })
+        .await;
+    };
+    arrive(MAX_PARALLEL).await;
     for version in 1..4 {
         let change = json!({ "version": version, "body": format!("saved {version}") });
         let patch = format!("PATCH {path}");
@@ -716,6 +719,7 @@ async fn saving_goes_on_beside_uploads(pool: PgPool) {
     assert!(answer.starts_with(b"HTTP/1.1 201"));
     // A server takes only so many from all people.
     arriving.push(server.upload(&bob, &file, 2 << 20).await);
+    arrive(MAX_PARALLEL + 1).await;
     until("the server has all it takes", async || {
         let mut more = server.upload(&bob, &file, file.len()).await;
         more.status().await == 429
