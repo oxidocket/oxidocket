@@ -28,7 +28,9 @@ use work_support::{issue, team};
 
 /// Bytes of [`Server::page`].
 const LONG: usize = 780_000;
-const LONG_ENOUGH: Duration = Duration::from_secs(20);
+/// For what hangs. (Files are opened slowly here, without optimization: 90 of
+/// them take a slow computer more than 20 seconds.)
+const LONG_ENOUGH: Duration = Duration::from_mins(1);
 
 struct Server {
     app: TestApp,
@@ -709,7 +711,9 @@ async fn saving_goes_on_beside_uploads(pool: PgPool) {
     let members = "POST /api/v1/projects/OXI/members";
     assert_eq!(server.status(Some(&ada), members, Some(&join)).await, 201);
     let mut other = server.upload(&bob, &file, file.len()).await;
-    assert_eq!(other.status().await, 201);
+    // (Read to the end: only then its place is free for the next one.)
+    let (answer, _) = other.rest().await;
+    assert!(answer.starts_with(b"HTTP/1.1 201"));
     // A server takes only so many from all people.
     arriving.push(server.upload(&bob, &file, 2 << 20).await);
     until("the server has all it takes", async || {

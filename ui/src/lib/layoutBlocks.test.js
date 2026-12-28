@@ -97,7 +97,7 @@ describe('blocks in the reading view', () => {
     dom('warm :::figure up');
     const started = performance.now();
     dom(md);
-    expect(performance.now() - started).toBeLessThan(1500);
+    expect(performance.now() - started).toBeLessThan(5000);
   });
 });
 

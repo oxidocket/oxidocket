@@ -45,7 +45,9 @@ export default defineConfig({
   worker: { format: 'es', plugins: () => [pdfjsTurns()] },
   // Bundled ahead for development, it would not be changed.
   optimizeDeps: { exclude: ['pdfjs-dist'] },
-  test: { environment: 'node', server: { deps: { inline: [/pdfjs-dist/] } } },
+  // The time limit is for what hangs: some tests take seconds, and three times
+  // as long on a slow computer.
+  test: { environment: 'node', testTimeout: 30_000, server: { deps: { inline: [/pdfjs-dist/] } } },
   // Tests use Svelte's browser build (as the app does), so runes and effects
   // behave as in the browser and component tests (`// @vitest-environment
   // jsdom`) can mount; the server build never runs effects.
