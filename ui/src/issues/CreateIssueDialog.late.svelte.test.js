@@ -8,7 +8,7 @@ import { modelModals } from '../components/__fixtures__/modal.js';
 import { rememberMode } from '../editor/mode.js';
 import { fakeLayout } from '../editor/testing.js';
 
-vi.mock('../lib/api.js', async (original) => ({ ...(await original()), api: { get: vi.fn(async () => []), list: vi.fn(async () => []), post: vi.fn(async () => ({ id: 'i', key: 'OXI-1' })) } }));
+vi.mock('../lib/api.js', async (original) => ({ ...(await original()), api: { get: vi.fn(async () => []), list: vi.fn(async () => []), post: vi.fn(async () => ({ id: 'i', key: 'OXI-1', summary: 'First', description: '', updated_at: '2026-01-02T00:00:00Z', status: { id: 's' }, type: { id: 't' }, labels: [] })) } }));
 vi.mock('../state/live.svelte.js', () => ({ live: { subscribe: () => () => {} }, liveState: { status: 'live' } }));
 vi.mock('../editor/late.js', () => ({ loadEditor: vi.fn() }));
 
