@@ -112,7 +112,10 @@ it.each([
   expect(sent.map((s) => s.path.split('/')[2])).toEqual(['OXI', 'NEW', 'THIRD']);
 });
 
-it('uploads nothing when it moved while nobody was editing it here', async () => {
+it.each([
+  ['another project', 'NEW', NEW],
+  ['a personal space, which has no key', 's1', { project: { id: 's1', key: null }, space: { name: 'ada' }, path: '/u/ada/install-x2345678' }],
+])('uploads nothing when it moved to %s while nobody was editing it here', async (_, ref, there) => {
   const props = $state({ home: homeIn('OXI'), open: { page: page(), adopt(p) { props.open = { ...props.open, page: p }; } } });
   app = mount(PageEditor, { target: document.body, props });
   await settled();
@@ -121,8 +124,8 @@ it('uploads nothing when it moved while nobody was editing it here', async () =>
   await settled();
   await unmount(app);
   clearPageDraft('x2345678');
-  props.open = { ...props.open, page: page({ version: 2, body: `Old text\n\n${IMG(1)}`, ...NEW }) };
-  props.home = homeIn('NEW');
+  props.open = { ...props.open, page: page({ version: 2, body: `Old text\n\n${IMG(1)}`, ...there }) };
+  props.home = homeIn(ref);
   app = mount(PageEditor, { target: document.body, props });
   await settled();
   expect(area().value).toContain(IMG(1));

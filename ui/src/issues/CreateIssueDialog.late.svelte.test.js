@@ -98,3 +98,16 @@ it('creates an issue from the plain field when the editor cannot be loaded', asy
   document.querySelector('form')?.requestSubmit();
   await vi.waitFor(() => expect(api.post).toHaveBeenCalledWith('/projects/OXI/issues', expect.objectContaining({ summary: 'Offline', description: 'Plain *words*' })));
 });
+
+it('empties the plain field for another issue', async () => {
+  write('About the first');
+  const summary = /** @type {HTMLInputElement} */ (document.querySelector('dialog[open] .summary input'));
+  summary.value = 'First';
+  summary.dispatchEvent(new Event('input', { bubbles: true }));
+  /** @type {HTMLInputElement} */ (document.querySelector('dialog[open] .another input')).click();
+  flushSync();
+  document.querySelector('form')?.requestSubmit();
+  await vi.waitFor(() => (flushSync(), expect(summary.value).toBe('')));
+  expect(editor()).toBeNull();
+  expect(area().value).toBe('');
+});

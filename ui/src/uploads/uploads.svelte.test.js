@@ -6,7 +6,7 @@ import { contentUrl } from '../lib/attachments.js';
 import { bytes, chunk, credentials, png } from './testFiles.js';
 import { testPhotos } from './testPhotos.js';
 import { uploadId as id, uploadsByHand } from './testUploads.js';
-import { cleanText, follow, forgetUploads, take, uploadOf, uploadsIn, watchUploads } from './uploads.svelte.js';
+import { cleanText, follow, forgetUploads, take, uploadOf, uploadsIn, watchUploads, wentAlong } from './uploads.svelte.js';
 
 vi.mock('./photos.js', async (original) => ({ ...(await original()), smallerCopy: vi.fn() }));
 
@@ -336,4 +336,17 @@ describe('a smaller copy', () => {
     await settled();
     expect([u.state, sent.length]).toEqual(['canceled', 1]);
   });
+});
+
+it('knows a file that went along with its page only once, however often the page is told', async () => {
+  const [mine] = await take([picture()], 'OXI');
+  await settled();
+  sent[0].done();
+  await settled();
+  const ids = new Map([[id(1), id(1)]]);
+  wentAlong(ids, 'NEW');
+  const there = uploadOf(mine.id, 'NEW');
+  expect(there).toMatchObject({ state: 'done', attachment: { id: id(1) } });
+  wentAlong(ids, 'NEW');
+  expect(uploadOf(mine.id, 'NEW')).toBe(there);
 });
