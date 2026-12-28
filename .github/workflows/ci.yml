@@ -177,6 +177,12 @@ jobs:
             "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz"
           echo "${KUBECONFORM_SHA256}  kubeconform.tgz" | sha256sum -c -
           tar -xzf kubeconform.tgz kubeconform && sudo install kubeconform /usr/local/bin/
+      # Otherwise every run downloads the schemas again, and fails if it cannot.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/kube-schemas
+          key: kube-schemas-${{ hashFiles('deploy/scripts/chart.rb', 'deploy/helm/**', 'deploy/k8s/**') }}
+          restore-keys: kube-schemas-
       - run: helm lint deploy/helm/oxidocket --set secrets.databaseUrl=postgres://ci
       - run: ruby deploy/scripts/chart.rb validate
       - run: ruby deploy/scripts/chart.rb check

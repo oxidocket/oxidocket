@@ -323,6 +323,9 @@ ruby deploy/scripts/chart.rb check      # deploy/k8s is up to date
 ruby deploy/scripts/pin_images.rb --check
 ```
 
+`validate` downloads the Kubernetes schemas once and keeps them in
+`target/kube-schemas`. Delete that folder to download them again.
+
 CI (`.github/workflows/ci.yml`) runs the quality gate against PostgreSQL. It
 also runs the dependency age gate, builds the image with Podman, smoke-tests
 it with a read-only filesystem, no capabilities and a random UID, and
