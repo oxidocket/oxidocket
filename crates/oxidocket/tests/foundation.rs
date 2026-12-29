@@ -267,6 +267,142 @@ fn openapi_operations_are_complete_and_unique() {
     }
 }
 
+/// Each schema name belongs to one type. If two types have the same name, the
+/// document silently describes only one of them.
+#[test]
+fn schema_names_belong_to_one_type() {
+    let mut claims = std::collections::BTreeMap::<_, Vec<String>>::new();
+    for (file, source) in common::sources() {
+        for (name, line) in schema_types(&file, &source) {
+            claims
+                .entry(name)
+                .or_default()
+                .push(format!("{file}:{line}"));
+        }
+    }
+    assert!(claims.len() > 250, "only {} types found", claims.len());
+    claims.retain(|_, places| places.len() > 1);
+    assert!(
+        claims.is_empty(),
+        "give all but one of these types a name of their own with `#[schema(as = ...)]`: {claims:#?}"
+    );
+}
+
+/// The schema name and the line of each type that derives `ToSchema`. A generic
+/// type is `Page<>` here: its schemas are named `Page_Issue` and so on, so that
+/// it does not clash with a plain `Page`.
+fn schema_types(file: &str, source: &str) -> Vec<(String, usize)> {
+    let mut found = Vec::new();
+    for (at, _) in source.match_indices("#[derive(") {
+        let line = source[..at].matches('\n').count() + 1;
+        let (traits, rest) = source[at..].split_once(")]").expect("an end");
+        if !traits.contains("ToSchema") {
+            continue;
+        }
+        let mut renamed = None;
+        let item = rest
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.starts_with("//"))
+            .find_map(|l| {
+                if let Some((_, name)) =
+                    l.split_once("as = ").filter(|_| l.starts_with("#[schema("))
+                {
+                    renamed = name.split([',', ')']).next();
+                }
+                let l = l.strip_prefix("pub").map_or(l, |l| {
+                    let l = l.trim_start();
+                    l.strip_prefix('(')
+                        .and_then(|l| l.split_once(')'))
+                        .map_or(l, |(_, l)| l.trim_start())
+                });
+                l.strip_prefix("struct ")
+                    .or_else(|| l.strip_prefix("enum "))
+            })
+            .unwrap_or_else(|| panic!("{file}:{line}: no type after the derive"));
+        let end = item
+            .find(|c: char| !c.is_alphanumeric() && c != '_')
+            .unwrap_or(item.len());
+        let generic = if item[end..].starts_with('<') {
+            "<>"
+        } else {
+            ""
+        };
+        found.push((
+            format!("{}{generic}", renamed.unwrap_or(&item[..end])),
+            line,
+        ));
+    }
+    found
+}
+
+/// Types that have the same name in Rust are described each as what it is.
+#[test]
+fn types_with_one_rust_name_have_their_own_schemas() {
+    let spec = serde_json::to_value(oxidocket::api::openapi()).unwrap();
+    // The schema of a property, behind its reference, list or `null`.
+    let property = |of: &str, name: &str| {
+        let mut schema = &spec["components"]["schemas"][of]["properties"][name];
+        loop {
+            schema = if let Some(to) = schema["$ref"].as_str() {
+                spec.pointer(&to[1..]).unwrap()
+            } else if let Some(items) = schema.get("items") {
+                items
+            } else if let Some(one) = schema.get("oneOf") {
+                &one[0]
+            } else {
+                return schema;
+            };
+        }
+    };
+    let fields = |schema: &serde_json::Value| -> Vec<String> {
+        schema["properties"]
+            .as_object()
+            .unwrap_or_else(|| panic!("no fields: {schema}"))
+            .keys()
+            .cloned()
+            .collect()
+    };
+    for of in ["Check", "HealthReport"] {
+        assert_eq!(
+            property(of, "status")["enum"],
+            json!(["ok", "warn", "fail"])
+        );
+    }
+    let code = property("EmailTestResult", "code");
+    assert!(
+        code["enum"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("bad_credentials"))
+    );
+    assert_eq!(
+        fields(property("Workflow", "statuses")),
+        [
+            "category",
+            "color",
+            "created_at",
+            "id",
+            "name",
+            "position",
+            "project_id"
+        ]
+    );
+    assert_eq!(
+        fields(property("Plan", "last_failure")),
+        [
+            "at",
+            "file",
+            "fingerprint",
+            "job_id",
+            "line",
+            "message",
+            "permanent",
+            "record"
+        ]
+    );
+}
+
 /// What `api::body` and `api::serde_util` have for fields that may be left out.
 const NULL_HELPERS: [&str; 4] = [
     "non_null",

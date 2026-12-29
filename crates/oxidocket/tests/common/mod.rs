@@ -54,6 +54,29 @@ pub fn fill_path(path: &str) -> String {
     out
 }
 
+/// Every Rust file of the server: its path in `src`, and its text.
+pub fn sources() -> Vec<(String, String)> {
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut found = Vec::new();
+    let mut dirs = vec![src.clone()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).expect("a folder") {
+            let path = entry.expect("an entry").path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                let name = path.strip_prefix(&src).expect("in src").to_string_lossy();
+                found.push((
+                    name.into_owned(),
+                    std::fs::read_to_string(&path).expect("a text"),
+                ));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
 /// Rows of `tables` that this session read so far, to test that a query uses
 /// an index. The count can include earlier transactions: compare two of them.
 pub async fn rows_read(conn: &mut sqlx::PgConnection, tables: &[&str]) -> i64 {

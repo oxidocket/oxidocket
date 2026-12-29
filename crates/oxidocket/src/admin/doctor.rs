@@ -19,6 +19,7 @@ use crate::email::EmailState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
+#[schema(as = CheckStatus)]
 pub enum Status {
     Ok,
     Warn,
