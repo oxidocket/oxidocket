@@ -58,6 +58,7 @@ struct IssueQuery {
     /// Children of this issue (key or id).
     parent: Option<String>,
     /// `rank` (default), `created` or `updated` (newest first).
+    #[param(inline)]
     order: Option<Order>,
     /// `description` to include issue descriptions (left out of lists by default).
     include: Option<String>,
