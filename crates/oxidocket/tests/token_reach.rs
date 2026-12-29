@@ -135,7 +135,7 @@ async fn the_docs_say_how_to_name_a_space(pool: PgPool) {
             let key = parameters.find(|p| p["name"] == "key").unwrap();
             let words = text(key, "description");
             let says = [
-                words.contains("personal space"),
+                words.contains("personal project"),
                 words.contains("`~me`"),
                 words.contains("`~<name>`"),
             ];
@@ -292,7 +292,7 @@ async fn a_token_is_not_told_whether_there_is_a_space(pool: PgPool) {
         );
         let create = post(&app, &key, "/me/space", json!({})).await;
         create.assert_status(403);
-        assert!(create.text().contains("does not include personal spaces"));
+        assert!(create.text().contains("does not include personal projects"));
         // Ada's own name is hers to use, and Dan's is his.
         let name = format!("/me/space/name?name={}", owner.username);
         let name = get(&app, &key, &name).await;
@@ -630,7 +630,11 @@ async fn the_audit_log_leaves_out_personal_spaces(pool: PgPool) {
             usize::try_from(count(&facets, list)).unwrap(),
             expected.len()
         );
-        assert!(!facets[list].to_string().contains("space"), "{facets}");
+        let told = facets[list].to_string().to_lowercase();
+        assert!(
+            !told.contains("space") && !told.contains("personal"),
+            "{told}"
+        );
     }
     let facets = get(&app, &t.person, "/admin/audit/facets").await.json;
     assert_eq!(facets["personal_spaces_included"], true);

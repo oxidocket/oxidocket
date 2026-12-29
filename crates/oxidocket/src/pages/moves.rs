@@ -150,7 +150,7 @@ pub async fn move_page(
             let mut data =
                 json!({ "pages": ids.len(), "files": files.files, "files_copied": files.copied });
             if other.kind == ProjectKind::Personal {
-                data["other_side"] = "a personal space".into();
+                data["other_side"] = "a personal project".into();
             }
             data
         };

@@ -44,7 +44,7 @@ const PART_MAX: usize = 50_000;
 const MAX_ADDRESS: usize = 8_000;
 
 const PAGE_REF: &str = "The page's `id` or `short_id`.";
-const PLACE: &str = "Project key such as `OXI`, or project id. A personal space, if this key may use them: its id, `~name` for the space at `/u/name`, or `~me` for the key owner's own.";
+const PLACE: &str = "Project key such as `OXI`, or project id. A personal project, if this key may use them: its id, `~name` for the one at `/u/name`, or `~me` for the key owner's own.";
 
 pub(super) fn schema(kind: Kind) -> Value {
     let (required, properties) = match kind {
@@ -170,7 +170,7 @@ fn project_or_space(raw: &str) -> Result<String, ToolError> {
         Some(name) if !name.is_empty() => Ok(s.to_owned()),
         _ => project_key(s).ok_or_else(|| {
             ToolError::new(format!(
-                "{s:?} is not a project key like OXI, a project id, nor a personal space like ~name"
+                "{s:?} is not a project key like OXI, a project id, nor a personal project like ~name"
             ))
         }),
     }

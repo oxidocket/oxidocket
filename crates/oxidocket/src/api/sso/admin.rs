@@ -13,6 +13,7 @@ use axum::{
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sqlx::PgExecutor;
 use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
@@ -238,8 +239,8 @@ fn require_resupplied_secrets(
     )
 }
 
-async fn load(state: &AppState, id: Uuid) -> ApiResult<Provider> {
-    sso::get_provider(&state.db, id)
+async fn load(db: impl PgExecutor<'_>, id: Uuid) -> ApiResult<Provider> {
+    sso::get_provider(db, id)
         .await?
         .ok_or_else(|| ApiError::not_found("identity provider"))
 }
@@ -323,8 +324,8 @@ async fn create_provider(
         ),
     )
     .await?;
+    let p = load(&mut *tx, id).await?;
     tx.commit().await?;
-    let p = load(&state, id).await?;
     Ok((
         StatusCode::CREATED,
         Json(AuthProvider::new(&p, &state.config)),
@@ -366,7 +367,7 @@ async fn get_provider(
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<AuthProvider>> {
     Ok(Json(AuthProvider::new(
-        &load(&state, id).await?,
+        &load(&state.db, id).await?,
         &state.config,
     )))
 }
@@ -388,7 +389,7 @@ async fn update_provider(
     Path(id): Path<Uuid>,
     JsonBody(body): JsonBody<UpdateAuthProvider>,
 ) -> ApiResult<Json<AuthProvider>> {
-    let current = load(&state, id).await?;
+    let current = load(&state.db, id).await?;
     let ((name, config), ()) = both(
         both(
             body.name.as_deref().map(validate_name).transpose(),
@@ -452,9 +453,9 @@ async fn update_provider(
         ),
     )
     .await?;
+    let mut view = AuthProvider::new(&load(&mut *tx, id).await?, &state.config);
     tx.commit().await?;
     oidc::forget(id);
-    let mut view = AuthProvider::new(&load(&state, id).await?, &state.config);
     view.affected_users = impact.map(|i| i.affected_users);
     Ok(Json(view))
 }
@@ -493,7 +494,7 @@ async fn provider_impact(
     _admin: AdminUser,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<guards::Impact>> {
-    load(&state, id).await?;
+    load(&state.db, id).await?;
     let mut tx = state.db.begin().await?;
     let mut impact = guards::provider_impact(&mut tx, id).await?;
     impact.linked_users = Some(guards::linked_users(&mut tx, id).await?);
@@ -514,7 +515,7 @@ async fn delete_provider(
     admin: AdminUser,
     Path(id): Path<Uuid>,
 ) -> ApiResult<StatusCode> {
-    let p = load(&state, id).await?;
+    let p = load(&state.db, id).await?;
     let mut tx = state.db.begin().await?;
     if p.enabled {
         refuse_admin_lockout(&mut tx, id).await?;
@@ -576,7 +577,7 @@ async fn test_provider(
     _admin: AdminUser,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<TestResult>> {
-    let p = load(&state, id).await?;
+    let p = load(&state.db, id).await?;
     let Ok(secrets) = p.secrets(&state.config) else {
         let detail = "stored secrets cannot be decrypted with the current OXIDOCKET_SECRET_KEY";
         return Ok(Json(TestResult {
@@ -621,14 +622,14 @@ async fn test_provider(
     }))
 }
 
-async fn settings(state: &AppState) -> ApiResult<AuthSettings> {
+async fn settings(db: impl PgExecutor<'_>, config: &Config) -> ApiResult<AuthSettings> {
     let local_login_enabled: bool =
         sqlx::query_scalar("SELECT local_login_enabled FROM auth_settings WHERE singleton")
-            .fetch_one(&state.db)
+            .fetch_one(db)
             .await?;
     Ok(AuthSettings {
         local_login_enabled,
-        local_login_forced: state.config.force_local_login,
+        local_login_forced: config.force_local_login,
     })
 }
 
@@ -642,7 +643,7 @@ async fn get_settings(
     State(state): State<AppState>,
     _admin: AdminUser,
 ) -> ApiResult<Json<AuthSettings>> {
-    Ok(Json(settings(&state).await?))
+    Ok(Json(settings(&state.db, &state.config).await?))
 }
 
 /// Update instance-wide login settings. Disabling local login requires at
@@ -700,9 +701,11 @@ async fn update_settings(
             ),
         )
         .await?;
+        let saved = settings(&mut *tx, &state.config).await?;
         tx.commit().await?;
+        return Ok(Json(saved));
     }
-    Ok(Json(settings(&state).await?))
+    Ok(Json(settings(&state.db, &state.config).await?))
 }
 
 #[derive(Debug, Deserialize, IntoParams)]

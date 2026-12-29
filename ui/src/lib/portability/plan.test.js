@@ -25,20 +25,20 @@ describe('plan review', () => {
     ]);
   });
 
-  it('says how many personal spaces come along, and points out those that do not', () => {
+  it('says how many personal projects come along, and points out those that do not', () => {
     const [yes, no] = [{ owner: 'ada', imported: true }, { owner: 'bob', imported: false }];
     expect(spacesText(undefined)).toBe('');
-    expect(spacesText([yes])).toBe('1 personal space will be imported.');
-    expect(spacesText([yes, no])).toBe('1 of 2 personal spaces will be imported. The notes say why the others are left out.');
+    expect(spacesText([yes])).toBe('1 personal project will be imported.');
+    expect(spacesText([yes, no])).toBe('1 of 2 personal projects will be imported. The notes say why the others are left out.');
     expect(groupWarnings([finding('space_exists'), finding('space_other_key')]).map((g) => g.level)).toEqual(['high', 'info']);
     expect(groupWarnings([finding('space_account_differs')]).map((g) => g.level)).toEqual(['medium']);
-    expect(resultRows({ spaces: 2 })).toContainEqual({ label: 'Personal spaces', value: '2' });
-    expect(resultRows({ spaces: 0 }).map((r) => r.label)).not.toContain('Personal spaces');
+    expect(resultRows({ spaces: 2 })).toContainEqual({ label: 'Personal projects', value: '2' });
+    expect(resultRows({ spaces: 0 }).map((r) => r.label)).not.toContain('Personal projects');
   });
 
   it('puts what the server says about spaces in the words of the review', () => {
-    expect(plainMessage('the personal space of ada is left out: its owner has another one here. Map the owner to "create" with user_mapping, or let its owner export the space on the old instance, or on a new one restored from this archive. An administrator then has to import that file here, and can read it')).toBe(
-      'The personal space of ada is left out: its owner has another one here. Under People, create an account for the owner, or let its owner export the space on the old instance, or on a new one restored from this archive. An administrator then has to import that file here, and can read it.',
+    expect(plainMessage('the personal project of ada is left out: its owner has another one here. Map the owner to "create" with user_mapping, or let its owner export the space on the old instance, or on a new one restored from this archive. An administrator then has to import that file here, and can read it')).toBe(
+      'The personal project of ada is left out: its owner has another one here. Under People, create an account for the owner, or let its owner export the space on the old instance, or on a new one restored from this archive. An administrator then has to import that file here, and can read it.',
     );
     expect(plainMessage('it goes to a new account: activate it, or map its owner to an existing account with user_mapping')).toBe('It goes to a new account: activate it, or choose an existing account for its owner under People.');
   });
@@ -221,7 +221,7 @@ it('shows the settings diff in words, nested settings one field at a time', () =
 describe('upload errors', () => {
   const e = (status, fields, detail = 'validation failed') => ({ status, fieldErrors: fields, problem: { detail }, message: detail });
   it('points to the right kind when the archive is the other kind', () => {
-    expect(uploadErrorText(e(422, { archive: ['this is the archive of a personal space: import it with POST /projects/import'] }), 'instance')).toBe('This is the archive of a personal space. Choose “Project archive” above and upload it again.');
+    expect(uploadErrorText(e(422, { archive: ['this is the archive of a personal project: import it with POST /projects/import'] }), 'instance')).toBe('This is the archive of a personal project. Choose “Project archive” above and upload it again.');
     expect(uploadErrorText(e(422, { archive: ['this is a project archive: import it with POST /projects/import'] }), 'instance')).toBe('This is a project archive. Choose “Project archive” above and upload it again.');
     expect(uploadErrorText(e(422, { archive: ['this is an instance archive: import it with POST /admin/import'] }), 'project')).toBe('This is a whole-instance archive. Choose “Whole instance” above and upload it again.');
   });

@@ -55,7 +55,7 @@
 
   const on = $derived(instance.personal_spaces_enabled !== false);
   const nameOf = (u) => u?.display_name || u?.username || '';
-  const whose = (s) => (s?.owner ? `the space of ${nameOf(s.owner)}` : `the space ${s?.name}`);
+  const whose = (s) => (s?.owner ? `the personal project of ${nameOf(s.owner)}` : `the personal project ${s?.name}`);
   const freeFrom = (s) => new Date(Date.parse(s.owner_deactivated_at) + WAIT);
 
   // ---- Open one for an hour ----
@@ -83,7 +83,7 @@
     } catch (err) {
       if (err?.status === 422) reasonError = err.fieldErrors?.reason ?? [err.message];
       else if (err?.problem?.type === 'space_open') {
-        error = 'You can read this space already. Close this and choose “Go to space”.';
+        error = 'You can read this personal project already. Close this and choose “Go to project”.';
         pager.refresh();
       } else explain(err);
     } finally {
@@ -94,9 +94,9 @@
   /** What the server's refusals mean here. */
   function explain(err) {
     const type = err?.problem?.type;
-    if (err?.status === 404) error = 'This space is not there any more.';
-    else if (type === 'personal_spaces_off') error = 'Personal spaces are switched off. While they are, nobody can open one or give it away.';
-    else if (type === 'owner_recently_active') error = 'The owner is active, or was within the last 7 days, so the space stays theirs. The 7 days start again each time the account is activated.';
+    if (err?.status === 404) error = 'This personal project is not there any more.';
+    else if (type === 'personal_spaces_off') error = 'Personal projects are switched off. While they are, nobody can open one or give it away.';
+    else if (type === 'owner_recently_active') error = 'The owner is active, or was within the last 7 days, so the project stays theirs. The 7 days start again each time the account is activated.';
     else error = errorText(err);
     if (type || err?.status === 404) pager.refresh();
   }
@@ -123,7 +123,7 @@
       giving = null;
     } catch (err) {
       const why = err?.fieldErrors?.user_id?.[0];
-      if (err?.status === 422 && /already/.test(why ?? '')) error = `${nameOf(chosen)} has a personal space already, and nobody can have two. Choose someone else.`;
+      if (err?.status === 422 && /already/.test(why ?? '')) error = `${nameOf(chosen)} has a personal project already, and nobody can have two. Choose someone else.`;
       else if (err?.status === 422) error = `${nameOf(chosen)} has no active account. Choose someone else.`;
       else explain(err);
     } finally {
@@ -134,40 +134,40 @@
 
 <div class="adm-head">
   <div>
-    <h2>Spaces</h2>
-    <p>Everyone can keep pages of their own in a personal space. Here you see whose they are, not what is in them. <DocsLink path="personal-spaces.md">About personal spaces</DocsLink></p>
+    <h2>Personal projects</h2>
+    <p>Everyone can have one, for pages of their own. Here you see whose they are, not what is in them. <DocsLink path="personal-projects.md">About personal projects</DocsLink></p>
   </div>
   <Button href="/admin/settings#spaces" icon="settings">Setting</Button>
 </div>
 
 {#if !on}
-  <div class="adm-note warn"><Icon name="info" size={16} /><span>Personal spaces are switched off. Owners can still read theirs. Nobody can open one or give it away until you <a href="/admin/settings#spaces">switch them on</a>.</span></div>
+  <div class="adm-note warn"><Icon name="info" size={16} /><span>Personal projects are switched off. Owners can still read theirs. Nobody can open one or give it away until you <a href="/admin/settings#spaces">switch them on</a>.</span></div>
 {/if}
 
-<div class="adm-filters" class:below={!on} role="search" aria-label="Find spaces">
-  <div class="grow"><Input type="search" leadingIcon="search" label="Find a space" hideLabel placeholder="Name of the space or its owner" bind:value={q} /></div>
+<div class="adm-filters" class:below={!on} role="search" aria-label="Find personal projects">
+  <div class="grow"><Input type="search" leadingIcon="search" label="Find a personal project" hideLabel placeholder="Name of the project or its owner" bind:value={q} /></div>
 </div>
 
 {#if pager.state.status === 'loading'}
   <div class="adm-table-wrap" aria-hidden="true">{#each { length: 4 } as _}<div class="sk"><Skeleton circle height="28px" /><Skeleton width="30%" /><Skeleton width="20%" /></div>{/each}</div>
 {:else if pager.state.status === 'error' && !pager.state.items.length}
   <div class="panel">
-    <EmptyState icon="alert" title="The spaces didn’t load">
+    <EmptyState icon="alert" title="The personal projects didn’t load">
       {pager.state.error}
       {#snippet actions()}<Button icon="refresh" onclick={() => pager.reset()}>Try again</Button>{/snippet}
     </EmptyState>
   </div>
 {:else if !pager.state.items.length}
   <div class="panel">
-    <EmptyState icon="page" title={filters.q ? 'No such space' : 'No spaces yet'}>{filters.q ? 'No space and no owner has this in the name.' : 'They show up here as people create them.'}</EmptyState>
+    <EmptyState icon="page" title={filters.q ? 'No such personal project' : 'No personal projects yet'}>{filters.q ? 'No personal project and no owner has this in the name.' : 'They show up here as people create them.'}</EmptyState>
   </div>
 {:else}
   <div class="adm-table-wrap">
     <table class="adm-table">
-      <caption class="visually-hidden">Personal spaces</caption>
+      <caption class="visually-hidden">Personal projects</caption>
       <thead>
         <tr>
-          <th scope="col">Space</th>
+          <th scope="col">Project</th>
           <th scope="col">Owner’s account</th>
           <th scope="col" class="hide-sm">Created</th>
           <th scope="col" class="actions"><span class="visually-hidden">Actions</span></th>
@@ -198,7 +198,7 @@
               <div class="acts">
                 {#if on && !(s.owner && s.owner_is_active)}<Button size="sm" variant="ghost" onclick={() => give(s)} aria-label="Give away {whose(s)}">Give away…</Button>{/if}
                 {#if s.my_role}
-                  <Button size="sm" href={basePath({ space: s.name })} aria-label="Go to space {s.name}">Go to space</Button>
+                  <Button size="sm" href={basePath({ space: s.name })} aria-label="Go to project {s.name}">Go to project</Button>
                 {:else if on}
                   <Button size="sm" onclick={() => ask(s)} aria-label="Open {whose(s)}">Open…</Button>
                 {/if}
@@ -212,7 +212,7 @@
   </div>
   {#if pager.state.cursor}
     <div class="adm-more" {@attach infinite(() => pager.more())}>
-      <Button loading={pager.state.status === 'more'} onclick={() => pager.more()}>Load more spaces</Button>
+      <Button loading={pager.state.status === 'more'} onclick={() => pager.more()}>Load more personal projects</Button>
     </div>
   {/if}
 {/if}
@@ -236,17 +236,17 @@
   {#if giving}
     <div class="form">
       {#if giving.can_reassign}
-        <p>The new owner gets the space with every page in it, and it stays shared as it was. {giving.owner ? `If ${nameOf(giving.owner)} comes back, they find a notification about it, and can create a new space.` : ''}</p>
+        <p>The new owner gets the project with every page in it, and it stays shared as it was. {giving.owner ? `If ${nameOf(giving.owner)} comes back, they find a notification about it, and can create a new personal project.` : ''}</p>
         <div class="pick">
           <span id="heir-l">New owner</span>
           <PickButton variant="button" label={chosen ? `${nameOf(chosen)}, choose the new owner` : 'Choose a person as the new owner'} describedby="heir-l" items={candidates} value={heir} emptyText="Nobody found" width={320} onselect={(v) => ((heir = v), (error = ''))}>
             {#if chosen}<Avatar user={chosen} size={20} decorative />{nameOf(chosen)}{:else}<Icon name="user-plus" size={15} />Choose a person{/if}
           </PickButton>
         </div>
-        <p class="muted">Someone without a personal space of their own.</p>
+        <p class="muted">Someone without a personal project of their own.</p>
       {:else}
-        <p>This is possible once the account has been deactivated for 7 days without a break, so that nobody loses a space by mistake.</p>
-        {#if giving.owner_deactivated_at}<p>For this space, that is from <strong>{formatDate(freeFrom(giving))}</strong>, unless {nameOf(giving.owner)} is activated again before.</p>{/if}
+        <p>This is possible once the account has been deactivated for 7 days without a break, so that nobody loses a personal project by mistake.</p>
+        {#if giving.owner_deactivated_at}<p>For this one, that is from <strong>{formatDate(freeFrom(giving))}</strong>, unless {nameOf(giving.owner)} is activated again before.</p>{/if}
       {/if}
     </div>
   {/if}

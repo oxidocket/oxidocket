@@ -39,16 +39,16 @@ const entries = () => [...document.querySelectorAll('a.entry')];
 it('shows who read your space and why, and leads to it', async () => {
   api.list.mockResolvedValue([{ id: 's1', name: 'ada', owner: ada, visibility: 'private', my_role: 'admin', shared_with_me: false, read_only: null, access_expires_at: null }]);
   await start(notice({ reasons: ['space_opened'], space: { id: 's1', reason: 'Ticket 7', access_expires_at: '2026-01-01T11:00:00Z' } }));
-  expect(document.querySelector('article h2').textContent.trim()).toBe('Your personal space');
-  expect(entries()[0].textContent).toContain('Root opened your personal space to read it');
+  expect(document.querySelector('article h2').textContent.trim()).toBe('Your personal project');
+  expect(entries()[0].textContent).toContain('Root opened your personal project to read it');
   expect(entries()[0].textContent).toContain('Ticket 7');
   expect(entries()[0].getAttribute('href')).toBe('/u/ada');
 });
 
 it('says that a space was given away, also when nobody is named', async () => {
   await start(notice({ reasons: ['space_reassigned'], actor: null }));
-  expect(entries()[0].textContent).toContain('An administrator gave your personal space to someone else');
-  expect(entries()[0].getAttribute('href')).toBe('/u');
+  expect(entries()[0].textContent).toContain('An administrator gave your personal project to someone else');
+  expect(entries()[0].getAttribute('href')).toBe('/projects');
 });
 
 const page = (id, title) => ({ id, short_id: `${id}short`, title, path: `/projects/OPS/pages/${id}`, project: { id: 'p', key: 'OPS', name: 'Operations' }, space: null, ancestors: [{ id: 'r', title: 'Runbooks' }] });

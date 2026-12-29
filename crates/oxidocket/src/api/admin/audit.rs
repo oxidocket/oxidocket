@@ -68,7 +68,7 @@ struct Resolved {
     project_id: Option<Uuid>,
     from: Option<DateTime<Utc>>,
     to: Option<DateTime<Utc>>,
-    /// Whether entries about personal spaces are for the caller.
+    /// Whether entries about personal projects are for the caller.
     #[serde(skip)]
     spaces: bool,
 }
@@ -149,7 +149,7 @@ pub struct AuditEntry {
     pub data: Value,
     /// Human-readable sentence, e.g. "alice deactivated bob".
     pub summary: String,
-    /// For an entry about a personal space: whose it was at the time (the space
+    /// For an entry about a personal project: whose it was at the time (it
     /// may belong to someone else now). `null` if nobody's, or if that account
     /// is deleted.
     pub space_owner: Option<UserRef>,
@@ -163,11 +163,11 @@ pub struct AuditEntry {
     /// `target_name`).
     pub target_current_name: Option<String>,
     /// Key of the project the entry belongs to, if it still exists and is not a
-    /// personal space.
+    /// personal project.
     pub project_key: Option<String>,
 }
 
-/// True of the entries that say nothing about personal spaces: not who has one,
+/// True of the entries that say nothing about personal projects: not who has one,
 /// who opened it, nor that pages went to one or came from one.
 const NO_SPACE: &str = "(space_owner_id IS NULL AND target_type <> 'space'
             AND NOT starts_with(action, 'space.')
@@ -235,7 +235,7 @@ fn subject_id(r: &Row) -> Option<Uuid> {
 }
 
 /// Display names for targets, by target type: one query per type present.
-/// `(type, SQL)`; each query takes the ids as `$1`, whether personal spaces are
+/// `(type, SQL)`; each query takes the ids as `$1`, whether personal projects are
 /// for the caller as `$2`, and returns `(id, name)`.
 const TARGET_NAMES: [(&str, &str); 11] = [
     (
@@ -479,13 +479,13 @@ async fn entries(
 pub struct AuditPage {
     pub items: Vec<AuditEntry>,
     pub next_cursor: Option<String>,
-    /// False for a token that does not include personal spaces: entries about
+    /// False for a token that does not include personal projects: entries about
     /// them are left out of what it reads, if there are any.
     pub personal_spaces_included: bool,
 }
 
 /// Browse the audit log, newest first. All filters combine. For a token that does
-/// not include personal spaces, entries about them are left out.
+/// not include personal projects, entries about them are left out.
 #[utoipa::path(
     get, path = "/admin/audit", tag = "admin", operation_id = "listAuditLog",
     params(AuditFilter, PageParams),
@@ -543,7 +543,7 @@ pub struct ExportParams {
 const CSV_COLUMNS: &str =
     "id,at,actor_id,actor_username,action,target_type,target_id,project_id,data,space_owner_id";
 
-/// What an export starts with. One without personal spaces says so in the file
+/// What an export starts with. One without personal projects says so in the file
 /// itself, also if it has no entries: as its first line, and in CSV as a column
 /// ([`render`] fills it), since every line there is an entry.
 fn export_head(format: ExportFormat, spaces: bool) -> String {
@@ -620,7 +620,7 @@ fn render(format: ExportFormat, entries: &[AuditEntry], spaces: bool) -> String 
 /// Export the audit log for compliance, newest first, honouring the same
 /// filters as `GET /admin/audit`. Streams NDJSON (one entry per line) or
 /// CSV. The export itself is audited. For a token that does not include personal
-/// spaces, entries about them are left out, and the export says so whether there
+/// projects, entries about them are left out, and the export says so whether there
 /// are any or not: NDJSON starts with the line
 /// `{"personal_spaces_included":false}`, CSV has a column of that name, and the
 /// name of the file ends in `-without-personal-spaces`.
@@ -729,7 +729,7 @@ pub struct Facet {
 pub struct AuditFacets {
     pub actions: Vec<Facet>,
     pub target_types: Vec<Facet>,
-    /// False for a token that does not include personal spaces: entries about
+    /// False for a token that does not include personal projects: entries about
     /// them are not counted.
     pub personal_spaces_included: bool,
 }

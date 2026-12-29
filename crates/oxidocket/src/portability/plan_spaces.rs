@@ -34,7 +34,7 @@ use super::{
 };
 use crate::{crypto::SecretKey, error::ApiResult, spaces};
 
-/// A personal space of the archive. Not its name, or what it holds.
+/// A personal project of the archive. Not its name, or what it holds.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct SpacePlan {
     /// The username of its owner in the archive. `null`: its owner's account was
@@ -105,8 +105,8 @@ pub(super) async fn plan_spaces(
     for s in &analysis.spaces {
         let owner = s.owner_id.and_then(|o| named.get(&o).copied());
         let whose = owner.map_or_else(
-            || "a personal space without an owner".to_owned(),
-            |u| format!("the personal space of {}", clip(&u.username)),
+            || "a personal project without an owner".to_owned(),
+            |u| format!("the personal project of {}", clip(&u.username)),
         );
         if s.problem == Some(SpaceProblem::OtherKey) {
             other_key += 1;
@@ -158,7 +158,7 @@ pub(super) async fn plan_spaces(
             if !instance {
                 warnings.push(Finding::new(
                     "space_unshared",
-                    format!("{whose} arrives private and shared with nobody, whatever it was before. Its owner can share it again under \"Sharing and settings\" in the space"),
+                    format!("{whose} arrives private and shared with nobody, whatever it was before. Its owner can share it again under \"Sharing and settings\" in the project"),
                 ));
             }
             if !instance && owner.is_some_and(UserPlan::is_new_and_inactive) {
@@ -177,7 +177,7 @@ pub(super) async fn plan_spaces(
     if unshared {
         warnings.push(Finding::new(
             "space_unshared",
-            "some people have another account here than in the archive, or one from another import that signs on in another way: personal spaces that others shared with them are not shared with them any more. The owner of a space can share it again under \"Sharing and settings\" in the space",
+            "some people have another account here than in the archive, or one from another import that signs on in another way: personal projects that others shared with them are not shared with them any more. The owner of a personal project can share it again under \"Sharing and settings\" there",
         ));
     }
     Ok(plans)
@@ -203,13 +203,13 @@ async fn strangers(
 fn other_key_warning(count: u64) -> Option<Finding> {
     let spaces = match count {
         0 => return None,
-        1 => "1 personal space is".to_owned(),
-        n => format!("{n} personal spaces are"),
+        1 => "1 personal project is".to_owned(),
+        n => format!("{n} personal projects are"),
     };
     let mut finding = Finding::new(
         "space_other_key",
         format!(
-            "{spaces} left out: sealed with the secret key of another instance (OXIDOCKET_SECRET_KEY). Import the archive into an instance with the same key, or ask their owners to export their spaces there. Nobody tells the owners"
+            "{spaces} left out: sealed with the secret key of another instance (OXIDOCKET_SECRET_KEY). Import the archive into an instance with the same key, or ask their owners to export them there. Nobody tells the owners"
         ),
     );
     finding.count = Some(count);
@@ -239,13 +239,13 @@ fn refuse_restore(
     if res.users.get(&owner) != Some(&owner) {
         return Some((
             "space_owner_differs",
-            "is left out: a personal space goes back to the same account only, and its owner has another one here. Map the owner to \"create\" with user_mapping, or let its owner export the space on the old instance, or on a new one restored from this archive. An administrator then has to import that file here, and can read it",
+            "is left out: a personal project goes back to the same account only, and its owner has another one here. Map the owner to \"create\" with user_mapping, or let its owner export it on the old instance, or on a new one restored from this archive. An administrator then has to import that file here, and can read it",
         ));
     }
     if res.strangers.contains(&owner) {
         return Some((
             "space_account_differs",
-            "is left out: the account of its owner came from another import, and does not sign on as it did when the space was sealed (password, email address or sign-on identity). Import this archive on an instance without that account, or let its owner export the space on the old instance, or on a new one restored from this archive. An administrator then has to import that file here, and can read it",
+            "is left out: the account of its owner came from another import, and does not sign on as it did when the project was sealed (password, email address or sign-on identity). Import this archive on an instance without that account, or let its owner export it on the old instance, or on a new one restored from this archive. An administrator then has to import that file here, and can read it",
         ));
     }
     if here.owners.contains_key(&owner) {
@@ -267,7 +267,7 @@ async fn refuse_own(
     if !spaces::is_on(conn).await? {
         return Ok(Some((
             "personal_spaces_off",
-            "cannot be imported: personal spaces are switched off on this instance",
+            "cannot be imported: personal projects are switched off on this instance",
         )));
     }
     let Some(owner) = s.owner_id else {
@@ -289,7 +289,7 @@ async fn refuse_own(
     if here.owners.contains_key(local) {
         return Ok(Some((
             "space_owner_has_one",
-            "cannot be imported: the account that would get it has a personal space",
+            "cannot be imported: the account that would get it has a personal project",
         )));
     }
     Ok(None)

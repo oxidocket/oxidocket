@@ -58,7 +58,7 @@ const shows = (t) => vi.waitFor(() => expect(text()).toContain(t));
 
 it('is the outline of a project, with whose space it is above', async () => {
   open('ada');
-  await shows('My space');
+  await shows('My personal project');
   await shows('Only you can read this');
   await shows('Write your first page');
   // Asks once, and once more for each change, on the same subscription.
@@ -70,7 +70,7 @@ it('is the outline of a project, with whose space it is above', async () => {
     for (const tell of [...listeners]) tell({ kind: 'space.updated', data: { space_id: 's1' } });
   }
   expect(subscribed.length).toBe(before);
-  expect(crumbsFor(nav, shellPage).map((c) => c.label)).toEqual(['Spaces', 'My space']);
+  expect(crumbsFor(nav, shellPage).map((c) => c.label)).toEqual(['Projects', 'My personal project']);
 });
 
 // An effect that ran into itself would end the test run with an error.
@@ -78,27 +78,27 @@ it('follows a renamed space, once', async () => {
   space.was = 'countess';
   open('countess');
   await vi.waitFor(() => (flushSync(), expect(location.pathname).toBe('/u/ada')));
-  await shows('My space');
+  await shows('My personal project');
 });
 
 it('says that a space is missing without saying more', async () => {
   open('grace');
-  await shows('No space called grace');
+  await shows('No personal project called grace');
 });
 
 it('invites you to create yours', async () => {
   space = null;
   await loadSpaces();
   open('ada');
-  await shows('You have no personal space yet');
-  expect(document.querySelector('a[href="/u"]').textContent).toContain('Create my space');
-  await titled('My space – Spaces – OxiDocket');
+  await shows('You have no personal project yet');
+  expect(document.querySelector('a[href="/projects?new=personal"]').textContent).toContain('Create my personal project');
+  await titled('My personal project – Projects – OxiDocket');
 });
 
 it('tells an administrator that they are reading, for how long, and when it is over', async () => {
   Object.assign(space, { owner: grace, name: 'grace', my_role: 'viewer', access_expires_at: new Date(Date.now() + 30 * 60_000 + 5000).toISOString() });
   open('grace');
-  await shows('You opened this space as an administrator, and Grace Hopper was told.');
+  await shows('You opened this personal project as an administrator, and Grace Hopper was told.');
   await shows('30 minutes left');
   expect(text().match(/administrator/g)).toHaveLength(1);
   expect(text()).not.toContain('New page');
@@ -109,8 +109,8 @@ it('says when the hour is over, and where to ask again', async () => {
   open('grace');
   await shows('Less than a minute left');
   space = null;
-  await vi.waitFor(() => expect(text()).toContain('Your hour in this space is over'), 4000);
-  await titled('grace’s space – Spaces – OxiDocket');
+  await vi.waitFor(() => expect(text()).toContain('Your hour in this personal project is over'), 4000);
+  await titled('grace’s personal project – Projects – OxiDocket');
   expect(document.querySelector('a[href="/admin/spaces"]')).toBeTruthy();
 });
 
@@ -155,7 +155,7 @@ it('shows its settings to nobody but the owner', async () => {
   resetSpaces();
   Object.assign(space, { owner: grace, name: 'grace', my_role: 'member', shared_with_me: true });
   open('grace', { view: 'settings' });
-  await shows('Personal space of Grace Hopper');
+  await shows('Personal project of Grace Hopper');
   expect(text()).not.toContain('Sharing and settings');
 });
 
@@ -173,21 +173,21 @@ it('does not say that only you can read it when it does not know', async () => {
 it('is no place for the commands of the project you were in', async () => {
   issueUi.contextProject = 'ONE';
   open('ada');
-  await shows('My space');
+  await shows('My personal project');
   expect(issueUi.contextProject).toBe('');
 });
 
 it('lets the owner export the space, also while spaces are switched off', async () => {
   const heading = () => document.querySelector('h1')?.textContent;
-  const exports = () => [...document.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Export your space');
+  const exports = () => [...document.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Export your personal project');
   open('ada', { view: 'settings' });
-  await shows('Export your space');
+  await shows('Export your personal project');
   expect(heading()).toBe('Sharing and settings');
   expect(exports().closest('fieldset')).toBeNull();
   Object.assign(space, { my_role: 'viewer', read_only: 'switched_off' });
   for (const tell of [...listeners]) tell({ kind: 'settings.updated', data: {} });
-  await shows('Personal spaces are switched off here. You can still read yours');
-  expect(heading()).toBe('Your personal space');
+  await shows('Personal projects are switched off here. You can still read yours');
+  expect(heading()).toBe('Your personal project');
   expect(exports().disabled).toBe(false);
   expect(text()).not.toContain('Who can read it');
 });
@@ -196,8 +196,8 @@ it('offers nobody else an export', async () => {
   session.user = grace;
   Object.assign(space, { my_role: 'viewer', read_only: 'no_owner' });
   open('ada', { view: 'settings' });
-  await shows('Personal space of Ada Lovelace');
-  expect(text()).not.toContain('Export your space');
+  await shows('Personal project of Ada Lovelace');
+  expect(text()).not.toContain('Export your personal project');
 });
 
 it('ends writing for the owner when spaces are switched off, and says so', async () => {
@@ -205,6 +205,6 @@ it('ends writing for the owner when spaces are switched off, and says so', async
   await vi.waitFor(() => (flushSync(), expect(document.querySelector('.editor')).not.toBeNull()));
   Object.assign(space, { my_role: 'viewer', read_only: 'switched_off' });
   for (const tell of [...listeners]) tell({ kind: 'settings.updated', data: {} });
-  await shows('Personal spaces are switched off here. You can still read yours');
+  await shows('Personal projects are switched off here. You can still read yours');
   expect(document.querySelector('.editor')).toBeNull();
 });

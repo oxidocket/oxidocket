@@ -13,7 +13,7 @@ describe('describeNotification', () => {
       more: '',
     });
     expect(describeNotification({ actor: ada, reasons: ['assigned'], events: 1 }).text).toBe('assigned it to you');
-    expect(describeNotification({ actor: ada, reasons: ['space_imported'], events: 1 }).text).toBe('imported your personal space from an archive');
+    expect(describeNotification({ actor: ada, reasons: ['space_imported'], events: 1 }).text).toBe('imported your personal project from an archive');
   });
 
   it('names changed fields and counts folded events', () => {
@@ -78,29 +78,29 @@ describe('nothing said twice', () => {
   });
 });
 
-describe('personal spaces', () => {
+describe('personal projects', () => {
   const later = new Date(Date.now() + 60_000).toISOString();
   const opened = { id: 1, issue: null, actor: ada, reasons: ['space_opened'], events: 1, space: { id: 's', reason: 'ticket 7', access_expires_at: later } };
   const given = { id: 2, issue: null, actor: null, reasons: ['space_reassigned'], events: 1, space: { id: 's', reason: null, access_expires_at: null } };
 
   it('says who opened it, why and until when', () => {
-    expect(describeNotification(opened)).toMatchObject({ who: 'Ada', text: 'opened your personal space to read it', quote: 'ticket 7' });
+    expect(describeNotification(opened)).toMatchObject({ who: 'Ada', text: 'opened your personal project to read it', quote: 'ticket 7' });
     expect(describeNotification(opened).more).toMatch(/^They can read it until /);
     const over = { ...opened, space: { ...opened.space, access_expires_at: '2020-01-01T00:00:00Z' } };
     expect(describeNotification(over).more).toMatch(/^They could read it until /);
   });
   it('names an administrator it cannot name', () => {
     expect(describeNotification(given)).toMatchObject({ who: 'An administrator', more: '', quote: '' });
-    expect(describeNotification(given).text).toContain('gave your personal space to someone else');
+    expect(describeNotification(given).text).toContain('gave your personal project to someone else');
   });
   it('leads to the space as long as it is yours', () => {
-    expect(subjectOf(opened, { id: 's', name: 'ada' })).toMatchObject({ home: '/u/ada', href: '/u/ada', title: 'Your personal space' });
-    expect(subjectOf(opened, { id: 'other', name: 'ada' })).toMatchObject({ home: null, href: '/u', title: 'Your former personal space' });
+    expect(subjectOf(opened, { id: 's', name: 'ada' })).toMatchObject({ home: '/u/ada', href: '/u/ada', title: 'Your personal project' });
+    expect(subjectOf(opened, { id: 'other', name: 'ada' })).toMatchObject({ home: null, href: '/projects', title: 'Your former personal project' });
   });
   it('stand beside those about issues', () => {
     const issue = { id: 3, issue: { id: 'i', key: 'OXI-1', summary: 'Fix it' }, comment_id: 'c', read_at: null };
     const groups = groupBySubject([opened, issue, given]);
-    expect(groups.map((g) => g.items.map((n) => n.href))).toEqual([['/u', '/u'], ['/issues/OXI-1#comment-c']]);
+    expect(groups.map((g) => g.items.map((n) => n.href))).toEqual([['/projects', '/projects'], ['/issues/OXI-1#comment-c']]);
   });
 });
 

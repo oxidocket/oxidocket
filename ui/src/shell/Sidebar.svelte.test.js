@@ -42,7 +42,7 @@ async function reading(key) {
   component = mount(Sidebar, { target: document.body });
   flushSync();
 }
-const listed = () => [...document.querySelectorAll('.nav-item.project')].map((a) => a.querySelector('.key').textContent);
+const listed = () => [...document.querySelectorAll('.nav-item.project[href^="/projects/"]')].map((a) => a.querySelector('.key').textContent);
 
 describe('the project in view', () => {
   it.each(['P2', 'P9', 'OLD'])('is listed with its pages (%s)', async (key) => {
@@ -93,11 +93,11 @@ describe('the project in view', () => {
   });
 });
 
-describe('personal spaces', () => {
+describe('personal projects', () => {
   const ada = { id: 'a', username: 'ada', display_name: 'Ada' };
   const bob = { id: 'b', username: 'bob', display_name: 'Bob' };
   const space = (more = {}) => ({ id: 's1', name: 'ada', owner: ada, visibility: 'private', my_role: 'admin', shared_with_me: false, read_only: null, access_expires_at: null, ...more });
-  const links = () => (flushSync(), [...document.querySelectorAll('a[href^="/u"]:not(.all)')].map((a) => `${a.textContent.trim()} ${a.getAttribute('href')}`));
+  const links = () => (flushSync(), [...document.querySelectorAll('a[href^="/u/"], a[href*="new=personal"]')].map((a) => [...a.querySelectorAll('.label, .key')].map((e) => e.textContent).concat(a.getAttribute('href')).join(' ')));
   async function start(...items) {
     resetSpaces();
     session.user = ada;
@@ -114,7 +114,14 @@ describe('personal spaces', () => {
   it('lists yours first, then those shared with you', async () => {
     await start(space({ id: 's2', name: 'bob', owner: bob, my_role: 'viewer', shared_with_me: true }), space());
     expect(links().map((l) => l.split(' ').at(-1))).toEqual(['/u/ada', '/u/bob']);
-    expect(links()[0]).toContain('My space');
+    expect(links()).toEqual(['My personal project /u/ada', 'bob Personal /u/bob']);
+  });
+  it('is part of the list of projects, after those of teams', async () => {
+    await start(space());
+    const section = document.querySelector('a[href="/u/ada"]').closest('ul');
+    expect([...section.querySelectorAll(':scope > li > a')].map((a) => a.getAttribute('href')).slice(-2)).toEqual(['/projects/P7', '/u/ada']);
+    expect(document.querySelectorAll('.section')).toHaveLength(1);
+    expect(document.querySelector('.more').textContent).toBe('All 11 projects');
   });
   it('follows a rename, also of one that is shared with you', async () => {
     const shared = { id: 's2', owner: bob, my_role: 'viewer', shared_with_me: true };
@@ -125,7 +132,7 @@ describe('personal spaces', () => {
   });
   it('offers to create one, unless they are switched off', async () => {
     await start();
-    expect(links()).toEqual(['Create my space /u']);
+    expect(links()).toEqual(['Create my personal project /projects?new=personal']);
     instance.personal_spaces_enabled = false;
     expect(links()).toEqual([]);
   });

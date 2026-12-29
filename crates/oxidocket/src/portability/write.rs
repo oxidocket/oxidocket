@@ -1451,7 +1451,7 @@ fn reference(record: &Record, keys: &HashMap<Uuid, String>) -> String {
         Record::Settings(_) => "settings".into(),
         Record::Providers(p) => p.name.clone(),
         Record::Projects(p) => p.key.clone(),
-        Record::Spaces(_) | Record::SealedSpaces(_) => "personal space".into(),
+        Record::Spaces(_) | Record::SealedSpaces(_) => "personal project".into(),
         Record::Members(m) => format!("member {}", m.user_id),
         Record::IssueTypes(t) => t.name.clone(),
         Record::Statuses(s) => s.name.clone(),

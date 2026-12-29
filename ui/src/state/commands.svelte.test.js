@@ -156,18 +156,18 @@ describe('create issue', () => {
   });
 });
 
-describe('personal spaces in the palette', () => {
+describe('personal projects in the palette', () => {
   const space = (id, name, owner) => ({ id, name, owner: { id: owner, username: name, display_name: '' }, visibility: 'private', my_role: 'admin', shared_with_me: owner !== 'u1', read_only: null, access_expires_at: null });
   const titled = (id) => paletteCommands().find((c) => c.id === id)?.title;
   afterEach(() => resetSpaces());
   it('offer to create yours, then to go there', () => {
-    expect(titled('go-space')).toBe('Create my space');
+    expect(titled('go-space')).toBe('Create my personal project');
     adoptSpace(space('s1', 'ada', 'u1'));
-    expect(titled('go-space')).toBe('Go to my space');
+    expect(titled('go-space')).toBe('Go to my personal project');
   });
   it('include those shared with you', () => {
     adoptSpace(space('s2', 'grace', 'u2'));
-    expect(ids(paletteCommands())).toContain('space-s2');
+    expect(paletteCommands().find((c) => c.id === 'space-s2')).toMatchObject({ title: 'grace', group: 'Projects', hint: 'Personal · grace' });
   });
 });
 

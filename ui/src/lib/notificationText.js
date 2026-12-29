@@ -44,11 +44,11 @@ function phrase(reason, n) {
     case 'updated':
       return n.fields?.length ? `changed ${fieldList(n.fields)}` : 'changed it';
     case 'space_opened':
-      return 'opened your personal space to read it';
+      return 'opened your personal project to read it';
     case 'space_reassigned':
-      return 'gave your personal space to someone else while your account was not active';
+      return 'gave your personal project to someone else while your account was not active';
     case 'space_imported':
-      return 'imported your personal space from an archive';
+      return 'imported your personal project from an archive';
     default:
       return reason;
   }
@@ -105,7 +105,7 @@ export function eventCount({ events, comments = 0 }) {
 export function subjectOf(n, mine) {
   if (n.space) {
     const home = mine?.id === n.space.id ? basePath({ space: mine.name }) : null;
-    return { id: n.space.id, title: mine === undefined || home ? 'Your personal space' : 'Your former personal space', home, href: home ?? '/u' };
+    return { id: n.space.id, title: mine === undefined || home ? 'Your personal project' : 'Your former personal project', home, href: home ?? '/projects' };
   }
   if (n.page) return { id: n.page.id, title: stripBidi(n.page.title), page: n.page, home: n.page.path, href: n.page.path };
   if (!n.issue) return null;

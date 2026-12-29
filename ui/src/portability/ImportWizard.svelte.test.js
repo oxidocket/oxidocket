@@ -48,9 +48,9 @@ it('says after the import nothing about choices that are over', async () => {
   expect(text()).not.toContain('under People');
 });
 
-describe('a personal space', () => {
+describe('a personal project', () => {
   const ada = (more = {}) => ({ archive_id: 'a1', username: 'ada', display_name: 'Ada', email: null, action: 'create_placeholder', matched_by: null, local_id: 'a1', local_username: 'ada', local_email: null, ...more });
-  const inactive = { code: 'space_owner_inactive', message: 'the personal space of ada goes to a new account that nobody can sign on to yet: activate it, or map its owner to an existing account with user_mapping' };
+  const inactive = { code: 'space_owner_inactive', message: 'the personal project of ada goes to a new account that nobody can sign on to yet: activate it, or map its owner to an existing account with user_mapping' };
   const spacePlan = (more = {}) => plan({ scope: 'space', spaces: [{ owner: 'ada', imported: true }], users: [ada()], warnings: [inactive], ...more });
   const open = (props = {}) => (component = mount(ImportWizard, { target: document.body, props: { importId: 'i1', jobId: null, go: vi.fn(), ...props } }));
   /** The screen after an import whose job says `result`. */
@@ -58,7 +58,7 @@ describe('a personal space', () => {
     api.get.mockImplementation(async (path) => (path.startsWith('/jobs/') ? { id: 'j1', status: 'succeeded', progress: 1, result: { spaces: 1, projects: [], warnings: [inactive], users_created: [], ...result } } : spacePlan()));
     open({ jobId: 'j1' });
     await vi.waitFor(() => expect(text()).toContain('Imported'));
-    await vi.waitFor(() => expect(text()).toContain('The space'));
+    await vi.waitFor(() => expect(text()).toContain('The personal project'));
   }
   const links = () => [...document.querySelectorAll('.actions a')].map((a) => [a.textContent.trim(), a.getAttribute('href')]);
 
@@ -66,7 +66,7 @@ describe('a personal space', () => {
     api.get.mockImplementation(async (path) => (path.startsWith('/users') ? [{ id: 'g', username: 'grace', display_name: 'Grace' }] : spacePlan()));
     api.post.mockResolvedValue(spacePlan({ users: [ada({ action: 'match', matched_by: 'override', local_id: 'g', local_username: 'grace' })], warnings: [] }));
     open();
-    await vi.waitFor(() => expect(text()).toContain('Owner of the space'));
+    await vi.waitFor(() => expect(text()).toContain('Owner of the personal project'));
     expect(text()).toContain('or choose an existing account for its owner under People');
     const search = document.querySelector('[type=search]');
     search.value = 'gra';
@@ -77,7 +77,7 @@ describe('a personal space', () => {
     expect(text()).toContain('Another account: Grace');
   });
   it('says what helps when that account has one already', async () => {
-    api.get.mockResolvedValue(spacePlan({ spaces: [{ owner: 'ada', imported: false }], users: [ada({ action: 'match', matched_by: 'email', local_id: 'l', local_username: 'ada.l' })], ready: false, warnings: [], errors: [{ code: 'space_owner_has_one', message: 'the personal space of ada cannot be imported: the account that would get it has a personal space' }] }));
+    api.get.mockResolvedValue(spacePlan({ spaces: [{ owner: 'ada', imported: false }], users: [ada({ action: 'match', matched_by: 'email', local_id: 'l', local_username: 'ada.l' })], ready: false, warnings: [], errors: [{ code: 'space_owner_has_one', message: 'the personal project of ada cannot be imported: the account that would get it has a personal project' }] }));
     open();
     await vi.waitFor(() => expect(text()).toContain('Nobody can have two. Under People above, choose another account or a new one.'));
     expect(text()).not.toContain('left out');
@@ -88,7 +88,7 @@ describe('a personal space', () => {
     expect(text()).toContain('belongs to the new account ada');
     // Said once.
     expect(text().match(/sign on/g)).toHaveLength(1);
-    expect(links()).toEqual([['Open the account', '/admin/users?user=n1'], ['See all spaces', '/admin/spaces']]);
+    expect(links()).toEqual([['Open the account', '/admin/users?user=n1'], ['See all personal projects', '/admin/spaces']]);
   });
   it('says first who has the space and leads there, then names the accounts, folded if they are many', async () => {
     const made = (n) => Array.from({ length: n }, (_, i) => ({ id: `n${i + 1}`, archive_id: `a${i + 1}`, archive_username: `p${i + 1}`, username: `p${i + 1}` }));
@@ -107,13 +107,13 @@ describe('a personal space', () => {
   });
   it('leads to the account that got it', async () => {
     await imported({ user_map: { a1: 'g' }, warnings: [] });
-    expect(links()).toEqual([['Open the account', '/admin/users?user=g'], ['See all spaces', '/admin/spaces']]);
+    expect(links()).toEqual([['Open the account', '/admin/users?user=g'], ['See all personal projects', '/admin/spaces']]);
   });
   it('leads to the space if it is your own', async () => {
     session.user = { id: 'me', username: 'root' };
     api.list.mockResolvedValue([{ id: 's', name: 'root', owner: { id: 'me' } }]);
     await imported({ user_map: { a1: 'me' }, warnings: [] });
-    await vi.waitFor(() => expect(links()).toEqual([['Open your space', '/u/root']]));
+    await vi.waitFor(() => expect(links()).toEqual([['Open your personal project', '/u/root']]));
     session.user = null;
   });
   it('leads nowhere else while your own space is not there yet', async () => {
@@ -121,15 +121,15 @@ describe('a personal space', () => {
     api.list.mockResolvedValue([]);
     await imported({ user_map: { a1: 'me' }, warnings: [] });
     await vi.waitFor(() => expect(api.list).toHaveBeenCalled());
-    expect(text()).toContain('The space is yours.');
+    expect(text()).toContain('The personal project is yours.');
     expect(links()).toEqual([]);
     session.user = null;
   });
   it('promises no choice where there is none', async () => {
-    const hint = 'Whoever you choose gets the space';
+    const hint = 'Whoever you choose gets the personal project';
     api.get.mockResolvedValue(spacePlan({ users: [ada({ action: 'match', matched_by: 'id' })], warnings: [] }));
     open();
-    await vi.waitFor(() => expect(text()).toContain('The space goes back to ada'));
+    await vi.waitFor(() => expect(text()).toContain('The personal project goes back to ada'));
     expect(text()).not.toContain(hint);
     unmount(component);
     document.body.innerHTML = '';
