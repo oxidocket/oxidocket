@@ -318,6 +318,38 @@ async fn only_the_owner_in_a_browser_updates_a_live_token(pool: PgPool) {
     patch(&app, &cookie, &path, body).await.assert_status(404);
 }
 
+/// An expired token stays in both lists until someone revokes it.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn expired_tokens_are_listed_and_revoked_ones_are_not(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let mia = app.user("mia").await;
+    let (_, root) = admin(&app).await;
+    let cookie = app.session(&mia).await;
+    no_tokens(&app).await;
+    let live = token(&app, &mia, 10, Some(10)).await;
+    let expired = token(&app, &mia, 10, Some(-1)).await;
+    let gone = token(&app, &mia, 10, Some(10)).await;
+    let as_admin = format!("/api/v1/admin/users/{}/tokens", mia.id);
+    let assert_listed = async |wanted: &[Uuid]| {
+        for (path, cookie) in [(TOKENS, &cookie), (as_admin.as_str(), &root)] {
+            let res = app.get(path).session(cookie).send().await;
+            res.assert_status(200);
+            let items = res.json["items"].as_array().unwrap();
+            let ids: Vec<_> = items.iter().map(|t| t["id"].clone()).collect();
+            assert_eq!(json!(ids), json!(wanted), "{path}");
+        }
+    };
+    let revoke = async |path: String, cookie: &str| {
+        let res = app.delete(&path).session(cookie).send().await;
+        res.assert_status(204);
+    };
+
+    revoke(format!("{TOKENS}/{gone}"), &cookie).await;
+    assert_listed(&[expired, live]).await;
+    revoke(format!("{as_admin}/{expired}"), &root).await;
+    assert_listed(&[live]).await;
+}
+
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn an_update_is_measured_from_the_creation(pool: PgPool) {
     let app = TestApp::new(pool);

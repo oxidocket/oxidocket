@@ -17,14 +17,14 @@ import { issueUi, openCreateIssue, createIssueRefusal } from './issueUi.svelte.j
 import { createPageHere, newPageRefusal, pageUi } from '../pages/actions.svelte.js';
 import { basePath, pagesHref } from '../lib/pages/paths.js';
 import { instance } from './instance.svelte.js';
-import { mySpace, sharedSpaces } from './spaces.svelte.js';
+import { CREATE_SPACE, mySpace, sharedSpaces } from './spaces.svelte.js';
 import { boardHref, lastBoard, lastBoardAnywhere } from '../boards/links.js';
 import { ISSUE_KEYS } from '../lib/issueKeys.js';
 import { markAllRead, notifications } from './notifications.svelte.js';
 
 /**
  * @typedef {{ id: string, title: string, group: string, icon?: string, keys?: string, global?: boolean,
- *             keywords?: string, hint?: string, run: () => void, palette?: boolean, bind?: boolean }} Command
+ *             keywords?: string, hint?: string, hasKey?: boolean, run: () => void, palette?: boolean, bind?: boolean }} Command
  */
 
 const go = (href) => () => navigate(href);
@@ -42,7 +42,7 @@ function goToBoard() {
   else navigate('/projects');
 }
 
-/** The pages of the project or space in view, or of the last project. */
+/** The pages of the project in view, also a personal one, or of the last project. */
 function goToPages() {
   if (pageUi.space) return navigate(basePath({ space: pageUi.space }));
   const key = issueUi.contextProject || listed(issueUi.lastProject)?.key;
@@ -73,9 +73,9 @@ export function baseCommands() {
     (() => {
       const mine = mySpace();
       const offered = !!mine || instance.personal_spaces_enabled !== false;
-      return { id: 'go-space', title: mine ? 'Go to my space' : 'Create my space', group: 'Navigation', icon: 'page', keys: 'g m', keywords: 'personal space private pages notes own', palette: offered, help: offered, run: go(mine ? basePath({ space: mine.name }) : '/u') };
+      return { id: 'go-space', title: mine ? 'Go to my personal project' : 'Create my personal project', group: 'Navigation', icon: 'page', keys: 'g m', keywords: 'private pages notes own', palette: offered, help: offered, run: go(mine ? basePath({ space: mine.name }) : CREATE_SPACE) };
     })(),
-    { id: 'go-spaces', title: 'Go to spaces', group: 'Navigation', icon: 'users', keywords: 'personal spaces shared with me people pages', run: go('/u') },
+    { id: 'go-spaces', title: 'Go to personal projects', group: 'Navigation', icon: 'users', keywords: 'personal projects shared with me people pages', run: go('/projects') },
     { id: 'go-explorer', title: 'Go to API explorer', group: 'Navigation', icon: 'api', keys: 'g a', keywords: 'openapi docs endpoints rest', run: go('/explorer') },
     { id: 'go-notifications', title: 'Notifications', group: 'Navigation', icon: 'bell', keys: 'g n', keywords: 'inbox mentions bell alerts unread', hint: notifications.unread ? unreadText(notifications.unread) : undefined, run: go('/notifications') },
     { id: 'notifications-read', title: 'Mark all notifications read', group: 'Actions', icon: 'check', keywords: 'mark all read clear inbox notifications', run: () => markAllRead() },
@@ -142,18 +142,19 @@ export const projectCommand = (p) => ({
   group: 'Projects',
   icon: 'projects',
   hint: p.is_archived ? `${p.key} · archived` : p.key,
+  hasKey: true,
   keywords: p.is_archived ? `${p.key} archived` : p.key,
   run: go(`/projects/${encodeURIComponent(p.key)}`),
 });
 
-/** A palette entry that opens a space someone shared with you. */
+/** A palette entry that opens a personal project that someone shared with you. */
 const spaceCommand = (s) => ({
   id: `space-${s.id}`,
   title: s.name,
-  group: 'Spaces',
-  icon: 'page',
-  hint: s.owner ? s.owner.display_name || s.owner.username : undefined,
-  keywords: `space ${s.owner?.username ?? ''} ${s.owner?.display_name ?? ''}`,
+  group: 'Projects',
+  icon: 'user',
+  hint: ['Personal', s.owner && (s.owner.display_name || s.owner.username)].filter(Boolean).join(' · '),
+  keywords: `personal ${s.owner?.username ?? ''} ${s.owner?.display_name ?? ''}`,
   run: go(basePath({ space: s.name })),
 });
 

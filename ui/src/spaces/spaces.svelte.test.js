@@ -4,6 +4,7 @@
 // Creating a space, and its settings.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
+import { modelModals } from '../components/__fixtures__/modal.js';
 
 vi.mock('../lib/api.js', async (original) => ({ ...(await original()), api: { get: vi.fn(), list: vi.fn(async () => []), post: vi.fn(), patch: vi.fn(), delete: vi.fn() } }));
 vi.mock('../state/live.svelte.js', () => ({ live: { subscribe: () => () => {} }, liveState: { status: 'live' } }));
@@ -25,6 +26,7 @@ const refused = (errors) => new ApiError(422, { status: 422, errors });
 let free;
 let component;
 beforeEach(() => {
+  modelModals();
   resetSpaces();
   session.user = support;
   free = () => true;
@@ -53,24 +55,24 @@ const start = (screen, props = {}) => {
   flushSync();
 };
 
-describe('creating a space', () => {
+describe('creating a personal project', () => {
   it('starts with the username', async () => {
-    start(CreateSpace);
+    start(CreateSpace, { open: true });
     await shows('Available. The address will be /u/support');
     expect(text()).not.toContain('suggestion');
   });
   it('suggests a name when the username is not available', async () => {
     free = (name) => name !== 'support';
-    start(CreateSpace);
-    await vi.waitFor(() => (flushSync(), expect(field().value).toBe('support-space')));
+    start(CreateSpace, { open: true });
+    await vi.waitFor(() => (flushSync(), expect(field().value).toBe('support-personal')));
     await shows('this is a suggestion');
   });
   it('says only that a name is not available, whatever the reason', async () => {
-    start(CreateSpace);
+    start(CreateSpace, { open: true });
     await shows('Available.');
     for (const reason of ['is already taken', 'is reserved']) {
       api.post.mockRejectedValueOnce(refused({ name: [reason] }));
-      press('Create my space');
+      press('Create my personal project');
       await shows('This name is not available.');
       expect(text()).not.toMatch(/taken|reserved/);
     }
@@ -79,10 +81,10 @@ describe('creating a space', () => {
     await shows('This name is not available.');
   });
   it('opens the space it made', async () => {
-    start(CreateSpace);
+    start(CreateSpace, { open: true });
     await shows('Available.');
     api.post.mockResolvedValue(space({ name: 'support' }));
-    press('Create my space');
+    press('Create my personal project');
     await vi.waitFor(() => expect(navigate).toHaveBeenCalledWith('/u/support'));
     expect(api.post).toHaveBeenCalledWith('/me/space', { name: 'support', visibility: 'private' });
   });
@@ -116,7 +118,7 @@ describe('the settings of a space', () => {
     expect(api.patch).not.toHaveBeenCalled();
   });
   it('is honest about administrators', () => {
-    expect(text()).toContain('An administrator can open your space for an hour');
+    expect(text()).toContain('An administrator can open your personal project for an hour');
     expect(text()).toContain('you would get no notification');
   });
 });

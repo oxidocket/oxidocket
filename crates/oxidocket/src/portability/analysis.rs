@@ -968,7 +968,7 @@ impl Analyzer {
         if self.expected == ScopeKind::Space && self.spaces.is_empty() {
             self.error(Finding::new(
                 "no_space",
-                "the archive holds no personal space",
+                "the archive holds no personal project",
             ));
         }
         self.finish_pages();
@@ -1055,7 +1055,7 @@ impl Visitor for Analyzer {
                     "this is a full-instance archive: import it with POST /admin/import"
                 }
                 ScopeKind::Instance if m.scope.kind == ScopeKind::Space => {
-                    "this is the archive of a personal space: import it with POST /projects/import"
+                    "this is the archive of a personal project: import it with POST /projects/import"
                 }
                 ScopeKind::Instance => {
                     "this is a project archive: import it with POST /projects/import"

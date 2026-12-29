@@ -30,15 +30,15 @@ pub struct Context<'a> {
     pub data: &'a Value,
 }
 
-/// A personal space by its owner at the time of the entry (`owner_id`, and
+/// A personal project by its owner at the time of the entry (`owner_id`, and
 /// `owner` unless that account is deleted). Not by its name, which may be
 /// another person's by now.
 pub fn whose_space(owner_id: Option<Uuid>, owner: Option<&UserRef>, actor: Option<Uuid>) -> String {
     match (owner_id, owner) {
-        (None, _) => "a personal space without an owner".into(),
-        (id, _) if id == actor => "their personal space".into(),
-        (_, Some(owner)) => format!("{}'s personal space", owner.username),
-        (_, None) => "the personal space of a deleted account".into(),
+        (None, _) => "a personal project without an owner".into(),
+        (id, _) if id == actor => "their personal project".into(),
+        (_, Some(owner)) => format!("{}'s personal project", owner.username),
+        (_, None) => "the personal project of a deleted account".into(),
     }
 }
 
@@ -52,7 +52,7 @@ fn setting(key: &str) -> &str {
         "default_project_visibility" => "new project visibility",
         "session_ttl_hours" => "session length",
         "max_token_lifetime_days" => "maximum API token lifetime",
-        "personal_spaces_enabled" => "personal spaces",
+        "personal_spaces_enabled" => "personal projects",
         "max_attachment_mib" => "largest attachment",
         "max_project_attachments_mib" => "attachment space per project",
         "office_previews_enabled" => "office previews",
@@ -84,7 +84,7 @@ fn and_list(items: &[&str]) -> String {
 fn noun(target_type: &str) -> &'static str {
     match target_type {
         "project" => "project",
-        "space" => "personal space",
+        "space" => "personal project",
         "board" => "board",
         "sprint" => "sprint",
         "saved_filter" => "filter",
@@ -181,15 +181,15 @@ fn space_update(data: &Value) -> String {
     let visibility = changes(data).and_then(|c| c.get("visibility")?.get("after")?.as_str());
     let renamed = changes(data).is_some_and(|c| c.contains_key("name"));
     let (first, it) = if renamed {
-        ("renamed their personal space and ", "it")
+        ("renamed their personal project and ", "it")
     } else {
-        ("", "their personal space")
+        ("", "their personal project")
     };
     match visibility {
         Some("internal") => format!("{first}let everyone read {it}"),
         Some(_) => format!("{first}made {it} private"),
-        None if renamed => "renamed their personal space".into(),
-        None => "changed their personal space".into(),
+        None if renamed => "renamed their personal project".into(),
+        None => "changed their personal project".into(),
     }
 }
 
@@ -295,7 +295,7 @@ fn about_project(c: &Context<'_>, user: &str) -> Option<String> {
         }
         "page.move_out" => format!("moved {} out of {project}{}", t("page"), other_side(" to ")),
         "page.move_in" => format!("moved {} into {project}{}", t("page"), other_side(" from ")),
-        "space.create" => "created their personal space".into(),
+        "space.create" => "created their personal project".into(),
         "space.update" => space_update(c.data),
         "space.import" => format!("imported {project}"),
         "space.open" => format!("opened {project} for an hour"),

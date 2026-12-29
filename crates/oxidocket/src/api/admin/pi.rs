@@ -61,7 +61,7 @@ pub struct PiFound {
     /// How many invitations were sent to the address, in any state (not part
     /// of `count`).
     pub invitations: i64,
-    /// False for a token that does not include personal spaces: this answer then
+    /// False for a token that does not include personal projects: this answer then
     /// has nothing of what is in them, and is not all there is to erase. `erase`
     /// covers them for every token.
     pub personal_spaces_included: bool,
@@ -86,10 +86,10 @@ pub struct PiErased {
     /// How many invitations of the address were deleted, in any state (not
     /// part of `erased`). The link of a pending one stops working.
     pub invitations: u64,
-    /// Always true: the address was erased in personal spaces too, whatever the
+    /// Always true: the address was erased in personal projects too, whatever the
     /// token, if it was in any.
     pub personal_spaces_erased: bool,
-    /// False for a token that does not include personal spaces: the numbers
+    /// False for a token that does not include personal projects: the numbers
     /// here leave out what is in them, if there is anything.
     pub personal_spaces_counted: bool,
     /// How many attachments there are. Their names and contents are left as
@@ -100,7 +100,7 @@ pub struct PiErased {
 /// Where an email address is written in free text (summaries, descriptions,
 /// comments, history, ...), for review before erasing it, and how many
 /// invitations were sent to it. The names and contents of attachments are not
-/// searched. A token that does not include personal spaces is not shown whether the
+/// searched. A token that does not include personal projects is not shown whether the
 /// address is in one, nor how many attachments they have (`personal_spaces_included`).
 #[utoipa::path(
     post, path = "/admin/pi/find", tag = "admin", operation_id = "findPersonalInformation",
@@ -150,7 +150,7 @@ async fn find(
 
 /// Erase an email address from free text everywhere (crypto-shredding): the
 /// stored values are deleted, so every text that mentioned it reads
-/// `[removed]`, also in personal spaces, whatever the token. For a token that does
+/// `[removed]`, also in personal projects, whatever the token. For a token that does
 /// not include those, the numbers leave them out (`personal_spaces_counted`), also
 /// that of the attachments. The invitations sent to the address are deleted too.
 /// Idempotent. The audit log records the counts and the kind, never the address.

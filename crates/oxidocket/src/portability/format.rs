@@ -776,7 +776,7 @@ pub fn check_scope(
     if scope == ScopeKind::Instance {
         return match record {
             Record::Spaces(_) => Err(FormatError::new(format!(
-                "{file} line {line}: personal spaces in a full-instance archive must be sealed"
+                "{file} line {line}: personal projects in a full-instance archive must be sealed"
             ))),
             _ => Ok(()),
         };
@@ -784,15 +784,15 @@ pub fn check_scope(
     let entity = record.entity();
     let what = match instance_only(record) {
         Some(what) => what,
-        None if entity == Entity::SealedSpaces => "sealed personal spaces",
+        None if entity == Entity::SealedSpaces => "sealed personal projects",
         None if scope == ScopeKind::Project && entity == Entity::Spaces => {
             return Err(FormatError::new(format!(
-                "{file} line {line}: a project archive cannot have personal spaces"
+                "{file} line {line}: a project archive cannot have personal projects"
             )));
         }
         None if scope == ScopeKind::Space && !(entity.in_a_space() || entity == Entity::Users) => {
             return Err(FormatError::new(format!(
-                "{file} line {line}: the archive of a personal space cannot have this"
+                "{file} line {line}: the archive of a personal project cannot have this"
             )));
         }
         None => return Ok(()),

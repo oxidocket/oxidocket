@@ -26,19 +26,19 @@ use crate::{
 };
 
 /// The name of every space as a project. People see the name in `space_names`.
-const PROJECT_NAME: &str = "Personal space";
+const PROJECT_NAME: &str = "Personal project";
 
-/// Why nobody can change a space at the moment.
+/// Why nobody can change a personal project at the moment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ReadOnly {
-    /// Personal spaces are switched off: only its owner can still read it.
+    /// Personal projects are switched off: only its owner can still read it.
     SwitchedOff,
     /// Its owner is deactivated or deleted.
     NoOwner,
 }
 
-/// A personal space. Its pages are at `/projects/{id}/pages`, the people it is
+/// A personal project. Its pages are at `/projects/{id}/pages`, the people it is
 /// shared with at `/projects/{id}/members`.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct Space {
@@ -139,7 +139,7 @@ macro_rules! select {
 pub(super) use select;
 
 pub fn not_found() -> ApiError {
-    ApiError::not_found("space")
+    ApiError::not_found("personal project")
 }
 
 /// A space the user can open.
@@ -193,7 +193,9 @@ pub async fn own_id(conn: &mut PgConnection, viewer: Viewer) -> ApiResult<Uuid> 
     .bind(viewer.reach)
     .fetch_optional(&mut *conn)
     .await?
-    .ok_or_else(|| ApiError::NotFoundOf("no_space", "you do not have a personal space yet".into()))
+    .ok_or_else(|| {
+        ApiError::NotFoundOf("no_space", "you do not have a personal project yet".into())
+    })
 }
 
 /// The viewer's own space, or 404 `no_space`.
@@ -202,7 +204,7 @@ pub async fn own(conn: &mut PgConnection, key: &SecretKey, viewer: Viewer) -> Ap
     get(conn, key, viewer, id).await
 }
 
-/// Which spaces of others to list.
+/// Which personal projects of others to list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SharedWith {
@@ -344,8 +346,8 @@ pub async fn shared(
 #[derive(Debug, Default, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NewSpace {
-    /// 2-64 letters, digits, `.`, `_` and `-`; unique among spaces and
-    /// usernames. Default: your username.
+    /// 2-64 letters, digits, `.`, `_` and `-`; unique among personal
+    /// projects and usernames. Default: your username.
     pub name: Option<String>,
     /// Default: `private`.
     pub visibility: Option<Visibility>,
@@ -393,12 +395,12 @@ pub(super) async fn insert(
     Ok(inserted == 1)
 }
 
-/// 403 for a token that does not include personal spaces: the same whether or
+/// 403 for a token that does not include personal projects: the same whether or
 /// not there are any.
 pub fn ensure_reach(viewer: Viewer) -> ApiResult<()> {
     if viewer.reach == Reach::None {
         return Err(ApiError::forbidden(
-            "this token does not include personal spaces",
+            "this token does not include personal projects",
         ));
     }
     Ok(())
@@ -424,7 +426,7 @@ pub async fn create(w: &mut Writer<'_>, viewer: Viewer, new: NewSpace) -> ApiRes
     if !insert(w.conn, id, Some(user), visibility, None).await? {
         return Err(ApiError::ConflictOf(
             "space_exists",
-            "you already have a personal space".into(),
+            "you already have a personal project".into(),
         ));
     }
     if !names::set(w.conn, w.secret, id, Some(user), &name, Wait::Briefly).await? {
@@ -526,11 +528,11 @@ pub async fn share(
         if role == Some(ProjectRole::Admin) {
             return Err(ApiError::invalid(
                 "role",
-                "only the owner manages a personal space; choose member or viewer",
+                "only the owner manages a personal project; choose member or viewer",
             ));
         }
         if space.owner.is_some_and(|o| o.id == person) {
-            return Err(ApiError::invalid("user_id", "owns this space"));
+            return Err(ApiError::invalid("user_id", "owns this project"));
         }
         // An administrator who got in on their own now has the role they are
         // given, not that of a visitor.
@@ -553,7 +555,7 @@ pub async fn ensure_owner(conn: &mut PgConnection, user: Uuid, id: Uuid) -> ApiR
         Ok(())
     } else {
         Err(ApiError::Forbidden(
-            "only its owner sees who a personal space is shared with".into(),
+            "only its owner sees who a personal project is shared with".into(),
         ))
     }
 }
