@@ -435,6 +435,7 @@ fn filter_id(id: &str) -> ApiResult<Uuid> {
 #[into_params(parameter_in = Query)]
 struct FilterQuery {
     /// `all` (default), `mine`, `starred` or `shared`.
+    #[param(inline)]
     scope: Option<Scope>,
     /// Text in the name or description.
     q: Option<String>,

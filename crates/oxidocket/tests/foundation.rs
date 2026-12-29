@@ -267,6 +267,40 @@ fn openapi_operations_are_complete_and_unique() {
     }
 }
 
+/// Code generators fail on a reference to a schema that the document lacks.
+/// utoipa registers no schemas for query parameters: use `#[param(inline)]`.
+#[test]
+fn openapi_references_resolve() {
+    fn read(value: &serde_json::Value, at: &str, found: &mut Vec<(String, String)>) {
+        match value {
+            serde_json::Value::Object(map) => {
+                for (key, value) in map {
+                    match value.as_str().filter(|_| key == "$ref") {
+                        Some(target) => found.push((at.to_owned(), target.to_owned())),
+                        None => read(value, &format!("{at}/{key}"), found),
+                    }
+                }
+            }
+            serde_json::Value::Array(all) => {
+                for (i, value) in all.iter().enumerate() {
+                    read(value, &format!("{at}/{i}"), found);
+                }
+            }
+            _ => {}
+        }
+    }
+    let spec = serde_json::to_value(oxidocket::api::openapi()).unwrap();
+    let mut found = Vec::new();
+    read(&spec, "", &mut found);
+    assert!(!found.is_empty(), "no references found");
+    found.retain(|(_, target)| {
+        target
+            .strip_prefix('#')
+            .is_none_or(|pointer| spec.pointer(pointer).is_none())
+    });
+    assert!(found.is_empty(), "{found:#?}");
+}
+
 /// People read "issues" everywhere. "Ticket" is only in names, and it is the
 /// one-time ticket of a single sign-on.
 #[test]
