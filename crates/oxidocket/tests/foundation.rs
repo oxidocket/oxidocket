@@ -267,6 +267,106 @@ fn openapi_operations_are_complete_and_unique() {
     }
 }
 
+/// What `api::body` and `api::serde_util` have for fields that may be left out.
+const NULL_HELPERS: [&str; 4] = [
+    "non_null",
+    "double_option",
+    "null_clears",
+    "null_as_default",
+];
+
+/// The body fields in `src` that one of these helpers reads: struct, field,
+/// helper.
+fn fields_with_null_helpers() -> Vec<(String, String, String)> {
+    fn read(dir: &std::path::Path, found: &mut Vec<(String, String, String)>) {
+        for entry in std::fs::read_dir(dir).expect("a folder") {
+            let path = entry.expect("an entry").path();
+            if path.is_dir() {
+                read(&path, found);
+                continue;
+            }
+            // MCP tools have schemas of their own; the other two define the
+            // helpers and use them only in their unit tests.
+            if ["mcp/tools.rs", "api/body.rs", "api/serde_util.rs"]
+                .iter()
+                .any(|file| path.ends_with(file))
+            {
+                continue;
+            }
+            let (mut name, mut helper) = (String::new(), None);
+            for line in std::fs::read_to_string(&path)
+                .expect("a source file")
+                .lines()
+            {
+                let line = line.trim();
+                let code = line.strip_prefix("pub ").unwrap_or(line);
+                if let Some(rest) = code.strip_prefix("struct ") {
+                    name = rest.chars().take_while(|c| c.is_alphanumeric()).collect();
+                } else if let Some((_, rest)) = line.split_once("deserialize_with = \"") {
+                    let path = rest.split_once('"').map_or(rest, |(path, _)| path);
+                    let function = path.rsplit_once("::").map_or(path, |(_, name)| name);
+                    helper = NULL_HELPERS
+                        .contains(&function)
+                        .then(|| function.to_owned());
+                } else if !line.starts_with("#[")
+                    && !line.starts_with("//")
+                    && let Some((field, _)) = code.split_once(':')
+                    && let Some(helper) = helper.take()
+                {
+                    found.push((name.clone(), field.to_owned(), helper));
+                }
+            }
+        }
+    }
+    let mut found = Vec::new();
+    let src = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
+    read(std::path::Path::new(src), &mut found);
+    found
+}
+
+/// The document says which fields of a body take `null`, as the server does:
+/// all of these may be left out, and only `non_null` refuses `null`.
+#[test]
+fn openapi_says_which_fields_take_null() {
+    let spec = serde_json::to_value(oxidocket::api::openapi()).unwrap();
+    let fields = fields_with_null_helpers();
+    for helper in NULL_HELPERS {
+        let count = fields.iter().filter(|(.., h)| h == helper).count();
+        assert!(count >= 5, "only {count} fields with {helper} found");
+    }
+    let is_null = |schema: &serde_json::Value| {
+        schema["type"] == "null"
+            || schema["type"]
+                .as_array()
+                .is_some_and(|types| types.contains(&json!("null")))
+    };
+    let mut wrong = Vec::new();
+    for (name, field, helper) in fields {
+        let schema = &spec["components"]["schemas"][&name];
+        let property = &schema["properties"][&field];
+        if property.is_null() {
+            wrong.push(format!("{name}.{field}: not in the document"));
+            continue;
+        }
+        let takes_null = is_null(property)
+            || ["oneOf", "anyOf"]
+                .iter()
+                .filter_map(|key| property[*key].as_array())
+                .flatten()
+                .any(is_null);
+        if takes_null != (helper != "non_null") {
+            wrong.push(format!("{name}.{field} ({helper}): null is {takes_null}"));
+        }
+        if schema["required"]
+            .as_array()
+            .is_some_and(|required| required.contains(&json!(field)))
+        {
+            wrong.push(format!("{name}.{field} ({helper}): required"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}: {wrong:#?}", wrong.len());
+}
+
 /// People read "issues" everywhere. "Ticket" is only in names, and it is the
 /// one-time ticket of a single sign-on.
 #[test]

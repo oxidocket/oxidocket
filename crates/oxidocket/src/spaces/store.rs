@@ -441,8 +441,10 @@ pub async fn create(w: &mut Writer<'_>, viewer: Viewer, new: NewSpace) -> ApiRes
 pub struct SpacePatch {
     /// The old name is held for you for 90 days.
     #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    #[schema(nullable = false)]
     pub name: Option<String>,
     #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    #[schema(nullable = false)]
     pub visibility: Option<Visibility>,
 }
 

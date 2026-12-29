@@ -397,14 +397,18 @@ pub struct NewFilter {
 #[serde(deny_unknown_fields)]
 pub struct FilterPatch {
     #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    #[schema(nullable = false)]
     pub name: Option<String>,
     #[serde(default, deserialize_with = "crate::api::body::null_clears")]
     pub description: Option<String>,
     #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    #[schema(nullable = false)]
     pub oql: Option<String>,
     #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    #[schema(nullable = false)]
     pub visibility: Option<FilterVisibility>,
     #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    #[schema(nullable = false)]
     pub project: Option<String>,
 }
 

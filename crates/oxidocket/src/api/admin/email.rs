@@ -83,13 +83,15 @@ pub struct UpdateEmailSettings {
     #[serde(default)]
     pub expected_version: Option<i64>,
     #[serde(default, deserialize_with = "non_null")]
+    #[schema(nullable = false)]
     pub provider: Option<EmailProvider>,
     /// On unless set to false.
     #[serde(default, deserialize_with = "non_null")]
+    #[schema(nullable = false)]
     pub enabled: Option<bool>,
     /// The sender. The provider must have verified the address or its domain.
     #[serde(default, deserialize_with = "non_null")]
-    #[schema(example = "oxidocket@example.com")]
+    #[schema(example = "oxidocket@example.com", nullable = false)]
     pub from_address: Option<String>,
     /// The sender's name; `null` for none.
     #[serde(default, deserialize_with = "double_option")]
@@ -101,7 +103,7 @@ pub struct UpdateEmailSettings {
     pub reply_to: Option<Option<String>>,
     /// Replaces the provider-specific settings as a whole.
     #[serde(default, deserialize_with = "non_null")]
-    #[schema(value_type = Option<ProviderConfig>)]
+    #[schema(value_type = Option<ProviderConfig>, nullable = false)]
     pub config: Option<Value>,
     /// Write-only secrets by name: SendGrid `api_key`; SES
     /// `secret_access_key` and `session_token` (temporary credentials).
