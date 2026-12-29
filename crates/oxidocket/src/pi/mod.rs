@@ -18,6 +18,7 @@
 //!   tokenised, and a test fails for one that is not.
 //! * **Reading**: collect every text of a response in a [`Batch`] and
 //!   [`resolve`](Batch::resolve) it: one query per response, never per text.
+//! * **Reading without signing on**: [`hide`], which asks for no value.
 //! * **Diagnostics** that must never carry personal data and need nothing
 //!   recovered (job errors, audit copies of a title) use [`redact`].
 //! * **Ownership**: each owning row and column owns its values: editing
@@ -41,7 +42,7 @@ mod store;
 
 pub use detect::{is_word, redact, says_more};
 pub use store::{
-    Batch, Known, MAX_VALUES, Mode, Owner, REMOVED, Scope, Slot, holds_values, redact_json,
+    Batch, Known, MAX_VALUES, Mode, Owner, REMOVED, Scope, Slot, hide, holds_values, redact_json,
     scrub_json, tokenise, tokenise_in_place, tokenise_json, tokenise_json_new_batch,
     tokenise_new_batch,
 };

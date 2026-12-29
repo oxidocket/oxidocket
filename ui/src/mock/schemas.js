@@ -78,6 +78,8 @@ export const schemas = {
     is_archived: { type: 'boolean' },
     tickets_enabled: { type: 'boolean' },
     pages_enabled: { type: 'boolean' },
+    tickets_public: { type: 'boolean' },
+    pages_public: { type: 'boolean' },
     created_at: time,
     updated_at: time,
     my_role: nullable({ type: 'string', enum: ['viewer', 'member', 'admin'] }),
@@ -94,7 +96,7 @@ export const schemas = {
     },
     ['key', 'name'],
   ),
-  ProjectPatch: obj({ name: str, description: nullable(str), visibility: { type: 'string', enum: ['private', 'internal'] }, color: nullable(str), is_archived: { type: 'boolean' }, tickets_enabled: { type: 'boolean' }, pages_enabled: { type: 'boolean' } }, []),
+  ProjectPatch: obj({ name: str, description: nullable(str), visibility: { type: 'string', enum: ['private', 'internal'] }, color: nullable(str), is_archived: { type: 'boolean' }, tickets_enabled: { type: 'boolean' }, pages_enabled: { type: 'boolean' }, tickets_public: { type: 'boolean' }, pages_public: { type: 'boolean' } }, []),
   ProjectPage: obj({ items: { type: 'array', items: ref('Project') }, next_cursor: nullable(str) }),
   UserPage: obj({ items: { type: 'array', items: ref('User') }, next_cursor: nullable(str) }),
 };

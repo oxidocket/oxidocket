@@ -14,6 +14,7 @@ const { default: ProjectSettings } = await import('./ProjectSettings.svelte');
 const { answerConfirm, confirmState } = await import('../state/confirm.svelte.js');
 const { navigate } = await import('../state/nav.svelte.js');
 const { toasts } = await import('../state/toasts.svelte.js');
+const { instance } = await import('../state/instance.svelte.js');
 const { default: Board } = await import('./Board.svelte');
 const { default: Project } = await import('./Project.svelte');
 const { default: Issue } = await import('./Issue.svelte');
@@ -45,6 +46,33 @@ const shows = (what) => vi.waitFor(() => expect(document.body.textContent).toCon
 const area = (name) => [...document.querySelectorAll('input[role="switch"]')].find((i) => i.closest('label').textContent.trim() === name);
 const tabs = () => [...document.querySelectorAll('nav[aria-label="Project settings sections"] a')].map((a) => a.textContent.trim());
 const open = (screen, params = {}) => (component = mount(screen, { target: document.body, props: { params: { key: project.key, ...params } } }));
+
+describe('what everyone can read', () => {
+  afterEach(() => (instance.public_access_enabled = false));
+
+  it('cannot be switched on until an administrator allows it, but always off', async () => {
+    project.pages_public = true;
+    open(ProjectSettings);
+    await shows('An administrator has switched this off');
+    expect([area('Public issues').disabled, area('Public pages').disabled]).toEqual([true, false]);
+    expect(area('Public pages').checked).toBe(true);
+    area('Public pages').click();
+    await vi.waitFor(() => expect(area('Public pages').disabled).toBe(true));
+    expect(api.patch).toHaveBeenCalledExactlyOnceWith(`/projects/${project.key}`, { pages_public: false });
+  });
+
+  it('is saved at once, and goes back when the server refuses', async () => {
+    instance.public_access_enabled = true;
+    open(ProjectSettings);
+    await shows('Access without signing on');
+    area('Public issues').click();
+    await vi.waitFor(() => expect(toasts.items.at(-1)?.message).toBe('Issues are public now'));
+    expect(area('Public issues').checked).toBe(true);
+    api.patch.mockRejectedValueOnce(new ApiError(409, { type: 'public_access_off', status: 409, detail: 'an administrator has to allow it' }));
+    area('Public pages').click();
+    await vi.waitFor(() => expect(area('Public pages').checked).toBe(false));
+  });
+});
 
 describe('the area switches', () => {
   it('save at once, and take the ticket settings with them', async () => {

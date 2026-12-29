@@ -207,10 +207,15 @@ impl Rooms {
         if user.is_tool() {
             return (NONE, MAX_TEXTS);
         }
-        if let Ok(room) = self.take(user.id, ROOM, self.limits.patience).await {
+        self.list_for(user.id).await
+    }
+
+    /// [`list`](Self::list) for a person or a visitor by their id.
+    pub async fn list_for(&self, person: Uuid) -> (Room, i64) {
+        if let Ok(room) = self.take(person, ROOM, self.limits.patience).await {
             return (room, MAX_TEXTS);
         }
-        let taken = self.lists.take(user.id, 1, self.limits.patience).await;
+        let taken = self.lists.take(person, 1, self.limits.patience).await;
         let max = if taken.is_some() { MAX_WITHOUT } else { SMALL };
         let room = Room { taken, max };
         (room, i64::try_from(SMALL).unwrap_or(MAX_TEXTS))
@@ -218,10 +223,18 @@ impl Rooms {
 
     /// For one text of `bytes`. 503 if it is long and there is no room.
     pub async fn text(&self, user: &AuthUser, bytes: i32) -> ApiResult<Room> {
-        if user.is_tool() || usize::try_from(bytes).is_ok_and(|n| n <= SMALL) {
+        if user.is_tool() {
             return Ok(NONE);
         }
-        self.take(user.id, ROOM, self.limits.patience).await
+        self.text_for(user.id, bytes).await
+    }
+
+    /// [`text`](Self::text) for a person or a visitor by their id.
+    pub async fn text_for(&self, person: Uuid, bytes: i32) -> ApiResult<Room> {
+        if usize::try_from(bytes).is_ok_and(|n| n <= SMALL) {
+            return Ok(NONE);
+        }
+        self.take(person, ROOM, self.limits.patience).await
     }
 
     /// For all that a tool reads and answers. 503 if there is no room.

@@ -141,6 +141,11 @@ pub struct ProjectRecord {
     /// The areas that are on: tickets, pages, or both.
     pub tickets_enabled: bool,
     pub pages_enabled: bool,
+    /// What people can read without signing on, if the instance allows that.
+    #[serde(default)]
+    pub tickets_public: bool,
+    #[serde(default)]
+    pub pages_public: bool,
     /// The last allocated issue number (may exceed the highest number left).
     pub issue_seq: i64,
     pub created_by: Option<Uuid>,

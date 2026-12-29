@@ -221,8 +221,7 @@ pub async fn resolve(
         Link::In { base, slugs } => (base, slugs),
     };
     let last = slugs.pop().ok_or_else(not_found)?;
-    let split = paths::split_id(&last);
-    if let Some((_, id)) = split {
+    if let Some((_, id)) = paths::split_id(&last) {
         match page(conn, user, id, ProjectRole::Viewer).await {
             Err(ApiError::NotFound(_)) => {}
             found => return found,
@@ -231,23 +230,12 @@ pub async fn resolve(
     let found = base_project(conn, secret, user.viewer(), &base).await?;
     let project = found.ok_or_else(not_found)?;
     ensure_pages(&project)?;
-    // The last segment as it is, or as the slug of a page that is gone and
-    // was written again.
-    for name in [Some(last.as_str()), split.map(|(slug, _)| slug)]
-        .into_iter()
-        .flatten()
-    {
-        slugs.push(name.to_owned());
-        if let Some(id) = tree::by_slugs(conn, project.id, &slugs).await? {
-            return Ok(PageAccess {
-                id,
-                project,
-                is_trashed: false,
-            });
-        }
-        slugs.pop();
-    }
-    Err(not_found())
+    let id = tree::named(conn, project.id, slugs, &last).await?;
+    Ok(PageAccess {
+        id: id.ok_or_else(not_found)?,
+        project,
+        is_trashed: false,
+    })
 }
 
 /// What the pages under a base belong to, if the user can see it.

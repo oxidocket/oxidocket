@@ -252,7 +252,7 @@ const routes = [
       Object.assign(errors, areaErrors(body, {}));
       if (Object.keys(errors).length) throw invalid(errors);
       const at = new Date().toISOString();
-      const p = { id: id(), key, name: body.name.trim(), description: body.description?.trim() ?? '', lead: userRef(user), visibility: body.visibility ?? 'private', color: body.color ?? null, icon: null, is_archived: false, tickets_enabled: body.tickets_enabled ?? true, pages_enabled: body.pages_enabled ?? true, created_at: at, updated_at: at, my_role: 'admin' };
+      const p = { id: id(), key, name: body.name.trim(), description: body.description?.trim() ?? '', lead: userRef(user), visibility: body.visibility ?? 'private', color: body.color ?? null, icon: null, is_archived: false, tickets_enabled: body.tickets_enabled ?? true, pages_enabled: body.pages_enabled ?? true, tickets_public: false, pages_public: false, created_at: at, updated_at: at, my_role: 'admin' };
       db.projects.push(p);
       return p;
     },

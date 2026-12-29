@@ -105,6 +105,7 @@ manifests: [Kubernetes without Helm](docs/deploy.md#4-kubernetes-without-helm).
 | [Operate](docs/operations.md) | Every `OXIDOCKET_*` setting, metrics and alerts, scaling, backup and restore, upgrades, troubleshooting |
 | [Pages](docs/pages.md) | Documents in a project: roles, links, versions, trash, limits, turning issues or pages off |
 | [Personal spaces](docs/personal-spaces.md) | Who can read a private space, names, what administrators can do |
+| [Access without signing on](docs/public-access.md) | Making the issues or pages of a project public, and what people see then |
 | [Architecture](docs/ARCHITECTURE.md) | Design principles, layout, conventions and how to contribute code |
 | [Export and import](docs/data-ownership.md) | Export projects or the whole instance, backups, moving to another instance, importing from Jira, sizing |
 | [Archive format](docs/export-format.md) | The `.tar.zst` export archive, file by file, and the import rules |

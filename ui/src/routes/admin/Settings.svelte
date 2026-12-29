@@ -62,6 +62,11 @@
     { id: 'off', label: 'Off', body: 'Owners can still read theirs, nobody else can. Nothing is deleted.' },
   ];
 
+  const PUBLIC = [
+    { id: 'off', label: 'Off', body: 'Everyone has to sign on. Nothing is public, whatever projects have set.' },
+    { id: 'on', label: 'Project admins decide', body: 'They can let anyone read the issues or pages of a project. What they made public before is public again at once.' },
+  ];
+
   const MAXIMUMS = [{ id: 'none', label: 'No maximum', body: 'Tokens may never expire.' }, ...LIFETIMES.map((d) => ({ id: String(d), label: lifetimeText(d) }))];
   const ENFORCE = [
     { id: 'expire_now', label: 'Expire them now', body: 'They stop working at once.' },
@@ -609,6 +614,16 @@
       </div>
       {@render choices('personal_spaces', SPACES, () => (form.personal_spaces_enabled ? 'on' : 'off'), (v) => (form.personal_spaces_enabled = v === 'on'), 'h-spaces')}
       {@render fieldError('personal_spaces_enabled')}
+    </section>
+
+    <!-- Access without signing on -->
+    <section class="panel sec" id="public-access" aria-labelledby="h-public">
+      <div class="sec-head">
+        <h3 id="h-public">Access without signing on</h3>
+        <p>For anyone who can reach this server. They can only read, and see no names or email addresses of people, except names typed in a text.</p>
+      </div>
+      {@render choices('public_access', PUBLIC, () => (form.public_access_enabled ? 'on' : 'off'), (v) => (form.public_access_enabled = v === 'on'), 'h-public')}
+      {@render fieldError('public_access_enabled')}
     </section>
 
     <!-- API tokens -->

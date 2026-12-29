@@ -30,6 +30,7 @@ const base = {
   signup: null,
   default_project_visibility: 'private',
   personal_spaces_enabled: true,
+  public_access_enabled: false,
   session_ttl_hours: null,
   max_token_lifetime_days: null,
   max_attachment_mib: 25,
@@ -73,6 +74,11 @@ describe('toPatch', () => {
     expect(toPatch(f, base)).toEqual({ instance_name: 'Acme Tracker', default_theme: 'light' });
   });
 
+  it('allows access without signing on', () => {
+    const f = toForm(base);
+    f.public_access_enabled = true;
+    expect(toPatch(f, base)).toEqual({ public_access_enabled: true });
+  });
   it('switches personal spaces on and off', () => {
     const f = toForm(base);
     f.personal_spaces_enabled = false;

@@ -21,6 +21,8 @@ pub struct AppState {
     pub metrics: Arc<crate::metrics::Metrics>,
     /// Memory for large answers, of this pod.
     pub answers: crate::answers::Rooms,
+    /// The same and more for people who are not signed on.
+    pub visitors: crate::public::Visitors,
     /// Who may search, or change many issues, now, on this pod.
     pub turns: Arc<crate::search::guard::Turns>,
     pub shutdown: crate::coord::shutdown::Shutdown,
@@ -68,6 +70,7 @@ impl AppState {
             jobs: Arc::new(crate::app::job_registry()),
             metrics: Arc::default(),
             answers: crate::answers::Rooms::default(),
+            visitors: crate::public::Visitors::new(connections),
             turns: Arc::new(crate::search::guard::Turns::new(connections)),
             shutdown: crate::coord::shutdown::Shutdown::default(),
             #[cfg(feature = "testing")]

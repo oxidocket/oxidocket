@@ -53,6 +53,7 @@ fn setting(key: &str) -> &str {
         "session_ttl_hours" => "session length",
         "max_token_lifetime_days" => "maximum API token lifetime",
         "personal_spaces_enabled" => "personal spaces",
+        "public_access_enabled" => "access without signing on",
         "max_attachment_mib" => "largest attachment",
         "max_project_attachments_mib" => "attachment space per project",
         "office_previews_enabled" => "office previews",

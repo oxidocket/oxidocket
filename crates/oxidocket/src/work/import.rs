@@ -60,6 +60,8 @@ pub struct ImportedProject {
     pub transitions_restricted: bool,
     pub tickets_enabled: bool,
     pub pages_enabled: bool,
+    pub tickets_public: bool,
+    pub pages_public: bool,
     pub created_by: Option<Uuid>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -109,8 +111,8 @@ pub async fn insert_project(
     sqlx::query(
         "INSERT INTO projects (id, key, name, description, lead_id, visibility, color, icon,
                                is_archived, transitions_restricted, created_by, created_at, updated_at,
-                               tickets_enabled, pages_enabled)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
+                               tickets_enabled, pages_enabled, tickets_public, pages_public)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)",
     )
     .bind(p.id)
     .bind(&p.key)
@@ -127,6 +129,8 @@ pub async fn insert_project(
     .bind(p.updated_at)
     .bind(p.tickets_enabled)
     .bind(p.pages_enabled)
+    .bind(p.tickets_public)
+    .bind(p.pages_public)
     .execute(&mut *conn)
     .await
     .map_err(exists(format!("project {} or id {}", p.key, p.id)))?;

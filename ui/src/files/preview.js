@@ -67,10 +67,10 @@ const LONGEST = 2 ** 31 - 1;
  * nobody has yet, and tell `onchange` whenever there is something new to show.
  * @param {string} id
  * @param {(shown: Shown) => void} onchange
+ * @param {string} [path] where to ask
  * @returns {() => void} stop
  */
-export function followPreview(id, onchange) {
-  const path = `/attachments/${id}/preview`;
+export function followPreview(id, onchange, path = `/attachments/${id}/preview`) {
   let stopped = false;
   let timer = null;
   let unfollow = null;

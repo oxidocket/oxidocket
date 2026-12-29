@@ -87,6 +87,7 @@ pub struct Maintenance {
 
 /// The editable instance settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[allow(clippy::struct_excessive_bools)] // independent switches
 pub struct Settings {
     pub instance_name: String,
     /// `https://` URL or same-origin path.
@@ -108,6 +109,10 @@ pub struct Settings {
     /// the owner of a space can still open it, to read. (The SQL function
     /// `personal_spaces_on` reads this too.)
     pub personal_spaces_enabled: bool,
+    /// Project admins may let people read issues or pages without signing on.
+    /// Off by default; off again, nothing is public any more. (The SQL function
+    /// `public_access_on` reads this too.)
+    pub public_access_enabled: bool,
     /// The largest file people can attach, in MiB (1 to 1024).
     pub max_attachment_mib: u32,
     /// The space the attachments of one project may take, in MiB (1 to
@@ -137,6 +142,7 @@ impl Default for Settings {
             session_ttl_hours: None,
             max_token_lifetime_days: None,
             personal_spaces_enabled: true,
+            public_access_enabled: false,
             max_attachment_mib: 25,
             max_project_attachments_mib: 5 * 1024,
             office_previews_enabled: true,
@@ -306,6 +312,12 @@ impl Settings {
         );
         field(
             map,
+            "public_access_enabled",
+            &mut s.public_access_enabled,
+            &mut problems,
+        );
+        field(
+            map,
             "max_attachment_mib",
             &mut s.max_attachment_mib,
             &mut problems,
@@ -399,6 +411,7 @@ impl Settings {
                 "session_ttl_hours" => set(key, &mut n.session_ttl_hours, value),
                 "max_token_lifetime_days" => set(key, &mut n.max_token_lifetime_days, value),
                 "personal_spaces_enabled" => set(key, &mut n.personal_spaces_enabled, value),
+                "public_access_enabled" => set(key, &mut n.public_access_enabled, value),
                 "max_attachment_mib" => set(key, &mut n.max_attachment_mib, value),
                 "max_project_attachments_mib" => {
                     set(key, &mut n.max_project_attachments_mib, value)

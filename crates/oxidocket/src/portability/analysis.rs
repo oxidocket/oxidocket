@@ -1013,6 +1013,8 @@ pub fn project_import(p: &ProjectRecord) -> ImportedProject {
         transitions_restricted: p.transitions_restricted,
         tickets_enabled: p.tickets_enabled,
         pages_enabled: p.pages_enabled,
+        tickets_public: p.tickets_public,
+        pages_public: p.pages_public,
         created_by: p.created_by,
         created_at: p.created_at,
         updated_at: p.updated_at,

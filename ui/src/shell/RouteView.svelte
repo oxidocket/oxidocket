@@ -5,11 +5,12 @@
   // own params) visible until the next one is ready. A slim progress bar
   // appears only for slow loads.
   import { onDestroy, tick } from 'svelte';
-  import { nav } from '../state/nav.svelte.js';
+  import { nav, page } from '../state/nav.svelte.js';
   import { toast } from '../state/toasts.svelte.js';
   import { arriveAtHeading } from '../lib/a11y.js';
+  import PublicGate from '../public/PublicGate.svelte';
 
-  /** @type {{ C: any, name: string, params: any, query: any } | null} */
+  /** @type {{ C: any, name: string, params: any, query: any, path: string, visitors: boolean } | null} */
   let view = $state.raw(null);
   let loading = $state(false);
   /** Without a connection the screen could not be loaded: it is, as soon as there is one. */
@@ -52,7 +53,7 @@
         if (mine !== token) return;
         isOffline = false;
         const had = document.activeElement;
-        view = { C: m.default, name: route.name, params, query };
+        view = { C: m.default, name: route.name, params, query, path: nav.path, visitors: !!route.visitors };
         arrive(nav.path, !!route.public, had);
       })
       .catch(() => {
@@ -66,6 +67,14 @@
         if (mine === token) loading = false;
       });
   });
+
+  // The screen found nothing for you: perhaps everyone can read some of it.
+  let missing = $state('');
+  let opened = $state(false);
+  $effect(() => {
+    if (page.missing && view?.visitors && view.path === nav.path) missing = view.path;
+  });
+  const asVisitor = $derived(!!view && view.path === missing);
 </script>
 
 <svelte:window ononline={() => isOffline && retries++} />
@@ -73,7 +82,8 @@
 {#if isOffline}<p class="offline" role="alert">There is no connection. The screen you asked for opens as soon as you are online again.</p>{/if}
 {#if loading}<div class="progress" role="progressbar" aria-label="Loading"></div>{/if}
 <div class="visually-hidden" aria-live="polite" aria-atomic="true">{announcement}</div>
-{#if view}
+{#if view && asVisitor}<PublicGate at={view} inside bind:opened />{/if}
+{#if view && !(asVisitor && opened)}
   {#key view.name}
     <view.C params={view.params} query={view.query} />
   {/key}
