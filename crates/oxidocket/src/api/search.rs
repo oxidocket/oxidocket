@@ -361,7 +361,7 @@ struct PageQuery {
     /// Words, 3 to 200 characters in all, or the short id of a page.
     #[serde(default)]
     q: String,
-    /// Only in this project (key or id) or personal space (id, `~<name>`, or
+    /// Only in this project (key or id) or personal project (id, `~<name>`, or
     /// `~me` for your own).
     project: Option<String>,
     /// Results, 1..=50 (default 10).
@@ -452,8 +452,9 @@ async fn list_filters(
     QueryParams(q): QueryParams<FilterQuery>,
     QueryParams(page): QueryParams<PageParams>,
 ) -> ApiResult<Json<Page<SavedFilter>>> {
+    let mut conn = state.db.acquire().await?;
     let mut rows = filters::list(
-        &mut *state.db.acquire().await?,
+        &mut conn,
         &state.config.secret_key,
         user.id,
         q.scope.unwrap_or_default(),
@@ -462,7 +463,7 @@ async fn list_filters(
         page.limit(),
     )
     .await?;
-    filters::add_name_warnings(&state.db, user.id, &mut rows).await?;
+    filters::add_name_warnings(&mut conn, user.id, &mut rows).await?;
     Ok(Json(Page::from_rows(
         rows,
         page.limit(),
@@ -484,23 +485,8 @@ async fn create_filter(
     user: AuthUser,
     JsonBody(body): JsonBody<NewFilter>,
 ) -> SearchResult<(StatusCode, Json<SavedFilter>)> {
-    Ok((
-        StatusCode::CREATED,
-        Json(
-            annotated(
-                &state,
-                user.id,
-                filters::create(&state.db, &state.config.secret_key, &user, body).await?,
-            )
-            .await?,
-        ),
-    ))
-}
-
-/// A filter with warnings for names none of `user`'s projects has.
-async fn annotated(state: &AppState, user: Uuid, mut f: SavedFilter) -> ApiResult<SavedFilter> {
-    filters::add_name_warnings(&state.db, user, std::slice::from_mut(&mut f)).await?;
-    Ok(f)
+    let f = filters::create(&state.db, &state.config.secret_key, &user, body).await?;
+    Ok((StatusCode::CREATED, Json(f)))
 }
 
 /// Get a saved filter.
@@ -514,14 +500,14 @@ async fn get_filter(
     user: AuthUser,
     Path(id): Path<String>,
 ) -> ApiResult<Json<SavedFilter>> {
-    let f = filters::get(
+    let f = filters::annotated(
         &mut *state.db.acquire().await?,
         &state.config.secret_key,
         user.id,
         filter_id(&id)?,
     )
     .await?;
-    Ok(Json(annotated(&state, user.id, f).await?))
+    Ok(Json(f))
 }
 
 /// Change a saved filter (owner only).
@@ -548,7 +534,7 @@ async fn update_filter(
         body,
     )
     .await?;
-    Ok(Json(annotated(&state, user.id, f).await?))
+    Ok(Json(f))
 }
 
 /// Delete a saved filter: its owner, a system administrator, or an admin of
@@ -586,7 +572,7 @@ async fn star_filter(
         true,
     )
     .await?;
-    Ok(Json(annotated(&state, user.id, f).await?))
+    Ok(Json(f))
 }
 
 /// Remove your star from a filter.

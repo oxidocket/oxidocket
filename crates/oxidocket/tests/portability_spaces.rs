@@ -290,7 +290,7 @@ async fn a_backup_brings_spaces_back_and_shows_nothing_of_them(pool: PgPool) {
         .map(|e| e["summary"].as_str().unwrap())
         .collect();
     assert!(
-        said.contains(&"importer imported ada's personal space"),
+        said.contains(&"importer imported ada's personal project"),
         "{said:?}"
     );
     // Those whose space came back are told who did it, and nobody else.
@@ -385,7 +385,10 @@ async fn another_key_does_not_open_them_and_the_dry_run_says_so(pool: PgPool) {
         .unwrap();
     assert_eq!(warning["count"], 3);
     let said = warning["message"].as_str().unwrap();
-    assert!(said.starts_with("3 personal spaces are left out"), "{said}");
+    assert!(
+        said.starts_with("3 personal projects are left out"),
+        "{said}"
+    );
     assert!(said.contains("OXIDOCKET_SECRET_KEY") && said.contains("ask their owners"));
     assert!(!said.contains("ada") && !said.contains("carol"), "{said}");
     // A token that is not told of it has not seen it, and is not told by a refusal.
@@ -479,8 +482,11 @@ async fn an_import_is_no_way_into_a_space(pool: PgPool) {
     assert_eq!(seen["errors"][0]["code"], "not_shown", "{seen}");
     assert_eq!(seen["errors"].as_array().unwrap().len(), 1);
     assert_eq!(seen["ready"], false);
-    let told = seen["errors"].to_string();
-    assert!(!told.contains("space"), "{told}");
+    let told = seen["errors"].to_string().to_lowercase();
+    assert!(
+        !told.contains("space") && !told.contains("personal"),
+        "{told}"
+    );
     let path = format!("/imports/{}", p["id"].as_str().unwrap());
     let seen = done(&b, &plain, Method::GET, &path, Value::Null).await.json;
     let failure = &seen["last_failure"];
@@ -550,7 +556,7 @@ async fn an_import_is_no_way_into_a_space(pool: PgPool) {
         rehash(&mut all);
         let res = upload(&a, &w.root, IMPORT, repack(&all)).await;
         res.assert_status(422);
-        assert!(res.text().contains("personal spaces"), "{}", res.text());
+        assert!(res.text().contains("personal projects"), "{}", res.text());
     }
 }
 

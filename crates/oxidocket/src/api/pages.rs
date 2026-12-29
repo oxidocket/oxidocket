@@ -11,7 +11,7 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::PgConnection;
+use sqlx::{PgConnection, PgExecutor};
 use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
@@ -143,8 +143,9 @@ async fn create_page(
     .await?;
     let id = store::create(&mut writer(&state, &mut tx, &user), p.id, body).await?;
     let page = store::get(&mut tx, &state.config.secret_key, user.viewer(), id).await?;
+    let page = files(&mut *tx, &state, &user, page).await?;
     tx.commit().await?;
-    Ok((StatusCode::CREATED, files(&state, &user, page).await?))
+    Ok((StatusCode::CREATED, page))
 }
 
 /// Get a page. Members also get one that is in the trash (`deleted_at` is
@@ -165,10 +166,16 @@ async fn get_page(
     whole_page(&state, &user, p.id).await
 }
 
-/// A changed page, with its files. Give back your connection first.
-async fn files(state: &AppState, user: &AuthUser, page: Page) -> ApiResult<Json<WithFiles<Page>>> {
+/// A changed page, with its files. Ask in the transaction of the change: once it is
+/// saved, nothing may fail for want of a connection.
+async fn files(
+    db: impl PgExecutor<'_>,
+    state: &AppState,
+    user: &AuthUser,
+    page: Page,
+) -> ApiResult<Json<WithFiles<Page>>> {
     let key = &state.config.secret_key;
-    let page = one_with_files(&state.db, key, user.viewer(), page).await?;
+    let page = one_with_files(db, key, user.viewer(), page).await?;
     Ok(Json(page))
 }
 
@@ -247,12 +254,13 @@ async fn update_page(
     .await?;
     Ok(match edited {
         Edited::Saved(page) => {
+            let page = files(&mut *tx, &state, &user, page).await?;
             tx.commit().await?;
-            files(&state, &user, page).await?.into_response()
+            page.into_response()
         }
         Edited::Stale(current) => {
             drop(tx);
-            let current = files(&state, &user, current).await?.0;
+            let current = files(&state.db, &state, &user, current).await?.0;
             let problem = Problem::stale("the page was changed since you opened it");
             problem_response(StatusCode::CONFLICT, &PageConflict { problem, current })
         }
@@ -305,8 +313,9 @@ async fn move_page(
     let quota = limits.settings.max_project_attachments_bytes();
     moves::move_page(&mut writer(&state, &mut tx, &user), &p, &target, &to, quota).await?;
     let page = store::get(&mut tx, secret, user.viewer(), p.id).await?;
+    let page = files(&mut *tx, &state, &user, page).await?;
     tx.commit().await?;
-    files(&state, &user, page).await
+    Ok(page)
 }
 
 /// The project a page moves to. One that the caller cannot see is a wrong
@@ -413,8 +422,9 @@ async fn restore_page(
     let (mut tx, p) = access::begin(&state.db, &user, &page, ProjectRole::Member, None).await?;
     trash::restore(&mut writer(&state, &mut tx, &user), &p).await?;
     let page = store::get(&mut tx, &state.config.secret_key, user.viewer(), p.id).await?;
+    let page = files(&mut *tx, &state, &user, page).await?;
     tx.commit().await?;
-    files(&state, &user, page).await
+    Ok(page)
 }
 
 /// List a page's versions, newest first, without their bodies. The newest
@@ -482,8 +492,9 @@ async fn restore_version(
         version,
     )
     .await?;
+    let page = files(&mut *tx, &state, &user, page).await?;
     tx.commit().await?;
-    files(&state, &user, page).await
+    Ok(page)
 }
 
 pub fn router() -> OpenApiRouter<AppState> {

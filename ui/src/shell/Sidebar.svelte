@@ -22,7 +22,7 @@
   import { pageUi } from '../pages/actions.svelte.js';
   import { projectHome, spaceHome } from '../pages/home.svelte.js';
   import { basePath } from '../lib/pages/paths.js';
-  import { followSpaces, loadSpaces, mySpace, sharedSpaces, spaceMeta, spaces, spaceTitle } from '../state/spaces.svelte.js';
+  import { CREATE_SPACE, followSpaces, loadSpaces, mySpace, sharedSpaces, spaceMeta, spaces, spaceTitle } from '../state/spaces.svelte.js';
   import Avatar from '../components/Avatar.svelte';
   import PageTree from '../pages/PageTree.svelte';
 
@@ -59,7 +59,7 @@
   });
   const createProject = () => baseCommands().find((c) => c.id === 'new-project')?.run();
 
-  // Personal spaces: your own, or the way to it, and those shared with you.
+  // Personal projects come after the others: your own, or the way to it, and those shared with you.
   const MAX_SPACES = 5;
   $effect(() => {
     if (!session.user?.id) return;
@@ -71,10 +71,15 @@
   const spacesOn = $derived(instance.personal_spaces_enabled !== false);
   /** The one on the screen, listed also when nobody shared it with you. */
   const inSpace = $derived(nav.route?.name === 'page' && pageUi.space ? spaceMeta(pageUi.space).space : null);
-  const listedSpaces = $derived.by(() => {
+  const personal = $derived.by(() => {
     const first = [mine, ...shared.slice(0, MAX_SPACES)].filter(Boolean);
     return !inSpace || first.some((s) => s.id === inSpace.id) ? first : [...first, inSpace];
   });
+
+  /** Offered once we know that you have none. */
+  const canCreateMine = $derived(spaces.status === 'ready' && !mine && spacesOn);
+  const total = $derived(active.length + (mine ? 1 : 0) + shared.length);
+  const hasMore = $derived(active.length > MAX_PROJECTS || shared.length > MAX_SPACES);
 
   // Close the mobile drawer after navigating.
   $effect(() => {
@@ -116,7 +121,7 @@
         <div class="skeletons" aria-hidden="true">
           {#each { length: 3 } as _}<div class="sk-row"><Skeleton width="20px" height="20px" radius="6px" /><Skeleton width="70%" /></div>{/each}
         </div>
-      {:else if visible.length}
+      {:else if visible.length || personal.length || canCreateMine}
         <ul class="group" role="list">
           {#each visible as p (p.id)}
             {@const href = `/projects/${encodeURIComponent(p.key)}`}
@@ -152,33 +157,15 @@
               {/if}
             </li>
           {/each}
-        </ul>
-        {#if active.length > MAX_PROJECTS && !collapsed}
-          <a class="more" href="/projects">All {active.length} projects</a>
-        {/if}
-      {:else if !collapsed}
-        <p class="none">No projects yet.</p>
-      {/if}
-    </div>
-
-    {#if spaces.status === 'ready' && (spacesOn || mine)}
-      <div class="section">
-        <div class="section-head">
-          <span class="section-title">Spaces</span>
-          <a class="all" href="/u" aria-label="All spaces" aria-current={nav.path === '/u' ? 'page' : undefined} {@attach tooltip('All spaces')}><Icon name="arrow-right" size={14} /></a>
-        </div>
-        <ul class="group" role="list">
-          {#if !mine}
-            <li>{@render link('/u', 'Create my space', 'plus', nav.path === '/u')}</li>
-          {/if}
-          {#each listedSpaces as s (s.id)}
+          {#each personal as s (s.id)}
             {@const href = basePath({ space: s.name })}
             {@const label = s === mine ? spaceTitle(s) : s.name}
             <li>
-              <a {href} class="nav-item project" aria-current={nav.path === href ? 'page' : undefined} {@attach tooltip(collapsed ? label : '', { placement: 'right' })}>
+              <a {href} class="nav-item project" aria-current={nav.path === href ? 'page' : undefined} {@attach tooltip(collapsed ? spaceTitle(s) : '', { placement: 'right' })}>
                 <Avatar user={s.owner} size={20} decorative />
                 <span class="label">{label}</span>
                 {#if s.access_expires_at}<Icon name="eye" size={14} /><span class="visually-hidden">{' Opened as an administrator '}</span>{/if}
+                {#if s !== mine}<span class="key">Personal</span>{/if}
               </a>
               {#if !collapsed && reading && s.id === inSpace?.id}
                 {@const home = spaceHome(pageUi.space ?? s.name)}
@@ -186,10 +173,15 @@
               {/if}
             </li>
           {/each}
+          {#if canCreateMine}
+            <li>{@render link(CREATE_SPACE, 'Create my personal project', 'plus', false)}</li>
+          {/if}
         </ul>
-        {#if shared.length > MAX_SPACES && !collapsed}<a class="more" href="/u">All {shared.length} shared with you</a>{/if}
-      </div>
-    {/if}
+        {#if hasMore && !collapsed}<a class="more" href="/projects">All {total} projects</a>{/if}
+      {:else if !collapsed}
+        <p class="none">No projects yet.</p>
+      {/if}
+    </div>
   </div>
 
   <div class="foot">
@@ -332,18 +324,6 @@
   .page-tree.under {
     margin-top: 1px;
     padding-top: 0;
-  }
-  .all {
-    display: grid;
-    place-items: center;
-    width: var(--control-sm);
-    height: var(--control-sm);
-    border-radius: var(--radius-sm);
-    color: var(--text-muted);
-  }
-  .all:hover {
-    background: var(--surface-2);
-    color: var(--text);
   }
   .key {
     flex-shrink: 0;

@@ -304,7 +304,7 @@ async fn a_space_starts_private_and_named_after_its_owner(pool: PgPool) {
     let p = page(&app, &ada, id(&s), "Diary").await;
     assert_eq!(p["project"]["key"], Value::Null);
     assert_eq!(p["project"]["kind"], "personal");
-    assert_eq!(p["project"]["name"], "Personal space");
+    assert_eq!(p["project"]["name"], "Personal project");
     assert_eq!(p["space"], json!({ "name": "Ada" }));
     let path = format!("/u/Ada/diary-{}", text(&p, "short_id"));
     assert_eq!(text(&p, "path"), path);
@@ -368,7 +368,7 @@ async fn every_operation_checks_who_asks(pool: PgPool) {
         .unwrap()
         .values()
         .flat_map(|ops| ops.as_object().unwrap().values())
-        .filter(|op| op["tags"] == json!(["spaces"]))
+        .filter(|op| op["tags"] == json!(["personal-projects"]))
         .count();
     assert_eq!(documented, ops.len(), "the table is complete");
     let people = [
@@ -618,7 +618,7 @@ async fn shared_spaces_are_listed(pool: PgPool) {
     // A search goes on where the page before ended, over any number of names.
     sqlx::query(
         "WITH new AS (INSERT INTO projects (id, kind, key, name, visibility, tickets_enabled)
-                      SELECT gen_random_uuid(), 'personal', '~' || md5(n::text), 'Personal space', 'internal', false
+                      SELECT gen_random_uuid(), 'personal', '~' || md5(n::text), 'Personal project', 'internal', false
                         FROM generate_series(1, 1200) n RETURNING id)
          INSERT INTO space_names (name_bidx, name_ct, project_id)
          SELECT decode(md5(id::text), 'hex'), '\\x00', id FROM new",
@@ -854,13 +854,13 @@ async fn the_log_of_a_project_does_not_name_the_space(pool: PgPool) {
     .unwrap();
     let doc = Some(id(&project.json).to_owned());
     let pages =
-        json!({ "pages": 1, "files": 0, "files_copied": 0, "other_side": "a personal space" });
+        json!({ "pages": 1, "files": 0, "files_copied": 0, "other_side": "a personal project" });
     let moved = |way: &str| (format!("page.{way}"), doc.clone(), pages.clone());
     assert_eq!(logged, [moved("move_out"), moved("move_in")]);
     let read = get(&app, &w.root, "/admin/audit").await.text();
     for told in [
-        "out of DOC to a personal space",
-        "into DOC from a personal space",
+        "out of DOC to a personal project",
+        "into DOC from a personal project",
     ] {
         assert!(read.contains(told), "{read}");
     }
@@ -1140,7 +1140,7 @@ async fn an_administrator_reads_a_space_for_an_hour(pool: PgPool) {
     let entry = &log["items"][0];
     assert_eq!(
         text(entry, "summary"),
-        "root1 opened ada's personal space for an hour"
+        "root1 opened ada's personal project for an hour"
     );
     assert_eq!(entry["data"]["reason"], "asked by [email]");
     let stored: String = sqlx::query_scalar(
@@ -1310,7 +1310,7 @@ async fn a_space_without_its_owner_goes_to_someone_else(pool: PgPool) {
         .json;
     assert_eq!(
         text(&log["items"][0], "summary"),
-        "root1 gave ada's personal space to mem"
+        "root1 gave ada's personal project to mem"
     );
     // Back again, the former owner starts anew (their token was revoked).
     set_active(&app, &w.root, &w.ada, true).await;
@@ -1430,11 +1430,11 @@ async fn a_space_is_not_taken_over_unnoticed(pool: PgPool) {
     assert_eq!(
         said,
         [
-            "The master admin API key gave the personal space of a deleted account to out",
-            "Someone gave ada's personal space to an unknown account",
-            "Someone opened ada's personal space for an hour",
-            "Someone opened ada's personal space for an hour",
-            "ada created their personal space",
+            "The master admin API key gave the personal project of a deleted account to out",
+            "Someone gave ada's personal project to an unknown account",
+            "Someone opened ada's personal project for an hour",
+            "Someone opened ada's personal project for an hour",
+            "ada created their personal project",
         ]
     );
     let of_ada = json!(w.ada.id);
@@ -2042,7 +2042,7 @@ async fn the_internal_key_shows_nowhere(pool: PgPool) {
     assert!(read > 100, "{read}");
     let audit = get(&app, &w.root, "/admin/audit").await;
     let audit = audit.text();
-    assert!(audit.contains("ada renamed their personal space and let everyone read it"));
+    assert!(audit.contains("ada renamed their personal project and let everyone read it"));
     // What happens to the pages of a space is not for administrators, and
     // nothing in the log leads to one, whose id `pi/find` gives.
     let of_pages: i64 =

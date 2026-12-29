@@ -93,7 +93,7 @@ describe('access for agents', () => {
     expect(boxes.filter((b) => b.checked)).toEqual([]);
     expect(box('spaces.include').checked).toBe(false);
   });
-  it('has one switch for personal spaces, for REST and for agents', () => {
+  it('has one switch for personal projects, for REST and for agents', () => {
     click('Create token');
     expect(box('read').checked).toBe(true);
     expect(box('spaces.include').disabled).toBe(false);
@@ -120,7 +120,7 @@ describe('access for agents', () => {
     toggle('pages.search');
     toggle('spaces.include');
     expect(summary()[1]).toBe('As an agent (MCP): search pages.');
-    expect(summary()[2]).toMatch(/also in your personal space/);
+    expect(summary()[2]).toMatch(/also in your personal project/);
     toggle('read');
     expect(summary()[0]).toBe('Nothing over the REST API.');
   });

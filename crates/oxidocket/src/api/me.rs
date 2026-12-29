@@ -19,6 +19,7 @@ use axum_extra::extract::CookieJar;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use sqlx::{PgConnection, PgExecutor};
 use utoipa::ToSchema;
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
@@ -29,7 +30,7 @@ use super::{
     pagination::{Page, PageParams},
 };
 use crate::{
-    admin::settings,
+    admin::settings::{self, Theme},
     audit,
     auth::{
         AuthUser, Credential, SESSION_COOKIE, bearer,
@@ -96,33 +97,39 @@ fn with_defaults(stored: Value, default_theme: &str) -> Value {
     Value::Object(map)
 }
 
-async fn with_instance_defaults(state: &AppState, stored: Value) -> ApiResult<Value> {
-    let theme = crate::admin::settings::default_theme(state).await?;
+async fn load_preferences(
+    db: impl PgExecutor<'_>,
+    theme: Theme,
+    user_id: Uuid,
+) -> ApiResult<Value> {
+    let stored: Value = sqlx::query_scalar("SELECT preferences FROM users WHERE id = $1")
+        .bind(user_id)
+        .fetch_one(db)
+        .await?;
     Ok(with_defaults(stored, theme.as_str()))
 }
 
-async fn load_preferences(state: &AppState, user_id: Uuid) -> ApiResult<Value> {
-    let stored: Value = sqlx::query_scalar("SELECT preferences FROM users WHERE id = $1")
-        .bind(user_id)
-        .fetch_one(&state.db)
-        .await?;
-    with_instance_defaults(state, stored).await
-}
-
 /// The caller as `Me`. A pending "must change password" does not apply to a
-/// session started by an SSO sign-on (it never used the local password).
-async fn load_me(state: &AppState, caller: &AuthUser, jar: &CookieJar) -> ApiResult<Me> {
-    let mut user = users::get(&state.db, &state.config.secret_key, caller.id).await?;
+/// session started by an SSO sign-on (it never used the local password). Ask for the
+/// default `theme` before you take the connection: that can need another one.
+async fn load_me(
+    conn: &mut PgConnection,
+    key: &SecretKey,
+    theme: Theme,
+    caller: &AuthUser,
+    jar: &CookieJar,
+) -> ApiResult<Me> {
+    let mut user = users::get(&mut *conn, key, caller.id).await?;
     if user.must_change_password == Some(true)
         && caller.credential == Credential::Session
         && let Some(cookie) = jar.get(SESSION_COOKIE)
-        && session::is_sso(&state.db, cookie.value()).await?
+        && session::is_sso(&mut *conn, cookie.value()).await?
     {
         user.must_change_password = Some(false);
     }
     Ok(Me {
         user,
-        preferences: load_preferences(state, caller.id).await?,
+        preferences: load_preferences(conn, theme, caller.id).await?,
     })
 }
 
@@ -147,7 +154,13 @@ async fn get_me(
     user: AuthUser,
     jar: CookieJar,
 ) -> ApiResult<Json<Me>> {
-    Ok(Json(load_me(&state, &user, &jar).await?))
+    Ok(Json(me(&state, &user, &jar).await?))
+}
+
+async fn me(state: &AppState, user: &AuthUser, jar: &CookieJar) -> ApiResult<Me> {
+    let theme = settings::default_theme(state).await?;
+    let mut conn = state.db.acquire().await?;
+    load_me(&mut conn, &state.config.secret_key, theme, user, jar).await
 }
 
 /// Who is signed on, if anyone.
@@ -173,7 +186,7 @@ async fn get_session(
     jar: CookieJar,
 ) -> ApiResult<Json<SessionProbe>> {
     let me = match user {
-        Some(user) => Some(load_me(&state, &user, &jar).await?),
+        Some(user) => Some(me(&state, &user, &jar).await?),
         None => None,
     };
     Ok(Json(SessionProbe {
@@ -218,6 +231,7 @@ async fn update_me(
         ..UserChanges::default()
     }
     .normalized()?;
+    let theme = settings::default_theme(&state).await?;
     let mut tx = state.db.begin().await?;
     let before = users::get(&mut *tx, &state.config.secret_key, user.id).await?;
     changes
@@ -235,9 +249,10 @@ async fn update_me(
         ),
     )
     .await?;
+    let me = load_me(&mut tx, &state.config.secret_key, theme, &user, &jar).await?;
     tx.commit().await?;
     state.directory.changed_users(&[user.id]);
-    Ok(Json(load_me(&state, &user, &jar).await?))
+    Ok(Json(me))
 }
 
 /// Your UI preferences. `theme` defaults to `"dark"`.
@@ -246,7 +261,8 @@ async fn update_me(
     responses((status = 200, body = Object), (status = 401, body = Problem))
 )]
 async fn get_preferences(State(state): State<AppState>, user: AuthUser) -> ApiResult<Json<Value>> {
-    Ok(Json(load_preferences(&state, user.id).await?))
+    let theme = settings::default_theme(&state).await?;
+    Ok(Json(load_preferences(&state.db, theme, user.id).await?))
 }
 
 /// How many objects and lists `value` has, itself included.
@@ -307,12 +323,13 @@ async fn put_preferences(
         );
     }
     errs.into_result()?;
+    let theme = settings::default_theme(&state).await?;
     sqlx::query("UPDATE users SET preferences = $2, updated_at = now() WHERE id = $1")
         .bind(user.id)
         .bind(&prefs)
         .execute(&state.db)
         .await?;
-    Ok(Json(with_instance_defaults(&state, prefs).await?))
+    Ok(Json(with_defaults(prefs, theme.as_str())))
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -628,7 +645,7 @@ pub struct TokenInfo {
     pub scopes: Vec<String>,
     /// What the key may do on the `/mcp` endpoint (see `docs/mcp.md`). Empty:
     /// nothing. Independent of `scopes`, but for `spaces.include`: without it the
-    /// key reaches no personal space over REST either.
+    /// key reaches no personal project over REST either.
     #[schema(value_type = Vec<Grant>)]
     pub mcp_grants: Vec<String>,
     pub created_at: DateTime<Utc>,
@@ -668,7 +685,7 @@ pub struct CreateToken {
     /// grants never imply REST access, and never go beyond what the key's owner
     /// may do at the time of the call. `pages.update` and `pages.delete` need
     /// `pages.read`. `spaces.include` is for the whole key: without it, there are
-    /// no personal spaces for it, on `/mcp` or over REST.
+    /// no personal projects for it, on `/mcp` or over REST.
     #[serde(default)]
     #[schema(value_type = Vec<Grant>, example = json!(["issues.search", "issues.read"]))]
     pub mcp_grants: Vec<String>,

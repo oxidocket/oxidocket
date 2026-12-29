@@ -29,7 +29,7 @@ it('tells your own space from those shared with you', async () => {
   await loadSpaces();
   expect(mySpace().id).toBe('s1');
   expect(sharedSpaces().map((s) => s.id)).toEqual(['s2']);
-  expect([spaceTitle(mySpace()), spaceTitle(bobs)]).toEqual(['My space', 'bob’s space']);
+  expect([spaceTitle(mySpace()), spaceTitle(bobs)]).toEqual(['My personal project', 'bob’s personal project']);
 });
 
 it('asks anew for the next person, also when the last one left before the answer', async () => {

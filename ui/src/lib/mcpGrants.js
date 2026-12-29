@@ -26,7 +26,7 @@ export const MCP_GRANTS = [
   { id: 'pages.delete', label: 'Move pages to the trash', body: 'Along with the pages below them. They can be restored for 30 days. Includes reading them.' },
   {
     id: SPACES,
-    label: 'Include personal spaces',
+    label: 'Include personal projects',
     body: 'Your own, even if it is private, and those of others that you can open: whatever you allow above then holds there too, over the REST API and for agents. Without this, the token cannot see that there are any.',
   },
 ];
@@ -69,7 +69,7 @@ const REST = {
 
 // True with and without personal spaces: signed on as someone, all of theirs is open.
 const RESETS =
-  'It can reset the passwords of others. Whoever has the token can then sign on as them and see everything of theirs, personal spaces included.';
+  'It can reset the passwords of others. Whoever has the token can then sign on as them and see everything of theirs, personal projects included.';
 
 /** The grants of a listed key that open tools to agents. */
 export function toolGrants(grants) {
@@ -86,8 +86,8 @@ export function accessSummary(scopes, grants) {
     strongest ? `${REST[strongest]}. An agent that has the token can do this too.` : 'Nothing over the REST API.',
     tools.length ? `As an agent (MCP): ${tools.join(', ')}.` : 'No tools for agents (MCP).',
     grants.includes(SPACES)
-      ? 'All of this also in your personal space, and in those of others that you can open.'
-      : 'Nothing in personal spaces, not even in yours.',
+      ? 'All of this also in your personal project, and in those of others that you can open.'
+      : 'Nothing in personal projects, not even in yours.',
     ...(strongest === 'admin' ? [RESETS] : []),
   ];
 }

@@ -14,8 +14,9 @@ export const routes = [
   { path: '/projects/:key/boards/:board?/:tab?', name: 'board', title: 'Board', load: () => import('./routes/Board.svelte') },
   // One screen for every address of a page.
   { path: '/projects/:key/pages/*path', name: 'page', title: 'Pages', load: () => import('./routes/Pages.svelte') },
-  { path: '/u/:space/*path', name: 'page', title: 'Personal space', load: () => import('./routes/Pages.svelte') },
-  { path: '/u', name: 'spaces', title: 'Spaces', load: () => import('./routes/Spaces.svelte') },
+  { path: '/u/:space/*path', name: 'page', title: 'Personal project', load: () => import('./routes/Pages.svelte') },
+  // Leads on to /projects.
+  { path: '/u', name: 'projects', title: 'Projects', load: () => import('./routes/Projects.svelte') },
   { path: '/p/:id', name: 'page', title: 'Page', load: () => import('./routes/Pages.svelte') },
   { path: '/projects/:key/settings/:tab?', name: 'projectSettings', title: 'Project settings', load: () => import('./routes/ProjectSettings.svelte') },
   { path: '/search', name: 'search', title: 'Search', load: () => import('./routes/Search.svelte') },

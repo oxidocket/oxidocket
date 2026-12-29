@@ -180,7 +180,7 @@
                 {#if item.command.subtitle}<span class="subtitle">{item.command.subtitle}</span>{/if}
                 {#if item.command.snippet?.length}<span class="snippet" dir="auto">{@render marked(item.command.snippet)}</span>{/if}
               </span>
-              {#if item.command.hint}<span class="hint" class:mono={item.command.group === 'Projects'}>{item.command.hint}</span>{/if}
+              {#if item.command.hint}<span class="hint" class:mono={item.command.hasKey}>{item.command.hint}</span>{/if}
               {#if item.command.keys}<Kbd keys={item.command.keys} subtle />{/if}
             </div>
           {/each}

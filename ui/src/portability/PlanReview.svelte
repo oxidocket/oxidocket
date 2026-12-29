@@ -69,7 +69,7 @@
 <div class="review" aria-busy={checking}>
   <header class="summary">
     <div>
-      <p class="kind">{plan.scope === 'instance' ? 'Whole instance' : plan.scope === 'space' ? 'Personal space' : plan.source.startsWith('jira') ? 'Jira project' : 'Project archive'} · {source}</p>
+      <p class="kind">{plan.scope === 'instance' ? 'Whole instance' : plan.scope === 'space' ? 'Personal project' : plan.source.startsWith('jira') ? 'Jira project' : 'Project archive'} · {source}</p>
       <p class="meta">
         Written {formatDateTime(plan.archive_created_at)}{plan.source === 'oxidocket' ? ` by OxiDocket ${plan.oxidocket_version}, format ${plan.format_version}` : ''} ·
         upload kept until {formatDateTime(plan.expires_at)}
@@ -143,8 +143,8 @@
       <h5 id="pr-people">People</h5>
       {#if todo.owner}
         {@const person = todo.owner}
-        <h6>Owner of the space</h6>
-        {#if !person.isFixed}<p class="hint">Whoever you choose gets the space and can read everything in it.</p>{/if}
+        <h6>Owner of the personal project</h6>
+        {#if !person.isFixed}<p class="hint">Whoever you choose gets the personal project and can read everything in it.</p>{/if}
         <PersonChoice {person} value={choices.mapping[person.archiveId] ?? ''} account={choices.accounts?.[person.archiveId]} onchange={(v, a) => setMapping(person.archiveId, v, a)} />
       {/if}
       {#if todo.people.length}

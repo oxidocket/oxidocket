@@ -76,7 +76,7 @@
       {/each}
     </ul>
     <p class="always" id="notif-always">
-      <strong>These always arrive.</strong> You cannot switch off the notifications that an administrator opened your personal space, or gave it to someone else while your account was not active.
+      <strong>These always arrive.</strong> You cannot switch off the notifications that an administrator opened your personal project, or gave it to someone else while your account was not active.
     </p>
   {/if}
 </section>

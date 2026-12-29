@@ -115,7 +115,7 @@ impl Row {
 }
 
 /// Projects with the role of user `$1` in each (`my_role`, null if hidden),
-/// without personal spaces.
+/// without personal projects.
 macro_rules! select {
     ($rest:literal) => {
         concat!(

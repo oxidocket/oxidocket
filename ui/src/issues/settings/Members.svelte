@@ -72,7 +72,7 @@
   async function add() {
     if (!newUser) return;
     const name = chosen?.display_name || chosen?.username;
-    if (await run(() => api.post(base, { user_id: newUser, role: newRole }), space ? `${name} ${CAN[newRole]} your space now` : `Added ${name} as ${ROLE_LABEL[newRole].toLowerCase()}`)) newUser = null;
+    if (await run(() => api.post(base, { user_id: newUser, role: newRole }), space ? `${name} ${CAN[newRole]} your personal project now` : `Added ${name} as ${ROLE_LABEL[newRole].toLowerCase()}`)) newUser = null;
   }
 
 const RANK = { viewer: 1, member: 2, admin: 3 };
@@ -86,12 +86,12 @@ async function setRole(m, role) {
     const ok = await confirmAction(
       isMe(m)
         ? { title: `Make yourself ${ROLE_LABEL[role].toLowerCase()}?`, body: `You will lose ${m.role === 'admin' ? 'these settings' : 'edit access'} in ${meta.project.name}. Another admin would have to restore your access.`, confirmLabel: `Make me ${ROLE_LABEL[role].toLowerCase()}`, danger: true }
-        : space ? { title: `Let ${nameOf(m)} only read?`, body: `${nameOf(m)} can’t change the pages in your space any more.`, confirmLabel: 'Only read' }
+        : space ? { title: `Let ${nameOf(m)} only read?`, body: `${nameOf(m)} can’t change the pages in your personal project any more.`, confirmLabel: 'Only read' }
         : { title: `Make ${nameOf(m)} ${ROLE_LABEL[role].toLowerCase()}?`, body: role === 'viewer' ? `${nameOf(m)} will only be able to read issues in ${meta.project.name}.` : `${nameOf(m)} will no longer manage settings or members.`, confirmLabel: `Make ${ROLE_LABEL[role].toLowerCase()}` },
     );
     if (!ok) return;
   }
-  await run(() => api.patch(`${base}/${m.user.id}`, { role }), space ? `${nameOf(m)} ${CAN[role]} your space now` : `${isMe(m) ? 'You are' : `${nameOf(m)} is`} now ${ROLE_LABEL[role].toLowerCase()}`);
+  await run(() => api.patch(`${base}/${m.user.id}`, { role }), space ? `${nameOf(m)} ${CAN[role]} your personal project now` : `${isMe(m) ? 'You are' : `${nameOf(m)} is`} now ${ROLE_LABEL[role].toLowerCase()}`);
   if (isMe(m)) meta.reloadProject().catch(() => {});
 }
 
@@ -100,10 +100,10 @@ async function remove(m) {
     isMe(m)
       ? { title: `Leave ${meta.project.name}?`, body: 'You will lose access to its issues unless it is visible to everyone signed on. Another admin would have to restore your access.', confirmLabel: 'Leave project', danger: true }
       : space
-        ? { title: `Stop sharing with ${nameOf(m)}?`, body: space.visibility === 'internal' ? `${nameOf(m)} can still read your space, as everyone who is signed on can.` : `${nameOf(m)} can’t open your space any more.`, confirmLabel: 'Stop sharing', danger: true }
+        ? { title: `Stop sharing with ${nameOf(m)}?`, body: space.visibility === 'internal' ? `${nameOf(m)} can still read your personal project, as everyone who is signed on can.` : `${nameOf(m)} can’t open your personal project any more.`, confirmLabel: 'Stop sharing', danger: true }
       : { title: `Remove ${nameOf(m)}?`, body: `${nameOf(m)} will lose access to ${meta.project.name} unless it is visible to everyone signed on. Issues assigned to them stay assigned.`, confirmLabel: 'Remove', danger: true },
   );
-  if (ok) await run(() => api.delete(`${base}/${m.user.id}`), space ? `Your space is not shared with ${nameOf(m)} any more` : isMe(m) ? `You left ${meta.project.name}` : `Removed ${nameOf(m)}`);
+  if (ok) await run(() => api.delete(`${base}/${m.user.id}`), space ? `Your personal project is not shared with ${nameOf(m)} any more` : isMe(m) ? `You left ${meta.project.name}` : `Removed ${nameOf(m)}`);
 }
   const roleItems = $derived(ROLES.map((r) => ({ id: r.id, label: LABEL[r.id], hint: '', keywords: r.hint })));
 </script>
@@ -112,7 +112,7 @@ async function remove(m) {
   <h2 id="mem-h">{space ? 'People you share it with' : 'Members'}</h2>
   <p class="lede">
     {#if space}
-      They find your space under “Shared with you”. Those who can write can change, move and delete pages, but not move them out of your space. Only you see this list.
+      They find it among their projects. Those who can write can change, move and delete pages, but not move them to another project. Only you see this list.
     {:else}
       {meta.project.visibility === 'internal' ? 'Everyone signed on can see this project; members can also change it.' : 'Only members can see this project.'}
       Admins manage these settings; members create, edit and comment on issues; viewers can only read.

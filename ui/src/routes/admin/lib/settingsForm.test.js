@@ -73,7 +73,7 @@ describe('toPatch', () => {
     expect(toPatch(f, base)).toEqual({ instance_name: 'Acme Tracker', default_theme: 'light' });
   });
 
-  it('switches personal spaces on and off', () => {
+  it('switches personal projects on and off', () => {
     const f = toForm(base);
     f.personal_spaces_enabled = false;
     expect(toPatch(f, base)).toEqual({ personal_spaces_enabled: false });
