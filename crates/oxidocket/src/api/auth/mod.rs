@@ -33,6 +33,7 @@ use uuid::Uuid;
 
 use crate::{
     admin::settings::{EffectiveSignup, signup_policy},
+    api::body::JsonBody,
     audit,
     auth::{CSRF_HEADER, CSRF_VALUE, SESSION_COOKIE, password, session},
     error::{ApiError, ApiResult, Problem},
@@ -279,6 +280,7 @@ pub fn invalid_credentials() -> Response {
 const DUMMY_HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$wGflNGRrUeSGrAgpTipZJg$r49sOomkTf9JAD5wA/ZNg6DIOPJc7f58M5yZ/5GuLqY";
 
 #[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct LoginRequest {
     /// Username or email address.
     pub username: String,
@@ -313,7 +315,7 @@ async fn login(
     client: ClientInfo,
     headers: HeaderMap,
     jar: CookieJar,
-    Json(req): Json<LoginRequest>,
+    JsonBody(req): JsonBody<LoginRequest>,
 ) -> ApiResult<Response> {
     require_csrf(&headers)?;
     // An administrator may turn local accounts off in favour of SSO
@@ -489,6 +491,7 @@ async fn setup_status(State(state): State<AppState>) -> ApiResult<Json<SetupStat
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SignupRequest {
     pub username: String,
     pub password: String,
@@ -515,7 +518,7 @@ async fn signup(
     client: ClientInfo,
     headers: HeaderMap,
     jar: CookieJar,
-    Json(req): Json<SignupRequest>,
+    JsonBody(req): JsonBody<SignupRequest>,
 ) -> ApiResult<(StatusCode, CookieJar, Json<LoginResponse>)> {
     let policy = signup_policy(&state).await?;
     if !policy.enabled {

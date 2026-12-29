@@ -101,8 +101,9 @@ docs/                    this file, API and admin guides
   `ApiError::Validation(field -> messages)` with status 422, which the UI maps
   to inline field errors.
 - Bodies: take JSON with `JsonBody<T>`, which checks its shape and reads it straight into
-  `T`. Never read a body into a `Value` first: small values take about 100 times the memory of
-  their text. The limit is `app::MAX_BODY_BYTES`; a route with longer texts gets a
+  `T`. Give `T` `#[serde(deny_unknown_fields)]`, so that a misspelled field is a 422 and not
+  ignored (`tests/unknown_fields.rs`). Never read a body into a `Value` first: small values take
+  about 100 times the memory of their text. The limit is `app::MAX_BODY_BYTES`; a route with longer texts gets a
   `DefaultBodyLimit::max` of its own. `bodies::limit` counts what the server holds of large
   bodies. A route that streams its body instead of holding it (archives) says so with two
   layers, `DefaultBodyLimit::disable()` and `axum::middleware::from_fn(bodies::streamed)`, and

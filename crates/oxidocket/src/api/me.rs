@@ -196,6 +196,7 @@ async fn get_session(
 }
 
 #[derive(Debug, Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct UpdateMe {
     pub display_name: Option<String>,
     /// `null` or `""` removes the email address.
@@ -222,7 +223,7 @@ async fn update_me(
     State(state): State<AppState>,
     user: AuthUser,
     jar: CookieJar,
-    Json(req): Json<UpdateMe>,
+    JsonBody(req): JsonBody<UpdateMe>,
 ) -> ApiResult<Json<Me>> {
     let changes = UserChanges {
         display_name: req.display_name,
@@ -333,6 +334,7 @@ async fn put_preferences(
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ChangePassword {
     /// Required, except right after signing on with an administrator-issued
     /// temporary password (see `PROOF_CONDITION`).
@@ -580,7 +582,7 @@ async fn change_password(
     client: ClientInfo,
     jar: CookieJar,
     slot: Slot,
-    Json(req): Json<ChangePassword>,
+    JsonBody(req): JsonBody<ChangePassword>,
 ) -> ApiResult<StatusCode> {
     require_session(&user)?;
     let revoke_tokens = req.revoke_tokens;
@@ -672,6 +674,7 @@ pub enum TokenScope {
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CreateToken {
     #[schema(example = "CI pipeline")]
     pub name: String,
