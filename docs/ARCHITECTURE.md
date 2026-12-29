@@ -183,6 +183,10 @@ docs/                    this file, API and admin guides
   builds must not need a live database.
 - Multi-statement changes go in one transaction. Audit entries and
   `events.publish` go in the same transaction.
+- Read what the answer to a change needs in its transaction too, before the commit. If it
+  needed a connection after that and got none, the client would get `503` for a change that
+  was saved, and send it again. `tests/saved_then_busy.rs` checks this: add new changes there.
+  Take what may need a connection of its own (`settings::current`) before the transaction.
 - **Lock order.** A transaction that locks several of these takes them in this
   order:
   1. the settings row;

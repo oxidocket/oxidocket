@@ -77,8 +77,8 @@ async fn create_comment(
         &body.body,
     )
     .await?;
+    let c = one_with_files(&mut *tx, &state.config.secret_key, user.viewer(), c).await?;
     tx.commit().await?;
-    let c = one_with_files(&state.db, &state.config.secret_key, user.viewer(), c).await?;
     Ok((StatusCode::CREATED, Json(c)))
 }
 
@@ -132,8 +132,8 @@ async fn update_comment(
         &body.body,
     )
     .await?;
+    let c = one_with_files(&mut *tx, &state.config.secret_key, user.viewer(), c).await?;
     tx.commit().await?;
-    let c = one_with_files(&state.db, &state.config.secret_key, user.viewer(), c).await?;
     Ok(Json(c))
 }
 
