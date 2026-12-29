@@ -70,10 +70,12 @@ async fn cancel_job(
             job.status
         )));
     }
-    jobs::cancel(&state.db, id).await?;
-    let job = jobs::get(&state.db, id)
+    let mut tx = state.db.begin().await?;
+    jobs::cancel(&mut *tx, id).await?;
+    let job = jobs::get(&mut *tx, id)
         .await?
         .ok_or_else(|| ApiError::not_found("job"))?;
+    tx.commit().await?;
     seen(&state, &user, job)
 }
 

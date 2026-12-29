@@ -14,8 +14,10 @@
 
 use axum::{
     body::{Body, Bytes},
-    extract::{FromRequest, FromRequestParts, Request, rejection::JsonRejection},
-    http::request::Parts,
+    extract::{
+        FromRequest, FromRequestParts, OptionalFromRequest, Request, rejection::JsonRejection,
+    },
+    http::{header, request::Parts},
     response::{IntoResponse, Response},
 };
 use serde::{
@@ -37,7 +39,7 @@ impl<T: DeserializeOwned + Send + 'static> FromRequest<AppState> for JsonBody<T>
         let mut head = Request::new(Body::empty());
         *head.headers_mut() = req.headers().clone();
         if let Err(e @ JsonRejection::MissingJsonContentType(_)) =
-            axum::Json::<IgnoredAny>::from_request(head, state).await
+            <axum::Json<IgnoredAny> as FromRequest<_>>::from_request(head, state).await
         {
             return Err(e.into_response());
         }
@@ -48,6 +50,20 @@ impl<T: DeserializeOwned + Send + 'static> FromRequest<AppState> for JsonBody<T>
             .await
             .map(Self)
             .map_err(IntoResponse::into_response)
+    }
+}
+
+/// `Option<JsonBody<T>>`: `None` without a content type, like `Option<axum::Json<T>>`.
+impl<T: DeserializeOwned + Send + 'static> OptionalFromRequest<AppState> for JsonBody<T> {
+    type Rejection = Response;
+
+    async fn from_request(req: Request, state: &AppState) -> Result<Option<Self>, Self::Rejection> {
+        if !req.headers().contains_key(header::CONTENT_TYPE) {
+            return Ok(None);
+        }
+        <Self as FromRequest<AppState>>::from_request(req, state)
+            .await
+            .map(Some)
     }
 }
 

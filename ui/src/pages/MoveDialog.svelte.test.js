@@ -87,7 +87,7 @@ it('moves the page to the place you choose', async () => {
   await vi.waitFor(() => (flushSync(), expect(pageUi.moving).toBeNull()));
 });
 
-describe('personal spaces', () => {
+describe('personal projects', () => {
   const ada = { id: 'a', username: 'ada', display_name: 'Ada' };
   const space = (more = {}) => ({ id: 's1', name: 'ada', owner: ada, visibility: 'private', my_role: 'admin', shared_with_me: false, read_only: null, access_expires_at: null, ...more });
   afterEach(() => resetSpaces());
@@ -97,13 +97,13 @@ describe('personal spaces', () => {
     adoptSpace(space());
     await open({ isAdmin: true });
     const select = document.querySelector('dialog select');
-    expect([...select.options].map((o) => o.textContent.trim())).toContain('My space');
-    select.value = [...select.options].find((o) => o.textContent.trim() === 'My space').value;
+    expect([...select.options].map((o) => o.textContent.trim())).toContain('My personal project');
+    select.value = [...select.options].find((o) => o.textContent.trim() === 'My personal project').value;
     select.dispatchEvent(new Event('change', { bubbles: true }));
     await vi.waitFor(() => (flushSync(), expect(places().length).toBeGreaterThan(0)));
     api.post.mockRejectedValueOnce(new ApiError(403, { status: 403, detail: 'no' }));
     [...document.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Move here').click();
-    await vi.waitFor(() => (flushSync(), expect(document.querySelector('dialog [role=alert]')?.textContent).toMatch(/This takes an admin of M\d+ who can also write in your space/)));
+    await vi.waitFor(() => (flushSync(), expect(document.querySelector('dialog [role=alert]')?.textContent).toMatch(/This takes an admin of M\d+ who can also write in your personal project/)));
     expect(api.post.mock.calls.at(-1)[1]).toMatchObject({ project: 's1' });
   });
 });

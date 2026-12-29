@@ -2,10 +2,11 @@
 
 // What the screens of personal spaces say, where more than one says it.
 import { serverNow } from '../lib/clock.js';
+import { VISIBILITY } from '../lib/projects.js';
 
 export const SPACE_VISIBILITY = [
-  { id: 'private', label: 'Only people I choose', body: 'Nobody else can read it.' },
-  { id: 'internal', label: 'Everyone signed on', body: 'They can read it. Only people you choose can write.' },
+  { id: 'private', ...VISIBILITY.private, label: 'Only people I choose', short: 'Chosen people', body: 'Nobody else can read it.' },
+  { id: 'internal', ...VISIBILITY.internal, body: 'They can read it. Only people you choose can write.' },
 ];
 export const SPACE_ROLE = { viewer: 'Can read', member: 'Can write', admin: 'Owner' };
 
@@ -22,7 +23,7 @@ export const NOT_AVAILABLE = 'This name is not available.';
 export const nameErrors = (errors = []) => errors.map((e) => (/taken|reserved/.test(e) ? NOT_AVAILABLE : e));
 
 /** Names to suggest to someone, best first. */
-export const suggestions = (username) => ['', '-space', '-pages', '-2'].map((end) => username.slice(0, 64 - end.length) + end);
+export const suggestions = (username) => ['', '-personal', '-pages', '-2'].map((end) => username.slice(0, 64 - end.length) + end);
 
 /** The time left until `iso`, in words that change once a minute. */
 export function timeLeft(iso, now = serverNow()) {
@@ -32,6 +33,6 @@ export function timeLeft(iso, now = serverNow()) {
 
 /** What administrators can and cannot do with a space, for its owner. */
 export const HONEST = [
-  'An administrator can open your space for an hour, with a reason. You always get a notification with their name and the reason.',
+  'An administrator can open your personal project for an hour, with a reason. You always get a notification with their name and the reason.',
   'Someone who resets your password, controls how you sign on, or runs this server could still read it as you, and you would get no notification. Don’t keep anything here that nobody who runs this server may ever see.',
 ];

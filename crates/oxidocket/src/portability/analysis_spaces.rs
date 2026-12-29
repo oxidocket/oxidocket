@@ -73,7 +73,7 @@ impl Sealed {
 
 impl Analyzer {
     pub(super) fn space(&mut self, at: At, s: SpaceRecord) {
-        let rec = "personal space";
+        let rec = "personal project";
         self.unique_id(at, rec, s.id);
         self.user_ref(at, rec, "owner_id", s.owner_id);
         if !self.spaces.is_empty() {
@@ -82,7 +82,7 @@ impl Analyzer {
                 at,
                 rec,
                 None,
-                "only one personal space is allowed",
+                "only one personal project is allowed",
             ));
         }
         self.project_keys.insert(s.id, rec.to_owned());
@@ -110,7 +110,7 @@ impl Analyzer {
                 at,
                 rec,
                 Some("role"),
-                "must be member or viewer in a personal space",
+                "must be member or viewer in a personal project",
             ));
         }
     }
@@ -167,7 +167,7 @@ impl Analyzer {
             self.error(Finding::new(
                 "too_many_records",
                 format!(
-                    "the personal spaces have more than {most} records (OXIDOCKET_IMPORT_MAX_RECORDS)"
+                    "the personal projects have more than {most} records (OXIDOCKET_IMPORT_MAX_RECORDS)"
                 ),
             ));
         }
@@ -221,7 +221,7 @@ fn contents_problem(contents: &Analyzer) -> String {
 
 impl Reading {
     fn fail(&mut self, why: &str) {
-        tracing::warn!(space = %self.space_id, why, "a personal space in an archive cannot be used");
+        tracing::warn!(space = %self.space_id, why, "a personal project in an archive cannot be used");
         self.contents = None;
         self.problem = Some(SpaceProblem::Damaged);
     }

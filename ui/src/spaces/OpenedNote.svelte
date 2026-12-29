@@ -26,7 +26,7 @@
 
 <aside class="opened" aria-label="Opened as an administrator">
   <Icon name="eye" size={16} />
-  <p>You opened this space as an administrator{owner ? `, and ${owner} was told` : ''}. You can read it, not change it.</p>
+  <p>You opened this personal project as an administrator{owner ? `, and ${owner} was told` : ''}. You can read it, not change it.</p>
   <time datetime={space.access_expires_at} title={formatDateTime(space.access_expires_at)}>{timeLeft(space.access_expires_at, now)}</time>
 </aside>
 

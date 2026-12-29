@@ -246,7 +246,7 @@ async fn projects_of(db: &PgPool, topics: &[(String, Uuid)]) -> ApiResult<HashSe
     Ok(projects.map(|id| format!("project:{id}")).collect())
 }
 
-/// What about the personal spaces among these projects can end access without
+/// What about the personal projects among these projects can end access without
 /// an event on their topics.
 #[derive(Debug, Default, PartialEq, Eq, sqlx::FromRow)]
 struct Spaces {

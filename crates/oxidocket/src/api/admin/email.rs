@@ -15,6 +15,7 @@ use axum::{
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sqlx::PgExecutor;
 use utoipa::ToSchema;
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
@@ -133,14 +134,17 @@ pub struct EmailTestResult {
     pub retryable: Option<bool>,
 }
 
-async fn view(state: &AppState, stored: Option<&Stored>) -> ApiResult<EmailStatus> {
+async fn view(
+    db: impl PgExecutor<'_>,
+    key: &SecretKey,
+    stored: Option<&Stored>,
+) -> ApiResult<EmailStatus> {
     let Some(stored) = stored else {
         return Ok(EmailStatus {
             configured: false,
             settings: None,
         });
     };
-    let key = &state.config.secret_key;
     let (from_address, from_name, reply_to) = match stored.sender(key) {
         Ok(s) => (Some(s.from_address), s.from_name, s.reply_to),
         Err(_) => (None, None, None),
@@ -158,7 +162,7 @@ async fn view(state: &AppState, stored: Option<&Stored>) -> ApiResult<EmailStatu
             readable: stored.is_readable(key),
             version: stored.version,
             updated_at: stored.updated_at,
-            updated_by: users::get_ref(&state.db, key, stored.updated_by).await?,
+            updated_by: users::get_ref(db, key, stored.updated_by).await?,
         }),
     })
 }
@@ -168,11 +172,15 @@ fn version(stored: Option<&Stored>) -> i64 {
     stored.map_or(0, |s| s.version)
 }
 
-async fn respond_with(state: &AppState, stored: Option<&Stored>) -> ApiResult<Response> {
+async fn respond_with(
+    db: impl PgExecutor<'_>,
+    key: &SecretKey,
+    stored: Option<&Stored>,
+) -> ApiResult<Response> {
     Ok(respond(
         StatusCode::OK,
         version(stored),
-        &view(state, stored).await?,
+        &view(db, key, stored).await?,
     ))
 }
 
@@ -187,7 +195,8 @@ async fn respond_with(state: &AppState, stored: Option<&Stored>) -> ApiResult<Re
     extensions(("x-oxidocket-admin" = json!(true))),
 )]
 async fn get_email(State(state): State<AppState>, _admin: AdminUser) -> ApiResult<Response> {
-    respond_with(&state, email::load(&state.db).await?.as_ref()).await
+    let stored = email::load(&state.db).await?;
+    respond_with(&state.db, &state.config.secret_key, stored.as_ref()).await
 }
 
 /// Trimmed; blank text means none.
@@ -432,7 +441,7 @@ async fn update_email(
         .filter(|name| !new_secrets.contains_key(*name));
     let secrets_changed: BTreeSet<&String> = entered.map(|(name, _)| name).chain(gone).collect();
     if changed.is_empty() && secrets_changed.is_empty() {
-        return respond_with(&state, current).await;
+        return respond_with(&mut *tx, key, current).await;
     }
     let stored = email::save(
         &mut *tx,
@@ -464,8 +473,9 @@ async fn update_email(
         ),
     )
     .await?;
+    let answer = respond_with(&mut *tx, key, Some(&stored)).await?;
     tx.commit().await?;
-    respond_with(&state, Some(&stored)).await
+    Ok(answer)
 }
 
 /// Remove the email settings and the stored credentials. Nothing is sent

@@ -12,7 +12,7 @@ mod work_support;
 
 use std::time::Duration;
 
-use attachment_support::count;
+use attachment_support::{count, slow_body};
 use axum::{body::Bytes, http::Method};
 use common::{RequestBuilder, TestApp, TestResponse, TestUser, own_pool};
 use futures_util::{FutureExt, StreamExt, future::join_all};
@@ -30,7 +30,6 @@ use portability_support::{
 use scan_support::{Scan, plaintext_hits_in};
 use serde_json::{Value, json};
 use sqlx::PgPool;
-use tokio::sync::mpsc;
 use uuid::Uuid;
 use work_support::{Team, add_member, create_issue, create_project, meanwhile, set_role, team};
 
@@ -122,18 +121,6 @@ async fn set(app: &TestApp, admin: &TestUser, settings: Value) {
         .send()
         .await
         .assert_status(200);
-}
-
-/// A body whose pieces the test sends itself.
-fn slow_body() -> (
-    mpsc::Sender<Result<Bytes, std::io::Error>>,
-    axum::body::Body,
-) {
-    let (tx, rx) = mpsc::channel(1);
-    let pieces = futures_util::stream::unfold(rx, |mut rx| async {
-        rx.recv().await.map(|piece| (piece, rx))
-    });
-    (tx, axum::body::Body::from_stream(pieces))
 }
 
 // ------------------------------------------------------------ store and read

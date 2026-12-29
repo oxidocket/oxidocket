@@ -31,7 +31,7 @@ use crate::{
 const ACCESS_MINUTES: i32 = 60;
 const MAX_REASON: usize = 500;
 
-/// A space as administrators see it, without how it is shared.
+/// A personal project as administrators see it, without how it is shared.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct AdminSpace {
     pub id: Uuid,
@@ -41,8 +41,8 @@ pub struct AdminSpace {
     pub owner_is_active: bool,
     /// Since when without a break.
     pub owner_deactivated_at: Option<DateTime<Utc>>,
-    /// The owner left: is deleted, or has been deactivated for 7 days. The space
-    /// can be given to someone else.
+    /// The owner left: is deleted, or has been deactivated for 7 days. The
+    /// personal project can be given to someone else.
     pub can_reassign: bool,
     /// The caller's role, `null` if they cannot open it.
     pub my_role: Option<ProjectRole>,
@@ -133,7 +133,7 @@ pub async fn open(
 ) -> ApiResult<Space> {
     if admin.reach != Reach::InPerson {
         return Err(ApiError::forbidden(
-            "only an administrator who is signed on can open a personal space, not a token",
+            "only an administrator who is signed on can open a personal project, not a token",
         ));
     }
     let mut errors = FieldErrors::default();
@@ -150,7 +150,7 @@ pub async fn open(
     if space.my_role.is_some() {
         return Err(ApiError::ConflictOf(
             "space_open",
-            "you can already open this space".into(),
+            "you can already open this personal project".into(),
         ));
     }
     let access = Uuid::now_v7();
@@ -200,7 +200,7 @@ pub(super) async fn end_access(
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NewOwner {
-    /// An active person without a space of their own.
+    /// An active person without a personal project of their own.
     pub user_id: Uuid,
 }
 
@@ -229,7 +229,7 @@ pub async fn reassign(
     if !now.can_reassign || now.owner.map(|o| o.id) != old_owner {
         return Err(ApiError::ConflictOf(
             "owner_recently_active",
-            "only the space of someone who left can be given away: whose account is deleted, or has been deactivated for 7 days without a break".into(),
+            "only the personal project of someone who left can be given away: whose account is deleted, or has been deactivated for 7 days without a break".into(),
         ));
     }
     if !work::is_active_user(w.conn, new_owner).await? {
@@ -241,7 +241,10 @@ pub async fn reassign(
             .fetch_one(&mut *w.conn)
             .await?;
     if has_one {
-        return Err(ApiError::invalid("user_id", "already has a personal space"));
+        return Err(ApiError::invalid(
+            "user_id",
+            "already has a personal project",
+        ));
     }
     // Before the change: the log keeps whose space it was.
     let data = json!({ "from": old_owner, "user_id": new_owner });
@@ -303,5 +306,5 @@ pub(super) async fn rename_after(
             return Ok(());
         }
     }
-    Err(ApiError::conflict("no free name for the space"))
+    Err(ApiError::conflict("no free name for the personal project"))
 }
