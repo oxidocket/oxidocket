@@ -43,6 +43,7 @@ pub struct Status {
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema, sqlx::FromRow,
 )]
+#[serde(deny_unknown_fields)]
 pub struct Transition {
     pub from_status_id: Uuid,
     pub to_status_id: Uuid,

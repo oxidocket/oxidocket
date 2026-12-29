@@ -608,11 +608,15 @@ async fn signup_creates_a_regular_user_and_signs_in(pool: PgPool) {
         assert!(res.json["errors"][field].is_array(), "{field}");
     }
 
-    let res = signup(json!({
+    let mut dave = json!({
         "username": "dave", "password": "long enough pass",
         "email": "dave@example.com", "display_name": "Dave", "is_admin": true
-    }))
-    .await;
+    });
+    let res = signup(dave.clone()).await;
+    res.assert_status(422);
+    assert!(res.json["errors"]["is_admin"].is_array(), "{}", res.json);
+    dave.as_object_mut().unwrap().remove("is_admin");
+    let res = signup(dave).await;
     res.assert_status(201);
     assert_eq!(res.json["user"]["is_admin"], false);
     assert_eq!(res.json["user"]["display_name"], "Dave");
@@ -668,9 +672,7 @@ async fn me_profile_updates_validate_and_never_touch_privileges(pool: PgPool) {
         .json(json!({
             "display_name": "  Alice A.  ",
             "email": "a@new.example",
-            "avatar_url": "https://img.example/a.png",
-            "is_admin": true,
-            "is_active": false
+            "avatar_url": "https://img.example/a.png"
         }))
         .send()
         .await;
@@ -682,6 +684,17 @@ async fn me_profile_updates_validate_and_never_touch_privileges(pool: PgPool) {
     assert_eq!(res.json["is_active"], true);
     assert_eq!(res.json["preferences"]["theme"], "dark");
 
+    for (field, value) in [("is_admin", true), ("is_active", false)] {
+        let res = app
+            .patch("/api/v1/me")
+            .token(&alice)
+            .json(json!({ "display_name": "Root", field: value }))
+            .send()
+            .await;
+        res.assert_status(422);
+        assert!(res.json["errors"][field].is_array(), "{}", res.json);
+    }
+
     // null clears; absent leaves unchanged.
     let res = app
         .patch("/api/v1/me")
@@ -692,6 +705,9 @@ async fn me_profile_updates_validate_and_never_touch_privileges(pool: PgPool) {
     res.assert_status(200);
     assert!(res.json["avatar_url"].is_null());
     assert_eq!(res.json["email"], "a@new.example");
+    assert_eq!(res.json["display_name"], "Alice A.");
+    assert_eq!(res.json["is_admin"], false);
+    assert_eq!(res.json["is_active"], true);
 
     let res = app
         .patch("/api/v1/me")

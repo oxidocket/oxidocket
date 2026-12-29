@@ -20,6 +20,7 @@ use uuid::Uuid;
 
 use super::{
     auth::limiter,
+    body::JsonBody,
     me::{self, TokenInfo},
     pagination::{CountedPage, Page, PageParams},
 };
@@ -286,6 +287,7 @@ async fn get_user(
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CreateUser {
     pub username: String,
     pub email: Option<String>,
@@ -324,7 +326,7 @@ async fn create_user(
     State(state): State<AppState>,
     admin: AdminUser,
     slot: Slot,
-    Json(req): Json<CreateUser>,
+    JsonBody(req): JsonBody<CreateUser>,
 ) -> ApiResult<(StatusCode, Json<UserWithPassword>)> {
     let username = req.username.trim().to_owned();
     let email = users::normalize_email(req.email);
@@ -374,6 +376,7 @@ async fn create_user(
 }
 
 #[derive(Debug, Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct UpdateUser {
     pub display_name: Option<String>,
     #[serde(default, deserialize_with = "crate::api::serde_util::double_option")]
@@ -408,7 +411,7 @@ async fn update_user(
     State(state): State<AppState>,
     admin: AdminUser,
     Path(id): Path<Uuid>,
-    Json(req): Json<UpdateUser>,
+    JsonBody(req): JsonBody<UpdateUser>,
 ) -> ApiResult<Json<User>> {
     let changes = UserChanges {
         display_name: req.display_name,
@@ -467,6 +470,7 @@ async fn update_user(
 }
 
 #[derive(Debug, Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ResetPassword {
     /// Omit to have a strong password generated and returned once.
     pub new_password: Option<String>,
@@ -505,9 +509,9 @@ async fn reset_password(
     admin: AdminUser,
     Path(id): Path<Uuid>,
     slot: Slot,
-    body: Option<Json<ResetPassword>>,
+    body: Option<JsonBody<ResetPassword>>,
 ) -> ApiResult<Json<ResetPasswordResult>> {
-    let req = body.map(|Json(b)| b).unwrap_or_default();
+    let req = body.map(|JsonBody(b)| b).unwrap_or_default();
     if let Some(p) = &req.new_password {
         let errs = users::password_errors(p);
         if !errs.is_empty() {
