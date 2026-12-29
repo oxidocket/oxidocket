@@ -74,8 +74,8 @@ OxiDocket's tests do exactly that.
 | `format`            | Always `oxidocket-archive`. |
 | `format_version`    | Integer schema version of every file in the archive (this document: `2`). |
 | `oxidocket_version` | The server version that wrote it (informational). |
-| `scope.kind`        | `project` (one or more projects and the people they reference) `instance` (everything), or `space` (one personal space, exported by its owner). |
-| `spaces_key`        | Instance scope only: which key the personal spaces are sealed with (see [Sealed personal spaces](#sealed-personal-spaces)). It says nothing about the key itself. |
+| `scope.kind`        | `project` (one or more projects and the people they reference) `instance` (everything), or `space` (one personal project, exported by its owner). |
+| `spaces_key`        | Instance scope only: which key the personal projects are sealed with (see [Sealed personal projects](#sealed-personal-projects)). It says nothing about the key itself. |
 | `scope.project_keys`| Project scope only: the exported projects' keys at export time. |
 | `created_at`        | Export time (RFC 3339, UTC). |
 | `includes.emails`   | User emails are present. In project archives they are matching hints only, and only instance administrators can include them. |
@@ -100,7 +100,7 @@ are an error, so adding a field requires a new format version.
 | `instance_settings.ndjson`  | `settings, local_login_enabled` (instance scope; one record) | — |
 | `auth_providers.ndjson`     | `id, kind, name, enabled, position, config, created_at, updated_at` (instance scope) | `id` |
 | `projects.ndjson`           | `id, key, name, description, lead_id, visibility, color, icon, is_archived, transitions_restricted, tickets_enabled, pages_enabled, tickets_public, pages_public, issue_seq, created_by, created_at, updated_at` | `key` (byte order) |
-| `spaces.ndjson`             | `id, name, owner_id, visibility, created_at, updated_at` (space scope; one record) | `id` |
+| `spaces.ndjson`             | `id, name, owner_id, visibility, created_at, updated_at` (`space` scope; one record) | `id` |
 | `members.ndjson`            | `project_id, user_id, role, added_at` | `project_id, user_id` |
 | `issue_types.ndjson`        | `id, project_id, name, description, icon, color, level, position, created_at` | `project_id, position, id` |
 | `statuses.ndjson`           | `id, project_id, name, category, color, position, created_at` | `project_id, position, id` |
@@ -153,8 +153,8 @@ Field notes:
   say what [everyone can read](public-access.md). In an archive without them, both
   are `false`.
 - **members:** `role` is `viewer`, `member` or `admin`.
-- **spaces, and `project_id`:** a personal space has members, files and pages
-  like a project. In their records, `project_id` is the id of the space.
+- **spaces, and `project_id`:** the format calls personal projects `spaces`. One has members,
+  files and pages like any project. In their records, `project_id` is its id.
 - **attachments:** the files that a text of the project refers to: a
   description, a comment or any version of a page. Files that no text uses are
   left out. `sha256` and `size_bytes` are those of the whole file. The media type
@@ -213,27 +213,27 @@ Field notes:
 
 **Instance-only data.** A project archive must not contain instance settings,
 SSO providers, users' `account`/`auth_source`/`external_id`, saved filters
-that are not shared with a project, notification settings, or personal spaces. The
-archive of a personal space holds that space, its members, files and pages, and the
+that are not shared with a project, notification settings, or personal projects. The
+archive of a personal project holds that project, its members, files and pages, and the
 names of the people they refer to, but nothing else. An instance archive must not
-contain a personal space that is not sealed. OxiDocket refuses such an archive on upload
+contain a personal project that is not sealed. OxiDocket refuses such an archive on upload
 (422, with the file and line) and again at apply, whatever the plan said.
 
 Not exported: sessions, API tokens, the audit log, jobs, pending exports,
 the outgoing email settings, invitations and notifications (the inbox). These are operational or short-lived data of one
-instance, not user data. Of personal spaces, names on hold and who opened one are
+instance, not user data. Of personal projects, names on hold and who opened one are
 not exported either. Notifications only show recent activity, which the
 archived issues, comments and history already contain.
 
-## Sealed personal spaces
+## Sealed personal projects
 
-An instance archive holds the personal spaces of everyone, but whoever makes the
-archive may not read them (see [Personal spaces](personal-spaces.md)). So they
-are encrypted, in `sealed_spaces.ndjson`. The archive shows the id of each space,
+An instance archive holds the personal projects of everyone, but whoever makes the
+archive may not read them (see [Personal projects](personal-projects.md)). So they
+are encrypted, in `sealed_spaces.ndjson`. The archive shows the id of each personal project,
 the id of its owner, and how much it holds in total. It does not show its name,
 whom it is shared with, or how many pages or files it has.
 
-**The content.** Each space is one stream of lines:
+**The content.** Each personal project is one stream of lines:
 
 1. `#people`, then a JSON object in one line: the id of the owner and of each
    member, each with two digests in hexadecimal:
@@ -254,29 +254,29 @@ ciphertext with its tag.
 - The key is derived from `OXIDOCKET_SECRET_KEY` for this purpose alone.
 - Each block is bound to `space_id`, `owner_id`, `seq`, `last` and the nonce of the
   block before it. Blocks that are changed, moved, left out, or taken from another
-  space or from another version of the same space do not open.
-- **A whole sealed space from an older archive does open** in a newer one, if the accounts
-  of its people have not changed since. It brings back what the space held then, and shares
-  it with the people it was shared with then, also those who were removed since. An
+  project or from another version of the same project do not open.
+- **A whole sealed personal project from an older archive does open** in a newer one, if the
+  accounts of its people have not changed since. It brings back what the project held then, and
+  shares it with the people it was shared with then, also those who were removed since. An
   importer cannot detect this. So protect old archives like new ones.
 - The nonce is computed from all of these and the content. So the same data gives the
   same bytes again (see [Round-trip guarantee](#round-trip-guarantee)), and equal
-  pages in two spaces look different.
+  pages in two projects look different.
 
-**To import them**, an instance needs the same secret key. It compares
-`manifest.spaces_key` with its own. If they differ, it leaves the spaces out, with a
-warning in the plan that says how many, and imports the rest. If they are the same, every space
-must open, and the account of its owner and of each member in `users.ndjson` must match
-its `record` digest: otherwise someone could change a password in the archive and read the space
-after the import. If not, the **whole archive is refused**, because it was changed or was
-not sealed with the key it names. It is also refused if a project, or anything else
-outside the space, has an id from inside it.
+**To import them**, an instance needs the same secret key. It compares `manifest.spaces_key`
+with its own. If they differ, it leaves the personal projects out, with a warning in the plan
+that says how many, and imports the rest. If they are the same, every personal project must
+open, and the account of its owner and of each member in `users.ndjson` must match its `record`
+digest: otherwise someone could change a password in the archive and read the personal project
+after the import. If not, the **whole archive is refused**, because it was changed or was not
+sealed with the key it names. It is also refused if a project, or anything else outside the
+personal project, has an id from inside it.
 
 The accounts that are on the instance already count as well. One that was made there is
 the same person if it has the same id. One that came with an earlier import must also have
 the same `sign_on` digest: otherwise someone could first import an account with the id of
 the owner and a password that they know, and then a genuine archive. If it differs for the
-owner, the space is left out. If it differs for a member, the space is not shared with them.
+owner, the personal project is left out. If it differs for a member, it is not shared with them.
 
 ## Import rules
 
@@ -351,7 +351,7 @@ has two parts:
 | Version | What changed |
 |---|---|
 | 1 | The first format. |
-| 2 | Pages, files and personal spaces: `spaces`, `attachments`, `pages`, `page_versions`, `attachment_data`, `sealed_spaces`, `manifest.spaces_key`, the scope `space`, and `tickets_enabled` and `pages_enabled` of projects (both are `true` for a version 1 archive). |
+| 2 | Pages, files and personal projects: `spaces`, `attachments`, `pages`, `page_versions`, `attachment_data`, `sealed_spaces`, `manifest.spaces_key`, the scope `space`, and `tickets_enabled` and `pages_enabled` of projects (both are `true` for a version 1 archive). |
 
 Readers therefore only ever see the current version, and archives from any
 older version stay importable. Hashes are verified on the original bytes,
@@ -359,15 +359,14 @@ before any upgrade.
 
 ## Round-trip guarantee
 
-Export a project, a set of projects or the whole instance, import it into an
-empty instance, then export again. The entity files come out byte-identical.
-This includes the bytes of files and, if the secret key is the same, the sealed
-personal spaces, provided that the archives include the password hashes (without them,
-people sign on in another way after the import, and the sealed spaces say so). The archive of a single personal space comes back without the people it was
-shared with, and private. The manifest differs only in `created_at`. Accounts that were **matched** to
-existing local accounts (for example the importing administrator) differ too:
-they take the local account's id and profile, and references to them are updated to match. An
-import never switches local sign-on off (`local_login_enabled`), because SSO
-secrets are not exported.
-`tests/portability.rs`, `tests/portability_pages.rs` and
+Export a project, a set of projects or the whole instance, import it into an empty instance,
+then export again. The entity files come out byte-identical. This includes the bytes of files
+and, if the secret key is the same, the sealed personal projects, provided that the archives
+include the password hashes (without them, people sign on in another way after the import, and
+the sealed personal projects say so). The archive of a single personal project comes back
+without the people it was shared with, and private. The manifest differs only in `created_at`.
+Accounts that were **matched** to existing local accounts (for example the importing
+administrator) differ too: they take the local account's id and profile, and references to them
+are updated to match. An import never switches local sign-on off (`local_login_enabled`),
+because SSO secrets are not exported. `tests/portability.rs`, `tests/portability_pages.rs` and
 `tests/portability_spaces.rs` enforce this.

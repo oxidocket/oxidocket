@@ -26,7 +26,7 @@ pub struct PageCard {
     /// The page's address in the web UI now.
     pub path: String,
     pub project: PageProject,
-    /// `null` unless the page is in a personal space.
+    /// `null` unless the page is in a personal project.
     pub space: Option<PageSpace>,
     /// The pages above this one, from the top level down.
     pub ancestors: Vec<Ancestor>,

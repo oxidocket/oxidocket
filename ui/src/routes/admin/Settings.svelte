@@ -606,11 +606,11 @@
       </fieldset>
     </section>
 
-    <!-- Personal spaces -->
+    <!-- Personal projects -->
     <section class="panel sec" id="spaces" aria-labelledby="h-spaces">
       <div class="sec-head">
-        <h3 id="h-spaces">Personal spaces</h3>
-        <p>A place for pages that belongs to one person, private until they share it. <a href="/admin/spaces">See all spaces</a></p>
+        <h3 id="h-spaces">Personal projects</h3>
+        <p>A project of pages that belongs to one person, private until they share it. <a href="/admin/spaces">See all personal projects</a></p>
       </div>
       {@render choices('personal_spaces', SPACES, () => (form.personal_spaces_enabled ? 'on' : 'off'), (v) => (form.personal_spaces_enabled = v === 'on'), 'h-spaces')}
       {@render fieldError('personal_spaces_enabled')}

@@ -38,8 +38,8 @@ async function start(...items) {
 
 it('opens a space for an hour, with a reason that the owner gets', async () => {
   await start(listed());
-  expect(button('Give away the space of Grace Hopper')).toBeUndefined();
-  button('Open the space of Grace Hopper').click();
+  expect(button('Give away the personal project of Grace Hopper')).toBeUndefined();
+  button('Open the personal project of Grace Hopper').click();
   await shows('Grace Hopper gets a notification');
   button('Open for an hour').click();
   await shows('Write why you need to read it.');
@@ -57,7 +57,7 @@ it('opens a space for an hour, with a reason that the owner gets', async () => {
 
 it('says when a space can be given away, before one tries', async () => {
   await start(listed({ owner_is_active: false, owner_deactivated_at: '2026-01-01T12:00:00Z' }));
-  button('Give away the space of Grace Hopper').click();
+  button('Give away the personal project of Grace Hopper').click();
   await shows('deactivated for 7 days without a break');
   await shows('Jan 8, 2026');
   expect(button('Give it away')).toBeUndefined();
@@ -66,6 +66,6 @@ it('says when a space can be given away, before one tries', async () => {
 it('offers nothing that fails while spaces are switched off', async () => {
   instance.personal_spaces_enabled = false;
   await start(listed(), listed({ id: 's2', name: 'left', owner_is_active: false, can_reassign: true }));
-  await shows('Personal spaces are switched off.');
+  await shows('Personal projects are switched off.');
   expect(document.querySelectorAll('tbody button')).toHaveLength(0);
 });

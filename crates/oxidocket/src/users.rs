@@ -271,7 +271,10 @@ impl UserRow {
 impl User {
     /// Fill in `sign_in_method(s)`. They reveal authentication details: only for
     /// responses to administrators.
-    pub async fn with_sign_in_methods(users: Vec<Self>, db: &sqlx::PgPool) -> ApiResult<Vec<Self>> {
+    pub async fn with_sign_in_methods(
+        users: Vec<Self>,
+        db: impl PgExecutor<'_>,
+    ) -> ApiResult<Vec<Self>> {
         let ids: Vec<Uuid> = users.iter().map(|u| u.id).collect();
         let mut methods = crate::sso::guards::sign_in_methods(db, &ids).await?;
         Ok(users
@@ -963,8 +966,8 @@ impl UserChanges {
     }
 }
 
-/// Revoke every active API token of a user (admin reset, deactivation, or
-/// "sign out everywhere"). Returns how many were revoked.
+/// Revoke every API token of a user, also expired ones (admin reset,
+/// deactivation, or "sign out everywhere"). Returns how many were revoked.
 pub async fn revoke_all_tokens(conn: &mut sqlx::PgConnection, user_id: Uuid) -> ApiResult<u64> {
     // By id, like everyone who locks several tokens (docs/ARCHITECTURE.md).
     sqlx::query(

@@ -44,7 +44,7 @@ describe('MCP grants', () => {
     });
   });
 
-  it('includes personal spaces only with something that could reach them', () => {
+  it('includes personal projects only with something that could reach them', () => {
     expect(settle([], ['issues.read', 'spaces.include'])).toEqual(['issues.read']);
     for (const [scopes, grants] of [
       [[], ['spaces.include', 'pages.search']],
@@ -66,24 +66,24 @@ describe('MCP grants', () => {
     expect(accessSummary(['read'], [])).toEqual([
       'Read everything that you can, over the REST API. An agent that has the token can do this too.',
       'No tools for agents (MCP).',
-      'Nothing in personal spaces, not even in yours.',
+      'Nothing in personal projects, not even in yours.',
     ]);
     expect(accessSummary([], ['pages.read', 'issues.read', 'spaces.include'])).toEqual([
       'Nothing over the REST API.',
       'As an agent (MCP): read issues, read pages.',
-      'All of this also in your personal space, and in those of others that you can open.',
+      'All of this also in your personal project, and in those of others that you can open.',
     ]);
     expect(accessSummary(['write', 'read'], [])[0]).toMatch(/^Read and change/);
     expect(accessSummary(['admin'], [])[0]).toMatch(/manage this instance/);
   });
 
-  it('says that an administrator’s token opens accounts, with personal spaces or without', () => {
+  it('says that an administrator’s token opens accounts, with personal projects or without', () => {
     for (const grants of [[], ['spaces.include']])
-      expect(accessSummary(['read', 'write', 'admin'], grants).at(-1)).toMatch(/reset the passwords of others.*personal spaces included/);
+      expect(accessSummary(['read', 'write', 'admin'], grants).at(-1)).toMatch(/reset the passwords of others.*personal projects included/);
     expect(accessSummary(['write'], ['spaces.include']).join()).not.toMatch(/passwords/);
   });
 
-  it('tells grants that open tools from the one for personal spaces', () => {
+  it('tells grants that open tools from the one for personal projects', () => {
     expect(toolGrants(['spaces.include'])).toEqual([]);
     expect(toolGrants(['pages.read', 'spaces.include'])).toEqual(['pages.read']);
     expect(toolGrants(undefined)).toEqual([]);

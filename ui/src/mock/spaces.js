@@ -29,7 +29,7 @@ export function spaceRoutes({ Problem, invalid, notFound, adminOnly, publish }) 
   const conflict = (type, detail) => new Problem(409, 'Conflict', detail, undefined, { type });
   const ownOf = (db, user) => db.spaces.find((s) => s.owner?.id === user.id);
   const mustBeOn = (db) => {
-    if (!db.settings.personal_spaces_enabled) throw conflict('personal_spaces_off', 'personal spaces are switched off');
+    if (!db.settings.personal_spaces_enabled) throw conflict('personal_spaces_off', 'personal projects are switched off');
   };
   const view = (db, user, s) => {
     const { id, name, owner, visibility, created_at, updated_at } = s;
@@ -73,27 +73,27 @@ export function spaceRoutes({ Problem, invalid, notFound, adminOnly, publish }) 
   /** A space whose member list this is about: only its owner has one. */
   const shared = (db, user, id) => {
     const s = db.spaces.find((x) => x.id === id);
-    if (s && s.owner?.id !== user.id) throw new Problem(403, 'Forbidden', 'only the owner sees whom a space is shared with');
+    if (s && s.owner?.id !== user.id) throw new Problem(403, 'Forbidden', 'only the owner sees whom a personal project is shared with');
     return s;
   };
   const memberOf = (db, m) => ({ user: userRef(db.users.find((u) => u.id === m.user_id)), role: m.role });
   const byId = (db, id) => db.spaces.find((s) => s.id === id) ?? (() => { throw notFound(); })();
-  const route = (method, path, op, summary, handler, more = {}) => ({ method, path, tag: path.startsWith('/admin') ? 'admin' : 'spaces', op, summary, handler, ...more });
+  const route = (method, path, op, summary, handler, more = {}) => ({ method, path, tag: path.startsWith('/admin') ? 'admin' : 'personal-projects', op, summary, handler, ...more });
 
   return {
     /** The member list of a space, or nothing if this is a project. */
     membersOf: (db, user, id) => shared(db, user, id)?.members.map((m) => memberOf(db, m)),
     routes: [
-      route('GET', '/me/space', 'getMySpace', 'Your personal space.', ({ db, user }) => view(db, user, ownOf(db, user) ?? (() => { throw notFound(); })())),
-      route('POST', '/me/space', 'createMySpace', 'Create your personal space.', ({ db, user, body }) => {
+      route('GET', '/me/space', 'getMySpace', 'Your personal project.', ({ db, user }) => view(db, user, ownOf(db, user) ?? (() => { throw notFound(); })())),
+      route('POST', '/me/space', 'createMySpace', 'Create your personal project.', ({ db, user, body }) => {
         mustBeOn(db);
-        if (ownOf(db, user)) throw conflict('space_exists', 'you have a personal space already');
+        if (ownOf(db, user)) throw conflict('space_exists', 'you have a personal project already');
         const at = new Date().toISOString();
         const s = { id: newId(), name: named(db, user, body.name ?? user.username), owner: userRef(user), visibility: body.visibility ?? 'private', members: [], opened: {}, created_at: at, updated_at: at };
         db.spaces.push(s);
         return view(db, user, s);
       }, { status: 201 }),
-      route('PATCH', '/me/space', 'updateMySpace', 'Rename your space, or change who can read it.', ({ db, user, body }) => {
+      route('PATCH', '/me/space', 'updateMySpace', 'Rename your personal project, or change who can read it.', ({ db, user, body }) => {
         mustBeOn(db);
         const s = ownOf(db, user);
         if (!s) throw notFound();
@@ -102,56 +102,56 @@ export function spaceRoutes({ Problem, invalid, notFound, adminOnly, publish }) 
         tell(s);
         return view(db, user, s);
       }),
-      route('GET', '/me/space/name', 'checkSpaceName', 'Whether a name is available for your space.', ({ db, user, query }) => ({ available: available(db, user, query.name ?? '') }), { query: ['name'] }),
-      route('GET', '/spaces', 'listSpaces', 'The spaces you can read.', ({ db, user, query }) =>
+      route('GET', '/me/space/name', 'checkSpaceName', 'Whether a name is available for your personal project.', ({ db, user, query }) => ({ available: available(db, user, query.name ?? '') }), { query: ['name'] }),
+      route('GET', '/spaces', 'listSpaces', 'The personal projects you can read.', ({ db, user, query }) =>
         page(db.spaces.filter((s) => {
           if (!matches(s, query.q)) return false;
           if (s.owner?.id === user.id) return query.own === 'true';
           return s.members.some((m) => m.user_id === user.id) || (query.shared_with !== 'me' && s.visibility === 'internal');
         }).map((s) => view(db, user, s))), { query: ['q', 'shared_with', 'own', 'limit', 'cursor'] }),
-      route('GET', '/spaces/{name}', 'getSpace', 'A space by its name.', ({ db, user, params }) => {
+      route('GET', '/spaces/{name}', 'getSpace', 'A personal project by its name.', ({ db, user, params }) => {
         const s = db.spaces.find((x) => x.name.toLowerCase() === params.name.toLowerCase());
         if (!s || !spaceAsProject(db, s.id)) throw notFound();
         return view(db, user, s);
       }),
-      route('POST', '/projects/{key}/members', 'addProjectMember', 'Share your space with someone. (The mock does this only for spaces.)', ({ db, user, params, body }) => {
+      route('POST', '/projects/{key}/members', 'addProjectMember', 'Share your personal project with someone. (The mock does this only for these.)', ({ db, user, params, body }) => {
         const s = shared(db, user, params.key) ?? (() => { throw notFound(); })();
         const m = { user_id: body.user_id, role: body.role };
         s.members = [...s.members.filter((x) => x.user_id !== m.user_id), m];
         tell(s);
         return memberOf(db, m);
       }, { status: 201 }),
-      route('PATCH', '/projects/{key}/members/{user}', 'updateProjectMember', 'Change what someone can do in your space.', ({ db, user, params, body }) => {
+      route('PATCH', '/projects/{key}/members/{user}', 'updateProjectMember', 'Change what someone can do in your personal project.', ({ db, user, params, body }) => {
         const m = shared(db, user, params.key)?.members.find((x) => x.user_id === params.user);
         if (!m) throw notFound();
         m.role = body.role;
         tell(byId(db, params.key));
         return memberOf(db, m);
       }),
-      route('DELETE', '/projects/{key}/members/{user}', 'removeProjectMember', 'Stop sharing your space with someone, or leave one.', ({ db, user, params }) => {
+      route('DELETE', '/projects/{key}/members/{user}', 'removeProjectMember', 'Stop sharing your personal project with someone, or leave one.', ({ db, user, params }) => {
         const s = params.user === user.id ? byId(db, params.key) : shared(db, user, params.key);
         if (!s?.members.some((m) => m.user_id === params.user)) throw notFound();
         tell(s);
         s.members = s.members.filter((m) => m.user_id !== params.user);
       }, { status: 204 }),
-      route('GET', '/admin/spaces', 'listAllSpaces', 'Every personal space. Administrators only.', ({ db, user, query }) => (adminOnly(user), page(db.spaces.filter((s) => matches(s, query.q)).map((s) => listed(db, user, s)))), { query: ['q', 'limit', 'cursor'] }),
-      route('POST', '/admin/spaces/{id}/access', 'openSpace', 'Read a space for an hour. Its owner is told.', ({ db, user, params, body }) => {
+      route('GET', '/admin/spaces', 'listAllSpaces', 'Every personal project. Administrators only.', ({ db, user, query }) => (adminOnly(user), page(db.spaces.filter((s) => matches(s, query.q)).map((s) => listed(db, user, s)))), { query: ['q', 'limit', 'cursor'] }),
+      route('POST', '/admin/spaces/{id}/access', 'openSpace', 'Read a personal project for an hour. Its owner is told.', ({ db, user, params, body }) => {
         adminOnly(user);
         mustBeOn(db);
         const s = byId(db, params.id);
         if (!body.reason?.trim()) throw invalid({ reason: ['is required'] });
-        if (spaceAsProject(db, s.id)) throw conflict('space_open', 'you can read this space already');
+        if (spaceAsProject(db, s.id)) throw conflict('space_open', 'you can read this personal project already');
         s.opened = { ...s.opened, [user.id]: new Date(Date.now() + HOUR).toISOString() };
         return view(db, user, s);
       }, { status: 201 }),
-      route('POST', '/admin/spaces/{id}/owner', 'reassignSpace', 'Give the space of someone who left to someone else.', ({ db, user, params, body }) => {
+      route('POST', '/admin/spaces/{id}/owner', 'reassignSpace', 'Give the personal project of someone who left to someone else.', ({ db, user, params, body }) => {
         adminOnly(user);
         mustBeOn(db);
         const s = byId(db, params.id);
         if (!listed(db, user, s).can_reassign) throw conflict('owner_recently_active', 'the owner is active, or was within the last 7 days');
         const heir = db.users.find((u) => u.id === body.user_id && u.is_active);
         if (!heir) throw invalid({ user_id: ['is not an active user'] });
-        if (ownOf(db, heir)) throw invalid({ user_id: ['has a personal space already'] });
+        if (ownOf(db, heir)) throw invalid({ user_id: ['has a personal project already'] });
         const name = suggestions(heir.username).find((n) => available(db, heir, n)) ?? s.name;
         Object.assign(s, { owner: userRef(heir), name, members: s.members.filter((m) => m.user_id !== heir.id), opened: {} });
         return listed(db, user, s);

@@ -207,10 +207,10 @@ async fn upload_attachment(
         ProjectRole::Member,
     )
     .await?;
-    let id = upload
-        .finish(media_type, size, &hex::encode(hash.finalize()))
+    let sha256 = hex::encode(hash.finalize());
+    let attachment = upload
+        .finish(secret, user.viewer(), media_type, size, &sha256)
         .await?;
-    let attachment = store::readable(&state.db, secret, user.viewer(), id).await?;
     Ok((StatusCode::CREATED, Json(attachment)))
 }
 

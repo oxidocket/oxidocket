@@ -7,7 +7,7 @@ large archives. The archive format is specified in
 [export-format.md](export-format.md).
 
 [Pages](pages.md) and the files that texts use are in every archive.
-[Personal spaces](personal-spaces.md) are in an instance archive too, but sealed: only an
+[Personal projects](personal-projects.md) are in an instance archive too, but sealed: only an
 instance with the same `OXIDOCKET_SECRET_KEY` can bring them back. Their owners can export
 them on their own.
 
@@ -71,21 +71,21 @@ identical bytes. Treat archives that include emails (every instance export
 does) as personal data, and keep them out of shared places. While an archive
 waits in the database (24 hours) it is stored sealed.
 
-### Your personal space
+### Your personal project
 
-The owner of a [personal space](personal-spaces.md) can export it, also while personal
-spaces are switched off on the instance:
+The owner of a [personal project](personal-projects.md) can export it, also while personal
+projects are switched off on the instance:
 
 ```sh
 curl -s -X POST -H "$AUTH" $OXI/me/space/export
 ```
 
-The archive holds the space, whom it is shared with, its pages with all their versions
+The archive holds the personal project, whom it is shared with, its pages with all their versions
 and the trash, and the files in them. Only the owner can start this export and
 download the file. **The archive is not encrypted.** Imports are for administrators, so
 whoever imports it for you elsewhere can read everything in it.
 
-Administrators see in the audit log and in the job list that you exported your space,
+Administrators see in the audit log and in the job list that you exported it,
 but not what is in it.
 
 ### The whole instance
@@ -94,10 +94,10 @@ Instance administrators can export everything: all users and projects with their
 pages and files, every saved filter, the instance settings, and the single sign-on
 providers (without their secrets).
 
-Personal spaces are in the archive as well, but sealed: administrators cannot read
+Personal projects are in the archive as well, but sealed: administrators cannot read
 them. **Only an instance with the same `OXIDOCKET_SECRET_KEY` can bring them back.**
 Keep the key with the archive. See
-[What a backup shows](personal-spaces.md#what-a-backup-shows).
+[What a backup shows](personal-projects.md#what-a-backup-shows).
 
 ```sh
 curl -s -X POST -H "$AUTH" "$OXI/admin/export"
@@ -160,7 +160,7 @@ document.
 
 An instance export is a **logical backup**. It is portable across OxiDocket
 versions and database versions, and readable without OxiDocket, except for personal
-spaces: they need the instance's `OXIDOCKET_SECRET_KEY`. To make one nightly:
+projects: they need the instance's `OXIDOCKET_SECRET_KEY`. To make one nightly:
 
 ```sh
 set -eu
@@ -254,9 +254,9 @@ keep the original authors and timestamps.
      not carry, but this instance has (by key or name), gets an
      `oql_names_local_project` warning: after the import it will search
      that local project, which may not be the one its author meant.
-   - `spaces`: each personal space by its owner, and whether it is `imported`. A
+   - `spaces`: each personal project by its owner, and whether it is `imported`. A
      warning says why one is left out; see [Restoring personal
-     spaces](#restoring-personal-spaces).
+     projects](#restoring-personal-projects).
    - `last_failure`: why the last apply failed, if one did. While the plan
      is unchanged it stays `ready: false`, and applying the same plan again
      is refused (409) unless you change something or pass `"retry": true`.
@@ -310,7 +310,7 @@ too, so reports on the copy stay correct.
 
 Pages keep their versions with their numbers, authors and dates. Nobody is notified of
 mentions in imported texts. A project archive always makes new projects. It adds nobody to
-a project or space that is here already.
+a project that is here already, also not to a personal one.
 
 Text is updated too. If pages or files get new ids, links to them are rewritten, in
 every version of a page. In issue descriptions, comments and pages, `@name` mentions of a
@@ -342,51 +342,50 @@ server (`/p/k7m2qx9a`), which the editor makes when you choose a page, always le
 what was imported. The exception is the address of a file: a file that gets a new id gets
 it wherever a text names the old one, also in a full address.
 
-### Restoring personal spaces
+### Restoring personal projects
 
-From an **instance archive**, a personal space goes back to its owner or to nobody:
+From an **instance archive**, a personal project goes back to its owner or to nobody:
 
-| On this instance | What happens to the space |
+| On this instance | What happens to the personal project |
 |---|---|
 | Its owner has the same account (the same id), or the import restores it | It is imported and belongs to its owner, also if the account is deactivated. |
 | Its owner's account came with an earlier import, and its password, email address or sign-on identity is not what it was when the archive was made | It is left out (`space_account_differs`), also if the owner changed their password themselves: the import cannot tell. Import the archive on an instance without that account, or use the owner's own export (below). An account that was made on this instance is not affected. |
 | Its owner was matched to an account with another id | It is left out (`space_owner_differs`). Choose `"create"` for them in `user_mapping`, or use the owner's own export (below). |
 | Its owner's account was already deleted when the archive was made | It is imported without an owner. Nobody but the people it is shared with can read it. |
 | The secret key is another one | It is left out. One warning says how many (`space_other_key`). The owners are not told: [ask them for their own exports](operations.md#2-application-export-portability) before you move. |
-| The archive names this instance's key, but a space does not open with it, or the account of its owner or of someone it is shared with was changed | Nothing is imported: the whole archive is refused (`space_damaged`). |
-| The space is here already, or its owner has another one | It is left out (`space_exists`, `space_owner_has_one`). What is here does not change. |
+| The archive names this instance's key, but a personal project does not open with it, or the account of its owner or of someone it is shared with was changed | Nothing is imported: the whole archive is refused (`space_damaged`). |
+| The project is here already, or its owner has another one | It is left out (`space_exists`, `space_owner_has_one`). What is here does not change. |
 
-The owner of each imported space gets a notification that says who imported it, unless
+The owner of each imported personal project gets a notification that says who imported it, unless
 they did it themselves.
 
-A space that is left out can still come here with [its owner's own
-export](#your-personal-space). They make it on the old instance, or on a new one
+A personal project that is left out can still come here with [its owner's own
+export](#your-personal-project). They make it on the old instance, or on a new one
 restored from the archive. An administrator has to import that file here, and can read it,
 because it is not encrypted.
 
-An import never gives a space to someone else, and never changes who can read one that is
-here already. For that, the rules for [giving a space
-away](personal-spaces.md#for-administrators) apply: the owner's account must be
-deleted, or deactivated for 7 days (the 7 days start again with the import), and the
-owner is notified. A space stays shared only with people who have the same account here,
-by the same rules as for its owner.
+An import never gives a personal project to someone else, and never changes who can read one
+that is here already. For that, the rules for [giving one
+away](personal-projects.md#for-administrators) apply: the owner's account must be deleted, or
+deactivated for 7 days (the 7 days start again with the import), and the owner is notified. A
+personal project stays shared only with people who have the same account here, by the same rules
+as for its owner.
 
 One way around this remains: whoever controls a sign-on provider can sign on as the people
 who use it, and an archive can bring the settings of a provider. Check where a provider
 leads before you enable it.
 
 **Keep old archives safe, too.** Someone who can change an archive can put a whole sealed
-space from an older one into it. It opens, and brings back the pages and the people of that
-time, also people who were removed since. OxiDocket cannot detect that.
+personal project from an older one into it. It opens, and brings back the pages and the people
+of that time, also people who were removed since. OxiDocket cannot detect that.
 
-From **the archive that an owner made**, the space goes to the account that the owner is
-matched to. If the owner's own account is here, it can go only to that one. If no account is
+From **the archive that an owner made**, the personal project goes to the account that the owner
+is matched to. If the owner's own account is here, it can go only to that one. If no account is
 recognized as theirs, it goes to a new inactive one, unless you choose another before the
-import: under **People** in the review, or with `user_mapping`. It arrives
-private and shared with nobody, whatever the archive says, because nothing proves who
-wrote such a file. The owner can share it again under **Sharing and settings** in the
-space. The result of the import says so, too. Upload it like a project archive, to
-`POST /projects/import`.
+import: under **People** in the review, or with `user_mapping`. It arrives private and shared
+with nobody, whatever the archive says, because nothing proves who wrote such a file. The owner
+can share it again under **Sharing and settings**. The result of the import says so, too. Upload
+it like a project archive, to `POST /projects/import`.
 
 ## Sizing and limits
 
@@ -449,7 +448,7 @@ Guidance:
     being converted. Allow about 10 × `OXIDOCKET_JIRA_MAX_BYTES` if you raise
     the Jira limit.
 - **Files.** An archive holds files in base64, compressed. So files that are compressed
-  already (pictures, PDFs) take about their own size, and those in personal spaces about
+  already (pictures, PDFs) take about their own size, and those in personal projects about
   a third more. An export of more than `OXIDOCKET_EXPORT_MAX_BYTES` (16 GiB) fails with
   a message that says so. If the import limits of the instance would refuse its own
   export, the result of the export has the warning `import_limits`, which names the
@@ -466,7 +465,7 @@ Guidance:
     100 MB peak.
   - An import holds one transaction for its whole run.
   - Files take the most time. On a busy macOS machine, an instance with 100 files of
-    20 MiB in a project, 25 in a personal space, and 700 and 175 pages gave an archive of
+    20 MiB in a project, 25 in a personal project, and 700 and 175 pages gave an archive of
     2.7 GB. The export took 88 s, the upload with its check 65 s, and the import 64 s.
     The memory of the process peaked at 441, 119 and 215 MB. The database grew by the size
     of the archive while it was kept.
@@ -491,7 +490,7 @@ Guidance:
    - Your administrator account matches the archive's by email (or by
      username, if both sign on the same way).
    - Everyone else is restored with their original ids.
-   - So your own personal space, if you have one, is left out: your account here has
+   - So your own personal project, if you have one, is left out: your account here has
      another id. To keep it, create the first administrator of the new instance with a
      username and email address that are not in the archive. The import then restores your
      own account too, and you can deactivate the other one.
@@ -511,10 +510,10 @@ Guidance:
    bookmarks to `…/issues/OXI-42` keep working once DNS points to the new
    instance.
 
-Personal spaces come along only if the new instance has the same
+Personal projects come along only if the new instance has the same
 `OXIDOCKET_SECRET_KEY` as the old one. Set it before the first start of the new instance,
 because it cannot be changed later. If it must have another key, ask the owners to export
-their own spaces before you switch the old instance off: nobody tells them that a space
+theirs before you switch the old instance off: nobody tells them that one
 was left out.
 
 Exporting the new instance gives the same data files back; see the

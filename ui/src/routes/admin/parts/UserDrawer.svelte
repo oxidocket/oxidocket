@@ -17,6 +17,8 @@
   import { focusFirstInvalid } from '../../../lib/forms.js';
   import { describeAgent, formatDateTime, relativeTime } from '../../../lib/format.js';
   import { copyText } from '../../../lib/clipboard.js';
+  import { serverNow } from '../../../lib/clock.js';
+  import { isExpired } from '../../../lib/tokenExpiry.js';
   import { session } from '../../../state/session.svelte.js';
   import { toast } from '../../../state/toasts.svelte.js';
   import { explainUserError, lockoutText, ROLE_LABELS, SOURCE_LABELS } from '../lib/users.js';
@@ -502,7 +504,7 @@
       {:else if tokensStatus === 'error'}
         <p class="muted">Tokens didn't load.</p>
       {:else if !tokens.length}
-        <p class="muted">No active API tokens.</p>
+        <p class="muted">No API tokens.</p>
       {:else}
         <ul class="sessions" role="list">
           {#each tokens as t (t.id)}
@@ -512,7 +514,7 @@
                 <span>{t.name} <span class="mono muted">{t.token_prefix}…</span></span>
                 <span class="adm-sub">
                   {t.scopes.at(-1) === 'admin' ? 'Admin' : t.scopes.at(-1) === 'write' ? 'Read and write' : 'Read only'} ·
-                  {t.last_used_at ? `used ${relativeTime(t.last_used_at)}` : 'never used'}{t.expires_at ? ` · expires ${formatDateTime(t.expires_at)}` : ''}
+                  {t.last_used_at ? `used ${relativeTime(t.last_used_at)}` : 'never used'}{t.expires_at ? ` · ${isExpired(t, serverNow()) ? 'expired' : 'expires'} ${formatDateTime(t.expires_at)}` : ''}
                 </span>
               </div>
               <Button size="sm" variant="ghost" onclick={() => revokeToken(t)} aria-label="Revoke token {t.name}">Revoke</Button>

@@ -296,6 +296,7 @@ pub struct NewSprint {
 #[serde(deny_unknown_fields)]
 pub struct SprintChanges {
     #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    #[schema(nullable = false)]
     pub name: Option<String>,
     #[serde(default, deserialize_with = "crate::api::body::null_clears")]
     pub goal: Option<String>,

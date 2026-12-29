@@ -79,7 +79,7 @@ describe('toPatch', () => {
     f.public_access_enabled = true;
     expect(toPatch(f, base)).toEqual({ public_access_enabled: true });
   });
-  it('switches personal spaces on and off', () => {
+  it('switches personal projects on and off', () => {
     const f = toForm(base);
     f.personal_spaces_enabled = false;
     expect(toPatch(f, base)).toEqual({ personal_spaces_enabled: false });

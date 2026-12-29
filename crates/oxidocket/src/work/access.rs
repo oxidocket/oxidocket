@@ -21,7 +21,7 @@ use crate::{
     users::name::username_index,
 };
 
-/// `personal`: a space of one person's pages (see `crate::spaces`), which is a
+/// `personal`: the pages of one person (see `crate::spaces`), which is a
 /// project only for its pages and the people it is shared with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema, sqlx::Type)]
 #[serde(rename_all = "snake_case")]
@@ -36,7 +36,7 @@ pub enum ProjectKind {
 pub struct ProjectAccess {
     pub id: Uuid,
     pub kind: ProjectKind,
-    /// Empty for a personal space, whose key is internal.
+    /// Empty for a personal project, whose key is internal.
     pub key: String,
     pub is_archived: bool,
     pub tickets_enabled: bool,
@@ -45,7 +45,7 @@ pub struct ProjectAccess {
 }
 
 impl ProjectAccess {
-    /// 403 unless the role is at least `min`. In a personal space, where a role
+    /// 403 unless the role is at least `min`. In a personal project, where a role
     /// is not what people know of, it says what is the matter: 409
     /// `personal_spaces_off` tells its owner, who can only read it then.
     pub async fn require(&self, conn: &mut PgConnection, min: ProjectRole) -> ApiResult<()> {
@@ -54,9 +54,9 @@ impl ProjectAccess {
         }
         spaces::ensure_on(conn).await?;
         Err(ApiError::forbidden(if min == ProjectRole::Admin {
-            "only the owner of this personal space can do this"
+            "only the owner of this personal project can do this"
         } else {
-            "you can only read this personal space"
+            "you can only read this personal project"
         }))
     }
 
@@ -118,7 +118,7 @@ macro_rules! select {
 }
 
 /// The project with this key (case-insensitive) or UUID, or `None` if the
-/// user cannot see it. Says nothing about its areas. A personal space is found
+/// user cannot see it. Says nothing about its areas. A personal project is found
 /// by its UUID only; for all but pages and sharing use [`project`].
 pub async fn find_project(
     db: impl sqlx::PgExecutor<'_>,
@@ -145,7 +145,7 @@ pub async fn find_project(
     })
 }
 
-/// The personal space with this name (any case), or `None` if the user cannot
+/// The personal project with this name (any case), or `None` if the user cannot
 /// see it. One query either way, so the time it takes does not tell a hidden
 /// space from none.
 pub async fn find_space(
@@ -164,7 +164,7 @@ pub async fn find_space(
     .await?)
 }
 
-/// The personal space of a user, if they have one.
+/// The personal project of a user, if they have one.
 pub async fn find_own_space(
     db: impl sqlx::PgExecutor<'_>,
     viewer: Viewer,
@@ -178,7 +178,7 @@ pub async fn find_own_space(
 
 /// Look up a project by key (case-insensitive) or UUID and require `min`.
 /// For the project itself (settings, exports); its tickets are behind
-/// [`ticket_project`]. A personal space is none, also for its owner.
+/// [`ticket_project`]. A personal project is none, also for its owner.
 pub async fn project(
     db: &PgPool,
     user: &AuthUser,
@@ -190,9 +190,9 @@ pub async fn project(
 }
 
 /// The API's words for an `ident` of [`project_or_space`].
-pub const PROJECT_OR_SPACE: &str = "Project key or id, or the id of a personal space";
+pub const PROJECT_OR_SPACE: &str = "Project key or id, or the id of a personal project";
 
-/// Same as [`project`], or a personal space: for the people in it.
+/// Same as [`project`], or a personal project: for the people in it.
 pub async fn project_or_space(
     db: &PgPool,
     user: &AuthUser,

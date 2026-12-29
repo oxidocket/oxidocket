@@ -30,7 +30,7 @@
   and every API endpoint you may call; `?` lists every shortcut.
 - **Issues and documents together.** A project has issues, [pages](docs/pages.md)
   or both, and they link to each other. Everyone can have a
-  [personal space](docs/personal-spaces.md) for pages of their own.
+  [personal project](docs/personal-projects.md) for pages of their own.
 - **You own your data.** Export a project or the whole instance to a
   documented, versioned archive ([format](docs/export-format.md)) and import
   it back without loss, on the same instance or another one. Jira imports
@@ -55,7 +55,7 @@ OxiDocket is under active development; nothing is released yet.
 | Projects, workflows, issues, comments, links, history, live updates | ready |
 | Boards, sprints, backlog and reports (soft/hard WIP limits) | ready |
 | Search: OQL with autocomplete, saved filters, quick search | ready |
-| Pages, files and personal spaces, one editor for pages and issues | ready |
+| Pages, files and personal projects, one editor for pages and issues | ready |
 | Administration: live settings, maintenance mode, audit log, jobs, health checks | ready |
 | Web UI: issues, boards, search, admin console, settings, API explorer | ready |
 | Import and export (projects, whole instance, Jira) | ready |
@@ -104,7 +104,7 @@ manifests: [Kubernetes without Helm](docs/deploy.md#4-kubernetes-without-helm).
 | [Deploy](docs/deploy.md) | Compose, the container image, the Helm chart, plain manifests and production checklist |
 | [Operate](docs/operations.md) | Every `OXIDOCKET_*` setting, metrics and alerts, scaling, backup and restore, upgrades, troubleshooting |
 | [Pages](docs/pages.md) | Documents in a project: roles, links, versions, trash, limits, turning issues or pages off |
-| [Personal spaces](docs/personal-spaces.md) | Who can read a private space, names, what administrators can do |
+| [Personal projects](docs/personal-projects.md) | Who can read a private one, names, what administrators can do |
 | [Access without signing on](docs/public-access.md) | Making the issues or pages of a project public, and what people see then |
 | [Architecture](docs/ARCHITECTURE.md) | Design principles, layout, conventions and how to contribute code |
 | [Export and import](docs/data-ownership.md) | Export projects or the whole instance, backups, moving to another instance, importing from Jira, sizing |

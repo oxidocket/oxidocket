@@ -38,7 +38,7 @@ are public again at once if it is switched on again. What others copied, or a se
 has kept, stays with them.
 
 An area that is turned off in a project is not public. An archived project stays public, if
-it was. Personal projects cannot be public, only [shared](personal-spaces.md).
+it was. Personal projects cannot be public, only [shared](personal-projects.md).
 
 The audit log has an entry when an admin changes what is public (`project.update`, with
 `public`) or an administrator changes the setting.

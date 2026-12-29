@@ -193,6 +193,7 @@ pub struct Privileges {
 
 /// The last failed apply of an import.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[schema(as = ImportFailure)]
 pub struct Failure {
     pub at: DateTime<Utc>,
     pub job_id: Option<Uuid>,
@@ -252,9 +253,9 @@ pub struct Plan {
     /// Records per entity type.
     pub counts: BTreeMap<String, u64>,
     pub projects: Vec<ProjectPlan>,
-    /// Personal spaces: whose they are, and which are left out.
+    /// Personal projects: whose they are, and which are left out.
     pub spaces: Vec<SpacePlan>,
-    /// False for a token that does not include personal spaces: nothing here says
+    /// False for a token that does not include personal projects: nothing here says
     /// whether the archive has any. They are imported all the same.
     pub personal_spaces_included: bool,
     pub users: Vec<UserPlan>,
@@ -283,19 +284,18 @@ pub struct Plan {
     pub fingerprint: String,
 }
 
-/// Said to a token that does not include personal spaces, whatever went wrong: the reason
+/// Said to a token that does not include personal projects, whatever went wrong: the reason
 /// could tell that there is one.
-pub const ERROR_NOT_SHOWN: &str =
-    "it failed, and this token is not shown why: sign on, or use one that includes personal spaces";
+pub const ERROR_NOT_SHOWN: &str = "it failed, and this token is not shown why: sign on, or use one that includes personal projects";
 /// The same, of what keeps an archive from being imported.
 const NOT_SHOWN: &str = "there is an error that this token is not shown: sign on to see it";
 
-/// Whether a finding with this code is about a personal space.
+/// Whether a finding with this code is about a personal project.
 fn is_about_spaces(code: &str) -> bool {
     code.starts_with("space_") || code == "personal_spaces_off"
 }
 
-/// Take what tells of personal spaces out of the result of an export or import.
+/// Take what tells of personal projects out of the result of an export or import.
 pub(crate) fn without_spaces(result: &mut Value) {
     if let Some(result) = result.as_object_mut() {
         result.remove("spaces");
@@ -311,16 +311,16 @@ pub(crate) fn without_spaces(result: &mut Value) {
     }
 }
 
-/// The records of personal spaces among those that are counted.
+/// The records of personal projects among those that are counted.
 const COUNTED_SPACES: [&str; 2] = ["spaces", "sealed_spaces"];
 
-/// Leave personal spaces out of the numbers of records.
+/// Leave personal projects out of the numbers of records.
 pub(super) fn uncount_spaces<T>(counts: &mut BTreeMap<String, T>) {
     counts.retain(|kind, _| !COUNTED_SPACES.contains(&kind.as_str()));
 }
 
 impl Plan {
-    /// The plan as a token reads it that does not include personal spaces.
+    /// The plan as a token reads it that does not include personal projects.
     #[must_use]
     pub fn without_spaces(mut self) -> Self {
         self.personal_spaces_included = false;
@@ -403,7 +403,7 @@ pub struct Resolution {
     pub keys: HashMap<Uuid, String>,
     /// Archive project id -> the name and colour it gets here (validated).
     pub details: HashMap<Uuid, ProjectDetails>,
-    /// The personal spaces to import.
+    /// The personal projects to import.
     pub spaces: HashSet<Uuid>,
     /// Accounts here that are from an import and not the ones that the spaces of
     /// the archive were sealed for: they get no space, and no share in one.
@@ -1279,7 +1279,7 @@ async fn plan_space(
     let restore = analysis.scope() == ScopeKind::Instance;
     let spaces = (analysis.spaces.iter())
         .filter(|_| !restore)
-        .map(|s| ("the space".to_owned(), "", s.attachment_bytes));
+        .map(|s| ("the personal project".to_owned(), "", s.attachment_bytes));
     for (shown, what, bytes) in projects.chain(spaces) {
         if bytes <= most {
             continue;

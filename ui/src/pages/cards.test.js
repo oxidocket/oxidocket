@@ -31,12 +31,12 @@ it('shortens a deep place in its middle, as its ends say most', () => {
   expect(placeOf(card({ ancestors: above('A', 'B', 'C', 'D') }))).toBe('Operations / A / … / D');
 });
 
-it('names a personal space after its person, and your own as yours', () => {
+it('names a personal project after its person, and your own as yours', () => {
   const inSpace = card({ project: { id: 's', key: null, name: 'ada', kind: 'personal' }, space: { name: 'ada' }, ancestors: above('Notes') });
-  expect(placeOf(inSpace)).toBe('ada’s space / Notes');
+  expect(placeOf(inSpace)).toBe('ada’s personal project / Notes');
   session.user = { id: 'a' };
   spaces.items = [{ id: 's', name: 'ada', owner: { id: 'a' } }];
-  expect(placeOf(inSpace)).toBe('My space / Notes');
+  expect(placeOf(inSpace)).toBe('My personal project / Notes');
 });
 
 it('takes out what could turn the words around', () => {

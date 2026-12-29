@@ -114,7 +114,7 @@ it.each([
 
 it.each([
   ['another project', 'NEW', NEW],
-  ['a personal space, which has no key', 's1', { project: { id: 's1', key: null }, space: { name: 'ada' }, path: '/u/ada/install-x2345678' }],
+  ['a personal project, which has no key', 's1', { project: { id: 's1', key: null }, space: { name: 'ada' }, path: '/u/ada/install-x2345678' }],
 ])('uploads nothing when it moved to %s while nobody was editing it here', async (_, ref, there) => {
   const props = $state({ home: homeIn('OXI'), open: { page: page(), adopt(p) { props.open = { ...props.open, page: p }; } } });
   app = mount(PageEditor, { target: document.body, props });

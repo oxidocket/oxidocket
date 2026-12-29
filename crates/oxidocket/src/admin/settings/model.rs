@@ -105,8 +105,8 @@ pub struct Settings {
     /// maximum. Existing tokens keep their expiry unless `existing_tokens`
     /// says otherwise.
     pub max_token_lifetime_days: Option<u32>,
-    /// Everyone may have a personal space. Off: nothing is deleted, and only
-    /// the owner of a space can still open it, to read. (The SQL function
+    /// Everyone may have a personal project. Off: nothing is deleted, and only
+    /// its owner can still open it, to read. (The SQL function
     /// `personal_spaces_on` reads this too.)
     pub personal_spaces_enabled: bool,
     /// Project admins may let people read issues or pages without signing on.

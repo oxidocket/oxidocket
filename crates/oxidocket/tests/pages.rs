@@ -1944,7 +1944,7 @@ async fn the_texts_of_a_project_have_a_limit(pool: PgPool) {
         // How to recover without losing anything.
         assert!(
             res.text()
-                .contains("the owner of the space can move pages elsewhere")
+                .contains("the owner of the personal project can move pages elsewhere")
         );
     }
     assert_eq!(

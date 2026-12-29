@@ -921,7 +921,7 @@ pub async fn run(
     .await?;
     let own_space = req.scope == ScopeKind::Space;
     if own_space && spaces.is_empty() {
-        return Err(ApiError::not_found("space"));
+        return Err(ApiError::not_found("personal project"));
     }
     let project_ids: Vec<Uuid> = if own_space {
         spaces.iter().map(|s| s.0).collect()

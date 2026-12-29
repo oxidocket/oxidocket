@@ -354,10 +354,13 @@ impl Upload {
     /// Make the file available, with what is known now that all of it is here.
     pub async fn finish(
         mut self,
+        key: &SecretKey,
+        viewer: Viewer,
         media_type: &'static str,
         size: u64,
         sha256: &str,
-    ) -> ApiResult<Uuid> {
+    ) -> ApiResult<Attachment> {
+        let mut tx = self.db.begin().await?;
         let done = sqlx::query(
             "UPDATE attachments SET state = 'ready', media_type = $2, size_bytes = $3, sha256 = $4,
                     unused_since = now()
@@ -367,14 +370,15 @@ impl Upload {
         .bind(media_type)
         .bind(i64::try_from(size).map_err(anyhow::Error::from)?)
         .bind(sha256)
-        .execute(&self.db)
+        .execute(&mut *tx)
         .await?;
-        self.finished = done.rows_affected() == 1;
-        if self.finished {
-            Ok(self.id)
-        } else {
-            Err(ApiError::conflict("the upload took too long; try again"))
+        if done.rows_affected() == 0 {
+            return Err(ApiError::conflict("the upload took too long; try again"));
         }
+        let file = readable(&mut *tx, key, viewer, self.id).await?;
+        tx.commit().await?;
+        self.finished = true;
+        Ok(file)
     }
 }
 
