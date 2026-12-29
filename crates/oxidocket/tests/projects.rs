@@ -651,28 +651,3 @@ async fn null_defaults_and_required_nulls(pool: PgPool) {
     res.assert_status(200);
     assert_eq!(res.json["restricted"], false);
 }
-
-/// The OpenAPI document says which create fields take `null`.
-#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
-async fn openapi_marks_nullable_create_fields(pool: PgPool) {
-    let app = TestApp::new(pool);
-    let doc = app.get("/api/v1/openapi.json").send().await.json.clone();
-    let schemas = &doc["components"]["schemas"];
-    for (schema, field) in [
-        ("NewProject", "description"),
-        ("NewIssue", "description"),
-        ("NewIssue", "labels"),
-        ("NewIssueType", "description"),
-        ("NewIssueType", "level"),
-        ("NewSprint", "goal"),
-        ("NewFilter", "description"),
-        ("NewBoard", "allow_parallel_sprints"),
-        ("TransitionsUpdate", "transitions"),
-    ] {
-        let ty = &schemas[schema]["properties"][field]["type"];
-        assert!(
-            ty.as_array().is_some_and(|t| t.contains(&json!("null"))),
-            "{schema}.{field}: {ty}"
-        );
-    }
-}

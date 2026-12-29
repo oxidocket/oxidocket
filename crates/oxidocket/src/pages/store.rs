@@ -516,6 +516,7 @@ pub struct PagePatch {
     /// The `version` the edit started from.
     pub version: i32,
     #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    #[schema(nullable = false)]
     pub title: Option<String>,
     /// Markdown, at most 200,000 characters. Kept exactly as sent.
     #[serde(default, deserialize_with = "crate::api::body::null_clears")]

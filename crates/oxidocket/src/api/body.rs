@@ -222,7 +222,8 @@ pub fn strip_position(message: &str) -> String {
 }
 
 /// For optional PATCH fields that must not be null: absent is `None`, a value
-/// is `Some`, and an explicit `null` is an error. Use with `#[serde(default)]`.
+/// is `Some`, and an explicit `null` is an error. Use with `#[serde(default)]`,
+/// and `#[schema(nullable = false)]` for the API document.
 pub fn non_null<'de, T, D>(de: D) -> Result<Option<T>, D::Error>
 where
     T: Deserialize<'de>,

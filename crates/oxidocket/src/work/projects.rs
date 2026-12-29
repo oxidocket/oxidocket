@@ -394,6 +394,7 @@ pub async fn create(
 #[serde(deny_unknown_fields)]
 pub struct ProjectPatch {
     #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    #[schema(nullable = false)]
     pub name: Option<String>,
     #[serde(default, deserialize_with = "crate::api::body::null_clears")]
     pub description: Option<String>,
@@ -401,6 +402,7 @@ pub struct ProjectPatch {
     #[schema(value_type = Option<Uuid>)]
     pub lead_id: Option<Option<Uuid>>,
     #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    #[schema(nullable = false)]
     pub visibility: Option<Visibility>,
     #[serde(default, deserialize_with = "crate::api::serde_util::double_option")]
     #[schema(value_type = Option<String>)]
@@ -410,13 +412,16 @@ pub struct ProjectPatch {
     pub icon: Option<Option<String>>,
     /// `false` unarchives the project.
     #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    #[schema(nullable = false)]
     pub is_archived: Option<bool>,
     /// `false` hides the project's issues everywhere and keeps them. At
     /// least one of the two areas must stay on.
     #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    #[schema(nullable = false)]
     pub tickets_enabled: Option<bool>,
     /// `false` hides the project's pages everywhere and keeps them.
     #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    #[schema(nullable = false)]
     pub pages_enabled: Option<bool>,
 }
 

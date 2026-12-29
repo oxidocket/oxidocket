@@ -598,6 +598,7 @@ pub const DEFAULT_HIDE_DONE_DAYS: i32 = 14;
 #[serde(deny_unknown_fields)]
 pub struct BoardChanges {
     #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    #[schema(nullable = false)]
     pub name: Option<String>,
     #[serde(default, deserialize_with = "crate::api::serde_util::double_option")]
     #[schema(value_type = Option<BoardFilter>)]
@@ -606,15 +607,19 @@ pub struct BoardChanges {
     #[schema(value_type = Option<String>)]
     pub filter_oql: Option<Option<String>>,
     #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    #[schema(nullable = false)]
     pub swimlanes: Option<Swimlanes>,
     #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    #[schema(nullable = false)]
     pub ordering: Option<Ordering>,
     #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    #[schema(nullable = false)]
     pub allow_parallel_sprints: Option<bool>,
     #[serde(default, deserialize_with = "crate::api::serde_util::double_option")]
     #[schema(value_type = Option<i32>)]
     pub hide_done_after_days: Option<Option<i32>>,
     #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    #[schema(nullable = false)]
     pub sprint_manager_role: Option<ProjectRole>,
 }
 
