@@ -793,7 +793,8 @@ fn effective_scopes(
     }
 }
 
-/// Your active personal access tokens, newest first.
+/// Your personal access tokens, newest first: also expired ones, but not
+/// revoked ones.
 #[utoipa::path(
     get, path = "/me/tokens", tag = "me", operation_id = "listTokens",
     params(PageParams),
@@ -809,7 +810,8 @@ async fn list_tokens(
     ))
 }
 
-/// A page of a user's active tokens, newest first (also the admin view).
+/// A page of a user's tokens, newest first (also the admin view). Expired ones
+/// are listed until they are revoked.
 pub(crate) async fn token_page(
     db: &sqlx::PgPool,
     key: &SecretKey,

@@ -966,8 +966,8 @@ impl UserChanges {
     }
 }
 
-/// Revoke every active API token of a user (admin reset, deactivation, or
-/// "sign out everywhere"). Returns how many were revoked.
+/// Revoke every API token of a user, also expired ones (admin reset,
+/// deactivation, or "sign out everywhere"). Returns how many were revoked.
 pub async fn revoke_all_tokens(conn: &mut sqlx::PgConnection, user_id: Uuid) -> ApiResult<u64> {
     // By id, like everyone who locks several tokens (docs/ARCHITECTURE.md).
     sqlx::query(

@@ -610,7 +610,8 @@ async fn unlock_user(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// A user's active API tokens, newest first. Admin only.
+/// A user's API tokens, newest first: also expired ones, but not revoked ones.
+/// Admin only.
 #[utoipa::path(
     get, path = "/admin/users/{id}/tokens", tag = "admin", operation_id = "listUserTokens",
     params(("id" = Uuid, Path, description = "User id"), PageParams),
