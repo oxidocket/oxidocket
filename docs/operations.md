@@ -52,9 +52,9 @@ value stops the server at startup with a message that names the variable.
 | `OXIDOCKET_SEARCH_GLOBAL_CONCURRENCY` | half of the pod's connection pool, at least 2 | Searches all users together may run at once per pod, from 1 to 1,024. Board queries get a separate share of half this number. |
 | `OXIDOCKET_PORTABILITY_JOBS` | `1` | Exports and imports that may run at once per pod. Each adds its own memory and up to 3 connections of the jobs' own pool, outside `OXIDOCKET_DB_MAX_CONNECTIONS`. See [Scaling](#scaling). |
 | `OXIDOCKET_IMPORT_MAX_BYTES` | 100 MiB | Largest archive upload, in bytes. Larger uploads get 413. If `OXIDOCKET_EXPORT_MAX_BYTES` is more, that is the limit, so an instance can always take back what it exported. |
-| `OXIDOCKET_IMPORT_MAX_UNCOMPRESSED_BYTES` | 64 GiB | The most an archive may expand to, in bytes. Files count with 4/3 of their size, and those in personal spaces with 16/9. |
+| `OXIDOCKET_IMPORT_MAX_UNCOMPRESSED_BYTES` | 64 GiB | The most an archive may expand to, in bytes. Files count with 4/3 of their size, and those in personal projects with 16/9. |
 | `OXIDOCKET_IMPORT_MAX_RECORDS` | 20,000,000 | The most records in an archive, without history and the bytes of files. The check remembers a little of each, about 100 to 200 bytes. |
-| `OXIDOCKET_IMPORT_MAX_RATIO` | `200` | The most an archive over 16 MiB may expand, relative to its compressed size. Versions of pages, files and personal spaces do not count. |
+| `OXIDOCKET_IMPORT_MAX_RATIO` | `200` | The most an archive over 16 MiB may expand, relative to its compressed size. Versions of pages, files and personal projects do not count. |
 | `OXIDOCKET_JIRA_MAX_BYTES` | 32 MiB | Largest Jira export, in bytes. It is converted in memory, which takes several times its size. |
 | `OXIDOCKET_JIRA_CONVERSIONS` | `1` | Jira files converted at once per pod. Further uploads wait. |
 | `OXIDOCKET_EXPORT_MAX_BYTES` | 16 GiB | Largest export archive (compressed), in bytes. A larger export fails with a clear message. |
@@ -370,7 +370,7 @@ that OxiDocket needs.
 
 Your data lives entirely in PostgreSQL. Back up the database together with
 `OXIDOCKET_SECRET_KEY`: without the key, the encrypted data cannot be read
-(see [The secret key](#the-secret-key)). This is also true for the personal spaces
+(see [The secret key](#the-secret-key)). This is also true for the personal projects
 in an [application export](#2-application-export-portability). Use two complementary kinds of
 backup.
 
@@ -427,16 +427,16 @@ documented **export archive**, through the API. See
 project to another team, or to keep a readable copy outside PostgreSQL. It does
 not replace `pg_dump`, because it leaves out sessions, jobs and the audit log.
 
-**Keep `OXIDOCKET_SECRET_KEY` with an instance export, too.** Personal spaces are in it,
-but sealed with this key, because administrators may not read them. An instance with
-another key imports everything else and leaves the spaces out. If the server and its key
-are lost, nobody can open them any more. The dry run of an import says how many spaces are
-left out and why, before anything is written.
+**Keep `OXIDOCKET_SECRET_KEY` with an instance export, too.** Personal projects are in it, but
+sealed with this key, because administrators may not read them. An instance with another key
+imports everything else and leaves the personal projects out. If the server and its key are
+lost, nobody can open them any more. The dry run of an import says how many are left out and
+why, before anything is written.
 
 **Before you move to an instance with another key,** ask everyone who has a personal
-space (`GET /admin/spaces` lists them) to export it while the old instance still runs.
-OxiDocket does not tell the owners whose spaces are left out. See
-[What a backup shows](personal-spaces.md#what-a-backup-shows).
+project (`GET /admin/spaces` lists them) to export it while the old instance still runs.
+OxiDocket does not tell the owners whose personal projects are left out. See
+[What a backup shows](personal-projects.md#what-a-backup-shows).
 
 ## Personal data at rest
 
@@ -559,7 +559,7 @@ known gaps are in [ARCHITECTURE.md](ARCHITECTURE.md#personal-data-in-free-text-d
   ```
 
   `"personal_spaces_included": false` means that you used an API token that [does not include
-  personal spaces](personal-spaces.md#api-tokens-of-administrators), so there may be more.
+  personal projects](personal-projects.md#api-tokens-of-administrators), so there may be more.
 
   ```sh
   oxi -s -X POST "$OXI/admin/pi/erase" \
@@ -571,7 +571,7 @@ known gaps are in [ARCHITECTURE.md](ARCHITECTURE.md#personal-data-in-free-text-d
     "personal_spaces_erased":true,"personal_spaces_counted":true,"attachments_not_searched":12}
   ```
 
-  `erase` always covers personal spaces. With a token that does not include them, the numbers
+  `erase` always covers personal projects. With a token that does not include them, the numbers
   leave out what was in them, and `personal_spaces_counted` is `false`.
 
   `match` is `exact` where the text holds the address and `alias` where it holds
@@ -591,8 +591,8 @@ known gaps are in [ARCHITECTURE.md](ARCHITECTURE.md#personal-data-in-free-text-d
   the total). It does not touch the account of a user with that address, also
   one created with an invitation: deactivate or delete the user separately.
 - **Pages** are named in `find` by their `page_short_id`, so open `/p/<short id>`.
-  A page in someone's personal space is
-  [counted, but not shown](personal-spaces.md#for-administrators).
+  A page in someone's personal project is
+  [counted, but not shown](personal-projects.md#for-administrators).
 - **Attachments are not covered.** Neither the names nor the contents of
   [attached files](#attachments) are searched or erased;
   `attachments_not_searched` says how many there are. To remove an address from
@@ -793,7 +793,7 @@ name and logo, the default theme, an announcement banner (Markdown,
 severity, optional expiry), the signup policy (`off`, `open`, or
 `domains` with an allow-list), the default project visibility, a session
 lifetime, a [maximum API token lifetime](#maximum-api-token-lifetime), whether
-people can have a [personal space](#personal-spaces), the
+people can have a [personal project](#personal-projects), the
 [attachment limits](#attachments), [office previews](#office-previews) and
 maintenance mode. `GET /instance` is public and gives the sign-on
 page the name, logo, banner, signup availability and maintenance state. Every
@@ -821,8 +821,8 @@ accounts as an administrator or [invite people](#inviting-people). `domains` mod
 here: addresses are not verified, so anyone can type an allowed address and
 probe usernames the same way.
 
-Usernames and the names of [personal spaces](#personal-spaces) share one
-namespace, so the same answer can mean that a space has the name, or had it in
+Usernames and the names of [personal projects](#personal-projects) share one
+namespace, so the same answer can mean that a personal project has the name, or had it in
 the last 90 days. It does not say which.
 
 **Maintenance mode** makes API writes by anyone but an administrator fail
@@ -842,9 +842,9 @@ an issue by its key, and a board, sprint, status, issue type or saved filter by
 its name. Entries about deleted issues keep the summary (with email addresses
 removed). Turning issues off hides them in the project, but not here. A page is
 only named by its short id: its title, address and text are never in the log.
-Entries about a [personal space](personal-spaces.md#for-administrators) say whose it was
+Entries about a [personal project](personal-projects.md#for-administrators) say whose it was
 and nothing about its pages is recorded. An API token sees them only [if it includes personal
-spaces](personal-spaces.md#api-tokens-of-administrators).
+projects](personal-projects.md#api-tokens-of-administrators).
 
 **Consoles**: `/admin/audit` (filters, keyset pages) and
 `/admin/audit/export?format=ndjson|csv` for compliance exports; `/admin/jobs`
@@ -858,11 +858,11 @@ mode, signup policy, email, office previews)
 and returns `ok`, `warn` or `fail` with a hint for each. `GET /admin/system`
 shows the version, uptime, database, migrations, counts and job queue.
 
-### Personal spaces
+### Personal projects
 
-The setting `personal_spaces_enabled` (on by default) lets everyone keep a private space
-for pages. [Personal spaces](personal-spaces.md) says what administrators can and cannot
-see, how to give the space of someone who left to another person, and what the audit log
+The setting `personal_spaces_enabled` (on by default) lets everyone have a private project
+for pages. [Personal projects](personal-projects.md) says what administrators can and cannot
+see, how to give the one of someone who left to another person, and what the audit log
 and the search for email addresses show about them.
 
 ### Attachments
@@ -873,7 +873,7 @@ limit them:
 | Setting | Default | Range | Limits |
 |---------|---------|-------|--------|
 | `max_attachment_mib` | `25` | 1 to 1024 | One file, in MiB |
-| `max_project_attachments_mib` | `5120` (5 GiB) | 1 to 1048576 (1 TiB) | All files of one project or personal space, in MiB |
+| `max_project_attachments_mib` | `5120` (5 GiB) | 1 to 1048576 (1 TiB) | All files of one project, also a personal one, in MiB |
 
 A lower limit deletes nothing: it only refuses new files. The first limit cannot
 be more than the second. Each person can send 4 files at a time. An

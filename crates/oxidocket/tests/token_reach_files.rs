@@ -319,7 +319,7 @@ async fn jobs_about_spaces_leave_no_trace(pool: PgPool) {
         ("test.other", &json!({}), false),
     ] {
         let mut told = Vec::new();
-        for error in ["zqx: disk full", "zqx: the personal space of ada"] {
+        for error in ["zqx: disk full", "zqx: the personal project of ada"] {
             let id = job(kind, "failed", payload.clone(), Some(error)).await;
             assert!(shown(&admin.full, id).await.contains(error));
             assert!(shown(&admin.person, id).await.contains(error));
@@ -439,7 +439,7 @@ async fn the_plan_of_an_import_says_that_it_leaves_out_spaces(pool: PgPool) {
     let import = "/api/v1/admin/import";
     let plan = upload(&app, &by.plain, import, backup).await;
     plan.assert_status(201);
-    let about = |text: &str| text.contains("space_") || text.contains("the personal space");
+    let about = |text: &str| text.contains("space_") || text.contains("the personal project");
     let path = format!("/imports/{}", id(&plan.json));
     let again = json_of(&app, &by.plain, &path).await;
     for plan in [&plan.json, &again] {
@@ -467,7 +467,11 @@ async fn the_plan_of_an_import_says_that_it_leaves_out_spaces(pool: PgPool) {
     assert!(about(&result.to_string()), "{result}");
     let log = "/admin/audit?action=import.apply";
     let seen = json_of(&app, &by.plain, log).await["items"][0]["data"].clone();
-    assert!(!seen.to_string().contains("space"), "{seen}");
+    let told = seen.to_string().to_lowercase();
+    assert!(
+        !told.contains("space") && !told.contains("personal"),
+        "{told}"
+    );
     let seen = json_of(&app, &by.full, log).await["items"][0]["data"].clone();
     assert_eq!(seen["in_personal_spaces"], json!({ "imported": 0 }));
 

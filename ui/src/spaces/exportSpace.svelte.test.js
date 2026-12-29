@@ -24,11 +24,11 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
-describe('exporting a personal space', () => {
+describe('exporting a personal project', () => {
   it('tells the owner who can read the file, and asks for their own space', async () => {
     start(ExportSpace);
     expect(text()).toContain('whoever does it for you can read everything in it');
-    [...document.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Export your space').click();
+    [...document.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Export your personal project').click();
     await vi.waitFor(() => expect(api.get).toHaveBeenCalledWith('/jobs/j1', expect.anything()));
     expect(api.post).toHaveBeenCalledWith('/me/space/export');
   });
@@ -38,10 +38,10 @@ describe('exporting a personal space', () => {
     start(ExportSpace);
     const label = () => (flushSync(), document.activeElement?.textContent.trim());
     const press = (what) => [...document.querySelectorAll('button')].find((b) => b.textContent.trim() === what).click();
-    press('Export your space');
+    press('Export your personal project');
     await vi.waitFor(() => expect(label()).toBe('Download'));
     press('Export again');
-    await vi.waitFor(() => expect(label()).toBe('Export your space'));
+    await vi.waitFor(() => expect(label()).toBe('Export your personal project'));
   });
 
   it('tells administrators that a backup needs the same secret key', () => {

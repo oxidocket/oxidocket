@@ -420,7 +420,7 @@ pub struct InstanceInfo {
     pub default_theme: Theme,
     /// Preselect this when creating a project.
     pub default_project_visibility: Visibility,
-    /// Whether people can have a personal space.
+    /// Whether people can have a personal project.
     pub personal_spaces_enabled: bool,
     /// The announcement banner, unless unset or expired.
     pub banner: Option<Banner>,

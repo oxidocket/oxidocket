@@ -336,7 +336,7 @@
         {#if errors.mcp_grants}<p class="field-error" role="alert">{errors.mcp_grants.join(' ')}</p>{/if}
       </fieldset>
       <fieldset>
-        <legend>Personal spaces</legend>
+        <legend>Personal projects</legend>
         {@render grant(SPACES_GRANT, !allowsSpaces(scopes, grants), 'Choose REST API access or something for pages first.')}
       </fieldset>
       <div>

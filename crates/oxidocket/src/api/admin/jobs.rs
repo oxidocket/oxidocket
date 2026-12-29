@@ -383,7 +383,7 @@ async fn status_of(state: &AppState, id: Uuid) -> ApiResult<String> {
         .ok_or_else(|| ApiError::not_found("job"))
 }
 
-/// An entry about a job in the audit log. That it is of a personal space is said there,
+/// An entry about a job in the audit log. That it is of a personal project is said there,
 /// so who may not know of the job is not shown the entry either.
 fn entry(
     admin: &AdminUser,

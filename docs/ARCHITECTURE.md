@@ -587,6 +587,7 @@ what people see)
   also those that a token does not reach: then its caller is restricted.
 
 **Personal spaces** (`crate::spaces`; the module docs have the details)
+- The code calls personal projects "spaces"; every text that a person reads says "personal project".
 - An instance export holds them sealed (`portability::sealed`), and an import gives them
   back to their owner only (`portability::plan_spaces`). Whatever is added to a space
   must be added to its sealed stream (`Entity::in_a_space`), and never to a plain file,
@@ -924,8 +925,9 @@ place. On read, each reference is replaced by its address.
   shared tree of each project, `state/openPage.svelte.js` the page on screen.
 - Personal spaces use the same page screens. `ui/src/spaces/` has only what is theirs
   (creating, settings, the notice of an administrator's hour), `state/spaces.svelte.js`
-  the list and each space. Never say that something is shared with nobody, or why a
-  name is not available, unless the server said so.
+  the list and each space. They are listed with the projects, without their internal key.
+  Never say that something is shared with nobody, or why a name is not available, unless
+  the server said so.
 - State that outlives a screen must not show to the next person who signs on in the tab:
   empty it with `onForget` (`lib/forget.js`). `lib/forget.test.js` finds what does not.
 - A request belongs to the person who sent it. Once they have signed out, its promise

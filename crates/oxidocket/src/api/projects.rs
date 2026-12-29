@@ -169,7 +169,7 @@ async fn archive_project(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// List the members of a project, or the people a personal space is shared with
+/// List the members of a project, or the people a personal project is shared with
 /// (by its id). Only its owner sees those; the owner is not among them.
 #[utoipa::path(
     get, path = "/projects/{key}/members", tag = "projects", operation_id = "listProjectMembers",
@@ -204,7 +204,7 @@ struct MemberPatch {
     role: ProjectRole,
 }
 
-/// What the people of a personal space need beyond those of a project.
+/// What the people of a personal project need beyond those of a project.
 async fn share(
     state: &AppState,
     conn: &mut PgConnection,
@@ -224,7 +224,7 @@ async fn share(
     spaces::store::share(&mut writer, project.id, actor, person, role).await
 }
 
-/// Add a member (project admins), or share a personal space (its owner; as
+/// Add a member (project admins), or share a personal project (its owner; as
 /// `member` or `viewer`).
 #[utoipa::path(
     post, path = "/projects/{key}/members", tag = "projects", operation_id = "addProjectMember",
@@ -292,7 +292,7 @@ async fn update_member(
 }
 
 /// Remove a member (project admins, or members leaving). The last admin cannot
-/// be removed. Also stops sharing a personal space.
+/// be removed. Also stops sharing a personal project.
 #[utoipa::path(
     delete, path = "/projects/{key}/members/{user_id}", tag = "projects", operation_id = "removeProjectMember",
     params(("key" = String, Path, description = access::PROJECT_OR_SPACE), ("user_id" = Uuid, Path, description = "User id")),

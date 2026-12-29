@@ -112,7 +112,7 @@ pub async fn ensure_on(conn: &mut PgConnection) -> ApiResult<()> {
     } else {
         Err(ApiError::ConflictOf(
             "personal_spaces_off",
-            "personal spaces are switched off on this instance".into(),
+            "personal projects are switched off on this instance".into(),
         ))
     }
 }

@@ -184,8 +184,8 @@ struct MentionQuery {
     limit: Option<u32>,
 }
 
-/// People who can be `@mentioned` in a project or a personal space: those who
-/// can see it. In a private space of someone else, only its owner and you.
+/// People who can be `@mentioned` in a project, also a personal one: those who
+/// can see it. In a private one of someone else, only its owner and you.
 #[utoipa::path(
     get, path = "/projects/{key}/mentionable", tag = "notifications", operation_id = "listMentionable",
     params(("key" = String, Path, description = access::PROJECT_OR_SPACE), MentionQuery),
