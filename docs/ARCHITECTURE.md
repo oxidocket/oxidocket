@@ -130,6 +130,9 @@ docs/                    this file, API and admin guides
   only where clearing a value to null is meaningful.
 - Each handler has a `///` doc comment (it becomes the OpenAPI summary), a
   `tag`, and a camelCase `operation_id` such as `listProjects` or `createIssue`.
+- Each `ToSchema` type needs a schema name of its own: the document silently keeps only one of two
+  types with the same name. Rename one with `#[schema(as = CheckStatus)]`.
+  `schema_names_belong_to_one_type` in `tests/foundation.rs` checks this.
 
 **Auth in handlers**
 - `user: AuthUser` requires authentication. `Option<AuthUser>` allows

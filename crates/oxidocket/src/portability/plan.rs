@@ -193,6 +193,7 @@ pub struct Privileges {
 
 /// The last failed apply of an import.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[schema(as = ImportFailure)]
 pub struct Failure {
     pub at: DateTime<Utc>,
     pub job_id: Option<Uuid>,

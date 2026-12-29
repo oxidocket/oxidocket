@@ -12,7 +12,7 @@ mod plan_support;
 mod portability_support;
 mod work_support;
 
-use std::{collections::BTreeMap, path::Path};
+use std::collections::BTreeMap;
 
 use attachment_support::count;
 use common::{TestApp, TestUser};
@@ -315,23 +315,11 @@ const KEPT_PLANS: &[(&str, usize)] = &[
 /// time on the same connection, and with some statistics.
 #[test]
 fn each_query_with_a_long_list_is_planned_anew() {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut found = BTreeMap::new();
-    let mut dirs = vec![src.clone()];
-    while let Some(dir) = dirs.pop() {
-        for entry in std::fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                dirs.push(path);
-            } else if path.extension().is_some_and(|e| e == "rs") {
-                let kept = kept_plans(&std::fs::read_to_string(&path).unwrap());
-                if !kept.is_empty() {
-                    let name = path.strip_prefix(&src).unwrap().to_str().unwrap();
-                    found.insert(name.to_owned(), kept);
-                }
-            }
-        }
-    }
+    let found: BTreeMap<String, Vec<usize>> = common::sources()
+        .into_iter()
+        .map(|(name, source)| (name, kept_plans(&source)))
+        .filter(|(_, kept)| !kept.is_empty())
+        .collect();
     let short: BTreeMap<&str, usize> = KEPT_PLANS.iter().copied().collect();
     for name in found
         .keys()
