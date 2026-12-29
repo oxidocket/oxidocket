@@ -6,6 +6,7 @@
   import ConfirmHost from './shell/ConfirmHost.svelte';
   import ForcedPasswordChange from './shell/ForcedPasswordChange.svelte';
   import RouteView from './shell/RouteView.svelte';
+  import PublicGate from './public/PublicGate.svelte';
   import Toaster from './components/Toaster.svelte';
   import Logo from './components/Logo.svelte';
   import Button from './components/Button.svelte';
@@ -22,6 +23,14 @@
   import { crumbsFor, documentTitle, titlePlan } from './shell/crumbs.js';
 
   const isPublic = $derived(!!nav.route?.public);
+  /** Where one has to sign on: nothing is public there, or a session ended there. */
+  let closed = $state('');
+  $effect.pre(() => {
+    if (session.status === 'authed') closed = nav.path;
+    // Whoever goes back from there may look again.
+    else if (isPublic) closed = '';
+  });
+  const asVisitor = $derived(session.status === 'anon' && !!nav.route?.visitors && closed !== nav.path);
 
   // Once, at start. (These read reactive state; tracked, every navigation
   // re-ran them, refetching /me and treating a 401 as a fresh sign-out.)
@@ -39,10 +48,11 @@
     }),
   );
 
-  // Auth gating: anonymous users go to sign-in (remembering where they were);
+  // Auth gating: anonymous users go to sign-in (remembering where they were),
+  // unless a project shows this to everyone;
   // signed-in users never see the sign-on screen.
   $effect(() => {
-    if (session.status === 'anon' && !isPublic && nav.route) {
+    if (session.status === 'anon' && !isPublic && nav.route && !asVisitor) {
       const next = nav.href === '/' ? '' : `?next=${encodeURIComponent(nav.href)}`;
       // Forced: an ended session must reach sign-in even past an unsaved-edits guard.
       navigate(`/login${next}`, { replace: true, force: true });
@@ -109,6 +119,8 @@
   <AppShell>
     <RouteView />
   </AppShell>
+{:else if asVisitor}
+  <PublicGate at={{ name: nav.route.name, params: nav.params, path: nav.path }} onclosed={() => (closed = nav.path)} />
 {/if}
 
 <!-- For the screens without the shell, too: they can sign out. -->

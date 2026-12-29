@@ -174,6 +174,13 @@ docs/                    this file, API and admin guides
   out. Exports include it. `tests/project_areas.rs` calls every operation with
   an issue tag, so a new one is covered without being listed. `tests/pages.rs`
   fails if an operation tagged `pages` is missing from its table of roles.
+- People who are not signed on: `crate::public` and its routes under `/public` are all they
+  can read ([what that is](public-access.md)). A visitor has no role, so never let one into a
+  handler for people, and do not ask `project_role_of` about one. SQL decides with
+  `tickets_are_public` or `pages_are_public` in the statement that reads. The answers have
+  types of their own, without a person or the id of one; texts go through `pi::hide`, files
+  through `attachments::public_ref!`. A handler there takes a `Visitor`, which has a place
+  for it. `tests/public_access.rs` calls every operation without credentials.
 - Switched accounts: tabs of one browser share the session cookie, so a tab
   can be showing a user the cookie no longer belongs to. The UI sends
   `X-Oxidocket-User: <shown user id>` on unsafe requests; with a session
@@ -691,6 +698,8 @@ Over a limit the answer is `503`, or `429` where it says so, and nothing was cha
 | Change that is here and runs, with its database connection and the answer it builds | a quarter of those per pod (4) | three quarters of the database connections (15) | `Limits::changes` |
 | Read that waits for a database connection | as unfinished requests | as unfinished requests | |
 | Long answer while it is built (texts, JSON) and until its last byte is sent | 12 MiB | 36 MiB | `answers::Rooms` |
+| Read by someone who is not signed on (`/public`), with its database connection | half of those per pod, for one address | a quarter of the database connections, then `429` after 2 seconds | `public::Visitors` |
+| Long answers and files for them, as below for those who are signed on | 6 MiB, and as below | 12 MiB of answers, and 12 MiB of files | `Visitors::rooms` |
 | List that got no room | 4 of at most 384 KiB | 32 | `Rooms::list` |
 | Long answer of a change until its last byte is sent | 10 MiB, and it counts as one of their changes | 24 MiB; over that it also keeps its slot of all changes, and is cut off after 2 seconds if others need that | `Limits::changed`, `connections::HURRY` |
 | Long answer to someone unknown (UI files, the API description, which all share) | one part of 64 KiB for each connection | by the number of connections | `connections::in_parts` |

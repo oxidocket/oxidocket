@@ -8,20 +8,23 @@
   import Button from '../components/Button.svelte';
   import Icon from '../components/Icon.svelte';
   import Spinner from '../components/Spinner.svelte';
-  import { api, BASE } from '../lib/api.js';
+  import { api } from '../lib/api.js';
+  import { contentUrl } from '../lib/attachments.js';
   import { extensionOf } from '../lib/fileNames.js';
   import { fileLost, isGone } from '../state/references.svelte.js';
   import { formatBytes } from '../routes/admin/lib/text.js';
   import { nameApart } from './names.js';
   import { places } from './openDocuments.js';
+  import { previewPath, publicContentUrl } from '../public/files.js';
   import { followPreview } from './preview.js';
   import ViewerFrame from './ViewerFrame.svelte';
 
   /** `host`: the block in the text; it holds the `card` and us. They are others when the text was drawn again.
-   * @type {{ host: HTMLElement, card: HTMLElement, id: string, label: string, preview: boolean }} */
-  let { host, card, id, label, preview } = $props();
+   * `visitor`: what the answer says of the files, for someone who only sees what is public.
+   * @type {{ host: HTMLElement, card: HTMLElement, id: string, label: string, preview: boolean, visitor?: any[]|null }} */
+  let { host, card, id, label, preview, visitor = null } = $props();
 
-  const href = $derived(`${BASE}/attachments/${id}/content`);
+  const href = $derived((visitor ? publicContentUrl : contentUrl)(id));
   /** How long a document stays open after it left the view. */
   const LINGER = 10_000;
 
@@ -55,6 +58,7 @@
   const gone = $derived(isGone(id));
   $effect(() => {
     if (!near || size !== null || gone) return;
+    if (visitor) return void (size = visitor.find((f) => f.id === id)?.size_bytes ?? null);
     api.get(`/attachments/${id}`).then(
       (file) => (size = file.size_bytes),
       (e) => e.status === 404 && fileLost(id),
@@ -77,7 +81,7 @@
   const url = $derived(shown?.kind === 'ready' ? shown.url : null);
   $effect(() => {
     void attempt;
-    if (preview && near && !gone) return followPreview(id, (next) => (shown = next));
+    if (preview && near && !gone) return followPreview(id, (next) => (shown = next), visitor ? previewPath(id) : undefined);
   });
   $effect(() => {
     if (shown?.kind === 'gone') fileLost(id);

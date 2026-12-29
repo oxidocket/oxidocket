@@ -282,12 +282,12 @@ let markEscapes = false;
  *   lowercased username to a user who can see the issue; those `@mentions`
  *   become chips (built as DOM nodes after sanitising), the rest stay text.
  */
-export function renderMarkdown(source, { remoteImages = false, mentions } = {}) {
+export function renderMarkdown(source, { remoteImages = false, mentions, address } = {}) {
   if (!source) return '';
   allowRemoteImages = remoteImages;
   markEscapes = !!mentions;
   try {
-    return renderSafely(defuseEmphasis(stripBidi(capNesting(String(source).replace(/\r\n?/g, '\n')))), (text) => finish(sanitize(text), mentions));
+    return renderSafely(defuseEmphasis(stripBidi(capNesting(String(source).replace(/\r\n?/g, '\n')))), (text) => finish(sanitize(text), mentions, address));
   } finally {
     allowRemoteImages = markEscapes = false;
   }
@@ -311,7 +311,7 @@ function sanitize(source) {
  * (createElement and textContent), and the words lose the characters that turn
  * text around: `&#x202e;` is one only now.
  */
-function finish(sanitized, mentions) {
+function finish(sanitized, mentions, address) {
   const holder = globalThis.document.createElement('template');
   holder.content.append(sanitized);
   const walker = holder.ownerDocument.createTreeWalker(holder.content, 5 /* NodeFilter.SHOW_ELEMENT | SHOW_TEXT */);
@@ -322,8 +322,20 @@ function finish(sanitized, mentions) {
     } else for (const name of ['title', 'alt']) if (node.hasAttribute(name)) node.setAttribute(name, stripBidi(node.getAttribute(name)));
   }
   if (mentions) linkMentions(holder.content, mentions);
+  if (address) replaceAddresses(holder.content, address);
   checkAddresses(holder.content);
   return holder.innerHTML;
+}
+
+/** Another address for some, or none (null): what comes out is checked like the rest. */
+function replaceAddresses(dom, address) {
+  for (const name of ['href', 'src']) {
+    for (const el of dom.querySelectorAll(`[${name}]`)) {
+      const to = address(el.getAttribute(name));
+      if (to === null) el.removeAttribute(name);
+      else el.setAttribute(name, to);
+    }
+  }
 }
 
 /** Always the last step: take away every address that is not, letter by letter, one we allow where it stands. */

@@ -20,6 +20,8 @@ use crate::{
 /// Shown where a value no longer exists (erased) or does not belong to the
 /// text that points at it.
 pub const REMOVED: &str = "[removed]";
+/// What stands for a value in [`hide`], as in `redact`.
+const HIDDEN: &str = "[email]";
 
 /// The most addresses one owner column may hold, counting every occurrence:
 /// above it a write is refused with 422 (a text can be 100,000 characters;
@@ -482,6 +484,17 @@ fn string_leaves<'a>(value: &'a mut Json, out: &mut Vec<&'a mut String>) {
 }
 
 // ------------------------------------------------------------ interpolating
+
+/// A stored text as people see it who may not know the values in it. (Never
+/// [`REMOVED`]: that would say that somebody erased one.)
+pub fn hide(stored: &str) -> String {
+    let pieces = reference::split(stored).into_iter();
+    let shown = pieces.map(|p| match p {
+        Piece::Text(t) => t,
+        Piece::Ref(_) => HIDDEN.to_owned(),
+    });
+    shown.collect()
+}
 
 /// Texts waiting to be interpolated: collect every text of a response, then
 /// [`resolve`](Self::resolve) them with one query.

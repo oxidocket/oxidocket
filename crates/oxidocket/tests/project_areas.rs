@@ -231,6 +231,8 @@ fn is_other_tag(tag: &str) -> bool {
             "personal-projects",
             "portability",
             "projects",
+            // See tests/public_access.rs.
+            "public",
             "search",
             "users",
         ]

@@ -150,7 +150,7 @@ pub(super) fn base(
 
 /// The pages above each of these, from the top level down. Their titles are
 /// as stored.
-pub(super) async fn ancestors(
+pub(crate) async fn ancestors(
     conn: &mut PgConnection,
     pages: &[Uuid],
 ) -> sqlx::Result<HashMap<Uuid, Vec<Ancestor>>> {
@@ -329,19 +329,28 @@ pub async fn children(
     Ok(found)
 }
 
-/// Every live page of a project, siblings in their order.
+/// Every live page of a project, siblings in their order. The titles are as
+/// stored.
+pub(crate) async fn nodes(
+    conn: &mut PgConnection,
+    project_id: Uuid,
+) -> sqlx::Result<Vec<PageNode>> {
+    sqlx::query_as(
+        "SELECT id, short_id, parent_id, title, slug, rank, updated_at
+           FROM pages WHERE project_id = $1 AND deleted_at IS NULL ORDER BY rank, id",
+    )
+    .bind(project_id)
+    .fetch_all(conn)
+    .await
+}
+
+/// [`nodes`] with their titles.
 pub async fn tree(
     conn: &mut PgConnection,
     secret: &SecretKey,
     project_id: Uuid,
 ) -> ApiResult<Vec<PageNode>> {
-    let mut nodes: Vec<PageNode> = sqlx::query_as(
-        "SELECT id, short_id, parent_id, title, slug, rank, updated_at
-           FROM pages WHERE project_id = $1 AND deleted_at IS NULL ORDER BY rank, id",
-    )
-    .bind(project_id)
-    .fetch_all(&mut *conn)
-    .await?;
+    let mut nodes = nodes(&mut *conn, project_id).await?;
     let mut batch = pi::Batch::new();
     for n in &mut nodes {
         batch.text(owner(n.id, "title"), &mut n.title);

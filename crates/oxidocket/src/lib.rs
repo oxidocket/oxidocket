@@ -34,6 +34,7 @@ pub mod pi;
 pub mod pieces;
 pub mod pii;
 pub mod portability;
+pub mod public;
 pub mod sealed_json;
 pub mod search;
 pub mod spaces;

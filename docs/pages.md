@@ -88,6 +88,8 @@ on and off under **Issues and pages** in the project settings (`tickets_enabled`
 `pages_enabled` in the API). What is off is hidden from everyone, in lists, searches and
 notifications too, and kept as it is: turn it on again and everything is back.
 
+Pages can also be [public](public-access.md): then people read them without signing on.
+
 ## Limits
 
 | What | Limit |

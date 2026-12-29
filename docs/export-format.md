@@ -99,7 +99,7 @@ are an error, so adding a field requires a new format version.
 | `users.ndjson`              | `id, username, display_name, email?, avatar_url, auth_source?, external_id?, account?` | `id` |
 | `instance_settings.ndjson`  | `settings, local_login_enabled` (instance scope; one record) | — |
 | `auth_providers.ndjson`     | `id, kind, name, enabled, position, config, created_at, updated_at` (instance scope) | `id` |
-| `projects.ndjson`           | `id, key, name, description, lead_id, visibility, color, icon, is_archived, transitions_restricted, tickets_enabled, pages_enabled, issue_seq, created_by, created_at, updated_at` | `key` (byte order) |
+| `projects.ndjson`           | `id, key, name, description, lead_id, visibility, color, icon, is_archived, transitions_restricted, tickets_enabled, pages_enabled, tickets_public, pages_public, issue_seq, created_by, created_at, updated_at` | `key` (byte order) |
 | `spaces.ndjson`             | `id, name, owner_id, visibility, created_at, updated_at` (`space` scope; one record) | `id` |
 | `members.ndjson`            | `project_id, user_id, role, added_at` | `project_id, user_id` |
 | `issue_types.ndjson`        | `id, project_id, name, description, icon, color, level, position, created_at` | `project_id, position, id` |
@@ -149,7 +149,9 @@ Field notes:
 - **projects:** `visibility` is `private` or `internal`. `issue_seq` is the
   last issue number ever allocated, so deleted numbers are never reused.
   `tickets_enabled` and `pages_enabled` are the areas that are on. What an area
-  holds is in the archive also when it is off.
+  holds is in the archive also when it is off. `tickets_public` and `pages_public`
+  say what [everyone can read](public-access.md). In an archive without them, both
+  are `false`.
 - **members:** `role` is `viewer`, `member` or `admin`.
 - **spaces, and `project_id`:** the format calls personal projects `spaces`. One has members,
   files and pages like any project. In their records, `project_id` is its id.

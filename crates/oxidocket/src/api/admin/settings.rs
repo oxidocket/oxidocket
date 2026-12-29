@@ -188,6 +188,7 @@ pub struct SettingsPatch {
     /// a setting: it is not stored.
     existing_tokens: Option<Existing>,
     personal_spaces_enabled: Option<bool>,
+    public_access_enabled: Option<bool>,
     maintenance: Option<Maintenance>,
 }
 
@@ -422,6 +423,8 @@ pub struct InstanceInfo {
     pub default_project_visibility: Visibility,
     /// Whether people can have a personal project.
     pub personal_spaces_enabled: bool,
+    /// Whether project admins can let people read issues or pages without signing on.
+    pub public_access_enabled: bool,
     /// The announcement banner, unless unset or expired.
     pub banner: Option<Banner>,
     pub signup: PublicSignup,
@@ -446,6 +449,7 @@ async fn get_instance(State(state): State<AppState>) -> ApiResult<Json<InstanceI
         default_theme: s.default_theme,
         default_project_visibility: s.default_project_visibility,
         personal_spaces_enabled: s.personal_spaces_enabled,
+        public_access_enabled: s.public_access_enabled,
         banner: s.active_banner().cloned(),
         signup: PublicSignup {
             enabled: signup.enabled,

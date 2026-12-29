@@ -343,10 +343,12 @@ impl Plan {
 
 /// Warnings of what nobody should apply without having read it. The review
 /// shows them first (`HIGH` in `ui/src/lib/portability/plan.js`).
-const HIGH_RISKS: [&str; 6] = [
+const HIGH_RISKS: [&str; 8] = [
     "creates_administrators",
     "creates_password_logins",
+    "project_public",
     "provider_review",
+    "public_access_on",
     "signup_open",
     "space_other_key",
     "unsafe_previews_on",
@@ -459,6 +461,7 @@ impl Upload {
 }
 
 /// Build the plan for an upload.
+#[allow(clippy::too_many_lines)] // one step after the other
 pub async fn build(
     conn: &mut PgConnection,
     key: &SecretKey,
@@ -480,7 +483,15 @@ pub async fn build(
         &mut warnings,
     )
     .await?;
-    let projects = plan_projects(conn, analysis, options, &mut res, &mut errors).await?;
+    let projects = plan_projects(
+        conn,
+        analysis,
+        options,
+        &mut res,
+        &mut errors,
+        &mut warnings,
+    )
+    .await?;
     let spaces = plan_spaces(
         conn,
         key,
@@ -1035,6 +1046,25 @@ async fn plan_users(
     Ok(plans)
 }
 
+/// A warning if people can read something of a project without signing on.
+fn opens(p: &super::format::ProjectRecord) -> Option<Finding> {
+    let what = match (p.tickets_public, p.pages_public) {
+        (false, false) => return None,
+        (true, false) => "issues",
+        (false, true) => "pages",
+        (true, true) => "issues and pages",
+    };
+    let shown = super::format::clip(&p.key);
+    let mut f = Finding::new(
+        "project_public",
+        format!(
+            "project {shown}: its {what} are public. People can read them without signing on, as soon as the instance settings allow that"
+        ),
+    );
+    f.record = Some(shown);
+    Some(f)
+}
+
 #[allow(clippy::too_many_lines)] // one check after the other
 async fn plan_projects(
     conn: &mut PgConnection,
@@ -1042,6 +1072,7 @@ async fn plan_projects(
     options: &ImportOptions,
     res: &mut Resolution,
     errors: &mut Vec<Finding>,
+    warnings: &mut Vec<Finding>,
 ) -> ApiResult<Vec<ProjectPlan>> {
     let single = analysis.projects.len() == 1;
     if options.project_key.is_some() && !single {
@@ -1112,6 +1143,7 @@ async fn plan_projects(
             res.remap.insert(p.id);
         }
         res.keys.insert(p.id, key.clone());
+        warnings.extend(opens(p));
         let details = plan_details(options.project_details.get(&p.key), &shown, errors);
         res.details.insert(p.id, details.clone());
         plans.push(ProjectPlan {
@@ -1317,6 +1349,9 @@ async fn plan_settings(
     }
     if restored.unsafe_previews() && !current.settings.unsafe_previews() {
         note("unsafe_previews_on", "the archived settings allow previews of spreadsheets and old Office files: a crafted file can run code in the converter, if there is one".into());
+    }
+    if restored.public_access_enabled && !current.settings.public_access_enabled {
+        note("public_access_on", "the archived settings let project admins open issues and pages to people who are not signed on. What is marked as public in a project here is then public at once".into());
     }
     if let Some(h) = restored.session_ttl_hours
         && h > 24 * 30

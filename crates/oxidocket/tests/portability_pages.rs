@@ -169,6 +169,10 @@ async fn pages_and_files_come_back_the_same(pool: PgPool) {
     .await;
     let areas = json!({ "tickets_enabled": false });
     done(&a, &ops.admin, Method::PATCH, "/projects/OPS", areas).await;
+    sqlx::query("UPDATE projects SET pages_public = true WHERE key = 'OPS'")
+        .execute(a.db())
+        .await
+        .unwrap();
 
     let both = json!({ "projects": ["OXI", "OPS"] });
     let path = "/api/v1/projects/export";
@@ -193,7 +197,26 @@ async fn pages_and_files_come_back_the_same(pool: PgPool) {
 
     let (b, db_b) = fresh_instance(&pool).await;
     let importer = b.admin("importer").await;
-    import(&b, &importer, first.clone(), json!({})).await;
+    let plan = import(&b, &importer, first.clone(), json!({})).await;
+    let open: Vec<&Value> = plan["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|w| w["code"] == "project_public")
+        .map(|w| &w["message"])
+        .collect();
+    assert_eq!(open.len(), 1, "{plan}");
+    let message = open[0].as_str().unwrap();
+    assert!(
+        message.starts_with("project OPS: its pages are public"),
+        "{message}"
+    );
+    let public: Vec<String> =
+        sqlx::query_scalar("SELECT key FROM projects WHERE pages_public AND NOT tickets_public")
+            .fetch_all(b.db())
+            .await
+            .unwrap();
+    assert_eq!(public, ["OPS"]);
     assert_eq!(files_of_texts(&b).await, files_of_texts(&a).await);
     let res = b
         .post(path)

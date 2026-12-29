@@ -28,6 +28,7 @@ pub mod pages;
 pub mod pagination;
 pub mod portability;
 pub mod projects;
+pub mod public;
 pub mod search;
 pub(crate) mod secrets;
 pub mod serde_util;
@@ -101,6 +102,7 @@ fn v1() -> OpenApiRouter<AppState> {
         .merge(pages::router())
         .merge(portability::router())
         .merge(projects::router())
+        .merge(public::router())
         .merge(search::router())
         .merge(spaces::router())
         .merge(sso::router())

@@ -865,6 +865,12 @@ for pages. [Personal projects](personal-projects.md) says what administrators ca
 see, how to give the one of someone who left to another person, and what the audit log
 and the search for email addresses show about them.
 
+### Access without signing on
+
+The setting `public_access_enabled` (off by default) lets project admins open the issues or
+pages of a project to everyone who can reach the server. [Access without signing
+on](public-access.md) says what people see then.
+
 ### Attachments
 
 People can attach files to issues, comments and pages. Two instance settings

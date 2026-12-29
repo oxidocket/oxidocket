@@ -40,6 +40,7 @@ export const instance = $state({
   default_theme: 'dark',
   default_project_visibility: 'private',
   personal_spaces_enabled: true,
+  public_access_enabled: false,
 });
 
 /** Take a GET /instance body. */

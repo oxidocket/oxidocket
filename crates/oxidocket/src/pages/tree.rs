@@ -161,6 +161,25 @@ pub(super) async fn by_slugs(
     .await?)
 }
 
+/// The live page below `above` that `last`, the end of its address, names: as it
+/// is, or as the slug of a page that is gone and was written again.
+pub(crate) async fn named(
+    conn: &mut PgConnection,
+    project_id: Uuid,
+    mut above: Vec<String>,
+    last: &str,
+) -> ApiResult<Option<Uuid>> {
+    let slug = paths::split_id(last).map(|(slug, _)| slug);
+    for name in [Some(last), slug].into_iter().flatten() {
+        above.push(name.to_owned());
+        if let Some(id) = by_slugs(conn, project_id, &above).await? {
+            return Ok(Some(id));
+        }
+        above.pop();
+    }
+    Ok(None)
+}
+
 /// The page and the pages above it, nearest first.
 pub(super) async fn line(conn: &mut PgConnection, page: Uuid) -> ApiResult<Vec<Uuid>> {
     Ok(sqlx::query_scalar(

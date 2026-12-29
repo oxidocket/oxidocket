@@ -18,7 +18,7 @@ use sqlx::{PgConnection, PgExecutor, PgPool};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use super::{listed::FileSummary, live_ref, media, name::NAME};
+use super::{Reader, listed::FileSummary, live_ref, media, name::NAME, public_ref};
 use crate::{
     auth::Viewer,
     chunks::{ChunkTable, Turns},
@@ -75,6 +75,32 @@ struct Row {
     uploader_avatar_url_ct: Option<Vec<u8>>,
 }
 
+impl Row {
+    fn open(self, key: &SecretKey, reader: Reader) -> ApiResult<Attachment> {
+        let row = self;
+        let name = NAME.open(key, row.id, &row.name_ct);
+        Ok(Attachment {
+            name: reader.name(name.map_err(anyhow::Error::from)?),
+            inline: media::is_inline(&row.media_type),
+            content_url: reader.content_url(row.id),
+            uploaded_by: users::user_ref(
+                key,
+                row.uploader_id,
+                row.uploader_username_ct,
+                row.uploader_display_name_ct,
+                row.uploader_avatar_url_ct,
+            ),
+            id: row.id,
+            content_id: row.content_id,
+            project_id: row.project_id,
+            media_type: row.media_type,
+            size_bytes: row.size_bytes,
+            sha256: row.sha256,
+            created_at: row.created_at,
+        })
+    }
+}
+
 /// SQL: nothing refers to attachment `a`.
 macro_rules! unreferenced {
     () => {
@@ -120,54 +146,62 @@ pub async fn readable(
     .fetch_optional(db)
     .await?
     .ok_or_else(|| ApiError::not_found("attachment"))?;
-    Ok(Attachment {
-        name: NAME
-            .open(key, row.id, &row.name_ct)
-            .map_err(anyhow::Error::from)?,
-        inline: media::is_inline(&row.media_type),
-        content_url: super::content_url(row.id),
-        uploaded_by: users::user_ref(
-            key,
-            row.uploader_id,
-            row.uploader_username_ct,
-            row.uploader_display_name_ct,
-            row.uploader_avatar_url_ct,
-        ),
-        id: row.id,
-        content_id: row.content_id,
-        project_id: row.project_id,
-        media_type: row.media_type,
-        size_bytes: row.size_bytes,
-        sha256: row.sha256,
-        created_at: row.created_at,
-    })
+    row.open(key, viewer.into())
 }
 
 /// Those of `ids` that `viewer` may read, as [`readable`] has it.
 pub(super) async fn summaries(
     db: impl PgExecutor<'_>,
     key: &SecretKey,
-    viewer: Viewer,
+    reader: Reader,
     ids: &[Uuid],
 ) -> ApiResult<HashMap<Uuid, FileSummary>> {
-    let rows: Vec<(Uuid, Vec<u8>, String, i64)> = sqlx::query_as(concat!(
-        "SELECT a.id, a.name_ct, a.media_type, a.size_bytes FROM attachments a
-          WHERE a.id = ANY($1) AND a.state = 'ready' AND project_role_of($2, a.project_id, $3) IS NOT NULL
-            AND ",
-        readable!()
-    ))
-    .persistent(false)
-    .bind(ids)
-    .bind(viewer.user_id)
-    .bind(viewer.reach)
-    .fetch_all(db)
-    .await?;
+    macro_rules! select {
+        ($readable:expr) => {
+            concat!(
+                "SELECT a.id, a.name_ct, a.media_type, a.size_bytes FROM attachments a
+                  WHERE a.id = ANY($1) AND a.state = 'ready' AND ",
+                $readable
+            )
+        };
+    }
+    let query = match reader {
+        Reader::Person(viewer) => sqlx::query_as(select!(concat!(
+            "project_role_of($2, a.project_id, $3) IS NOT NULL AND ",
+            readable!()
+        )))
+        .bind(ids)
+        .bind(viewer.user_id)
+        .bind(viewer.reach)
+        .persistent(false),
+        Reader::Visitor => sqlx::query_as(select!(public_ref!()))
+            .bind(ids)
+            .persistent(false),
+    };
+    let rows: Vec<(Uuid, Vec<u8>, String, i64)> = query.fetch_all(db).await?;
     rows.into_iter()
         .map(|(id, name_ct, media_type, size)| {
             let name = NAME.open(key, id, &name_ct).map_err(anyhow::Error::from)?;
-            Ok((id, FileSummary::new(id, name, media_type, size)))
+            Ok((id, FileSummary::new(id, name, media_type, size, reader)))
         })
         .collect()
+}
+
+/// The attachment `id`, if a text that is public now refers to it. Without who
+/// uploaded it, and without email addresses in its name.
+pub async fn public(db: impl PgExecutor<'_>, key: &SecretKey, id: Uuid) -> ApiResult<Attachment> {
+    let row: Row = sqlx::query_as(concat!(
+        "SELECT a.id, a.content_id, a.project_id, a.name_ct, a.media_type, a.size_bytes, a.sha256, a.created_at,
+                NULL::uuid AS uploader_id, NULL::bytea AS uploader_username_ct,
+                NULL::bytea AS uploader_display_name_ct, NULL::bytea AS uploader_avatar_url_ct
+           FROM attachments a WHERE a.id = $1 AND a.state = 'ready' AND ",
+        public_ref!()
+    ))
+    .bind(id)
+    .fetch_optional(db)
+    .await?
+    .ok_or_else(|| ApiError::not_found("attachment"))?;
+    row.open(key, Reader::Visitor)
 }
 
 /// The bytes `range` of `file`, one piece at a time, each in its turn.
