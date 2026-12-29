@@ -19,7 +19,7 @@ use axum::{
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sqlx::PgConnection;
+use sqlx::{PgConnection, PgExecutor};
 use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
@@ -32,6 +32,7 @@ use crate::{
     },
     audit,
     auth::AdminUser,
+    crypto::SecretKey,
     email::{self, EmailState},
     error::{ApiError, ApiResult, Problem},
     invitations::{self, STATE, State as InvitationState, VALID_DAYS},
@@ -168,10 +169,13 @@ fn row_sql(rest: &str) -> String {
     )
 }
 
-async fn views(state: &AppState, rows: Vec<Row>) -> ApiResult<Vec<Invitation>> {
-    let key = &state.config.secret_key;
+async fn views(
+    db: impl PgExecutor<'_>,
+    key: &SecretKey,
+    rows: Vec<Row>,
+) -> ApiResult<Vec<Invitation>> {
     let ids: Vec<Uuid> = rows.iter().filter_map(|r| r.invited_by).collect();
-    let refs = users::refs_by_ids(&state.db, key, &ids).await?;
+    let refs = users::refs_by_ids(db, key, &ids).await?;
     Ok(rows
         .into_iter()
         .map(|r| Invitation {
@@ -189,13 +193,13 @@ async fn views(state: &AppState, rows: Vec<Row>) -> ApiResult<Vec<Invitation>> {
         .collect())
 }
 
-async fn load(state: &AppState, id: Uuid) -> ApiResult<Invitation> {
+async fn load(conn: &mut PgConnection, key: &SecretKey, id: Uuid) -> ApiResult<Invitation> {
     let row: Row = sqlx::query_as(sqlx::AssertSqlSafe(row_sql("WHERE i.id = $1")))
         .bind(id)
-        .fetch_optional(&state.db)
+        .fetch_optional(&mut *conn)
         .await?
         .ok_or_else(|| ApiError::not_found("invitation"))?;
-    Ok(views(state, vec![row]).await?.remove(0))
+    Ok(views(conn, key, vec![row]).await?.remove(0))
 }
 
 /// 409 while no invitation could work: say so now, not in a failed job or on
@@ -323,8 +327,9 @@ async fn create_invitation(
             .entry("invitation.create", "invitation", &id, json!({})),
     )
     .await?;
+    let made = load(&mut tx, key, id).await?;
     tx.commit().await?;
-    Ok((StatusCode::CREATED, Json(load(&state, id).await?)))
+    Ok((StatusCode::CREATED, Json(made)))
 }
 
 /// List invitations, newest first.
@@ -363,7 +368,7 @@ async fn list_invitations(
     .await?;
     let rows = Page::from_rows(rows, page.limit(), |r| (r.created_at, r.id));
     let page = Page {
-        items: views(&state, rows.items).await?,
+        items: views(&state.db, &state.config.secret_key, rows.items).await?,
         next_cursor: rows.next_cursor,
     };
     Ok(Json(CountedPage::new(page, total)))
@@ -384,7 +389,8 @@ async fn get_invitation(
     _admin: AdminUser,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Invitation>> {
-    Ok(Json(load(&state, id).await?))
+    let mut conn = state.db.acquire().await?;
+    Ok(Json(load(&mut conn, &state.config.secret_key, id).await?))
 }
 
 /// Lock an invitation that is still open (pending or expired), and return its
@@ -457,8 +463,9 @@ async fn resend_invitation(
             .entry("invitation.resend", "invitation", &id, json!({})),
     )
     .await?;
+    let changed = load(&mut tx, &state.config.secret_key, id).await?;
     tx.commit().await?;
-    Ok(Json(load(&state, id).await?))
+    Ok(Json(changed))
 }
 
 /// Revoke an invitation: its link stops working at once.
@@ -490,8 +497,9 @@ async fn revoke_invitation(
             .entry("invitation.revoke", "invitation", &id, json!({})),
     )
     .await?;
+    let changed = load(&mut tx, &state.config.secret_key, id).await?;
     tx.commit().await?;
-    Ok(Json(load(&state, id).await?))
+    Ok(Json(changed))
 }
 
 pub fn router() -> OpenApiRouter<AppState> {

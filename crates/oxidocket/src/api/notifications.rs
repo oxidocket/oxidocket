@@ -127,12 +127,15 @@ async fn mark_read(
         notifications::mark_all_read(&state.db, &state.events, user.viewer()).await?
     };
     // They are marked already, whether or not this works.
-    let unread =
-        match notifications::unread_count(&mut *state.db.acquire().await?, user.viewer()).await {
-            Ok(unread) => Some(unread),
-            Err(ApiError::Overloaded) => None,
-            Err(e) => return Err(e),
-        };
+    let count = async {
+        let mut conn = state.db.acquire().await?;
+        notifications::unread_count(&mut conn, user.viewer()).await
+    };
+    let unread = match count.await {
+        Ok(unread) => Some(unread),
+        Err(ApiError::Overloaded) => None,
+        Err(e) => return Err(e),
+    };
     Ok(Json(MarkedRead { marked, unread }))
 }
 

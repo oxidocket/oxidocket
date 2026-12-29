@@ -242,8 +242,8 @@ async fn start_session(
         },
     )
     .await?;
+    let mut user = users::get(&mut *tx, &state.config.secret_key, user_id).await?;
     tx.commit().await?;
-    let mut user = users::get(&state.db, &state.config.secret_key, user_id).await?;
     if provider_id.is_some() {
         user.must_change_password = Some(false);
     }
