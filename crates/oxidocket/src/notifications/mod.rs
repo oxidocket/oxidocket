@@ -174,11 +174,11 @@ pub enum Reason {
     Commented,
     Updated,
     Resolved,
-    /// An administrator opened your personal space.
+    /// An administrator opened your personal project.
     SpaceOpened,
-    /// An administrator gave your personal space to someone else.
+    /// An administrator gave your personal project to someone else.
     SpaceReassigned,
-    /// An administrator imported your personal space from an archive.
+    /// An administrator imported your personal project from an archive.
     SpaceImported,
 }
 
@@ -941,7 +941,7 @@ async fn expect(
     Ok(())
 }
 
-/// Tell the owner of a personal space that an administrator opened it.
+/// Tell the owner of a personal project that an administrator opened it.
 pub async fn space_opened(
     conn: &mut PgConnection,
     events: &Events,
@@ -954,7 +954,7 @@ pub async fn space_opened(
     about_space(conn, events, owner, Some(admin), space, reason, access).await
 }
 
-/// Tell the former owner of a personal space that an administrator (`None`: the
+/// Tell the former owner of a personal project that an administrator (`None`: the
 /// master key) gave it to someone else.
 pub async fn space_reassigned(
     conn: &mut PgConnection,
@@ -967,7 +967,7 @@ pub async fn space_reassigned(
     about_space(conn, events, former_owner, admin, space, reason, None).await
 }
 
-/// Tell the owner of a personal space that an administrator imported it.
+/// Tell the owner of a personal project that an administrator imported it.
 pub async fn space_imported(
     conn: &mut PgConnection,
     events: &Events,
@@ -1018,7 +1018,7 @@ pub struct NotificationIssue {
     pub project_key: String,
 }
 
-/// Your personal space, which `actor` opened as an administrator, gave to
+/// Your personal project, which `actor` opened as an administrator, gave to
 /// someone else, or imported from an archive.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct NotificationSpace {
@@ -1042,7 +1042,7 @@ pub struct Notification {
     pub more_pages: Vec<PageCard>,
     /// How many of those pages you can open, besides `page`. At most 999.
     pub more_pages_count: usize,
-    /// For `space_opened`, `space_reassigned` and `space_imported`: the space, which may not be
+    /// For `space_opened`, `space_reassigned` and `space_imported`: the personal project, which may not be
     /// yours any more.
     pub space: Option<NotificationSpace>,
     /// Who did it (`null` if their account was deleted, or for the master
@@ -1857,7 +1857,7 @@ pub async fn save_settings<'e>(
 /// see the project and returns the first `limit` in the directory's order:
 /// usernames that start with `q` first, then by display name.
 ///
-/// In a private personal space, `reader` finds only its owner and themselves,
+/// In a private personal project, `reader` finds only its owner and themselves,
 /// unless it is theirs: who else can see it is for its owner to know.
 pub async fn mentionable(
     state: &AppState,

@@ -52,7 +52,7 @@ pub async fn insert(
     let times = Some((s.created_at, s.updated_at));
     if !store::insert(w.conn, s.id, s.owner, s.visibility, times).await? {
         return Err(ApiError::conflict(
-            "the owner of a personal space got another one meanwhile",
+            "the owner of a personal project got another one meanwhile",
         ));
     }
     let named = names::errors(&s.name).is_empty()

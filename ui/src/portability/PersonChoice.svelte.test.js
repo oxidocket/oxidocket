@@ -55,19 +55,19 @@ it('offers nothing where the space can only go back', () => {
   show({ person: { ...owner, isNew: false, isFixed: true, reason: 'matched' } });
   expect(radios()).toEqual([]);
   expect(document.querySelector('[type=search]')).toBeNull();
-  expect(text()).toContain('The space goes back to grace, the account it was exported from.');
+  expect(text()).toContain('The personal project goes back to grace, the account it was exported from.');
 });
 it('asks for an administrator all the same', () => {
   const onchange = show({ person: { ...owner, isNew: false, isFixed: true, reason: 'matches_admin' } });
   expect(options()).toEqual(['Use the existing account grace']);
   expect(checked()).toEqual([false]);
-  expect(text()).toContain('The space would go to that administrator');
+  expect(text()).toContain('The personal project would go to that administrator');
   radios()[0].click();
   expect(onchange).toHaveBeenCalledExactlyOnceWith('n');
 });
 it('says that only of the owner of a space', () => {
   show({ value: 'create' });
-  expect(text()).not.toContain('The space');
+  expect(text()).not.toContain('The personal project');
 });
 it('shows the email address of someone new, and none of an account that is not there', () => {
   show({ person: { ...owner, email: 'grace@example.test' } });

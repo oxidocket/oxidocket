@@ -361,7 +361,7 @@ struct PageQuery {
     /// Words, 3 to 200 characters in all, or the short id of a page.
     #[serde(default)]
     q: String,
-    /// Only in this project (key or id) or personal space (id, `~<name>`, or
+    /// Only in this project (key or id) or personal project (id, `~<name>`, or
     /// `~me` for your own).
     project: Option<String>,
     /// Results, 1..=50 (default 10).

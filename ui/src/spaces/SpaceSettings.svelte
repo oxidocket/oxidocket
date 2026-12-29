@@ -47,11 +47,11 @@
       name = next.name;
       adoptSpace(next);
       correctAddress(pagesHref({ space: next.name }, { view: 'settings' }));
-      saved(next.name, { verb: 'is the new name of your space' });
+      saved(next.name, { verb: 'is the new name of your personal project' });
     } catch (err) {
       if (err instanceof ApiError && err.status === 422) errors = err.fieldErrors.name ?? [err.message];
       else if (err?.problem?.type === 'too_many_names') errors = ['You gave up five names in the last 90 days, and more are not possible. Take one of them back, or wait until one is free again.'];
-      else return failToast('Your space wasn’t renamed', err);
+      else return failToast('Your personal project wasn’t renamed', err);
       focusFirstInvalid(form);
     } finally {
       busy = false;
@@ -63,7 +63,7 @@
     visibility = to;
     if (to === 'internal') {
       const yes = await confirmAction({
-        title: 'Let everyone read your space?',
+        title: 'Let everyone read your personal project?',
         body: 'Everyone who is signed on can read all pages in it, now and later. People you choose can still write.',
         confirmLabel: 'Let everyone read it',
         cancelLabel: 'Keep it as it is',
@@ -73,7 +73,7 @@
     const set = async (v) => adoptSpace(await api.patch('/me/space', { visibility: v }));
     try {
       await set(to);
-      saved('Your space', { verb: to === 'internal' ? 'can be read by everyone' : 'can only be read by people you choose', undo: () => set(before) });
+      saved('Your personal project', { verb: to === 'internal' ? 'can be read by everyone' : 'can only be read by people you choose', undo: () => set(before) });
     } catch (err) {
       visibility = before;
       failToast('Who can read it wasn’t changed', err);
@@ -83,8 +83,8 @@
 
 <header class="head">
   <div class="grow">
-    <h1 tabindex="-1">{off ? 'Your personal space' : 'Sharing and settings'}</h1>
-    <p>{off ? meta.readOnly : 'Of your personal space.'}</p>
+    <h1 tabindex="-1">{off ? 'Your personal project' : 'Sharing and settings'}</h1>
+    <p>{off ? meta.readOnly : 'Of your personal project.'}</p>
   </div>
   <Button href={pagesHref({ space: space.name })}>Back to pages</Button>
 </header>
@@ -94,7 +94,7 @@
   <PausedNote />
   <section class="panel card" aria-labelledby="vis-h">
     <h2 id="vis-h">Who can read it</h2>
-    <p class="lede">This is for the whole space, with every page in it.</p>
+    <p class="lede">This is for the whole project, with every page in it.</p>
     <Choices name="space-visibility" items={SPACE_VISIBILITY} value={visibility} onchange={show} labelledby="vis-h" />
   </section>
 
@@ -102,7 +102,7 @@
 
   <section class="panel card" aria-labelledby="name-h">
     <h2 id="name-h">Name</h2>
-    <p class="lede">It is part of every address in your space. The old name stays yours for 90 days: nobody else can take it, and you can go back to it. You can have five such names at most.</p>
+    <p class="lede">It is part of every address in it. The old name stays yours for 90 days: nobody else can take it, and you can go back to it. You can have five such names at most.</p>
     <form class="rename" onsubmit={rename} novalidate>
       <NameField bind:value={name} current={space.name} {errors} />
       <Button type="submit" loading={busy} disabled={!name.trim() || name.trim() === space.name}>Rename</Button>
@@ -112,7 +112,7 @@
   <section class="panel card" aria-labelledby="adm-h">
     <h2 id="adm-h">What administrators can do</h2>
     {#each HONEST as line (line)}<p class="lede">{line}</p>{/each}
-    <DocsLink path="personal-spaces.md">Read more about personal spaces</DocsLink>
+    <DocsLink path="personal-projects.md">Read more about personal projects</DocsLink>
   </section>
 </fieldset>
 {/if}

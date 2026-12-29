@@ -628,7 +628,7 @@ pub struct TokenInfo {
     pub scopes: Vec<String>,
     /// What the key may do on the `/mcp` endpoint (see `docs/mcp.md`). Empty:
     /// nothing. Independent of `scopes`, but for `spaces.include`: without it the
-    /// key reaches no personal space over REST either.
+    /// key reaches no personal project over REST either.
     #[schema(value_type = Vec<Grant>)]
     pub mcp_grants: Vec<String>,
     pub created_at: DateTime<Utc>,
@@ -668,7 +668,7 @@ pub struct CreateToken {
     /// grants never imply REST access, and never go beyond what the key's owner
     /// may do at the time of the call. `pages.update` and `pages.delete` need
     /// `pages.read`. `spaces.include` is for the whole key: without it, there are
-    /// no personal spaces for it, on `/mcp` or over REST.
+    /// no personal projects for it, on `/mcp` or over REST.
     #[serde(default)]
     #[schema(value_type = Vec<Grant>, example = json!(["issues.search", "issues.read"]))]
     pub mcp_grants: Vec<String>,

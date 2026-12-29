@@ -93,7 +93,7 @@
 
 <Dialog bind:open title="Move {page?.title ?? 'page'}" description="The pages below it move along. Links to it keep working.">
   <div class="form">
-    {#if choices.length > 1}<Select label={writable.length ? 'Project or space' : 'Project'} options={choices} bind:value={target} onchange={() => ((active = 0), (query = ''), (error = ''))} />{/if}
+    {#if choices.length > 1}<Select label="Project" options={choices} bind:value={target} onchange={() => ((active = 0), (query = ''), (error = ''))} />{/if}
     {#if !home.isAdmin}<p class="note">{home.space ? `Only its owner can move pages out of ${home.name}.` : 'Only project admins can move pages to another project.'}</p>{/if}
     <label class="find">
       <span class="name">Put it inside</span>
