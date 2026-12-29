@@ -35,7 +35,8 @@
   import { OpenPage } from '../state/openPage.svelte.js';
   import { refsHeard } from '../state/references.svelte.js';
   import { session } from '../state/session.svelte.js';
-  import { adoptSpace, mySpace, spaces } from '../state/spaces.svelte.js';
+  import { instance } from '../state/instance.svelte.js';
+  import { adoptSpace, CREATE_SPACE, mySpace, spaces, spaceTitle } from '../state/spaces.svelte.js';
   import AreaOff from './projects/AreaOff.svelte';
 
   /** @type {{ params: { key?: string, space?: string, path?: string, id?: string }, query: Record<string, string> }} */
@@ -145,7 +146,7 @@
     if (base) issueUi.contextProject = key ?? '';
     shellPage.title = page?.title ?? '';
     // Nothing to show, but no mistake in the address either.
-    const still = unmade ? 'My space' : status === 'over' && !one ? `${base.space}’s space` : '';
+    const still = unmade ? spaceTitle({ owner: session.user }) : status === 'over' && !one ? spaceTitle({ name: base.space }) : '';
     shellPage.project = meta?.project?.name ?? still;
     shellPage.projectKey = key ?? '';
     shellPage.space = base?.space ?? '';
@@ -217,6 +218,7 @@
 
   /** Your own name, and nothing there yet. */
   const unmade = $derived(!!base?.space && base.space.toLowerCase() === session.user?.username?.toLowerCase() && spaces.status === 'ready' && !mySpace());
+  const on = $derived(instance.personal_spaces_enabled !== false);
 
   // Missing and private look the same, down to the words.
   const GONE = $derived({
@@ -224,11 +226,11 @@
     deleted: { icon: 'trash', title: open.by ? `${who(open.by)} deleted this page` : 'This page was deleted', body: base?.space ? 'Those who can write here can bring it back from the trash for 30 days.' : 'Members of the project can bring it back from the trash for 30 days.' },
     noaccess: { icon: 'lock', title: 'You can’t see this page any more', body: 'It was moved or deleted, or your access ended while you were reading.' },
     'missing-project': unmade
-      ? { icon: 'page', title: 'You have no personal space yet', body: 'It is a place for your own pages. Nobody else can read it until you share it.' }
+      ? { icon: 'page', title: 'You have no personal project yet', body: on ? 'It is a place for your own pages. Nobody else can read it until you share it.' : 'Personal projects are switched off here. An administrator can switch them on.' }
       : base?.space
-        ? { icon: 'search', title: `No space called ${base.space}`, body: 'Check the name in the address, or ask its owner to share it with you.' }
+        ? { icon: 'search', title: `No personal project called ${base.space}`, body: 'Check the name in the address, or ask its owner to share it with you.' }
         : { icon: 'search', title: `No project called ${key}`, body: MISSING_PROJECT },
-    over: { icon: 'lock', title: 'Your hour in this space is over', body: 'You can open it again with a reason. Its owner is told each time.' },
+    over: { icon: 'lock', title: 'Your hour in this personal project is over', body: 'You can open it again with a reason. Its owner is told each time.' },
   });
 </script>
 
@@ -242,7 +244,7 @@
         {GONE[status].body}
         {#snippet actions()}
           {#if !unmade && status !== 'over'}<Button icon="refresh" onclick={recheck}>Check again</Button>{/if}
-          {#if status === 'deleted' && base}<Button href={pagesHref(base)}>See all pages</Button>{:else if status === 'over'}<Button href="/admin/spaces">Go to the list of spaces</Button>{:else if base?.space}<Button variant={unmade ? 'primary' : 'secondary'} href="/u">{unmade ? 'Create my space' : 'See your spaces'}</Button>{:else}<Button href="/projects">See your projects</Button>{/if}
+          {#if status === 'deleted' && base}<Button href={pagesHref(base)}>See all pages</Button>{:else if status === 'over'}<Button href="/admin/spaces">Go to the list of personal projects</Button>{:else if base?.space}{#if unmade && on}<Button variant="primary" href={CREATE_SPACE}>Create my personal project</Button>{:else}<Button href="/projects">See your projects</Button>{/if}{:else}<Button href="/projects">See your projects</Button>{/if}
         {/snippet}
       </EmptyState>
     </div>

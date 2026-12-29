@@ -107,16 +107,21 @@ pub struct NewIssueType {
 #[serde(deny_unknown_fields)]
 pub struct IssueTypePatch {
     #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    #[schema(nullable = false)]
     pub name: Option<String>,
     #[serde(default, deserialize_with = "crate::api::body::null_clears")]
     pub description: Option<String>,
     #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    #[schema(nullable = false)]
     pub icon: Option<String>,
     #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    #[schema(nullable = false)]
     pub color: Option<String>,
     #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    #[schema(nullable = false)]
     pub level: Option<i16>,
     #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    #[schema(nullable = false)]
     pub position: Option<i32>,
 }
 

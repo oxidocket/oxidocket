@@ -18,7 +18,7 @@ more than the token's owner may do at that moment**.
 ## 1. Create an API token with grants
 
 Settings > API tokens > Create token. Besides the REST scopes there is an
-**AI agents (MCP)** section with a checkbox for each grant, and one for personal spaces
+**AI agents (MCP)** section with a checkbox for each grant, and one for personal projects
 below it. Before you create the token, the dialog sums up what it can do. Or over the API (browser
 session only: a token can never create another token):
 
@@ -44,7 +44,7 @@ curl -X POST https://oxi.example.com/api/v1/me/tokens \
 | `pages.create` | `create_page` | create pages |
 | `pages.update` | `update_page`, `move_page` | change the title and text, and move a page within its project |
 | `pages.delete` | `delete_page` | put pages in the trash, never delete them for good |
-| `spaces.include` | none of its own | everything the token may do, also over REST, then includes [personal spaces](personal-spaces.md) |
+| `spaces.include` | none of its own | everything the token may do, also over REST, then includes [personal projects](personal-projects.md) |
 
 `pages.update` and `pages.delete` need `pages.read` beside them: what a change returns shows
 the page, and nobody should delete what they cannot read. `pages.create` works alone: the answer is then only the id and the
@@ -54,17 +54,17 @@ short address of the new page.
 a search. No grant gives the lists of what links to a page or an issue, because they show
 both kinds.
 
-**Personal spaces are left out unless you say so.** Without `spaces.include`, the token owner's
-own private space and every space shared with them or open to everyone answer "not found",
+**Personal projects are left out unless you say so.** Without `spaces.include`, the token
+owner's own private one and every one shared with them or open to everyone answer "not found",
 like something that does not exist. This holds for the tools and for the REST API, also in
-lists, searches, notifications and events. The grant needs a REST scope or a page grant
-beside it. An administrator's hour in someone's space never counts for a token, whatever it
+lists, searches, notifications and events. The grant needs a REST scope or a page grant beside
+it. An administrator's hour in someone's personal project never counts for a token, whatever it
 may do.
 
-**A token with the REST scope `admin` can open accounts.** It can reset the password of
-anyone, so whoever has the token can sign on as that person and see everything of theirs,
-also their personal space, whether the token has `spaces.include` or not. Give this scope only to
-what you trust as much as an administrator.
+**A token with the REST scope `admin` can open accounts.** It can reset the password of anyone,
+so whoever has the token can sign on as that person and see everything of theirs, also their
+personal project, whether the token has `spaces.include` or not. Give this scope only to what
+you trust as much as an administrator.
 
 The token is shown **once**. Treat it like a password and give it an expiry
 (`"expires_at": "2027-01-31T00:00:00Z"`). Your instance may have a [maximum
@@ -187,7 +187,7 @@ itself. Argument names, types and maximum lengths are in each tool's `inputSchem
 * **`delete_page`** `{page}`. The page goes to the [trash](pages.md#the-trash) with
   everything below it, and a person can restore it.
 
-`project` is a project key or id. For a personal space it is the space's id, `~name`, or
+`project` is a project key or id. For a personal project it is its id, `~name`, or
 `~me` for the token owner's own. The tools that write answer without the text of the page.
 
 ### Text written by others
@@ -264,7 +264,7 @@ the agent can retry with the exact username.
   `tools/list`, `tools/call`) is a few hundred lines
   (`crates/oxidocket/src/mcp/`), so it is written by hand with no new
   dependency.
-* **Personal spaces** are decided where a token becomes a user, `auth::validate_token`: its
+* **Personal projects** are decided where a token becomes a user, `auth::validate_token`: its
   `auth::Reach` goes along into every query that asks for a role.
 * Requests are limited to 3 MiB and 60 seconds, so the longest text of a page fits in any
   script. A longer text gets a tool error. A request over 3 MiB gets `413` and a JSON-RPC error

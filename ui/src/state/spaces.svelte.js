@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-// Personal spaces: your own, those that people shared with you, and the one
+// Personal projects, which the code calls spaces: your own, those that people shared with you, and the one
 // on the screen. Page screens use a `SpaceMeta` as they use the `ProjectMeta`
 // of a project (pages/home.svelte.js).
 import { untrack } from 'svelte';
@@ -13,9 +13,12 @@ import { session } from './session.svelte.js';
 
 export const isMine = (space) => !!space?.owner && space.owner.id === session.user?.id;
 /** What a space is called where it stands alone, as on a button. */
-export const spaceTitle = (space) => (isMine(space) ? 'My space' : `${space.name}’s space`);
+export const spaceTitle = (space) => (isMine(space) ? 'My personal project' : `${space.name}’s personal project`);
 /** And within a sentence. */
-export const spaceInText = (space) => (isMine(space) ? 'your space' : `${space.name}’s space`);
+export const spaceInText = (space) => (isMine(space) ? 'your personal project' : `${space.name}’s personal project`);
+
+/** Where one creates one's own: the Projects screen, with its dialog open. */
+export const CREATE_SPACE = '/projects?new=personal';
 
 // ---- Your own and those shared with you ----
 
@@ -73,7 +76,7 @@ export function adoptSpace(space) {
 // ---- One space ----
 
 const READ_ONLY = {
-  switched_off: 'Personal spaces are switched off here. You can still read yours, and nobody else can.',
+  switched_off: 'Personal projects are switched off here. You can still read yours, and nobody else can.',
   no_owner: 'Its owner’s account is not active, so nobody can change it for now.',
 };
 

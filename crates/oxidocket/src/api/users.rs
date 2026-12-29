@@ -14,18 +14,21 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sqlx::PgConnection;
 use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 
 use super::{
     auth::limiter,
+    body::JsonBody,
     me::{self, TokenInfo},
     pagination::{CountedPage, Page, PageParams},
 };
 use crate::{
     audit,
     auth::{AdminUser, AuthUser, session},
+    config::LoginLimits,
     connections::Slot,
     error::{ApiError, ApiResult, Problem},
     spaces,
@@ -96,16 +99,20 @@ struct FilterArgs {
 }
 
 /// One user as administrators see them.
-async fn admin_view(user: User, state: &AppState) -> ApiResult<User> {
-    let mut one = with_admin_extras(vec![user], state).await?;
+async fn admin_view(conn: &mut PgConnection, user: User, limits: &LoginLimits) -> ApiResult<User> {
+    let mut one = with_admin_extras(conn, vec![user], limits).await?;
     Ok(one.remove(0))
 }
 
 /// What only administrators may see: how users sign on and any lockout.
-async fn with_admin_extras(users: Vec<User>, state: &AppState) -> ApiResult<Vec<User>> {
-    let mut users = User::with_sign_in_methods(users, &state.db).await?;
+async fn with_admin_extras(
+    conn: &mut PgConnection,
+    users: Vec<User>,
+    limits: &LoginLimits,
+) -> ApiResult<Vec<User>> {
+    let mut users = User::with_sign_in_methods(users, &mut *conn).await?;
     let ids: Vec<Uuid> = users.iter().map(|u| u.id).collect();
-    let mut locks = limiter::lockouts(&state.db, &state.config.login_limits, &ids).await?;
+    let mut locks = limiter::lockouts(conn, limits, &ids).await?;
     for u in &mut users {
         u.lockout = locks.remove(&u.id);
     }
@@ -260,7 +267,10 @@ async fn list_users(
         |u: &User| (u.username.to_lowercase(), u.id),
     );
     if user.is_admin {
-        page.items = with_admin_extras(page.items, &state).await?;
+        page.items = {
+            let mut conn = state.db.acquire().await?;
+            with_admin_extras(&mut conn, page.items, &state.config.login_limits).await?
+        };
     }
     Ok(Json(CountedPage::new(page, total)))
 }
@@ -280,12 +290,14 @@ async fn get_user(
         .await?
         .visible_to(&user, &state.config.secret_key);
     if user.is_admin {
-        found = admin_view(found, &state).await?;
+        let mut conn = state.db.acquire().await?;
+        found = admin_view(&mut conn, found, &state.config.login_limits).await?;
     }
     Ok(Json(found))
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CreateUser {
     pub username: String,
     pub email: Option<String>,
@@ -324,7 +336,7 @@ async fn create_user(
     State(state): State<AppState>,
     admin: AdminUser,
     slot: Slot,
-    Json(req): Json<CreateUser>,
+    JsonBody(req): JsonBody<CreateUser>,
 ) -> ApiResult<(StatusCode, Json<UserWithPassword>)> {
     let username = req.username.trim().to_owned();
     let email = users::normalize_email(req.email);
@@ -360,10 +372,10 @@ async fn create_user(
         ),
     )
     .await?;
+    // The same admin view as GET /users/{id}.
+    let user = admin_view(&mut tx, user, &state.config.login_limits).await?;
     tx.commit().await?;
     state.directory.changed_users(&[user.id]);
-    // The same admin view as GET /users/{id}.
-    let user = admin_view(user, &state).await?;
     Ok((
         StatusCode::CREATED,
         Json(UserWithPassword {
@@ -374,6 +386,7 @@ async fn create_user(
 }
 
 #[derive(Debug, Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct UpdateUser {
     pub display_name: Option<String>,
     #[serde(default, deserialize_with = "crate::api::serde_util::double_option")]
@@ -408,7 +421,7 @@ async fn update_user(
     State(state): State<AppState>,
     admin: AdminUser,
     Path(id): Path<Uuid>,
-    Json(req): Json<UpdateUser>,
+    JsonBody(req): JsonBody<UpdateUser>,
 ) -> ApiResult<Json<User>> {
     let changes = UserChanges {
         display_name: req.display_name,
@@ -461,12 +474,14 @@ async fn update_user(
         admin.actor().entry("user.update", "user", &id, data),
     )
     .await?;
+    let after = admin_view(&mut tx, after, &state.config.login_limits).await?;
     tx.commit().await?;
     state.directory.changed_users(&[id]);
-    Ok(Json(admin_view(after, &state).await?))
+    Ok(Json(after))
 }
 
 #[derive(Debug, Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ResetPassword {
     /// Omit to have a strong password generated and returned once.
     pub new_password: Option<String>,
@@ -505,9 +520,9 @@ async fn reset_password(
     admin: AdminUser,
     Path(id): Path<Uuid>,
     slot: Slot,
-    body: Option<Json<ResetPassword>>,
+    body: Option<JsonBody<ResetPassword>>,
 ) -> ApiResult<Json<ResetPasswordResult>> {
-    let req = body.map(|Json(b)| b).unwrap_or_default();
+    let req = body.map(|JsonBody(b)| b).unwrap_or_default();
     if let Some(p) = &req.new_password {
         let errs = users::password_errors(p);
         if !errs.is_empty() {
@@ -599,7 +614,8 @@ async fn unlock_user(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// A user's active API tokens, newest first. Admin only.
+/// A user's API tokens, newest first: also expired ones, but not revoked ones.
+/// Admin only.
 #[utoipa::path(
     get, path = "/admin/users/{id}/tokens", tag = "admin", operation_id = "listUserTokens",
     params(("id" = Uuid, Path, description = "User id"), PageParams),

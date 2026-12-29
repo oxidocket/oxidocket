@@ -354,7 +354,7 @@ pub fn window_secs(limits: &LoginLimits) -> i64 {
 /// one address that is its `per_user`-th most recent failure, for the whole
 /// account its `per_account`-th most recent.
 pub async fn lockouts(
-    db: &PgPool,
+    db: impl PgExecutor<'_>,
     limits: &LoginLimits,
     user_ids: &[Uuid],
 ) -> ApiResult<HashMap<Uuid, Lockout>> {

@@ -56,7 +56,7 @@
 
   const why = $derived(
     person.reason === 'matches_admin'
-      ? `Matched by ${matchedByText(person.matchedBy)} to the administrator account ${person.localUsername}. ${person.isOwner ? 'The space would go' : 'Their issues and comments would be attributed'} to that administrator: choose whether this is the same person.`
+      ? `Matched by ${matchedByText(person.matchedBy)} to the administrator account ${person.localUsername}. ${person.isOwner ? 'The personal project would go' : 'Their issues and comments would be attributed'} to that administrator: choose whether this is the same person.`
       : person.reason === 'needs_review'
         ? person.emailDiffers
           ? `Matched to ${person.localUsername}, but the email addresses differ: choose whether this is the same person.`
@@ -66,7 +66,7 @@
           : person.reason === 'new'
             ? 'No account here was recognized as theirs. If they have one, choose it.'
             : matched && person.isFixed
-              ? `The space goes back to ${person.localUsername}, the account it was exported from.`
+              ? `The personal project goes back to ${person.localUsername}, the account it was exported from.`
               : matched
                 ? person.emailDiffers
                   ? `Matched by ${matchedByText(person.matchedBy)} to ${person.localUsername}, but the email addresses differ: choose whether this is the same person.`
@@ -92,7 +92,7 @@
   {#if !person.isFixed}
     <label class="opt"><input type="radio" {name} checked={mode === 'create'} onchange={() => onchange(person.isNew ? '' : 'create')} />Create an inactive placeholder for them</label>
     {#if person.isOwner && mode === 'create'}
-      <p class="then">The space goes to a new account that nobody can sign on to until an administrator activates it and sets a password. It can be given to someone else only after the account has been inactive for 7 days.</p>
+      <p class="then">The personal project goes to a new account that nobody can sign on to until an administrator activates it and sets a password. It can be given to someone else only after the account has been inactive for 7 days.</p>
     {/if}
     <label class="opt"><input bind:this={otherRadio} type="radio" {name} checked={mode === 'other'} onclick={(e) => picked || (e.preventDefault(), searchInput?.focus())} onchange={() => onchange(picked.id, picked)} />Another account{#if picked && mode === 'other'}: <strong>{picked.display_name || picked.username}</strong>{/if}</label>
     <div class="search">

@@ -249,7 +249,7 @@ impl Opener {
         people: &HashMap<Uuid, String>,
         each: &mut impl FnMut(At, Record) -> Result<(), FormatError>,
     ) -> Result<(), FormatError> {
-        let damaged = || FormatError::new("a personal space was changed since it was exported");
+        let damaged = || FormatError::new("a personal project was changed since it was exported");
         if self.done || !self.is_for(b) || b.seq != self.next {
             return Err(damaged());
         }
@@ -276,7 +276,7 @@ impl Opener {
         people: &HashMap<Uuid, String>,
         each: &mut impl FnMut(At, Record) -> Result<(), FormatError>,
     ) -> Result<(), FormatError> {
-        let unknown = || FormatError::new("a personal space holds data that cannot be in one");
+        let unknown = || FormatError::new("a personal project holds data that cannot be in one");
         if let Some(name) = line.strip_prefix(&[FILE]) {
             let name = std::str::from_utf8(name.trim_ascii_end()).map_err(|_| unknown())?;
             if name == PEOPLE && self.entity.is_none() {
@@ -302,7 +302,7 @@ impl Opener {
                 Ok(())
             } else {
                 Err(FormatError::new(
-                    "an account that a personal space is shared with, or its owner's, was changed since the export",
+                    "an account that a personal project is shared with, or its owner's, was changed since the export",
                 ))
             };
         }

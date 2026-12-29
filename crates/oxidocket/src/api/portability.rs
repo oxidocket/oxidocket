@@ -229,13 +229,13 @@ async fn export_instance(
     Ok(started(queue_export(&state, &admin, req).await?, true))
 }
 
-/// Export your own personal space: its pages with their versions and trash, its
-/// files, and whom it is shared with. Also while spaces are switched off. The
+/// Export your own personal project: its pages with their versions and trash, its
+/// files, and whom it is shared with. Also while they are switched off. The
 /// archive is not sealed: whoever has it, or imports it for you, can read
 /// everything in it.
 #[utoipa::path(
     post, path = "/me/space/export", tag = TAG, operation_id = "exportMySpace",
-    responses((status = 202, body = JobStarted), (status = 401, body = Problem), (status = 403, body = Problem, description = "The token does not include personal spaces"), (status = 404, body = Problem))
+    responses((status = 202, body = JobStarted), (status = 401, body = Problem), (status = 403, body = Problem, description = "The token does not include personal projects"), (status = 404, body = Problem))
 )]
 async fn export_my_space(
     State(state): State<AppState>,
@@ -605,7 +605,7 @@ async fn plan_for(
     Ok(plan)
 }
 
-/// What a token that does not include personal spaces is told of a plan.
+/// What a token that does not include personal projects is told of a plan.
 fn as_seen_by(user: &AuthUser, plan: Plan) -> Plan {
     if spaces::admin::knows_spaces(Some(user.viewer())) {
         plan
@@ -614,7 +614,7 @@ fn as_seen_by(user: &AuthUser, plan: Plan) -> Plan {
     }
 }
 
-/// The archive of one personal space is only for those who may know of spaces.
+/// The archive of one personal project is only for those who may know of spaces.
 fn ensure_reach(user: &AuthUser, analysis: &Analysis) -> ApiResult<()> {
     match analysis.scope() {
         ScopeKind::Space => spaces::store::ensure_reach(user.viewer()),

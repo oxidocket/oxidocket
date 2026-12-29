@@ -19,6 +19,7 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 
 use crate::{
+    api::body::JsonBody,
     audit,
     auth::AdminUser,
     error::{ApiError, ApiResult, Problem},
@@ -143,7 +144,7 @@ async fn link_identity(
     State(state): State<AppState>,
     admin: AdminUser,
     Path(user_id): Path<Uuid>,
-    Json(body): Json<LinkIdentity>,
+    JsonBody(body): JsonBody<LinkIdentity>,
 ) -> ApiResult<(StatusCode, Json<LinkedIdentity>)> {
     if admin.actor() == audit::Actor::User(user_id) {
         // A typo here would clear the caller's own password and sessions.

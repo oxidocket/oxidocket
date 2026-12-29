@@ -353,7 +353,7 @@ fn plan_of(oql: &str) -> Result<compile::Plan, OqlError> {
 /// Add to each filter's validation the names it uses that none of
 /// `caller`'s projects has (see `search::names`), in one query for all.
 pub async fn add_name_warnings(
-    db: &PgPool,
+    conn: &mut PgConnection,
     caller: Uuid,
     filters: &mut [SavedFilter],
 ) -> ApiResult<()> {
@@ -364,15 +364,26 @@ pub async fn add_name_warnings(
     if refs.is_empty() {
         return Ok(());
     }
-    let mut conn = db.acquire().await?;
-    let scope = guard::scope(&mut conn, caller).await?;
-    let found = names::found(&mut conn, &scope, &refs).await?;
+    let scope = guard::scope(conn, caller).await?;
+    let found = names::found(conn, &scope, &refs).await?;
     for f in filters {
         f.validation
             .warnings
             .extend(names::warnings(&f.names, &found));
     }
     Ok(())
+}
+
+/// The filter `id` with those warnings.
+pub async fn annotated(
+    conn: &mut PgConnection,
+    secret: &SecretKey,
+    caller: Uuid,
+    id: Uuid,
+) -> ApiResult<SavedFilter> {
+    let mut filter = get(conn, secret, caller, id).await?;
+    add_name_warnings(conn, caller, std::slice::from_mut(&mut filter)).await?;
+    Ok(filter)
 }
 
 #[derive(Debug, Clone, Deserialize, ToSchema)]
@@ -397,14 +408,18 @@ pub struct NewFilter {
 #[serde(deny_unknown_fields)]
 pub struct FilterPatch {
     #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    #[schema(nullable = false)]
     pub name: Option<String>,
     #[serde(default, deserialize_with = "crate::api::body::null_clears")]
     pub description: Option<String>,
     #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    #[schema(nullable = false)]
     pub oql: Option<String>,
     #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    #[schema(nullable = false)]
     pub visibility: Option<FilterVisibility>,
     #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    #[schema(nullable = false)]
     pub project: Option<String>,
 }
 
@@ -609,7 +624,7 @@ pub async fn create(
         json!({ "name": pi::redact(&f.name), "visibility": f.visibility }),
     )
     .await?;
-    let filter = get(&mut tx, secret, user.id, id).await?;
+    let filter = annotated(&mut tx, secret, user.id, id).await?;
     tx.commit().await?;
     Ok(filter)
 }
@@ -677,7 +692,7 @@ pub async fn update(
         json!({ "name": pi::redact(&f.name), "visibility": f.visibility }),
     )
     .await?;
-    let filter = get(&mut tx, secret, user.id, id).await?;
+    let filter = annotated(&mut tx, secret, user.id, id).await?;
     tx.commit().await?;
     Ok(filter)
 }
@@ -727,21 +742,24 @@ pub async fn set_star(
     id: Uuid,
     starred: bool,
 ) -> ApiResult<SavedFilter> {
-    get(&mut *db.acquire().await?, secret, user.id, id).await?;
+    let mut tx = db.begin().await?;
+    get(&mut tx, secret, user.id, id).await?;
     if starred {
         sqlx::query(
             "INSERT INTO saved_filter_stars (user_id, filter_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
         )
         .bind(user.id)
         .bind(id)
-        .execute(db)
+        .execute(&mut *tx)
         .await?;
     } else {
         sqlx::query("DELETE FROM saved_filter_stars WHERE user_id = $1 AND filter_id = $2")
             .bind(user.id)
             .bind(id)
-            .execute(db)
+            .execute(&mut *tx)
             .await?;
     }
-    get(&mut *db.acquire().await?, secret, user.id, id).await
+    let filter = annotated(&mut tx, secret, user.id, id).await?;
+    tx.commit().await?;
+    Ok(filter)
 }
