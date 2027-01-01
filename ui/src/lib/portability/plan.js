@@ -94,7 +94,7 @@ export function groupErrors(errors = [], { except = [] } = {}) {
 }
 
 // What each warning risks if applied without a look.
-const HIGH = new Set(['email_differs', 'provider_review', 'creates_administrators', 'creates_password_logins', 'signup_open', 'unsafe_previews_on', 'matches_admin', 'space_other_key']);
+const HIGH = new Set(['email_differs', 'provider_review', 'creates_administrators', 'creates_password_logins', 'signup_open', 'project_public', 'public_access_on', 'unsafe_previews_on', 'matches_admin', 'space_other_key']);
 const MEDIUM = new Set(['matched_by_username', 'replaces_settings', 'provider_disabled', 'creates_sso_logins', 'local_login_kept', 'long_sessions', 'maintenance_on', 'tokens_over_maximum', 'banner', 'provider_skipped', 'too_many_attachments', 'space_owner_differs', 'space_account_differs', 'space_owner_has_one', 'space_owner_inactive', 'space_unshared']);
 const LEVELS = [
   { level: 'high', title: 'Review before applying' },
@@ -112,7 +112,7 @@ export function groupWarnings(warnings = []) {
 export function spacesText(spaces = []) {
   if (!spaces.length) return '';
   const come = spaces.filter((s) => s.imported).length;
-  const count = (n) => `${formatCount(n)} personal space${n === 1 ? '' : 's'}`;
+  const count = (n) => `${formatCount(n)} personal project${n === 1 ? '' : 's'}`;
   if (come === spaces.length) return `${count(come)} will be imported.`;
   return `${formatCount(come)} of ${count(spaces.length)} will be imported. The notes say why the others are left out.`;
 }
@@ -359,7 +359,7 @@ export function resultRows(result = {}) {
   const projects = (result.projects ?? []).map((p) => (p.key && p.key !== p.archive_key ? `${p.archive_key} → ${p.key}` : p.archive_key));
   if (projects.length) rows.push({ label: 'Projects', value: projects.join(', ') });
   for (const r of countRows(result.counts).filter((r) => r.key !== 'projects' && r.key !== 'users')) rows.push({ label: r.label, value: formatCount(r.count) });
-  if (result.spaces) rows.push({ label: 'Personal spaces', value: formatCount(result.spaces) });
+  if (result.spaces) rows.push({ label: 'Personal projects', value: formatCount(result.spaces) });
   // Each {id, archive_id, archive_username, username}: a different username
   // means the archived one was taken here.
   const created = result.users_created;
@@ -379,7 +379,7 @@ export function uploadErrorText(err, kind) {
   if (err?.status === 413) return 'The file is larger than this server accepts. An administrator can raise OXIDOCKET_IMPORT_MAX_BYTES.';
   const first = err?.fieldErrors ? Object.values(err.fieldErrors).flat()[0] : null;
   const text = first ?? err?.problem?.detail ?? err?.message ?? 'The upload failed.';
-  if (/\barchive of a personal space\b/i.test(text) && kind !== 'project') return 'This is the archive of a personal space. Choose “Project archive” above and upload it again.';
+  if (/\barchive of a personal project\b/i.test(text) && kind !== 'project') return 'This is the archive of a personal project. Choose “Project archive” above and upload it again.';
   if (/\bproject archive\b/i.test(text) && kind !== 'project') return 'This is a project archive. Choose “Project archive” above and upload it again.';
   if (/\binstance archive\b/i.test(text) && kind !== 'instance') return 'This is a whole-instance archive. Choose “Whole instance” above and upload it again.';
   return first ? sentence(text.replace(/: import it with [A-Z]+ \/\S+/, '')) : text;

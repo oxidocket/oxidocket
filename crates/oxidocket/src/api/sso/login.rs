@@ -23,8 +23,11 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 
 use crate::{
-    api::auth::{
-        ClientInfo, LoginResponse, finish_login, invalid_credentials, limiter, require_csrf,
+    api::{
+        auth::{
+            ClientInfo, LoginResponse, finish_login, invalid_credentials, limiter, require_csrf,
+        },
+        body::JsonBody,
     },
     audit::{self, Entry},
     bodies,
@@ -57,6 +60,7 @@ pub struct PublicProvider {
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct LdapLogin {
     pub username: String,
     pub password: String,
@@ -187,7 +191,7 @@ async fn ldap_login(
     client: ClientInfo,
     headers: HeaderMap,
     jar: CookieJar,
-    Json(body): Json<LdapLogin>,
+    JsonBody(body): JsonBody<LdapLogin>,
 ) -> ApiResult<Response> {
     require_csrf(&headers)?;
     let provider = sso::enabled_provider(&state.db, id, ProviderKind::Ldap).await?;

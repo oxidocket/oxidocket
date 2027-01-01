@@ -4,12 +4,13 @@
 // text itself is plain HTML from lib/markdown.js, or a block of the editor.
 import { mount, unmount } from 'svelte';
 import { fileIdIn } from '../lib/attachments.js';
+import { publicFileIn } from '../public/files.js';
 import FileView from './FileView.svelte';
 
 /**
  * Show the file in `host`.
  * @param {HTMLElement} host its block: `.md-file`
- * @param {{ card: HTMLElement, id: string, label: string, preview: boolean }} file
+ * @param {{ card: HTMLElement, id: string, label: string, preview: boolean, visitor?: any[]|null }} file
  */
 export function showFile(host, file) {
   const props = $state({ host, ...file });
@@ -34,8 +35,9 @@ export function showFile(host, file) {
  * The files of a rendered text. The text is drawn anew when it changes, but a
  * document that someone is reading stays open: the first block for a file goes
  * on where the first one was, and so on.
+ * @param {any[]|null} [visitor] the files, for someone who only sees what is public
  */
-export function fileViews() {
+export function fileViews(visitor = null) {
   let views = new Map();
   return {
     /** @param {HTMLElement|null} box holds the rendered text */
@@ -45,7 +47,7 @@ export function fileViews() {
       for (const host of box?.querySelectorAll('.md-file') ?? []) {
         // Without its file, a card is no link: lib/referenceChips.js.
         const card = /** @type {HTMLElement|null} */ (host.querySelector(':scope > :is(a, .gone)'));
-        const id = card?.dataset.file ?? fileIdIn(card?.getAttribute('href'));
+        const id = card?.dataset.file ?? (visitor ? publicFileIn : fileIdIn)(card?.getAttribute('href'));
         if (!id) continue;
         const preview = host.classList.contains('md-view-preview');
         const label = card.querySelector('.md-file-name')?.firstChild?.data ?? '';
@@ -55,7 +57,7 @@ export function fileViews() {
         const key = `${name}${nth}`;
         const view = views.get(key);
         if (view?.host !== host) view?.move(host, card);
-        now.set(key, Object.assign(view ?? showFile(host, { card, id, label, preview }), { host }));
+        now.set(key, Object.assign(view ?? showFile(host, { card, id, label, preview, visitor }), { host }));
       }
       for (const [key, view] of views) if (!now.has(key)) view.destroy();
       views = now;

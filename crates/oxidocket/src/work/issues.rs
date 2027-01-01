@@ -855,27 +855,34 @@ pub struct RankPlacement {
 #[serde(deny_unknown_fields)]
 pub struct IssueChanges {
     #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    #[schema(nullable = false)]
     pub summary: Option<String>,
     /// Markdown, stored raw: clients must render it sanitized.
     #[serde(default, deserialize_with = "crate::api::body::null_clears")]
     pub description: Option<String>,
     #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    #[schema(nullable = false)]
     pub type_id: Option<Uuid>,
     #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    #[schema(nullable = false)]
     pub status_id: Option<Uuid>,
     #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    #[schema(nullable = false)]
     pub priority: Option<Priority>,
     #[serde(default, deserialize_with = "crate::api::serde_util::double_option")]
     #[schema(value_type = Option<Uuid>)]
     pub assignee_id: Option<Option<Uuid>>,
     /// Replace all labels.
     #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    #[schema(nullable = false)]
     pub labels: Option<Vec<String>>,
     /// Add these labels (applied after `labels`).
     #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    #[schema(nullable = false)]
     pub add_labels: Option<Vec<String>>,
     /// Remove these labels (applied last).
     #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    #[schema(nullable = false)]
     pub remove_labels: Option<Vec<String>>,
     #[serde(default, deserialize_with = "crate::api::serde_util::double_option")]
     #[schema(value_type = Option<NaiveDate>)]
@@ -890,11 +897,13 @@ pub struct IssueChanges {
     /// Also move the issue (e.g. a board drag into another column): one
     /// atomic change and one `issue.updated` event listing `rank`.
     #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    #[schema(nullable = false)]
     pub rank: Option<RankPlacement>,
     /// Optimistic concurrency: the `updated_at` the client last saw. If the
     /// issue changed since, the update is refused with 409 and the current
     /// issue (so the client can show both versions).
     #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    #[schema(nullable = false)]
     pub expected_updated_at: Option<DateTime<Utc>>,
 }
 

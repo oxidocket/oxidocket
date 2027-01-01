@@ -90,7 +90,7 @@ it('fills in the summary, and the text with a link back', async () => {
 it('says which place it is from, also a space, that takes no issues', async () => {
   open.adopt({ ...page, version: page.version + 1, project: { id: 's', key: null, name: 'ada' }, space: { name: 'ada' } });
   start();
-  expect((await make()).from).toEqual({ key: null, name: 'ada’s space' });
+  expect((await make()).from).toEqual({ key: null, name: 'ada’s personal project' });
 });
 it('changes nothing in the page unless you want it', async () => {
   start();

@@ -3,7 +3,7 @@
 Pages are the documents of a project: guides, decisions, meeting notes. They form a
 tree, are written in Markdown, and keep every version. This page is for everyone who
 writes or reads them, and for administrators who want to know what is kept. A person can
-also have pages of their own, in a [personal space](personal-spaces.md), where all of
+also have pages of their own, in a [personal project](personal-projects.md), where all of
 this works in the same way.
 
 ## Who can do what
@@ -34,7 +34,7 @@ they can read it.
 ## Finding a page
 
 The command palette (`Ctrl/⌘-K`) finds pages by the beginning of the words in their title
-and text, in every project and personal space you can see. If looking through the texts takes too long, it
+and text, in every project you can see, also personal ones. If looking through the texts takes too long, it
 shows what it found by title and says so. An email address is found only by typing all of
 it. [OQL](oql.md) searches issues, not pages.
 
@@ -87,6 +87,8 @@ A project has issues, pages or both, and at least one of them. A project admin t
 on and off under **Issues and pages** in the project settings (`tickets_enabled` and
 `pages_enabled` in the API). What is off is hidden from everyone, in lists, searches and
 notifications too, and kept as it is: turn it on again and everything is back.
+
+Pages can also be [public](public-access.md): then people read them without signing on.
 
 ## Limits
 

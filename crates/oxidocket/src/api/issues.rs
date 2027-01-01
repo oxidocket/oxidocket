@@ -13,6 +13,7 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use sqlx::PgExecutor;
 use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
@@ -57,6 +58,7 @@ struct IssueQuery {
     /// Children of this issue (key or id).
     parent: Option<String>,
     /// `rank` (default), `created` or `updated` (newest first).
+    #[param(inline)]
     order: Option<Order>,
     /// `description` to include issue descriptions (left out of lists by default).
     include: Option<String>,
@@ -252,8 +254,9 @@ async fn create_issue(
         body,
     )
     .await?;
+    let issue = files(&mut *tx, &state, &user, issue).await?;
     tx.commit().await?;
-    Ok((StatusCode::CREATED, files(&state, &user, issue).await?))
+    Ok((StatusCode::CREATED, issue))
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -328,14 +331,16 @@ async fn bulk_update_issues(
     Ok(Json(updated))
 }
 
-/// An issue with the files of its description. Give back your connection first.
+/// An issue with the files of its description. After a change, ask in its transaction:
+/// once it is saved, nothing may fail for want of a connection.
 async fn files(
+    db: impl PgExecutor<'_>,
     state: &AppState,
     user: &AuthUser,
     issue: Issue,
 ) -> ApiResult<Json<WithFiles<Issue>>> {
     let key = &state.config.secret_key;
-    let issue = one_with_files(&state.db, key, user.viewer(), issue).await?;
+    let issue = one_with_files(db, key, user.viewer(), issue).await?;
     Ok(Json(issue))
 }
 
@@ -359,7 +364,7 @@ async fn get_issue(
         i.id,
     )
     .await?;
-    let Json(issue) = files(&state, &user, issue).await?;
+    let Json(issue) = files(&state.db, &state, &user, issue).await?;
     Ok(room.answer(&issue))
 }
 
@@ -401,8 +406,9 @@ async fn update_issue(
     .await;
     match result {
         Ok(issue) => {
+            let issue = files(&mut *tx, &state, &user, issue).await?;
             tx.commit().await?;
-            Ok(files(&state, &user, issue).await?.into_response())
+            Ok(issue.into_response())
         }
         Err(ApiError::Conflict(detail)) if detail == issues::STALE_ISSUE => {
             drop(tx);
@@ -414,7 +420,7 @@ async fn update_issue(
             .await?;
             let body = IssueConflict {
                 problem: Problem::stale(&detail),
-                current: files(&state, &user, current).await?.0,
+                current: files(&state.db, &state, &user, current).await?.0,
             };
             Ok(problem_response(StatusCode::CONFLICT, &body))
         }
@@ -508,8 +514,9 @@ async fn rank_issue(
         make(anchor),
     )
     .await?;
+    let issue = files(&mut *tx, &state, &user, issue).await?;
     tx.commit().await?;
-    files(&state, &user, issue).await
+    Ok(issue)
 }
 
 /// The issue's activity: field changes and comments, oldest first.

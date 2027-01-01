@@ -7,8 +7,8 @@
   import Markdown from '../issues/Markdown.svelte';
   import { findSection, linkHeadings, linkPages, reachScrolling } from '../lib/pages/headings.js';
 
-  /** @type {{ source: string, project?: string, headings?: import('../lib/pages/headings.js').Heading[], links?: boolean }} */
-  let { source, project = '', headings = $bindable([]), links = true } = $props();
+  /** `visitor`: see Markdown. @type {{ source: string, project?: string, headings?: import('../lib/pages/headings.js').Heading[], links?: boolean, visitor?: any[]|null }} */
+  let { source, project = '', headings = $bindable([]), links = true, visitor = null } = $props();
   /** @type {HTMLElement} */ let root = $state();
 
   // The reading view may render again on its own (a mention became a chip),
@@ -51,5 +51,5 @@
 </script>
 
 <div class="page-text" dir="auto" bind:this={root}>
-  <Markdown {source} {project} />
+  <Markdown {source} {project} {visitor} />
 </div>

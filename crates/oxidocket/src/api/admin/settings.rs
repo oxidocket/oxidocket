@@ -11,6 +11,7 @@ use axum::{
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use sqlx::PgExecutor;
 use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 
@@ -57,7 +58,11 @@ pub struct AdminSettings {
     pub tokens_changed: Option<i64>,
 }
 
-async fn admin_view(state: &AppState, stored: &Stored) -> ApiResult<AdminSettings> {
+async fn admin_view(
+    db: impl PgExecutor<'_>,
+    state: &AppState,
+    stored: &Stored,
+) -> ApiResult<AdminSettings> {
     let s = &stored.settings;
     let ttl = s.session_ttl(state.config.session_ttl);
     Ok(AdminSettings {
@@ -74,7 +79,7 @@ async fn admin_view(state: &AppState, stored: &Stored) -> ApiResult<AdminSetting
         settings: s.clone(),
         version: stored.version,
         updated_at: stored.updated_at,
-        updated_by: users::get_ref(&state.db, &state.config.secret_key, stored.updated_by).await?,
+        updated_by: users::get_ref(db, &state.config.secret_key, stored.updated_by).await?,
         tokens_changed: None,
     })
 }
@@ -148,7 +153,7 @@ async fn get_settings(State(state): State<AppState>, _admin: AdminUser) -> ApiRe
     Ok(respond(
         StatusCode::OK,
         stored.version,
-        &admin_view(&state, &stored).await?,
+        &admin_view(&state.db, &state, &stored).await?,
     ))
 }
 
@@ -183,6 +188,7 @@ pub struct SettingsPatch {
     /// a setting: it is not stored.
     existing_tokens: Option<Existing>,
     personal_spaces_enabled: Option<bool>,
+    public_access_enabled: Option<bool>,
     maintenance: Option<Maintenance>,
 }
 
@@ -262,7 +268,7 @@ async fn update_settings(
                 )),
                 errors: None,
             },
-            current: admin_view(&state, &before).await?,
+            current: admin_view(&state.db, &state, &before).await?,
         };
         let mut res = respond(StatusCode::CONFLICT, before.version, &conflict);
         res.headers_mut().insert(
@@ -302,7 +308,7 @@ async fn update_settings(
         return Ok(respond(
             StatusCode::OK,
             before.version,
-            &admin_view(&state, &before).await?,
+            &admin_view(&state.db, &state, &before).await?,
         ));
     }
     let actor = admin.actor();
@@ -335,13 +341,13 @@ async fn update_settings(
             .publish(&mut *tx, &settings::updated_event(stored.version))
             .await?;
     }
+    let view = AdminSettings {
+        tokens_changed,
+        ..admin_view(&mut *tx, &state, &stored).await?
+    };
     tx.commit().await?;
     // This pod sees its own change immediately; others on the event.
     let stored = state.instance.store(stored);
-    let view = AdminSettings {
-        tokens_changed,
-        ..admin_view(&state, &stored).await?
-    };
     Ok(respond(StatusCode::OK, stored.version, &view))
 }
 
@@ -415,8 +421,10 @@ pub struct InstanceInfo {
     pub default_theme: Theme,
     /// Preselect this when creating a project.
     pub default_project_visibility: Visibility,
-    /// Whether people can have a personal space.
+    /// Whether people can have a personal project.
     pub personal_spaces_enabled: bool,
+    /// Whether project admins can let people read issues or pages without signing on.
+    pub public_access_enabled: bool,
     /// The announcement banner, unless unset or expired.
     pub banner: Option<Banner>,
     pub signup: PublicSignup,
@@ -441,6 +449,7 @@ async fn get_instance(State(state): State<AppState>) -> ApiResult<Json<InstanceI
         default_theme: s.default_theme,
         default_project_visibility: s.default_project_visibility,
         personal_spaces_enabled: s.personal_spaces_enabled,
+        public_access_enabled: s.public_access_enabled,
         banner: s.active_banner().cloned(),
         signup: PublicSignup {
             enabled: signup.enabled,

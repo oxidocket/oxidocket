@@ -53,6 +53,11 @@ pub struct Project {
     pub tickets_enabled: bool,
     /// Whether the project has pages. While off they are hidden and kept.
     pub pages_enabled: bool,
+    /// Whether people who are not signed on can read its issues, while the
+    /// instance setting `public_access_enabled` is on. (`/public` has what they see.)
+    pub tickets_public: bool,
+    /// The same for its pages.
+    pub pages_public: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     /// The caller's effective role (`null` only for system-level listings).
@@ -73,6 +78,8 @@ struct Row {
     transitions_restricted: bool,
     tickets_enabled: bool,
     pages_enabled: bool,
+    tickets_public: bool,
+    pages_public: bool,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
     lead_id: Option<Uuid>,
@@ -107,6 +114,8 @@ impl Row {
             transitions_restricted: r.transitions_restricted,
             tickets_enabled: r.tickets_enabled,
             pages_enabled: r.pages_enabled,
+            tickets_public: r.tickets_public,
+            pages_public: r.pages_public,
             created_at: r.created_at,
             updated_at: r.updated_at,
             my_role: r.my_role,
@@ -115,13 +124,14 @@ impl Row {
 }
 
 /// Projects with the role of user `$1` in each (`my_role`, null if hidden),
-/// without personal spaces.
+/// without personal projects.
 macro_rules! select {
     ($rest:literal) => {
         concat!(
             "SELECT * FROM (
                  SELECT p.id, p.key, p.name, p.description, p.visibility, p.color, p.icon,
                         p.is_archived, p.transitions_restricted, p.tickets_enabled, p.pages_enabled,
+                        p.tickets_public, p.pages_public,
                         p.created_at, p.updated_at,
                         ",
             crate::user_ref_columns!("l", "lead"),
@@ -394,6 +404,7 @@ pub async fn create(
 #[serde(deny_unknown_fields)]
 pub struct ProjectPatch {
     #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    #[schema(nullable = false)]
     pub name: Option<String>,
     #[serde(default, deserialize_with = "crate::api::body::null_clears")]
     pub description: Option<String>,
@@ -401,6 +412,7 @@ pub struct ProjectPatch {
     #[schema(value_type = Option<Uuid>)]
     pub lead_id: Option<Option<Uuid>>,
     #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    #[schema(nullable = false)]
     pub visibility: Option<Visibility>,
     #[serde(default, deserialize_with = "crate::api::serde_util::double_option")]
     #[schema(value_type = Option<String>)]
@@ -410,14 +422,40 @@ pub struct ProjectPatch {
     pub icon: Option<Option<String>>,
     /// `false` unarchives the project.
     #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    #[schema(nullable = false)]
     pub is_archived: Option<bool>,
     /// `false` hides the project's issues everywhere and keeps them. At
     /// least one of the two areas must stay on.
     #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    #[schema(nullable = false)]
     pub tickets_enabled: Option<bool>,
     /// `false` hides the project's pages everywhere and keeps them.
     #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    #[schema(nullable = false)]
     pub pages_enabled: Option<bool>,
+    /// `true` lets people read the project's issues without signing on: 409
+    /// `public_access_off` unless the instance setting `public_access_enabled` is on.
+    #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    #[schema(nullable = false)]
+    pub tickets_public: Option<bool>,
+    /// The same for its pages.
+    #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    #[schema(nullable = false)]
+    pub pages_public: Option<bool>,
+}
+
+async fn check_public_access(conn: &mut PgConnection) -> ApiResult<()> {
+    let on: bool = sqlx::query_scalar("SELECT public_access_on()")
+        .fetch_one(conn)
+        .await?;
+    if on {
+        return Ok(());
+    }
+    Err(ApiError::ConflictOf(
+        "public_access_off",
+        "an administrator has to allow access without signing on first, in the instance settings"
+            .into(),
+    ))
 }
 
 /// Apply a partial update. Keys are immutable (issue keys derive from them).
@@ -459,6 +497,11 @@ pub async fn update(
         ],
     );
     errors.finish()?;
+    if (patch.tickets_public == Some(true) && !before.tickets_public)
+        || (patch.pages_public == Some(true) && !before.pages_public)
+    {
+        check_public_access(conn).await?;
+    }
     let description = match patch.description.as_deref() {
         Some(d) => Some(
             pi::tokenise(
@@ -484,6 +527,8 @@ pub async fn update(
             is_archived = COALESCE($11, is_archived),
             tickets_enabled = COALESCE($12, tickets_enabled),
             pages_enabled = COALESCE($13, pages_enabled),
+            tickets_public = COALESCE($14, tickets_public),
+            pages_public = COALESCE($15, pages_public),
             updated_at = now()
           WHERE id = $1",
     )
@@ -500,6 +545,8 @@ pub async fn update(
     .bind(patch.is_archived)
     .bind(patch.tickets_enabled)
     .bind(patch.pages_enabled)
+    .bind(patch.tickets_public)
+    .bind(patch.pages_public)
     .execute(&mut *conn)
     .await?;
     let after = get(&mut *conn, secret, actor, id).await?;
@@ -525,6 +572,11 @@ async fn announce_update(
         (true, false) => "project.unarchive",
         _ => "project.update",
     };
+    let mut data = json!({ "fields": changed });
+    if changed.iter().any(|f| f.ends_with("_public")) {
+        // Who opened something to everyone has to show in the log.
+        data["public"] = json!({ "issues": after.tickets_public, "pages": after.pages_public });
+    }
     audit::record(
         &mut *conn,
         audit::Entry {
@@ -533,7 +585,7 @@ async fn announce_update(
             target_type: "project",
             target_id: after.id.to_string(),
             project_id: Some(after.id),
-            data: json!({ "fields": changed }),
+            data,
         },
     )
     .await?;
@@ -578,6 +630,8 @@ fn changed_fields(before: &Project, after: &Project) -> Vec<&'static str> {
         "is_archived",
         "tickets_enabled",
         "pages_enabled",
+        "tickets_public",
+        "pages_public",
     ]
     .into_iter()
     .filter(|f| b[f] != a[f])

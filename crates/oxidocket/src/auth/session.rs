@@ -163,7 +163,7 @@ pub async fn lookup_user_id(db: &PgPool, raw: &str) -> sqlx::Result<Option<Uuid>
 }
 
 /// Whether this session came from an SSO sign-in.
-pub async fn is_sso(db: &PgPool, raw: &str) -> sqlx::Result<bool> {
+pub async fn is_sso(db: impl PgExecutor<'_>, raw: &str) -> sqlx::Result<bool> {
     Ok(
         sqlx::query_scalar("SELECT via_sso FROM sessions WHERE token_hash = $1")
             .bind(token::hash(raw))

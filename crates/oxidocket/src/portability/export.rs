@@ -580,7 +580,7 @@ async fn entity(
         Entity::Projects => {
             let sql = format!(
                 "SELECT id, key, name, description, lead_id, visibility, color, icon, is_archived,
-                        transitions_restricted, tickets_enabled, pages_enabled, issue_seq, created_by, created_at, updated_at, {}
+                        transitions_restricted, tickets_enabled, pages_enabled, tickets_public, pages_public, issue_seq, created_by, created_at, updated_at, {}
                    FROM projects WHERE id = ANY($1) AND kind = 'team' ORDER BY key COLLATE \"C\"",
                 tokens("projects", "projects.id", &["description"])
             );
@@ -921,7 +921,7 @@ pub async fn run(
     .await?;
     let own_space = req.scope == ScopeKind::Space;
     if own_space && spaces.is_empty() {
-        return Err(ApiError::not_found("space"));
+        return Err(ApiError::not_found("personal project"));
     }
     let project_ids: Vec<Uuid> = if own_space {
         spaces.iter().map(|s| s.0).collect()

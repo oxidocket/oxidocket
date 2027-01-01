@@ -31,7 +31,7 @@
   let { importId, jobId, go } = $props();
 
   const KINDS = [
-    { id: 'project', title: 'Project archive', icon: 'projects', text: 'One or more projects, or a personal space, exported from OxiDocket (.tar.zst).', accept: '.zst,.tar.zst,application/zstd', path: '/projects/import' },
+    { id: 'project', title: 'Project archive', icon: 'projects', text: 'One or more projects, or a personal project, exported from OxiDocket (.tar.zst).', accept: '.zst,.tar.zst,application/zstd', path: '/projects/import' },
     { id: 'instance', title: 'Whole instance', icon: 'server', text: 'An instance export: every user, project and setting (.tar.zst).', accept: '.zst,.tar.zst,application/zstd', path: '/admin/import' },
     { id: 'jira', title: 'Jira project', icon: 'ticket', text: 'Jira’s REST search JSON (recommended) or its CSV export.', accept: '.json,.csv,application/json,text/csv', path: '/projects/import/jira' },
   ];
@@ -353,18 +353,18 @@
     <h4 bind:this={heading} tabindex="-1"><Icon name="check-circle" size={18} /> Imported</h4>
     {#if owner}
       <p class="arrived">
-        {#if isOwn}The space is yours.
-        {:else if owner.isNew}The space belongs to the new account <strong>{owner.username}</strong>. Nobody can sign on to it until you activate it and set a password. To give the space to someone else, leave the account inactive: after 7 days you can do that under Administration › Spaces.
-        {:else}The space belongs to {#if owner.username}<strong>{owner.username}</strong>{:else}the account you chose{/if}.{/if}
+        {#if isOwn}The personal project is yours.
+        {:else if owner.isNew}The personal project belongs to the new account <strong>{owner.username}</strong>. Nobody can sign on to it until you activate it and set a password. To give the project to someone else, leave the account inactive: after 7 days you can do that under Administration › Personal projects.
+        {:else}The personal project belongs to {#if owner.username}<strong>{owner.username}</strong>{:else}the account you chose{/if}.{/if}
       </p>
     {/if}
     <div class="actions">
       {#each result.projects ?? [] as p (p.id ?? p.key)}<Button href="/projects/{encodeURIComponent(p.key)}" icon="arrow-right">Open {p.key}</Button>{/each}
       {#if isOwn && mySpace()}
-        <Button href={basePath({ space: mySpace().name })} icon="arrow-right">Open your space</Button>
+        <Button href={basePath({ space: mySpace().name })} icon="arrow-right">Open your personal project</Button>
       {:else if owner && !isOwn}
         <Button href="/admin/users?user={encodeURIComponent(owner.id)}" icon="arrow-right">Open the account</Button>
-        <Button href="/admin/spaces" variant="ghost">See all spaces</Button>
+        <Button href="/admin/spaces" variant="ghost">See all personal projects</Button>
       {/if}
       <Button variant="ghost" onclick={startOver}>Import something else</Button>
     </div>

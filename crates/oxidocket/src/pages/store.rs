@@ -35,13 +35,13 @@ use crate::{
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct PageProject {
     pub id: Uuid,
-    /// `null` for a personal space.
+    /// `null` for a personal project.
     pub key: Option<String>,
     pub name: String,
     pub kind: ProjectKind,
 }
 
-/// The personal space a page belongs to.
+/// The personal project a page belongs to.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct PageSpace {
     pub name: String,
@@ -71,7 +71,7 @@ pub struct Page {
     /// Short id for links: `/p/<short id>` always leads to the page.
     pub short_id: String,
     pub project: PageProject,
-    /// `null` unless the page is in a personal space.
+    /// `null` unless the page is in a personal project.
     pub space: Option<PageSpace>,
     pub parent_id: Option<Uuid>,
     /// The pages above this one, from the top level down.
@@ -135,7 +135,7 @@ pub(crate) fn owner(page: Uuid, column: &'static str) -> Owner {
 }
 
 /// What the addresses of a project's pages start with; `key` is `None` in a
-/// personal space.
+/// personal project.
 pub(super) fn base(
     secret: &SecretKey,
     project_id: Uuid,
@@ -150,7 +150,7 @@ pub(super) fn base(
 
 /// The pages above each of these, from the top level down. Their titles are
 /// as stored.
-pub(super) async fn ancestors(
+pub(crate) async fn ancestors(
     conn: &mut PgConnection,
     pages: &[Uuid],
 ) -> sqlx::Result<HashMap<Uuid, Vec<Ancestor>>> {
@@ -329,19 +329,28 @@ pub async fn children(
     Ok(found)
 }
 
-/// Every live page of a project, siblings in their order.
+/// Every live page of a project, siblings in their order. The titles are as
+/// stored.
+pub(crate) async fn nodes(
+    conn: &mut PgConnection,
+    project_id: Uuid,
+) -> sqlx::Result<Vec<PageNode>> {
+    sqlx::query_as(
+        "SELECT id, short_id, parent_id, title, slug, rank, updated_at
+           FROM pages WHERE project_id = $1 AND deleted_at IS NULL ORDER BY rank, id",
+    )
+    .bind(project_id)
+    .fetch_all(conn)
+    .await
+}
+
+/// [`nodes`] with their titles.
 pub async fn tree(
     conn: &mut PgConnection,
     secret: &SecretKey,
     project_id: Uuid,
 ) -> ApiResult<Vec<PageNode>> {
-    let mut nodes: Vec<PageNode> = sqlx::query_as(
-        "SELECT id, short_id, parent_id, title, slug, rank, updated_at
-           FROM pages WHERE project_id = $1 AND deleted_at IS NULL ORDER BY rank, id",
-    )
-    .bind(project_id)
-    .fetch_all(&mut *conn)
-    .await?;
+    let mut nodes = nodes(&mut *conn, project_id).await?;
     let mut batch = pi::Batch::new();
     for n in &mut nodes {
         batch.text(owner(n.id, "title"), &mut n.title);
@@ -516,6 +525,7 @@ pub struct PagePatch {
     /// The `version` the edit started from.
     pub version: i32,
     #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    #[schema(nullable = false)]
     pub title: Option<String>,
     /// Markdown, at most 200,000 characters. Kept exactly as sent.
     #[serde(default, deserialize_with = "crate::api::body::null_clears")]

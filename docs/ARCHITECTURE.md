@@ -102,8 +102,9 @@ docs/                    this file, API and admin guides
   `ApiError::Validation(field -> messages)` with status 422, which the UI maps
   to inline field errors.
 - Bodies: take JSON with `JsonBody<T>`, which checks its shape and reads it straight into
-  `T`. Never read a body into a `Value` first: small values take about 100 times the memory of
-  their text. The limit is `app::MAX_BODY_BYTES`; a route with longer texts gets a
+  `T`. Give `T` `#[serde(deny_unknown_fields)]`, so that a misspelled field is a 422 and not
+  ignored (`tests/unknown_fields.rs`). Never read a body into a `Value` first: small values take
+  about 100 times the memory of their text. The limit is `app::MAX_BODY_BYTES`; a route with longer texts gets a
   `DefaultBodyLimit::max` of its own. `bodies::limit` counts what the server holds of large
   bodies. A route that streams its body instead of holding it (archives) says so with two
   layers, `DefaultBodyLimit::disable()` and `axum::middleware::from_fn(bodies::streamed)`, and
@@ -131,6 +132,9 @@ docs/                    this file, API and admin guides
   only where clearing a value to null is meaningful.
 - Each handler has a `///` doc comment (it becomes the OpenAPI summary), a
   `tag`, and a camelCase `operation_id` such as `listProjects` or `createIssue`.
+- Each `ToSchema` type needs a schema name of its own: the document silently keeps only one of two
+  types with the same name. Rename one with `#[schema(as = CheckStatus)]`.
+  `schema_names_belong_to_one_type` in `tests/foundation.rs` checks this.
 
 **Auth in handlers**
 - `user: AuthUser` requires authentication. `Option<AuthUser>` allows
@@ -171,6 +175,13 @@ docs/                    this file, API and admin guides
   out. Exports include it. `tests/project_areas.rs` calls every operation with
   an issue tag, so a new one is covered without being listed. `tests/pages.rs`
   fails if an operation tagged `pages` is missing from its table of roles.
+- People who are not signed on: `crate::public` and its routes under `/public` are all they
+  can read ([what that is](public-access.md)). A visitor has no role, so never let one into a
+  handler for people, and do not ask `project_role_of` about one. SQL decides with
+  `tickets_are_public` or `pages_are_public` in the statement that reads. The answers have
+  types of their own, without a person or the id of one; texts go through `pi::hide`, files
+  through `attachments::public_ref!`. A handler there takes a `Visitor`, which has a place
+  for it. `tests/public_access.rs` calls every operation without credentials.
 - Switched accounts: tabs of one browser share the session cookie, so a tab
   can be showing a user the cookie no longer belongs to. The UI sends
   `X-Oxidocket-User: <shown user id>` on unsafe requests; with a session
@@ -184,6 +195,10 @@ docs/                    this file, API and admin guides
   builds must not need a live database.
 - Multi-statement changes go in one transaction. Audit entries and
   `events.publish` go in the same transaction.
+- Read what the answer to a change needs in its transaction too, before the commit. If it
+  needed a connection after that and got none, the client would get `503` for a change that
+  was saved, and send it again. `tests/saved_then_busy.rs` checks this: add new changes there.
+  Take what may need a connection of its own (`settings::current`) before the transaction.
 - **Lock order.** A transaction that locks several of these takes them in this
   order:
   1. the settings row;
@@ -584,6 +599,7 @@ what people see)
   also those that a token does not reach: then its caller is restricted.
 
 **Personal spaces** (`crate::spaces`; the module docs have the details)
+- The code calls personal projects "spaces"; every text that a person reads says "personal project".
 - An instance export holds them sealed (`portability::sealed`), and an import gives them
   back to their owner only (`portability::plan_spaces`). Whatever is added to a space
   must be added to its sealed stream (`Entity::in_a_space`), and never to a plain file,
@@ -683,6 +699,8 @@ Over a limit the answer is `503`, or `429` where it says so, and nothing was cha
 | Change that is here and runs, with its database connection and the answer it builds | a quarter of those per pod (4) | three quarters of the database connections (15) | `Limits::changes` |
 | Read that waits for a database connection | as unfinished requests | as unfinished requests | |
 | Long answer while it is built (texts, JSON) and until its last byte is sent | 12 MiB | 36 MiB | `answers::Rooms` |
+| Read by someone who is not signed on (`/public`), with its database connection | half of those per pod, for one address | a quarter of the database connections, then `429` after 2 seconds | `public::Visitors` |
+| Long answers and files for them, as below for those who are signed on | 6 MiB, and as below | 12 MiB of answers, and 12 MiB of files | `Visitors::rooms` |
 | List that got no room | 4 of at most 384 KiB | 32 | `Rooms::list` |
 | Long answer of a change until its last byte is sent | 10 MiB, and it counts as one of their changes | 24 MiB; over that it also keeps its slot of all changes, and is cut off after 2 seconds if others need that | `Limits::changed`, `connections::HURRY` |
 | Long answer to someone unknown (UI files, the API description, which all share) | one part of 64 KiB for each connection | by the number of connections | `connections::in_parts` |
@@ -921,8 +939,9 @@ place. On read, each reference is replaced by its address.
   shared tree of each project, `state/openPage.svelte.js` the page on screen.
 - Personal spaces use the same page screens. `ui/src/spaces/` has only what is theirs
   (creating, settings, the notice of an administrator's hour), `state/spaces.svelte.js`
-  the list and each space. Never say that something is shared with nobody, or why a
-  name is not available, unless the server said so.
+  the list and each space. They are listed with the projects, without their internal key.
+  Never say that something is shared with nobody, or why a name is not available, unless
+  the server said so.
 - State that outlives a screen must not show to the next person who signs on in the tab:
   empty it with `onForget` (`lib/forget.js`). `lib/forget.test.js` finds what does not.
 - A request belongs to the person who sent it. Once they have signed out, its promise

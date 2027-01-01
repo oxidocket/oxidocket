@@ -278,18 +278,19 @@ let markEscapes = false;
 /**
  * Markdown to sanitised HTML. Never throws.
  * @param {string|null|undefined} source
- * @param {{ remoteImages?: boolean, images?: boolean, mentions?: (name: string) => any }} [opts]
+ * @param {{ remoteImages?: boolean, images?: boolean, mentions?: (name: string) => any, address?: (address: string) => string|null }} [opts]
  *   `remoteImages`: load https images from other sites. `images`: false leaves
  *   all images out. `mentions`: resolves a
  *   lowercased username to a user who can see the issue; those `@mentions`
  *   become chips (built as DOM nodes after sanitising), the rest stay text.
+ *   `address`: gives another address for a link or an image, or null for none.
  */
-export function renderMarkdown(source, { remoteImages = false, images = true, mentions } = {}) {
+export function renderMarkdown(source, { remoteImages = false, images = true, mentions, address } = {}) {
   if (!source) return '';
   allowRemoteImages = remoteImages;
   markEscapes = !!mentions;
   try {
-    return renderSafely(defuseEmphasis(stripBidi(capNesting(String(source).replace(/\r\n?/g, '\n')))), (text) => finish(sanitize(text), { images, mentions }));
+    return renderSafely(defuseEmphasis(stripBidi(capNesting(String(source).replace(/\r\n?/g, '\n')))), (text) => finish(sanitize(text), { images, mentions, address }));
   } finally {
     allowRemoteImages = markEscapes = false;
   }
@@ -322,7 +323,7 @@ function sanitize(source) {
  * (createElement and textContent), and the words lose the characters that turn
  * text around: `&#x202e;` is one only now.
  */
-function finish(sanitized, { images, mentions }) {
+function finish(sanitized, { images, mentions, address }) {
   const holder = globalThis.document.createElement('template');
   holder.content.append(sanitized);
   if (!images) for (const image of holder.content.querySelectorAll('img')) image.remove();
@@ -334,8 +335,20 @@ function finish(sanitized, { images, mentions }) {
     } else for (const name of ['title', 'alt']) if (node.hasAttribute(name)) node.setAttribute(name, stripBidi(node.getAttribute(name)));
   }
   if (mentions) linkMentions(holder.content, mentions);
+  if (address) replaceAddresses(holder.content, address);
   checkAddresses(holder.content);
   return holder.innerHTML;
+}
+
+/** Another address for some, or none (null): what comes out is checked like the rest. */
+function replaceAddresses(dom, address) {
+  for (const name of ['href', 'src']) {
+    for (const el of dom.querySelectorAll(`[${name}]`)) {
+      const to = address(el.getAttribute(name));
+      if (to === null) el.removeAttribute(name);
+      else el.setAttribute(name, to);
+    }
+  }
 }
 
 /** Always the last step: take away every address that is not, letter by letter, one we allow where it stands. */

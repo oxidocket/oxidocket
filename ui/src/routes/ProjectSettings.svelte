@@ -15,13 +15,14 @@
   import Files from '../issues/settings/Files.svelte';
   import Members from '../issues/settings/Members.svelte';
   import PausedNote from '../components/PausedNote.svelte';
-  import { writesPaused } from '../state/instance.svelte.js';
+  import { instance, writesPaused } from '../state/instance.svelte.js';
   import Statuses from '../issues/settings/Statuses.svelte';
   import Types from '../issues/settings/Types.svelte';
   import Workflow from '../issues/settings/Workflow.svelte';
   import { api, ApiError } from '../lib/api.js';
   import { MISSING_PROJECT, VISIBILITY, hasTickets } from '../lib/projects.js';
   import AreaSwitches from './projects/AreaSwitches.svelte';
+  import PublicSwitches from './projects/PublicSwitches.svelte';
   import TicketsOff from './projects/TicketsOff.svelte';
   import { showParts } from '../state/arrival.svelte.js';
   import { nav, page } from '../state/nav.svelte.js';
@@ -115,15 +116,20 @@
     if (p) areas = { tickets: hasTickets(p), pages: p.pages_enabled !== false };
   });
 
+  /** Switches one field of this project, at once. @returns {(value: boolean) => Promise<void>} */
+  function setter(field) {
+    const [path, shown] = [base, meta];
+    return async (value) => {
+      await api.patch(path, { [field]: value });
+      await shown.reloadProject();
+    };
+  }
+
   /** A switch takes effect at once, and goes back when the server refuses. */
   async function saveAreas(patch) {
     areaErrors = {};
     const [[field, on]] = Object.entries(patch);
-    const [path, shown] = [base, meta];
-    const set = async (value) => {
-      await api.patch(path, { [field]: value });
-      await shown.reloadProject();
-    };
+    const set = setter(field);
     try {
       await set(on);
       saved(field === 'tickets_enabled' ? 'Issues' : 'Pages', {
@@ -135,6 +141,18 @@
       areas = { tickets: meta.ticketsOn, pages: meta.project?.pages_enabled !== false };
       if (err instanceof ApiError && err.status === 422) areaErrors = err.fieldErrors;
       else failToast('', err);
+    }
+  }
+
+  async function savePublic(patch) {
+    const [[field, on]] = Object.entries(patch);
+    const what = field === 'tickets_public' ? 'Issues' : 'Pages';
+    const set = setter(field);
+    try {
+      await set(on);
+      toast.success(on ? `${what} are public now` : `${what} are no longer public`);
+    } catch (err) {
+      failToast('', err);
     }
   }
 
@@ -236,6 +254,12 @@
             <h2 id="areas-h" tabindex="-1">Issues and pages</h2>
             <p class="lede">Turn off what this project doesn't need. It is hidden from everyone, kept as it is, and comes back when you turn it on again.</p>
             <AreaSwitches bind:tickets={areas.tickets} bind:pages={areas.pages} errors={areaErrors} legend="What this project holds" hideLegend disabled={meta.project.is_archived} onchange={saveAreas} />
+          </section>
+
+          <section class="panel card" aria-labelledby="public-h" id="public">
+            <h2 id="public-h" tabindex="-1">Access without signing on</h2>
+            <p class="lede">Let anyone with the address read this project, also search engines. They see a “Team member” in place of each person. Email addresses are hidden, but names that someone typed in a text stay.</p>
+            <PublicSwitches project={meta.project} allowed={instance.public_access_enabled} tickets={meta.ticketsOn} pages={meta.project.pages_enabled !== false} disabled={meta.project.is_archived} onchange={savePublic} />
           </section>
 
           <section class="panel card" aria-labelledby="export-h" id="export">

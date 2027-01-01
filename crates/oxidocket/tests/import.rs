@@ -206,6 +206,8 @@ async fn whole_projects_import_with_their_ids_and_rules(pool: PgPool) {
             transitions_restricted: true,
             tickets_enabled: true,
             pages_enabled: true,
+            tickets_public: false,
+            pages_public: false,
             created_by: Some(owner.id),
             created_at: at,
             updated_at: at,

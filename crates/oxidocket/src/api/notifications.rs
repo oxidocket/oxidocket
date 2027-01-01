@@ -127,12 +127,15 @@ async fn mark_read(
         notifications::mark_all_read(&state.db, &state.events, user.viewer()).await?
     };
     // They are marked already, whether or not this works.
-    let unread =
-        match notifications::unread_count(&mut *state.db.acquire().await?, user.viewer()).await {
-            Ok(unread) => Some(unread),
-            Err(ApiError::Overloaded) => None,
-            Err(e) => return Err(e),
-        };
+    let count = async {
+        let mut conn = state.db.acquire().await?;
+        notifications::unread_count(&mut conn, user.viewer()).await
+    };
+    let unread = match count.await {
+        Ok(unread) => Some(unread),
+        Err(ApiError::Overloaded) => None,
+        Err(e) => return Err(e),
+    };
     Ok(Json(MarkedRead { marked, unread }))
 }
 
@@ -181,8 +184,8 @@ struct MentionQuery {
     limit: Option<u32>,
 }
 
-/// People who can be `@mentioned` in a project or a personal space: those who
-/// can see it. In a private space of someone else, only its owner and you.
+/// People who can be `@mentioned` in a project, also a personal one: those who
+/// can see it. In a private one of someone else, only its owner and you.
 #[utoipa::path(
     get, path = "/projects/{key}/mentionable", tag = "notifications", operation_id = "listMentionable",
     params(("key" = String, Path, description = access::PROJECT_OR_SPACE), MentionQuery),

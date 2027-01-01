@@ -115,7 +115,7 @@ impl Analyzer {
         projects.chain(
             self.spaces
                 .iter()
-                .map(|s| (s.id, "the space".to_owned(), s.pages)),
+                .map(|s| (s.id, "the personal project".to_owned(), s.pages)),
         )
     }
 

@@ -130,7 +130,7 @@ pub struct Preview {
 }
 
 impl Preview {
-    fn plain(state: PreviewState) -> Self {
+    pub(crate) fn plain(state: PreviewState) -> Self {
         Self {
             state,
             reason: None,

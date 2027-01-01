@@ -11,8 +11,8 @@ use sqlx::PgExecutor;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use super::{content_url, positions, store};
-use crate::{auth::Viewer, crypto::SecretKey, error::ApiResult};
+use super::{Reader, positions, store};
+use crate::{crypto::SecretKey, error::ApiResult};
 
 /// The most files of one text.
 const OF_TEXT: usize = 200;
@@ -68,11 +68,11 @@ fn in_order(text: &str) -> Vec<Uuid> {
     ids.filter(|id| seen.insert(*id)).collect()
 }
 
-/// `items` with the files of their texts, as `viewer` can read them.
+/// `items` with the files of their texts, as `reader` can read them.
 pub async fn with_files<T: HasText>(
     db: impl PgExecutor<'_>,
     key: &SecretKey,
-    viewer: Viewer,
+    reader: impl Into<Reader>,
     items: Vec<T>,
 ) -> ApiResult<Vec<WithFiles<T>>> {
     let mut left = OF_ANSWER;
@@ -93,7 +93,7 @@ pub async fn with_files<T: HasText>(
     let known: HashMap<Uuid, FileSummary> = if wanted.is_empty() {
         HashMap::new()
     } else {
-        store::summaries(db, key, viewer, &wanted).await?
+        store::summaries(db, key, reader.into(), &wanted).await?
     };
     let list = |ids: Vec<Uuid>| {
         let files = ids.into_iter().map(|id| {
@@ -120,29 +120,35 @@ pub async fn with_files<T: HasText>(
 pub async fn one_with_files<T: HasText>(
     db: impl PgExecutor<'_>,
     key: &SecretKey,
-    viewer: Viewer,
+    reader: impl Into<Reader>,
     item: T,
 ) -> ApiResult<WithFiles<T>> {
-    let mut one = with_files(db, key, viewer, vec![item]).await?;
+    let mut one = with_files(db, key, reader, vec![item]).await?;
     // (As many as were given.)
     Ok(one.remove(0))
 }
 
 impl FileSummary {
-    pub(super) fn new(id: Uuid, name: String, media_type: String, size_bytes: i64) -> Self {
+    pub(super) fn new(
+        id: Uuid,
+        name: String,
+        media_type: String,
+        size_bytes: i64,
+        reader: Reader,
+    ) -> Self {
         Self {
-            name,
+            name: reader.name(name),
             inline: super::media::is_inline(&media_type),
             media_type,
             size_bytes,
-            content_url: content_url(id),
+            content_url: reader.content_url(id),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{super::content_url, *};
 
     #[test]
     fn files_have_the_order_of_the_text() {

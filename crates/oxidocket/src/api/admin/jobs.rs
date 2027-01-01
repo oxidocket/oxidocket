@@ -11,6 +11,7 @@ use axum::{
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sqlx::PgConnection;
 use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
@@ -204,9 +205,14 @@ fn hint(r: &Row, registered: bool, now: DateTime<Utc>) -> String {
     }
 }
 
-async fn to_admin(state: &AppState, admin: &AdminUser, rows: Vec<Row>) -> ApiResult<Vec<AdminJob>> {
+async fn to_admin(
+    conn: &mut PgConnection,
+    state: &AppState,
+    admin: &AdminUser,
+    rows: Vec<Row>,
+) -> ApiResult<Vec<AdminJob>> {
     let ids: Vec<Uuid> = rows.iter().filter_map(|r| r.job.created_by).collect();
-    let refs = users::refs_by_ids(&state.db, &state.config.secret_key, &ids).await?;
+    let refs = users::refs_by_ids(&mut *conn, &state.config.secret_key, &ids).await?;
     let mut project_ids: Vec<Uuid> = rows
         .iter()
         .flat_map(|r| payload_projects(&r.job.payload))
@@ -220,7 +226,7 @@ async fn to_admin(state: &AppState, admin: &AdminUser, rows: Vec<Row>) -> ApiRes
             "SELECT id, key FROM projects WHERE id = ANY($1) AND kind = 'team'",
         )
         .bind(&project_ids)
-        .fetch_all(&state.db)
+        .fetch_all(conn)
         .await?
         .into_iter()
         .collect()
@@ -251,13 +257,18 @@ async fn to_admin(state: &AppState, admin: &AdminUser, rows: Vec<Row>) -> ApiRes
         .collect())
 }
 
-async fn load(state: &AppState, admin: &AdminUser, id: Uuid) -> ApiResult<AdminJob> {
+async fn load(
+    conn: &mut PgConnection,
+    state: &AppState,
+    admin: &AdminUser,
+    id: Uuid,
+) -> ApiResult<AdminJob> {
     let row: Row = sqlx::query_as(sqlx::AssertSqlSafe(row_sql("WHERE id = $1")))
         .bind(id)
-        .fetch_optional(&state.db)
+        .fetch_optional(&mut *conn)
         .await?
         .ok_or_else(|| ApiError::not_found("job"))?;
-    let mut seen = to_admin(state, admin, vec![row]).await?;
+    let mut seen = to_admin(conn, state, admin, vec![row]).await?;
     seen.pop().ok_or_else(|| ApiError::not_found("job"))
 }
 
@@ -335,7 +346,7 @@ async fn list_jobs(
     .fetch_one(&state.db)
     .await?;
     let rows = Page::from_rows(rows, page.limit(), |r| (r.job.created_at, r.job.id));
-    let items = to_admin(&state, &admin, rows.items).await?;
+    let items = to_admin(&mut *state.db.acquire().await?, &state, &admin, rows.items).await?;
     Ok(Json(CountedPage::new(
         Page {
             items,
@@ -360,7 +371,8 @@ async fn get_job(
     admin: AdminUser,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<AdminJob>> {
-    Ok(Json(load(&state, &admin, id).await?))
+    let mut conn = state.db.acquire().await?;
+    Ok(Json(load(&mut conn, &state, &admin, id).await?))
 }
 
 async fn status_of(state: &AppState, id: Uuid) -> ApiResult<String> {
@@ -371,7 +383,7 @@ async fn status_of(state: &AppState, id: Uuid) -> ApiResult<String> {
         .ok_or_else(|| ApiError::not_found("job"))
 }
 
-/// An entry about a job in the audit log. That it is of a personal space is said there,
+/// An entry about a job in the audit log. That it is of a personal project is said there,
 /// so who may not know of the job is not shown the entry either.
 fn entry(
     admin: &AdminUser,
@@ -405,7 +417,7 @@ async fn retry_job(
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<AdminJob>> {
     // Not for whoever may not know of it.
-    load(&state, &admin, id).await?;
+    load(&mut *state.db.acquire().await?, &state, &admin, id).await?;
     let mut tx = state.db.begin().await?;
     // Attempts restart at 0 (`finish` retries only while attempts < max), also
     // those that an email provider did not answer.
@@ -444,8 +456,9 @@ async fn retry_job(
     }
     let entry = entry(&admin, "job.retry", id, &kind, &payload, data);
     audit::record(&mut *tx, entry).await?;
+    let job = load(&mut tx, &state, &admin, id).await?;
     tx.commit().await?;
-    Ok(Json(load(&state, &admin, id).await?))
+    Ok(Json(job))
 }
 
 /// Cancel a queued job. Running jobs cannot be stopped (409).
@@ -465,7 +478,7 @@ async fn cancel_job(
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<AdminJob>> {
     // Not for whoever may not know of it.
-    load(&state, &admin, id).await?;
+    load(&mut *state.db.acquire().await?, &state, &admin, id).await?;
     let mut tx = state.db.begin().await?;
     let kind: Option<String> = sqlx::query_scalar("SELECT kind FROM jobs WHERE id = $1")
         .bind(id)
@@ -492,8 +505,9 @@ async fn cancel_job(
             .await?;
     let entry = entry(&admin, "job.cancel", id, &kind, &payload, json!({}));
     audit::record(&mut *tx, entry).await?;
+    let job = load(&mut tx, &state, &admin, id).await?;
     tx.commit().await?;
-    Ok(Json(load(&state, &admin, id).await?))
+    Ok(Json(job))
 }
 
 #[derive(Debug, Default, Serialize, ToSchema)]

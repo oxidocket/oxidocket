@@ -20,7 +20,7 @@
     <a href="{pagesHref(home.base, { view: 'settings' })}#people">{sharedText(space, members?.length ?? null)}</a>
   {:else}
     {#if owner}<Avatar user={owner} size={20} decorative />{/if}
-    <span>{owner ? `Personal space of ${owner.display_name || owner.username}` : 'Personal space of someone who left'}</span>
+    <span>{owner ? `Personal project of ${owner.display_name || owner.username}` : 'Personal project of someone who left'}</span>
   {/if}
 </p>
 

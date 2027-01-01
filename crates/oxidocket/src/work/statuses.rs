@@ -43,6 +43,7 @@ pub struct Status {
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema, sqlx::FromRow,
 )]
+#[serde(deny_unknown_fields)]
 pub struct Transition {
     pub from_status_id: Uuid,
     pub to_status_id: Uuid,
@@ -198,12 +199,16 @@ pub struct NewStatus {
 #[serde(deny_unknown_fields)]
 pub struct StatusPatch {
     #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    #[schema(nullable = false)]
     pub name: Option<String>,
     #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    #[schema(nullable = false)]
     pub category: Option<StatusCategory>,
     #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    #[schema(nullable = false)]
     pub color: Option<String>,
     #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    #[schema(nullable = false)]
     pub position: Option<i32>,
 }
 

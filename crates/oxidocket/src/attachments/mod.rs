@@ -124,6 +124,61 @@ macro_rules! live_ref {
 }
 pub(crate) use live_ref;
 
+/// SQL: a text that is public now refers to attachment `a`. Fewer than those of
+/// [`live_ref!`]: an old version of a page can have what was taken out before
+/// the page became public.
+macro_rules! public_ref {
+    () => {
+        "EXISTS (SELECT 1 FROM attachment_refs r
+              WHERE r.attachment_id = a.id AND CASE r.owner_table
+                WHEN 'issues' THEN tickets_are_public(a.project_id) AND EXISTS (
+                    SELECT 1 FROM issues i WHERE i.id = r.owner_id AND i.project_id = a.project_id)
+                WHEN 'comments' THEN tickets_are_public(a.project_id) AND EXISTS (
+                    SELECT 1 FROM comments c JOIN issues i ON i.id = c.issue_id
+                     WHERE c.id = r.owner_id AND i.project_id = a.project_id)
+                WHEN 'pages' THEN pages_are_public(a.project_id) AND EXISTS (
+                    SELECT 1 FROM pages g WHERE g.id = r.owner_id AND g.project_id = a.project_id
+                       AND g.deleted_at IS NULL)
+                ELSE false END)"
+    };
+}
+pub(crate) use public_ref;
+
+/// Who reads a text or a file.
+#[derive(Debug, Clone, Copy)]
+pub enum Reader {
+    Person(crate::auth::Viewer),
+    /// Someone who is not signed on: see [`crate::public`].
+    Visitor,
+}
+
+impl From<crate::auth::Viewer> for Reader {
+    fn from(viewer: crate::auth::Viewer) -> Self {
+        Self::Person(viewer)
+    }
+}
+
+impl Reader {
+    /// The name of a file, for them.
+    fn name(self, name: String) -> String {
+        match self {
+            Self::Person(_) => name,
+            Self::Visitor => pi::redact(&name),
+        }
+    }
+
+    /// Where they get the content of a file.
+    fn content_url(self, id: Uuid) -> String {
+        match self {
+            Self::Person(_) => content_url(id),
+            Self::Visitor => format!("{PUBLIC_PATH}{id}/content"),
+        }
+    }
+}
+
+/// [`PATH`] for people who are not signed on.
+pub const PUBLIC_PATH: &str = "/api/v1/public/attachments/";
+
 /// Who writes a text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum By {

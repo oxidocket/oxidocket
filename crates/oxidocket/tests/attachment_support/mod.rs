@@ -3,7 +3,7 @@
 //! Shared by the tests of attachments: files, and the texts that use them.
 #![allow(dead_code)]
 
-use axum::http::Method;
+use axum::{body::Bytes, http::Method};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -105,4 +105,16 @@ pub async fn wrongly_counted(db: &PgPool) -> i64 {
                   WHERE (COALESCE(u.files, 0), COALESCE(u.bytes, 0)) <> (
                       SELECT count(*), COALESCE(sum(size_bytes), 0) FROM attachments WHERE project_id = p.id)";
     count(db, wrong).await
+}
+
+/// A body whose pieces the test sends itself.
+pub fn slow_body() -> (
+    tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
+    axum::body::Body,
+) {
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    let pieces = futures_util::stream::unfold(rx, |mut rx| async {
+        rx.recv().await.map(|piece| (piece, rx))
+    });
+    (tx, axum::body::Body::from_stream(pieces))
 }

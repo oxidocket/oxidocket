@@ -38,7 +38,7 @@ use crate::{
     chunks::{Chunker, Turns},
     connections,
     error::{ApiError, ApiResult, Problem},
-    pieces::Sent,
+    pieces::{Pieces, Sent},
     state::AppState,
     work::access::{self, ProjectKind},
 };
@@ -207,10 +207,10 @@ async fn upload_attachment(
         ProjectRole::Member,
     )
     .await?;
-    let id = upload
-        .finish(media_type, size, &hex::encode(hash.finalize()))
+    let sha256 = hex::encode(hash.finalize());
+    let attachment = upload
+        .finish(secret, user.viewer(), media_type, size, &sha256)
         .await?;
-    let attachment = store::readable(&state.db, secret, user.viewer(), id).await?;
     Ok((StatusCode::CREATED, Json(attachment)))
 }
 
@@ -315,17 +315,45 @@ async fn attachment_content(
 ) -> ApiResult<Response> {
     let key = &state.config.secret_key;
     let file = store::readable(&state.db, key, user.viewer(), id).await?;
+    send_file(&state, &file, &method, &headers, To::person(&state, &user))
+}
+
+/// Whom a file is sent to, and the pieces that they share with others.
+#[derive(Clone, Copy)]
+pub(super) struct To<'a> {
+    pub pieces: &'a Pieces,
+    pub id: Uuid,
+}
+
+impl<'a> To<'a> {
+    fn person(state: &'a AppState, user: &AuthUser) -> Self {
+        Self {
+            pieces: &state.answers.pieces,
+            id: user.id,
+        }
+    }
+}
+
+/// The content of a file that they may read.
+pub(super) fn send_file(
+    state: &AppState,
+    file: &Attachment,
+    method: &Method,
+    headers: &HeaderMap,
+    to: To<'_>,
+) -> ApiResult<Response> {
+    let key = &state.config.secret_key;
     let content = Content {
         sha256: &file.sha256,
         size: file.size_bytes.unsigned_abs(),
         media_type: &file.media_type,
         disposition: name::disposition(file.inline, &file.name),
     };
-    content.send(&method, &headers, &state, &user, |range, turns| {
+    content.send(method, headers, to, |range, turns| {
         Body::from_stream(store::stream(
             state.db.clone(),
             key.clone(),
-            &file,
+            file,
             range,
             turns,
         ))
@@ -347,8 +375,7 @@ impl Content<'_> {
         self,
         method: &Method,
         headers: &HeaderMap,
-        state: &AppState,
-        user: &AuthUser,
+        to: To<'_>,
         body: impl FnOnce(Range<u64>, Turns) -> Body,
     ) -> ApiResult<Response> {
         let size = self.size;
@@ -407,8 +434,8 @@ impl Content<'_> {
         if *method == Method::GET {
             let sent = Sent::default();
             let turns = Turns {
-                pieces: state.answers.pieces.clone(),
-                person: user.id,
+                pieces: to.pieces.clone(),
+                person: to.id,
                 sent: sent.clone(),
             };
             *res.body_mut() = body(range, turns);
@@ -482,7 +509,20 @@ async fn preview_content(
 ) -> ApiResult<Response> {
     let key = &state.config.secret_key;
     let file = store::readable(&state.db, key, user.viewer(), id).await?;
-    let preview = previews::of(&state, &file).await?;
+    let to = To::person(&state, &user);
+    send_preview(&state, &file, &method, &headers, to).await
+}
+
+/// The converted preview of a file that they may read.
+pub(super) async fn send_preview(
+    state: &AppState,
+    file: &Attachment,
+    method: &Method,
+    headers: &HeaderMap,
+    to: To<'_>,
+) -> ApiResult<Response> {
+    let key = &state.config.secret_key;
+    let preview = previews::of(state, file).await?;
     if preview.state != PreviewState::Ready || file.media_type == media::PDF {
         return Err(ApiError::NotFoundOf(
             "preview_not_ready",
@@ -496,7 +536,7 @@ async fn preview_content(
         media_type: media::PDF,
         disposition: name::disposition(false, &format!("{}.pdf", file.name)),
     };
-    content.send(&method, &headers, &state, &user, |range, turns| {
+    content.send(method, headers, to, |range, turns| {
         Body::from_stream(previews::stream(
             state.db.clone(),
             key.clone(),
