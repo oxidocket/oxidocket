@@ -34,7 +34,8 @@ API.
    for a secret that a person chose.
    CSRF protection: the session cookie is `SameSite=Lax` and unsafe methods
    must send `X-Requested-With: oxidocket`. Strict CSP with no third-party
-   scripts. Private projects return 404 to outsiders. Every privileged change
+   scripts, in which only named policies turn strings into HTML ("Trusted Types"
+   in the section on the UI). Private projects return 404 to outsiders. Every privileged change
    is written to `audit_log` in the same transaction. Dynamic SQL needs
    `sqlx::AssertSqlSafe` and bound parameters only, never user input in SQL text.
    Markdown (issue descriptions, comments, pages) is stored and returned raw: every
@@ -1107,8 +1108,8 @@ place. On read, each reference is replaced by its address.
 - **PDFs are drawn by PDF.js** (`files/pdfDocument.js`), which is loaded when a
   preview comes near the view; import it only dynamically. A document is
   untrusted, also one that our converter made:
-  - The CSP stays as it is: no WebAssembly, no eval, a worker from our own
-    address. PDF.js has JavaScript versions of its decoders. `ui/vite-pdfjs.js`
+  - The CSP stays as it is: no WebAssembly, no eval, and only workers of ours
+    (`lib/workers.js`). PDF.js has JavaScript versions of its decoders. `ui/vite-pdfjs.js`
     copies them, its fonts, its character maps and all their licenses next to
     our own files.
   - Scripts, forms and XFA are off. Do not use PDF.js's own viewer, which
@@ -1308,10 +1309,42 @@ place. On read, each reference is replaced by its address.
   and addresses once references such as `&#x202e;` are decoded. An address is
   judged as it will stand in the page, and the last step of `renderMarkdown`
   checks every `href` and `src` in the result. Nothing may change the HTML
-  after that. `lib/addresses.test.js` holds this for random addresses, in the
+  after that: what has to go, goes from the nodes before it, like the images of
+  the banner (`images: false`). `lib/addresses.test.js` holds this for random addresses, in the
   reading view and in the editor; a new place for an address goes into its
   generator. The host of a remote image stands in a `<bdi>`, apart from the
   name.
+- **Trusted Types.** The CSP (`app.rs`) makes the browser refuse a string where
+  it would become HTML (`innerHTML`, `{@html}`, `DOMParser`) or the address of
+  a worker. Only the policies that it names can make such a value. There is no
+  `default` policy, and none may be added: it would let every string pass.
+  - Ours take no HTML that someone could hand them, or keep it to themselves:
+
+    | Policy | Takes | Where |
+    | --- | --- | --- |
+    | `oxidocket-markdown` | Markdown, which it renders and cleans | `trustedMarkdown` in `lib/markdown.js` |
+    | `oxidocket-markup` | the name of an icon, or the logo | `components/markup.js` |
+    | `oxidocket-parse` | any HTML, but gives out only nodes that are not in the page | `lib/parseHtml.js` |
+    | `oxidocket-workers` | the name of a worker | `lib/workers.js` |
+
+  - `svelte-trusted-html` (templates of components), `dompurify` (what it is
+    about to clean) and `ProseMirrorClipboard` (what is pasted, in a document of
+    its own) belong to packages. They pass on any string, but no other code can
+    reach them, and a second policy of the same name is refused.
+  - What a policy makes is another object each time, and `{@html}` builds its
+    nodes again for each. Pass it through `keepSame` (`lib/trustedTypes.js`),
+    or a reader loses the focus when nothing has changed.
+  - `src/unsafeSinks.test.js` lists every place that makes HTML or starts a
+    worker, and fails for a new one. The build does the same for packages
+    (`ui/sinks.js`), because some bring other code for browsers than for tests.
+    `src/trustedTypes.test.js` runs our places under these rules, and compares
+    the policies with those in the CSP.
+  - The Vite dev server sends no CSP. After a change here or an update of a
+    package that is named here, read, edit and paste a page with a table and a
+    PDF in the built UI, and look at the console.
+  - `style-src` keeps `'unsafe-inline'` for `<style>` as well. The app has no
+    such element, but the editor reads the style sheet in pasted HTML, and
+    without it the bold words of other programs would be plain.
 - Import and export screens live in `ui/src/portability/` (logic in
   `ui/src/lib/portability/`, tested): `ExportPanel` follows an export job to
   its download (project settings, admin console); the admin console's

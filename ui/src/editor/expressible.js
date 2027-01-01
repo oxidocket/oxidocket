@@ -12,6 +12,7 @@ import { Fragment, Slice } from '@milkdown/prose/model';
 import { Plugin, PluginKey } from '@milkdown/prose/state';
 import { isInTable } from '@milkdown/prose/tables';
 import { $prose } from '@milkdown/utils';
+import { parseDocument } from '../lib/parseHtml.js';
 import { pasteCells } from './tableCommands.js';
 
 const isCell = (node) => /^table_(?:cell|header)$/.test(node.type.name);
@@ -126,7 +127,7 @@ const BLOCKS = 'address,article,blockquote,caption,dd,div,dl,dt,h1,h2,h3,h4,h5,h
  */
 function wholeRows(html) {
   if (!/<table/i.test(html)) return html;
-  const { body } = new DOMParser().parseFromString(html, 'text/html');
+  const { body } = parseDocument(html);
   // Cells copied here are read like all others, not by what was around them.
   body.querySelector(':scope > table')?.removeAttribute('data-pm-slice');
   for (const table of body.querySelectorAll('table')) {

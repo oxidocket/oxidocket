@@ -35,7 +35,7 @@ describe('the check in a worker', () => {
     await soon();
     const [worker] = workers;
     // A file of ours: the page lets no other script run.
-    expect([worker.url, worker.options]).toEqual([expect.stringMatching(/\/placeWorker\.js$/), { type: 'module' }]);
+    expect([worker.url, worker.options]).toEqual([expect.stringMatching(/\/placeWorker\.js\b/), { type: 'module' }]);
     expect(worker.asked).toEqual([{ bytes: Uint8Array.of(1), kind: 'png', transfer: [expect.any(ArrayBuffer)] }]);
     worker.onmessage({ data: { place: 'none' } });
     expect(await answer).toEqual({ place: 'none' });

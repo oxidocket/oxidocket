@@ -14,14 +14,13 @@
 // This module is large. Import it only dynamically, when a preview is in view.
 import { AnnotationMode, getDocument, GlobalWorkerOptions, PDFDataRangeTransport, PDFWorker, RenderingCancelledException, TextLayer, VerbosityLevel } from 'pdfjs-dist/legacy/build/pdf.min.mjs';
 import { safeHref } from '../lib/markdown.js';
+import { startWorker } from '../lib/workers.js';
 import { answerFor } from './answers.js';
 import { createBroken } from './broken.js';
 import { COSTLY, createDrawQueue, LARGE } from './drawQueue.js';
 import { joinText } from './findText.js';
 import { MAX_PIXELS } from './pageLayout.js';
 import { createPatience } from './patience.js';
-import Painter from './pdfPainter.worker.js?worker';
-import Reader from './pdfReader.worker.js?worker';
 import { FileProblem, openFile, PART } from './rangeFile.js';
 
 /** Pages beyond this are left to the download. */
@@ -99,7 +98,7 @@ export async function openPdf(url, { signal, onproblem }) {
   signal.throwIfAborted();
 
   const patience = createPatience({ resting: () => file.waiting || document.hidden });
-  const [reader, painter] = [new Reader(), new Painter()];
+  const [reader, painter] = [startWorker('reader'), startWorker('painter')];
   const workers = [reader, painter];
   // What PDF.js asks the painter, it ends itself, and it takes only a real worker there.
   const answers = answerFor(reader);

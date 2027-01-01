@@ -22,11 +22,12 @@ async fn meta_is_public_and_security_headers_are_set(pool: PgPool) {
     let res = app.get("/api/v1/meta").send().await;
     res.assert_status(200);
     assert_eq!(res.json["name"], "OxiDocket");
-    assert!(
-        res.header("content-security-policy")
-            .unwrap()
-            .contains("default-src 'self'")
-    );
+    let csp = res.header("content-security-policy").unwrap();
+    assert!(csp.contains("default-src 'self'"));
+    // Only named policies make HTML of a string (ui/src/trustedTypes.test.js
+    // compares their names with those in the UI).
+    assert!(csp.contains("require-trusted-types-for 'script'; trusted-types "));
+    assert!(!csp.contains("default ") && !csp.contains("allow-duplicates") && !csp.contains('*'));
     assert_eq!(res.header("x-content-type-options"), Some("nosniff"));
     assert!(res.header("x-request-id").is_some());
 }

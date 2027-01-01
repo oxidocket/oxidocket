@@ -61,10 +61,15 @@ pub fn job_registry() -> JobRegistry {
 }
 
 /// Content-Security-Policy for everything we serve. The UI is same-origin
-/// only: no inline scripts, no third-party code.
+/// only: no inline scripts, no third-party code. The browser reads a string as
+/// HTML, or as the address of a script, only from one of the policies named here
+/// (docs/ARCHITECTURE.md, "Trusted Types"). Keep them in step with the UI:
+/// `ui/src/trustedTypes.test.js` compares them.
 const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
 img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self'; \
-frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'";
+frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'; \
+require-trusted-types-for 'script'; trusted-types svelte-trusted-html dompurify ProseMirrorClipboard \
+oxidocket-markdown oxidocket-markup oxidocket-parse oxidocket-workers";
 
 pub fn build(state: &AppState) -> Router {
     let dispatch = crate::mcp::Dispatch::default();

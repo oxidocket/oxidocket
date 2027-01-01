@@ -10,7 +10,7 @@
 //      allowlist. What is left to do is done on its DOM (`finish`), and the
 //      last step checks every address as it stands there. Nothing may change
 //      the HTML after that: `/x/evil.example` without its `x` is another site.
-// Render the output only through components/Markdown.svelte.
+// Into the page comes only what `trustedMarkdown` gives, through issues/Markdown.svelte.
 import { Lexer, Marked, Renderer, Tokenizer } from 'marked';
 import createDOMPurify from 'dompurify';
 import { decodeReferences, stripBidi } from './text.js';
@@ -19,6 +19,7 @@ import { parseAroundBlocks } from './layoutBlocks.js';
 import { extensionOf } from './fileNames.js';
 import { FILTER_FROM, sortOrder } from './tableSort.js';
 import { ESCAPED_AT, linkMentions } from './mentions.js';
+import { createPolicy } from './trustedTypes.js';
 
 const ESC = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 const escape = (s = '') => String(s).replace(/[&<>"']/g, (c) => ESC[c]);
@@ -277,21 +278,31 @@ let markEscapes = false;
 /**
  * Markdown to sanitised HTML. Never throws.
  * @param {string|null|undefined} source
- * @param {{ remoteImages?: boolean, mentions?: (name: string) => any }} [opts]
- *   `remoteImages`: load https images from other sites. `mentions`: resolves a
+ * @param {{ remoteImages?: boolean, images?: boolean, mentions?: (name: string) => any }} [opts]
+ *   `remoteImages`: load https images from other sites. `images`: false leaves
+ *   all images out. `mentions`: resolves a
  *   lowercased username to a user who can see the issue; those `@mentions`
  *   become chips (built as DOM nodes after sanitising), the rest stay text.
  */
-export function renderMarkdown(source, { remoteImages = false, mentions } = {}) {
+export function renderMarkdown(source, { remoteImages = false, images = true, mentions } = {}) {
   if (!source) return '';
   allowRemoteImages = remoteImages;
   markEscapes = !!mentions;
   try {
-    return renderSafely(defuseEmphasis(stripBidi(capNesting(String(source).replace(/\r\n?/g, '\n')))), (text) => finish(sanitize(text), mentions));
+    return renderSafely(defuseEmphasis(stripBidi(capNesting(String(source).replace(/\r\n?/g, '\n')))), (text) => finish(sanitize(text), { images, mentions }));
   } finally {
     allowRemoteImages = markEscapes = false;
   }
 }
+
+const policy = createPolicy('oxidocket-markdown', { createHTML: renderMarkdown });
+/**
+ * What `renderMarkdown` gives, as the browser takes it for the page. The policy
+ * takes the Markdown and not HTML, so no other string becomes HTML here.
+ * @param {string|null|undefined} source
+ * @param {Parameters<typeof renderMarkdown>[1]} [opts]
+ */
+export const trustedMarkdown = (source, opts) => policy.createHTML(source ?? '', opts);
 
 /** @returns {DocumentFragment} */
 function sanitize(source) {
@@ -311,9 +322,10 @@ function sanitize(source) {
  * (createElement and textContent), and the words lose the characters that turn
  * text around: `&#x202e;` is one only now.
  */
-function finish(sanitized, mentions) {
+function finish(sanitized, { images, mentions }) {
   const holder = globalThis.document.createElement('template');
   holder.content.append(sanitized);
+  if (!images) for (const image of holder.content.querySelectorAll('img')) image.remove();
   const walker = holder.ownerDocument.createTreeWalker(holder.content, 5 /* NodeFilter.SHOW_ELEMENT | SHOW_TEXT */);
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
     if (node.nodeType === 3) {

@@ -12,7 +12,7 @@
   import PriorityIcon from '../PriorityIcon.svelte';
   import Watchers from './Watchers.svelte';
   import DatePicker from '../DatePicker.svelte';
-  import { statusItems, typeItems, priorityItems, labelItems, validLabel } from '../pickerItems.js';
+  import { issueItems, statusItems, typeItems, priorityItems, labelItems, validLabel } from '../pickerItems.js';
   import { editIssue, issueStore, priorityOf } from '../../state/issues.svelte.js';
   import { assigneeItems, loadPeople } from '../../state/people.svelte.js';
   import { setField } from '../actions.js';
@@ -81,7 +81,7 @@
     const page = await api.get(`/projects/${encodeURIComponent(meta.key)}/issues?${params}`).catch(() => ({ items: [] }));
     parentOptions = [
       { id: null, label: 'No parent', icon: 'x' },
-      ...page.items.filter((i) => i.id !== issue.id).map((i) => ({ id: i.key, issueId: i.id, label: i.summary, hint: i.key, icon: i.type.icon, iconColor: i.type.color, keywords: i.key })),
+      ...issueItems(page.items.filter((i) => i.id !== issue.id)),
     ];
   }
   let parentQuery = '';

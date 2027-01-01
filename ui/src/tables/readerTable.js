@@ -4,7 +4,7 @@
 // controls are built here, after the text was sanitised (lib/markdown.js);
 // nothing a text says makes one. Rows that are filtered out leave the
 // document, so copying, printing and searching the page take what is shown.
-import { icons } from '../components/icons.js';
+import { iconElement } from '../components/markup.js';
 import { FILTER_FROM, columnValues, kindOf, orderInWords, sortOrder } from '../lib/tableSort.js';
 
 /** @typedef {{ column: number, dir: 'asc'|'desc' }} Sort */
@@ -25,7 +25,7 @@ const el = (tag, className, attrs = {}) => {
 
 const button = (className, icon, attrs) => {
   const node = el('button', className, { type: 'button', ...attrs });
-  node.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">${icons[icon]}</svg>`;
+  node.append(iconElement(icon));
   return node;
 };
 

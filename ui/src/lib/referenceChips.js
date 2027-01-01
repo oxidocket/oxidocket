@@ -7,7 +7,7 @@
 // the document the sanitized Markdown became, with DOM calls only: a title is
 // never read as HTML. What is not resolved stays, or becomes again, exactly
 // what was written, and `asWritten` gives that for a copy.
-import { icons } from '../components/icons.js';
+import { iconElement } from '../components/markup.js';
 import { fileInHref, findIssueKeys, isAddressOf, issueInHref, pageInHref, refInHref } from './references.js';
 import { cleanTitle } from './text.js';
 
@@ -33,12 +33,8 @@ export const el = (tag, className, ...inside) => {
   return node;
 };
 
-export function pageIcon() {
-  const box = document.createElement('template');
-  // Our own markup, not a text's.
-  box.innerHTML = `<span class="ref-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">${icons.page}</svg></span>`;
-  return box.content.firstChild;
-}
+const LINES = { fill: 'none', stroke: 'currentColor', 'stroke-width': '1.75', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' };
+export const pageIcon = () => el('span', 'ref-icon', iconElement('page', LINES));
 
 /** A title as a chip shows it. */
 export const refTitle = (title) => {

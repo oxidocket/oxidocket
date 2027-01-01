@@ -4,6 +4,7 @@
 // The place of a paste of cells is as many rows and columns as were copied.
 import { isInTable, selectedRect } from '@milkdown/prose/tables';
 import { Transform } from '@milkdown/prose/transform';
+import { parseDocument } from '../lib/parseHtml.js';
 import { accepted } from './accepted.js';
 
 const show = (node) => JSON.stringify(accepted(node));
@@ -53,7 +54,7 @@ const gridOf = (table) => table.content.content.map((row) => row.content.content
 
 /** How many rows and columns of cells `html` is, if it is a table: counted in the HTML, not by the editor. */
 export function sizeOf(html = '') {
-  const { body } = new DOMParser().parseFromString(html, 'text/html');
+  const { body } = parseDocument(html);
   const rows = [...(body.querySelector('table')?.rows ?? [])].filter((row) => row.cells.length);
   if (body.children.length !== 1 || !rows.length) return { rows: 1, columns: 1 };
   return { rows: rows.length, columns: Math.max(...rows.map((row) => [...row.cells].reduce((n, cell) => n + cell.colSpan, 0))) };

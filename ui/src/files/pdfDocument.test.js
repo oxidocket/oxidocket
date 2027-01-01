@@ -104,27 +104,26 @@ vi.mock('pdfjs-dist/legacy/build/pdf.min.mjs', () => {
     },
   };
 });
-const fakeWorker = vi.hoisted(() => (name) => ({
-  default: class extends EventTarget {
-    name = name;
+vi.mock('../lib/workers.js', () => {
+  class FakeWorker extends EventTarget {
     // As in WebKit: a worker that has ended hears nothing at all.
     terminate = vi.fn(() => (this.dispatchEvent = () => true));
-    constructor() {
+    constructor(name) {
       super();
+      this.name = name;
       pdfjs.workers.push(this);
     }
     asked = [];
     postMessage(data) {
       this.asked.push(data);
-      if (data === 'ping' && !pdfjs.silent.includes(name)) queueMicrotask(() => this.say('pong'));
+      if (data === 'ping' && !pdfjs.silent.includes(this.name)) queueMicrotask(() => this.say('pong'));
     }
     say(data) {
       this.dispatchEvent(new MessageEvent('message', { data }));
     }
-  },
-}));
-vi.mock('./pdfReader.worker.js?worker', () => fakeWorker('reader'));
-vi.mock('./pdfPainter.worker.js?worker', () => fakeWorker('painter'));
+  }
+  return { startWorker: (name) => new FakeWorker(name) };
+});
 const broke = vi.hoisted(() => ({ last: null }));
 vi.mock('./broken.js', async (original) => {
   const { createBroken } = await original();

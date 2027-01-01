@@ -3,11 +3,12 @@
 <script>
   // The instance announcement strip. Used above every page (shell) and as the
   // live preview in the admin settings. The message is Markdown from an
-  // administrator; lib/markdown.js sanitises it before it becomes HTML.
+  // administrator; lib/markdown.js sanitizes it before it becomes HTML.
   // Other notices in the same strip pass `children` instead of a message.
   import Icon from './Icon.svelte';
   import IconButton from './IconButton.svelte';
   import { pageMain } from '../lib/a11y.js';
+  import { keepSame } from '../lib/trustedTypes.js';
 
   const ICONS = { info: 'info', warning: 'alert', critical: 'alert' };
   const LABELS = { info: 'Announcement', warning: 'Warning', critical: 'Important' };
@@ -18,13 +19,14 @@
   const severity = $derived(ICONS[banner.severity] ? banner.severity : 'info');
   // Markdown is large and few instances have an announcement: loaded with the
   // first one, which shows once it is there.
-  let render = $state.raw(/** @type {((message?: string) => string) | null} */ (null));
+  let render = $state.raw(/** @type {typeof import('../lib/banner.js').renderBanner | null} */ (null));
   let failed = $state(false);
   $effect(() => {
     if (children || render) return;
     import('../lib/banner.js').then((m) => (render = m.renderBanner), () => (failed = true));
   });
-  const html = $derived(children || !render ? '' : render(banner.message));
+  const same = keepSame();
+  const html = $derived(children || !render ? '' : same(render(banner.message)));
   // The button goes away with the notice: focus moves on to the page.
   function dismiss() {
     ondismiss();

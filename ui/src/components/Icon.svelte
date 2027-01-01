@@ -1,10 +1,10 @@
 <!-- SPDX-License-Identifier: MPL-2.0 -->
 
 <script>
-  import { icons } from './icons.js';
+  import { iconMarkup } from './markup.js';
 
   /** `fallback` is drawn when `name` is unknown (names that come from the API, like issue-type icons). */
-  /** @type {{ name: keyof typeof icons | string, fallback?: string, size?: number, label?: string, class?: string }} */
+  /** @type {{ name: keyof typeof import('./icons.js').icons | string, fallback?: string, size?: number, label?: string, class?: string }} */
   let { name, fallback = 'dot', size = 18, label, class: cls = '' } = $props();
 </script>
 
@@ -23,7 +23,7 @@
   aria-hidden={label ? undefined : 'true'}
   focusable="false"
 >
-  {@html Object.hasOwn(icons, name) ? icons[name] : (icons[fallback] ?? '')}
+  {@html iconMarkup(name, fallback)}
 </svg>
 
 <style>

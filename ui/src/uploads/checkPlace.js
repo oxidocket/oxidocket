@@ -2,6 +2,7 @@
 
 // Photos come from strangers, too, and one could be made to keep the check
 // busy. So it runs in a worker: the page goes on, and the time is limited.
+import { startWorker } from '../lib/workers.js';
 
 /** More than any photo of 25 MB needs, also on an old phone. */
 export const LIMIT = 20_000;
@@ -29,7 +30,7 @@ export function checkedPlace(read, kind, signal) {
 }
 
 function inWorker(bytes, kind, signal) {
-  const worker = new Worker(new URL('./placeWorker.js', import.meta.url), { type: 'module' });
+  const worker = startWorker('place');
   let timer;
   let cancel;
   return new Promise((done, stop) => {

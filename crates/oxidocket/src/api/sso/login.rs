@@ -547,6 +547,7 @@ async fn confirm(
         [
             (header::CONTENT_TYPE, "text/html; charset=utf-8"),
             (header::CACHE_CONTROL, "no-store"),
+            (header::CONTENT_SECURITY_POLICY, super::confirm::CSP),
         ],
         html,
     )

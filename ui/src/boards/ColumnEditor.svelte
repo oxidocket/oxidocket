@@ -11,6 +11,7 @@
   import Menu from '../components/Menu.svelte';
   import { api } from '../lib/api.js';
   import { addColumn, columnErrors, isDirty, layoutOf, mapStatus, moveColumn, removeColumn, toPayload, unmapped, updateColumn, validate } from '../lib/board/columns.js';
+  import { safeColor } from '../lib/format.js';
   import { confirmAction } from '../state/confirm.svelte.js';
   import { errorText } from '../state/issues.svelte.js';
   import Prose from '../search/Prose.svelte';
@@ -63,7 +64,11 @@
   $effect(() => {
     dirty = isDirty(layout, base);
   });
-  const status = (id) => statuses.find((s) => s.id === id) ?? { id, name: 'Unknown status', color: 'var(--text-faint)' };
+  const status = (id) => statuses.find((s) => s.id === id) ?? { id, name: 'Unknown status' };
+  const dotColor = (id) => {
+    const known = statuses.find((s) => s.id === id);
+    return known ? safeColor(known.color, id) : 'var(--text-faint)';
+  };
   const loose = $derived(unmapped(layout, statuses));
   const set = (i, patch) => ((layout = updateColumn(layout, i, patch)), (serverErrors = {}));
   const num = (v) => (v === '' || v == null || Number.isNaN(Number(v)) ? null : Math.trunc(Number(v)));
@@ -153,7 +158,7 @@
 
         <div class="statuses" aria-label="Statuses in {c.name}">
           {#each c.status_ids as s (s)}
-            <span class="status"><span class="dot" style:background={status(s).color}></span>{status(s).name}<button type="button" class="x" aria-label="Remove {status(s).name} from {c.name}" onclick={() => (layout = mapStatus(layout, s, null))}><Icon name="x" size={11} /></button></span>
+            <span class="status"><span class="dot" style:background={dotColor(s)}></span>{status(s).name}<button type="button" class="x" aria-label="Remove {status(s).name} from {c.name}" onclick={() => (layout = mapStatus(layout, s, null))}><Icon name="x" size={11} /></button></span>
           {/each}
           <Menu
             items={statuses.length ? statuses.filter((s) => !c.status_ids.includes(s.id)).map((s) => ({ label: statusOption(s), onSelect: () => (layout = mapStatus(layout, s.id, c.key)) })) : [{ heading: 'No statuses' }]}
@@ -188,7 +193,7 @@
       <span>Not on this board:</span>
       {#each loose as s (s.id)}
         <Menu items={layout.map((c) => ({ label: `Show in ${c.name || 'untitled column'}`, onSelect: () => (layout = mapStatus(layout, s.id, c.key)) }))} label="Show {s.name} in a column" placement="bottom-start" triggerClass="loose-status">
-          {#snippet trigger()}<span class="dot" style:background={s.color}></span>{s.name}<Icon name="chevron-down" size={11} />{/snippet}
+          {#snippet trigger()}<span class="dot" style:background={dotColor(s.id)}></span>{s.name}<Icon name="chevron-down" size={11} />{/snippet}
         </Menu>
       {/each}
     </div>
