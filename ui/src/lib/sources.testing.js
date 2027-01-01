@@ -3,6 +3,7 @@
 // What the app is made of, for tests that read the source itself.
 import { readdirSync, readFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
+import { withoutComments } from '../../sinks.js';
 
 const SRC = join(import.meta.dirname, '..');
 
@@ -13,4 +14,4 @@ export const files = readdirSync(SRC, { recursive: true })
 
 export const read = (file) => readFileSync(join(SRC, file), 'utf8');
 /** Without comments that have a line of their own. */
-export const readCode = (file) => read(file).replace(/^\s*(?:\/\/|\*|\/\*).*$/gm, '');
+export const readCode = (file) => withoutComments(read(file));

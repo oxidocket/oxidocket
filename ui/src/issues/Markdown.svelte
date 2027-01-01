@@ -1,11 +1,12 @@
 <!-- SPDX-License-Identifier: MPL-2.0 -->
 
 <script>
-  // The only place untrusted Markdown becomes HTML: renderMarkdown sanitises
+  // The only place untrusted Markdown becomes HTML: trustedMarkdown sanitizes
   // it (lib/markdown.js). Never render issue text with {@html} anywhere else.
   import { onDestroy, untrack } from 'svelte';
   import '../styles/markdown.css';
-  import { renderMarkdown } from '../lib/markdown.js';
+  import { trustedMarkdown } from '../lib/markdown.js';
+  import { keepSame } from '../lib/trustedTypes.js';
   import { session } from '../state/session.svelte.js';
   import { mentionNames } from '../lib/mentions.js';
   import { showReferences } from '../links/showReferences.svelte.js';
@@ -21,13 +22,17 @@
   const names = $derived(project ? mentionNames(source) : []);
   $effect(() => requestMentions(project, names));
   // Remote images only if you opted in (Settings, Appearance): they reveal your IP.
-  const html = $derived(
-    renderMarkdown(source, {
-      remoteImages: session.prefs.remote_images === true,
-      mentions: names.length ? mentionResolver(project) : undefined,
-      address: visitor ? publicAddress(visitor) : undefined,
-    }),
+  const same = keepSame();
+  const trusted = $derived(
+    same(
+      trustedMarkdown(source, {
+        remoteImages: session.prefs.remote_images === true,
+        mentions: names.length ? mentionResolver(project) : undefined,
+        address: visitor ? publicAddress(visitor) : undefined,
+      }),
+    ),
   );
+  const html = $derived(String(trusted));
 
   // What shows files is loaded for a text that has one. Without it they are links.
   /** @type {HTMLElement} */ let box = $state();
@@ -55,7 +60,7 @@
 <!-- A boundary, so one unrenderable comment never takes down the feed around it. -->
 <svelte:boundary onerror={(e) => console.warn('Markdown failed to render', e)}>
   {#if html}
-    <div class="markdown" class:compact bind:this={box} {@attach references && !visitor && showReferences(() => html)}>{@html html}</div>
+    <div class="markdown" class:compact bind:this={box} {@attach references && !visitor && showReferences(() => html)}>{@html trusted}</div>
   {:else if empty}
     <p class="markdown-empty">{empty}</p>
   {/if}

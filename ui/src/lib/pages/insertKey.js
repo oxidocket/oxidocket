@@ -3,7 +3,7 @@
 // Put issue keys into the Markdown of a page, after words someone selected in
 // the page as it reads.
 import { findIssueKeys } from '../references.js';
-import { renderMarkdown } from '../markdown.js';
+import { trustedMarkdown } from '../markdown.js';
 
 const wordsOf = (text) => [...text.matchAll(/[\p{L}\p{N}]+/gu)].map((m) => ({ word: m[0], start: m.index, end: m.index + m[0].length }));
 /** Where `words` stand in a row in `all`: the index of the last one, each time. */
@@ -42,7 +42,7 @@ function findPlace(body, { text, end }) {
 
 function read(body) {
   const box = document.createElement('template');
-  box.innerHTML = renderMarkdown(body);
+  box.innerHTML = trustedMarkdown(body);
   return box.content;
 }
 /** Whether the page reads as before, but for `keys`, which show as chips. */

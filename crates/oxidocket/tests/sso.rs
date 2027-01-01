@@ -755,6 +755,14 @@ async fn saml_login_asks_before_signing_in(pool: PgPool) {
         assert!(page.text().contains("Test IdP"));
         assert!(cookie_value(&page, "oxidocket_session").is_none());
         assert_eq!(page.header("cache-control"), Some("no-store"));
+        // It needs nothing but its own styles and form.
+        assert_eq!(
+            page.header("content-security-policy"),
+            Some(
+                "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; \
+                 frame-ancestors 'none'; base-uri 'none'"
+            )
+        );
     }
     // A cross-origin POST (an attacker page auto-submitting the form) is refused.
     let res = app

@@ -2,9 +2,8 @@
 
 // What files a paste or a drop brings, from another app or a web page.
 import { contentUrl } from '../lib/attachments.js';
+import { parseDocument } from '../lib/parseHtml.js';
 import { fileFromData } from './photos.js';
-
-const parse = (html) => new DOMParser().parseFromString(html, 'text/html');
 
 /**
  * The files to take from a paste. Office programs add a picture of what was
@@ -15,7 +14,7 @@ export function pastedFiles(data) {
   const files = [...(data?.files ?? [])];
   const html = files.length ? data.getData('text/html') : '';
   if (!html) return files;
-  const { body } = parse(html);
+  const { body } = parseDocument(html);
   return body.textContent.trim() || body.querySelectorAll('img').length !== 1 || body.querySelector('table') ? [] : files;
 }
 
@@ -30,7 +29,7 @@ export const holdsFiles = (data) => !!data?.types && [...data.types].includes('F
  */
 export function takePictures(html, take) {
   if (!/<img/i.test(html)) return { html, lost: 0 };
-  const doc = parse(html);
+  const doc = parseDocument(html);
   let lost = 0;
   for (const img of doc.querySelectorAll('img')) {
     const src = img.getAttribute('src') ?? '';

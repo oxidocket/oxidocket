@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 // Text hygiene for user-written strings shown in the UI.
+import { parsePart } from './parseHtml.js';
 
 // Bidi embedding/override/isolate controls can make "pay folder" read as
 // something else ("Trojan Source"). Ordinary RTL letters are untouched.
@@ -17,13 +18,12 @@ export const stripBidi = (s) => (typeof s === 'string' ? s.replace(BIDI_CONTROLS
  */
 export function decodeReferences(s) {
   if (!s.includes('&')) return s;
-  const field = globalThis.document.createElement('textarea');
   const read = new Map();
   return s.replace(/&(?:#\d{1,7}|#[xX][\da-fA-F]{1,6}|[a-zA-Z][a-zA-Z\d]{1,40});/g, (ref) => {
     if (!read.has(ref)) {
-      field.innerHTML = ref;
+      const said = parsePart(ref).content.textContent.replace('\r', '\n');
       // `&notit;` is no reference, though a browser reads the `&not` in it.
-      read.set(ref, field.value.endsWith(';') && ref !== '&semi;' && !ref.startsWith('&#') ? ref : field.value);
+      read.set(ref, said.endsWith(';') && ref !== '&semi;' && !ref.startsWith('&#') ? ref : said);
     }
     return read.get(ref);
   });

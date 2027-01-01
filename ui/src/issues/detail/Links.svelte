@@ -17,6 +17,7 @@
   import { fetchSection, LINK_KINDS, errorText, failToast } from '../../state/issues.svelte.js';
   import { toast } from '../../state/toasts.svelte.js';
   import { followIssueLink } from '../jump.js';
+  import { issueItems } from '../pickerItems.js';
 
   /** @type {{ issue: any, meta: any, rev?: number }} */
   let { issue, meta, level = 3, rev = 0 } = $props();
@@ -47,9 +48,7 @@
       const params = new URLSearchParams({ limit: '30', order: 'updated' });
       if (q) params.set('q', q);
       const page = await api.get(`/projects/${encodeURIComponent(meta.key)}/issues?${params}`).catch(() => ({ items: [] }));
-      const found = page.items
-        .filter((i) => i.id !== issue.id)
-        .map((i) => ({ id: i.key, label: i.summary, hint: i.key, icon: i.type.icon, iconColor: i.type.color, keywords: i.key }));
+      const found = issueItems(page.items.filter((i) => i.id !== issue.id));
       // Issues of other projects can be linked by typing their key.
       // An exact key comes first; other projects' issues can be linked by key.
       const typed = parseIssueKey(q);

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 // Inline SVG icon set: 24px grid, 1.75 stroke, round joins. Static, trusted
-// markup only (rendered with {@html}); never put user data here.
+// markup only (markup.js puts it into the page); never put user data here.
 
 export const icons = {
   home: '<path d="M4 10.5 12 4l8 6.5V19a1 1 0 0 1-1 1h-4.5v-5.5h-5V20H5a1 1 0 0 1-1-1z"/>',

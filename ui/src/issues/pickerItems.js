@@ -11,6 +11,10 @@ export const statusItems = (statuses) =>
 export const typeItems = (types) =>
   types.map((t) => ({ id: t.id, label: t.name, icon: t.icon, iconColor: safeColor(t.color, t.id) }));
 
+/** Issues to choose from, by key. */
+export const issueItems = (issues) =>
+  issues.map((i) => ({ id: i.key, issueId: i.id, label: i.summary, hint: i.key, icon: i.type.icon, iconColor: safeColor(i.type.color, i.type.id), keywords: i.key }));
+
 export const priorityItems = () => PRIORITIES.map((p) => ({ id: p.id, label: p.label, icon: p.icon }));
 
 

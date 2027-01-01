@@ -2,15 +2,8 @@
 
 <script>
   // The OxiDocket mark (single source: docs/brand/oxidocket-mark.svg, copied
-  // here by docs/brand/build.rb) with an optional live-text wordmark.
-  import raw from '../assets/oxidocket-mark.svg?raw';
-
-  // Decorative inside the logo: the wordmark text (or the label) names it.
-  const mark = raw
-    .replace(/<title[^>]*>.*?<\/title>/s, '')
-    .replace(/<!--.*?-->/gs, '')
-    .replace(/role="img" aria-labelledby="[^"]*"/, 'aria-hidden="true" focusable="false"');
-
+  // to src/assets by docs/brand/build.rb) with an optional live-text wordmark.
+  import { logoMarkup } from './markup.js';
   import { isSafeUrl } from '../lib/format.js';
 
   /** `name` and `src` brand an instance: its name as the wordmark, its logo image instead of the mark. */
@@ -24,7 +17,7 @@
   {#if image}
     <img class="mark" src={image} alt="" onerror={() => (broken = true)} />
   {:else}
-    <span class="mark">{@html mark}</span>
+    <span class="mark">{@html logoMarkup}</span>
   {/if}
   {#if wordmark}<span class="word" aria-hidden="true">{name}</span>{/if}
 </span>

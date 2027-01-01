@@ -10,12 +10,17 @@
 //! session is only created by that POST, which a cross-site page cannot make
 //! with our `SameSite=Lax` cookies.
 //!
-//! Tiny, server-rendered, no scripts (the CSP allows none inline), styled
+//! Tiny, server-rendered, no scripts (its [`CSP`] allows none), styled
 //! with the UI's dark-theme tokens (`ui/src/styles/tokens.css`).
 
 use crate::sso::flow::COMPLETE_PATH;
 
 const CANCEL_PATH: &str = "/api/v1/auth/sso/cancel";
+
+/// The Content-Security-Policy of this page. It is stricter than that of the UI
+/// (`app::CSP`): the page needs its own styles and its form, and nothing else.
+pub const CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; \
+frame-ancestors 'none'; base-uri 'none'";
 
 /// The OxiDocket mark (`ui/src/assets/oxidocket-mark.svg`), inlined so the
 /// page makes no extra requests. Copied rather than `include_str!`ed because

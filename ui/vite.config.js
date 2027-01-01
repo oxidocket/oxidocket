@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vite';
 import { svelte } from '@sveltejs/vite-plugin-svelte';
+import { reviewedSinks } from './sinks.js';
 import { pdfjsFiles, pdfjsTurns } from './vite-pdfjs.js';
 
 // Dev: `npm run dev` proxies the API to a local `oxidocket serve`
@@ -35,14 +37,14 @@ const chunks = [
 ].map((group, i, { length }) => ({ ...group, priority: length - i }));
 
 export default defineConfig({
-  plugins: [svelte(), pdfjsFiles(), pdfjsTurns(), fontLicenses],
+  plugins: [svelte(), pdfjsFiles(), pdfjsTurns(), reviewedSinks(), fontLicenses],
   server: {
     port: Number(process.env.UI_PORT ?? 5173),
     proxy: { '/api': { target: api, changeOrigin: false } },
   },
   // Most of what is bundled asks for its license to come along.
   build: { outDir: 'dist', sourcemap: true, license: { fileName: 'licenses.md' }, rolldownOptions: { output: { codeSplitting: { groups: chunks } } } },
-  worker: { format: 'es', plugins: () => [pdfjsTurns()] },
+  worker: { format: 'es', plugins: () => [pdfjsTurns(), reviewedSinks()] },
   // Bundled ahead for development, it would not be changed.
   optimizeDeps: { exclude: ['pdfjs-dist'] },
   // The time limit is for what hangs: some tests take seconds, and three times
@@ -51,5 +53,8 @@ export default defineConfig({
   // Tests use Svelte's browser build (as the app does), so runes and effects
   // behave as in the browser and component tests (`// @vitest-environment
   // jsdom`) can mount; the server build never runs effects.
-  resolve: process.env.VITEST ? { conditions: ['browser'] } : undefined,
+  resolve: {
+    alias: { 'decode-named-character-reference': fileURLToPath(new URL('./src/editor/namedReference.js', import.meta.url)) },
+    ...(process.env.VITEST && { conditions: ['browser'] }),
+  },
 });

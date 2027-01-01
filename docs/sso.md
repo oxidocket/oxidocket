@@ -347,7 +347,7 @@ and a Group list mapper `groups` with full path off.
 
   The confirmation page follows `prefers-color-scheme` (the UI's dark and
   light tokens) and carries the OxiDocket mark inline, so it loads nothing
-  else.
+  else. Its own CSP (`confirm::CSP`) allows only its inline styles and its form.
 * **CSP `form-action 'self'`.** Sign-ons start with a GET navigation (a link),
   never a form submitted from our pages, so `form-action` never governs the
   redirect to the IdP. The POST to our ACS is submitted by the IdP's page
